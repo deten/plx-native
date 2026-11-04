@@ -241,6 +241,19 @@ impl Shelf {
         &self.style
     }
 
+    /// Re-dress the shelf in `style` (a live layout switch), keeping its place: the scroll moves to
+    /// the cell the old scroll had nearest its first slot, in the new pitch and clamped to the new
+    /// style's rule for `n` cards. The pops carry over; the next tick steers the scroll by the new
+    /// style's rule. The style is not motion, so the shelf's canon does not change with it.
+    pub fn restyle(&mut self, style: RowStyle, n: usize) {
+        if self.style == style {
+            return;
+        }
+        let cell = (self.row.scroll_x() / self.pitch()).round().max(0.0);
+        self.style = style;
+        self.row.restore_scroll(cell * self.pitch(), n, &self.style);
+    }
+
     /// The entry whose focus this shelf reads.
     pub fn entry(&self) -> EntryId {
         self.entry
@@ -1016,8 +1029,10 @@ impl Shelf {
             card_row::draw_tile(pr, src.art(i), rect, s, &self.style, src.progress(i));
         }
         let tile = Tile { rect, scale: s, radius: self.style.tile_radius(rect, s), focused };
+        // a ring row draws no label block: what is focused is described above the rows
+        let labelled = focused && self.style.treatment != card_row::Treatment::Ring;
         src.compose(pr, i, &tile, f.measure, label.as_ref(), |paint, label| {
-            if focused { card_row::draw_label(paint, rect, s, &self.style, label, f.measure); }
+            if labelled { card_row::draw_label(paint, rect, s, &self.style, label, f.measure); }
         });
     }
 

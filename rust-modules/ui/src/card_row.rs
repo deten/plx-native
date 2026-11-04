@@ -67,6 +67,36 @@ pub struct RowStyle {
     /// focus because a row stands under it that the band makes room for. A strip over the video plane has
     /// nothing under it for a band to open for, and its name stands where the strip's persistent labels do.
     pub label_drop: Option<f32>,
+    /// How the row scrolls to its focused cell ([`RowScroll`]).
+    pub scroll: RowScroll,
+    /// How a cell is drawn and how its focus reads ([`Treatment`]).
+    pub treatment: Treatment,
+}
+
+/// **How a row scrolls to its focused cell** ([`RowStyle::scroll`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowScroll {
+    /// Minimally: only far enough that the focused cell (plus a gap) is inside the viewport, so focus
+    /// walks across the visible cells ([`scroll_into_view`]). Every Standard row.
+    Reveal,
+    /// The focused cell always rests in the FIRST slot, at `margin_x`, and the row slides under it by
+    /// one pitch per step ([`fixed_left_scroll`]): the Shield layout's rows. The last cell still comes
+    /// to the slot, so the row's furthest scroll is `n - 1` pitches, and the cells before the slot stay
+    /// drawn, sliding off at the left edge.
+    FixedLeft,
+}
+
+/// **How a cell is drawn and how its focus reads** ([`RowStyle::treatment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Treatment {
+    /// The Standard tile: the folded drop shadow and edge sheen ramped with the pop, the corner mark,
+    /// the full-bleed resume band and, on the focused cell, its label block.
+    Glow,
+    /// The Shield layout's tile (`shield_rows::draw_card`): flat artwork with no shadow, a white ring
+    /// standing off the focused card, an inset progress bar, a dark watched plate and no label block
+    /// (a header above the rows describes the focus). Its heading never rises: there is no glow to
+    /// spill over it.
+    Ring,
 }
 
 /// Where a label block starts under its tile: [`RowStyle::label_start`].
@@ -88,8 +118,12 @@ pub struct Rim {
 }
 impl RowStyle {
     /// The furthest a row of `n` cells scrolls: the content past the viewport, 0 for a row that
-    /// fits whole.
+    /// fits whole; for a [`RowScroll::FixedLeft`] row, the scroll that brings its last cell to the
+    /// first slot.
     pub fn max_scroll(&self, n: usize) -> f32 {
+        if self.scroll == RowScroll::FixedLeft {
+            return n.saturating_sub(1) as f32 * (self.w + self.gap);
+        }
         let viewport = SCR_W - 2.0 * self.margin_x;
         (n as f32 * (self.w + self.gap) - self.gap - viewport).max(0.0)
     }
@@ -142,6 +176,8 @@ impl RowStyle {
         rim: None,
         seat_grows: false,
         label_drop: None,
+        scroll: RowScroll::Reveal,
+        treatment: Treatment::Glow,
     };
     /// **A shelf of EPISODES: landscape stills.** Same motion as HOME — the spring magnification,
     /// the scroll, the glow ring and the heading lift are all one vocabulary — and a different
@@ -172,6 +208,8 @@ impl RowStyle {
         rim: None,
         seat_grows: false,
         label_drop: None,
+        scroll: RowScroll::Reveal,
+        treatment: Treatment::Glow,
     };
     /// Detail "Cast & Crew": circular headshots, the tight strip ring. Same motion as HOME (spring
     /// magnification + scroll), so cast animates like the poster shelves.
@@ -197,6 +235,8 @@ impl RowStyle {
         rim: None,
         seat_grows: false,
         label_drop: None,
+        scroll: RowScroll::Reveal,
+        treatment: Treatment::Glow,
     };
     /// "Who's watching" profile pictures: big circular avatars with a clear pop. Centered by the
     /// caller (a short roster), so the scroll spring stays put unless the row overflows.
@@ -221,6 +261,8 @@ impl RowStyle {
         rim: None,
         seat_grows: false,
         label_drop: None,
+        scroll: RowScroll::Reveal,
+        treatment: Treatment::Glow,
     };
     /// Corner radius for a tile of size `rect` at radius-scale `s`: half-width for a circle, else the
     /// style's fixed radius scaled with the focus pop. A style with a [`rim`](Self::rim) keeps its radius
@@ -475,6 +517,9 @@ impl CardRow {
     /// The scroll offset [`scroll_into_view`] wants for `focused` — what `update` steers the
     /// spring to and `settle_lag` measures the live offset against.
     fn scroll_target(&self, focused: usize, n: usize, sty: &RowStyle) -> f32 {
+        if sty.scroll == RowScroll::FixedLeft {
+            return fixed_left_scroll(focused, n, sty);
+        }
         let vw = SCR_W - 2.0 * sty.margin_x;
         scroll_into_view(self.scroll_x.pos, focused, n, sty.w, sty.gap, vw)
     }
@@ -678,6 +723,13 @@ pub fn scroll_into_view(cur: f32, fc: usize, n: usize, w: f32, gap: f32, vw: f32
     reveal(cur, lo, hi, max_sx)
 }
 
+/// The [`RowScroll::FixedLeft`] rule: the scroll that rests cell `fc` of `n` in the first slot,
+/// clamped to the row. Pure, so a screen placing a SETTLED card (`At::SpringTarget`) reads the same
+/// number the row's spring is steered to.
+pub fn fixed_left_scroll(fc: usize, n: usize, sty: &RowStyle) -> f32 {
+    (fc as f32 * (sty.w + sty.gap)).clamp(0.0, sty.max_scroll(n))
+}
+
 /// **The most cards a row of style `sty` paints at once while it rests**, whatever its length: the number a
 /// price counts when it must hold for every chapter list, and the most `cards::Shelf` paints.
 ///
@@ -753,6 +805,10 @@ pub fn heading_lift_max(sty: &RowStyle) -> f32 {
 /// one frame and sprang back. [`CardRow`] holds the result on its own spring, so the heading
 /// simply STAYS up for as long as something is under it and settles once when nothing is.
 pub fn heading_clearance(focused: Option<usize>, sty: &RowStyle, scroll: f32) -> f32 {
+    // a ring row's heading never rises: the ring has no glow to spill over it
+    if sty.treatment == Treatment::Ring {
+        return 0.0;
+    }
     let Some(c) = focused else {
         return 0.0;
     };
@@ -1047,6 +1103,10 @@ pub fn draw_tile_led(
     resume: Option<f32>,
     led: Option<crate::widgets::ArtImage>,
 ) {
+    if sty.treatment == Treatment::Ring {
+        crate::shield_rows::draw_card(p, art, rect, s, sty, resume, false, led);
+        return;
+    }
     let rad = sty.tile_radius(rect, s);
     // every tile carries a resting shadow + 1px perimeter stroke, both FOLDED into card()'s single
     // composite pass; a near-neighbour mid-pop (s slightly >1) lifts smoothly toward the focused
@@ -1333,6 +1393,10 @@ pub fn draw_focused_tile_led(
     resume: Option<f32>,
     led: Option<crate::widgets::ArtImage>,
 ) {
+    if sty.treatment == Treatment::Ring {
+        crate::shield_rows::draw_card(p, art, rect, s, sty, resume, true, led);
+        return;
+    }
     let rad = sty.tile_radius(rect, s);
     // Home Screen focus treatment: soft drop-shadow + 1px perimeter sheen, both FOLDED into card()'s
     // single composite pass and ramped in with the pop `f` (the same 0→1 pop scalar the ring used).

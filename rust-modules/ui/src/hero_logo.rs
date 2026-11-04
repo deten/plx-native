@@ -122,6 +122,18 @@ pub fn fit(rung: LogoRung, src_w: f32, src_h: f32, col_w: f32) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
+/// The DRAWN size of a `src_w`×`src_h` logo CONTAINED in a `box_w`×`box_h` box: the aspect fit a
+/// fixed logo box asks for, where [`fit`] is the constant-area rule of a flowing title band. Pure; a
+/// degenerate source draws nothing.
+pub fn fit_box(src_w: f32, src_h: f32, box_w: f32, box_h: f32) -> (f32, f32) {
+    if !(src_w > 0.0 && src_h > 0.0 && box_w > 0.0 && box_h > 0.0)
+        || !(src_w.is_finite() && src_h.is_finite() && box_w.is_finite() && box_h.is_finite()) {
+        return (0.0, 0.0);
+    }
+    let s = (box_w / src_w).min(box_h / src_h);
+    (src_w * s, src_h * s)
+}
+
 /// Bottom-anchor a `w`×`h` logo in `band`: its BOTTOM EDGE lands on the band's bottom edge — the
 /// same line the text fallback puts its BASELINE on, because a logo's bottom edge and a baseline are
 /// the same optical line. Overflow is upward and is paint, never layout.
@@ -174,6 +186,31 @@ impl<'a> HeroLogo<'a> {
     /// for both the logo tint and the fallback text (the value all three sites passed already).
     /// Draws only through `p`, so the caller's cascade alpha fades logo and fallback identically.
     pub fn draw(&self, p: Painter, band: Rect, measure: &dyn Measure) {
+        self.draw_placed(p, band, measure, |sw, sh, align| {
+            let (w, h) = fit(self.rung, sw, sh, band.w);
+            place(band, w, h, align)
+        });
+    }
+
+    /// Draw CONTAINED in the fixed box `bx` ([`fit_box`]): the logo's top edge on the box's top and
+    /// its side on this logo's alignment, for a header that gives the logo a box rather than a band
+    /// (the Shield layout's). The text fallback is [`draw`](Self::draw)'s own at this rung, its
+    /// baseline on the box's bottom edge.
+    pub fn draw_boxed(&self, p: Painter, bx: Rect, measure: &dyn Measure) {
+        self.draw_placed(p, bx, measure, |sw, sh, align| {
+            let (w, h) = fit_box(sw, sh, bx.w, bx.h);
+            let x = match align {
+                HAlign::Left | HAlign::Start => bx.x,
+                HAlign::Center => bx.x + (bx.w - w) * 0.5,
+                HAlign::Right => bx.x + bx.w - w,
+            };
+            Rect::new(x, bx.y, w, h)
+        });
+    }
+
+    /// The logo at the rect `at` gives it for its source size and alignment, else the title as text
+    /// with its baseline on `band`'s bottom edge.
+    fn draw_placed(&self, p: Painter, band: Rect, measure: &dyn Measure, at: impl FnOnce(f32, f32, HAlign) -> Rect) {
         // Resolve the fallback before consulting the asynchronous texture cache. A recording and
         // its replay need the same measurement census even when the logo happened to be resident
         // in only one run; texture residency is paint state, not logical replay state.
@@ -188,10 +225,9 @@ impl<'a> HeroLogo<'a> {
         // being browsed — so its clearLogo is asked of the current server. An item that came from
         // somewhere else (a merged Continue Watching row) names its own, once items carry one.
         if let Some((tex, sw, sh)) = crate::tex::logo_src(self.sid, self.rk) {
-            let (w, h) = fit(self.rung, sw, sh, band.w);
             // NOT pixel-snapped: a logo is SCALED content, and the crispness contract snaps
             // 1:1-texel content only (see the note above `theme.rs`'s size ladder).
-            p.tex(tex, place(band, w, h, align), 0.0, theme::TEXT_PRIMARY);
+            p.tex(tex, at(sw, sh, align), 0.0, theme::TEXT_PRIMARY);
             return;
         }
         // An item with a ratingKey whose logo has not resolved draws its title as text, and that is

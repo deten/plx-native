@@ -954,6 +954,42 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
     }
 }
 
+/// **The Shield layout's card face** (`shield_rows::draw_card`, a `card_row::Treatment::Ring` row):
+/// [`card_named_led`]'s poster with no folded shadow or edge sheen, and the dark watched PLATE
+/// (`shield_rows::draw_watched`) in place of the corner mark. `r` is the DRAWN rect (pop and press
+/// already applied, `s` the scale they make) and `led` an answer [`lead_card_art`] gave this frame,
+/// or `None` to resolve here. The poster's other states are [`card_named_led`]'s own: the skeleton
+/// while it loads and the dissolve when it lands late, a collection's neutral tile and fan name, the
+/// same [`poster_mark`] precedence (in progress wins, and the caller draws its bar). The other art
+/// variants keep [`card_named_led`]'s face, with no focus lift.
+pub fn card_flat(p: Painter, r: Rect, art: Art, rad: f32, s: f32, led: Option<ArtImage>) {
+    if p.is_recording() { return; }
+    let frame = r.scaled(1.0 / s);
+    let Art::Poster(m) = art else {
+        card_named_led(p, frame, art, None, rad, true, s, 0.0, led);
+        return;
+    };
+    let image = led.unwrap_or_else(|| resolve_card_art(p, r, &art));
+    if let Some(name) = neutral_collection_name(m.as_ref()) {
+        crate::collection_tile::draw(p, frame, r, rad, name);
+        return;
+    }
+    let ArtImage { tex: t, w: tw, h: th, shown } = image;
+    if t != 0 {
+        if shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad); }
+        let pa = p.alpha(shown);
+        pa.tex_uv(t, art_uv(&art, tw, th, r), r, rad, theme::TINT_WHITE);
+        if let Some(m) = m.filter(|m| m.kind == TileKind::Collection && m.composite_thumb) {
+            crate::collection_tile::draw_fan_name(pa, frame, r, m.title);
+        }
+    } else {
+        crate::placeholder::skeleton(p, crate::placeholder::Reason::CardSkeleton, m.map_or("", |m| m.thumb), r, rad);
+    }
+    if m.is_some_and(|m| poster_mark(&m) == PosterMark::Watched) {
+        crate::shield_rows::draw_watched(p, r, rad, s);
+    }
+}
+
 /// The ground of a person tile with no texture. A person the server has NO headshot of (empty
 /// `key`) is ABSENCE, not a wait: it wears the never-sentinel [`theme::CARD_ABSENT`] and is not
 /// counted. A key behind an unresolved texture is a fetch in flight, and is a placeholder.
@@ -7232,7 +7268,7 @@ fn rel_luma(c: [f32; 4]) -> f32 {
     0.2126 * linearize(c[0]) + 0.7152 * linearize(c[1]) + 0.0722 * linearize(c[2])
 }
 /// WCAG contrast ratio between two opaque colours, brighter over darker.
-fn contrast(a: [f32; 4], b: [f32; 4]) -> f32 {
+pub(crate) fn contrast(a: [f32; 4], b: [f32; 4]) -> f32 {
     let (x, y) = (rel_luma(a), rel_luma(b));
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }

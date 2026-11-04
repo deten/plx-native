@@ -78,6 +78,8 @@ pub mod breadcrumb; // 'Films > Collections' crumb (PR5)
 pub mod hstack; // one gap between a run of measured items (UIStackView spacing)
 pub mod vstack; // the same stack top to bottom (VStack/VFlow over hstack's engine) + the alert head ladder
 pub mod shield_nav; // the optional Shield layout's navigation chrome: the icon rail, the clock pill and the side panel's geometry and paint
+pub mod shield_rows; // the optional Shield layout's poster rows: their fixed slot, the ring card and the row geometry
+pub mod shield_header; // the optional Shield layout's focused-item header: its column, its facts and the tinted ground under it
 pub mod page_header; // the page header row: one layout, paint, focus group and motion for the Library, Collections, Recommended and Watchlist pages
 pub mod page_regions; // the column NAV/HEADER/CONTENT/RAIL: one table for the pages' links, BACK and first seat
 pub mod caption_policy; // "Under posters": what a focused poster's caption band shows and how tall it is (CONTRACT FREEZE: P3 fills)
