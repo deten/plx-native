@@ -83,6 +83,8 @@ pub enum PickerKind {
     DolbyVision,
     IntroSkip,
     CreditsSkip,
+    /// Settings > Libraries > Layout: which layout the browsing pages wear (per profile; pushed from the Settings root).
+    Layout,
 }
 
 impl SettingsPage {
@@ -107,7 +109,7 @@ impl PickerKind {
         match self {
             PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles => SettingsPage::AudioSubtitles,
-            PickerKind::UiResolution => SettingsPage::Root,
+            PickerKind::UiResolution | PickerKind::Layout => SettingsPage::Root,
         }
     }
 }

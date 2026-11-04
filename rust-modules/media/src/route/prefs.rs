@@ -40,7 +40,7 @@ use plx_plex::plex::session::{
     DirectPlayModePref, HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsRecord,
     ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipInterval, SkipIntervalPref, SubtitlePosition,
     SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TrailerAutoplayPref, UnderPosters,
-    UnderPostersPref,
+    UnderPostersPref, Layout, LayoutPref,
 };
 use plx_plex::plex::session::prefs::{
     MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, SettingsWrite, TrackMemoryEntry,
@@ -142,7 +142,7 @@ macro_rules! packed_by_index {
         }
     )*};
 }
-packed_by_index!(MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, SubtitleSize = 1, SubtitlePosition = 0, SubtitleTone = 0, HdrOverlayBrightness = 1);
+packed_by_index!(MarkerSkipMode = 1, DolbyVisionMode = 0, InstantDpadSeeking = 0, NextEpisodeMode = 0, SkipInterval = 1, DeckPress = 0, Layout = 0, SubtitleSize = 1, SubtitlePosition = 0, SubtitleTone = 0, HdrOverlayBrightness = 1);
 
 impl Packed for DirectPlayMode {
     const SEED: u8 = 0;
@@ -264,6 +264,11 @@ live_cell!(
     pub(super) UNDER_POSTERS: UnderPosters, "under posters preference"
 );
 live_cell!(
+    /// Which layout the browsing pages wear (Settings > Libraries > Layout). Read by the chrome and
+    /// the pages each frame, through `route::layout`.
+    pub(super) LAYOUT: Layout, "layout preference"
+);
+live_cell!(
     /// The client-rendered subtitle caption's text size.
     pub(super) SUBTITLE_SIZE: SubtitleSize, "subtitle size preference"
 );
@@ -333,6 +338,7 @@ live_setting!(CreditsSkipPref, CREDITS_SKIP, "credits skip");
 live_setting!(DolbyVisionModePref, DOLBY_VISION_MODE, "Dolby Vision mode");
 live_setting!(DeckPressPref, DECK_PRESS, "deck press");
 live_setting!(UnderPostersPref, UNDER_POSTERS, "under posters");
+live_setting!(LayoutPref, LAYOUT, "layout");
 live_setting!(SubtitleSizePref, SUBTITLE_SIZE, "subtitle size");
 live_setting!(SubtitlePositionPref, SUBTITLE_POSITION, "subtitle position");
 live_setting!(HdrOverlayBrightnessPref, HDR_OVERLAY_BRIGHTNESS, "HDR overlay brightness");
@@ -396,6 +402,7 @@ pub const LIVE_ROWS: &[LiveRow] = &[
     LiveRow::of::<CreditsSkipPref>(),
     LiveRow::of::<DeckPressPref>(),
     LiveRow::of::<UnderPostersPref>(),
+    LiveRow::of::<LayoutPref>(),
     LiveRow::of::<AudioEnhancementsPref>(),
     LiveRow::of::<TrailerAutoplayPref>(),
 ];
@@ -783,6 +790,7 @@ choices! {
     CreditsSkip => CreditsSkipPref,
     DeckPress => DeckPressPref,
     UnderPosters => UnderPostersPref,
+    Layout => LayoutPref,
     TrailerAutoplay => TrailerAutoplayPref,
     SubtitleSize => SubtitleSizePref,
     SubtitlePosition => SubtitlePositionPref,
@@ -922,6 +930,11 @@ pub fn under_posters() -> UnderPosters { UnderPostersPref::live() }
 pub fn restore_under_posters(v: UnderPosters) { restore_live::<UnderPostersPref>(v) }
 /// Blocking persistence seam, as [`set_next_episode_mode`].
 pub fn set_under_posters(v: UnderPosters) -> bool { confirm::<UnderPostersPref>(v) }
+
+/// Which layout the browsing pages wear, for the seated profile. Safe from any thread; a reader
+/// takes no lock.
+pub fn layout() -> Layout { LayoutPref::live() }
+pub fn restore_layout(v: Layout) { restore_live::<LayoutPref>(v) }
 
 pub fn subtitle_size() -> SubtitleSize { SubtitleSizePref::live() }
 pub fn restore_subtitle_size(size: SubtitleSize) { restore_live::<SubtitleSizePref>(size) }

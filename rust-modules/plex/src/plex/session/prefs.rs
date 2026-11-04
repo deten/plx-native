@@ -38,7 +38,7 @@
 use super::{
     MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
     PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
-    SubtitleSize, SubtitleTone, UiResolution, UnderPosters,
+    SubtitleSize, SubtitleTone, UiResolution, UnderPosters, Layout,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -163,6 +163,12 @@ pub struct Preferences {
     /// empty so a session predating the field serializes exactly as it did.
     #[serde(default, deserialize_with = "de_soft_string", skip_serializing_if = "String::is_empty")]
     pub hud_selection: String,
+    /// **Which layout the browsing pages wear** — see [`Layout`]. A frozen fallback like
+    /// [`Preferences::deck_press`]: each profile keeps its own pick in `profile_prefs`. Absence is
+    /// Standard. Skipped at the default so a session predating this field — committed replay
+    /// fixtures included — serializes exactly as it did before.
+    #[serde(default, deserialize_with = "de_soft_layout", skip_serializing_if = "Layout::is_default")]
+    pub layout: Layout,
 
     // ---- A5: the rest of the preference keys, in the order the legacy file always wrote them ----
     //
@@ -534,6 +540,8 @@ setting!(DeckPressPref: DeckPress = deck_press, "deck_press", Profile fallback L
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(UnderPostersPref: UnderPosters = under_posters, "under_posters", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
+setting!(LayoutPref: Layout = layout, "layout", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(SubtitleSizePref: SubtitleSize = subtitle_size, "subtitle_size", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
 setting!(SubtitlePositionPref: SubtitlePosition = subtitle_position, "subtitle_position", Profile fallback LegacyInstallKey,
@@ -665,6 +673,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<UnderPostersPref>(),
     Descriptor::of::<AudioEnhancementsPref>(),
     Descriptor::of::<HudSelectionPref>(),
+    Descriptor::of::<LayoutPref>(),
     // A5: the remaining keys.
     Descriptor::of::<AutoSignInPref>(),
     Descriptor::of::<TrailerAutoplayPref>(),
@@ -1367,6 +1376,17 @@ fn is_default_skip_interval(interval: &SkipInterval) -> bool {
 }
 
 /// Instant D-pad seeking is a preference too: a spelling this build does not know degrades to Off.
+/// The layout choice is a preference too: a spelling this build does not know is Standard.
+fn de_soft_layout<'de, D>(d: D) -> Result<Layout, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(Layout::default());
+    };
+    Ok(serde_json::from_value::<Layout>(v).unwrap_or_default())
+}
+
 fn de_soft_instant_dpad_seeking<'de, D>(d: D) -> Result<InstantDpadSeeking, D::Error>
 where
     D: Deserializer<'de>,

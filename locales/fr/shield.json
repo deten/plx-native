@@ -1,0 +1,7 @@
+{
+  "settings.layout.title": "Disposition",
+  "settings.layout.detail": "L’organisation des pages.",
+  "settings.layout.standard": "Standard",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Standard est la disposition propre à l’app. Shield suit l’app Plex sur Android TV, avec un panneau latéral pour naviguer."
+}

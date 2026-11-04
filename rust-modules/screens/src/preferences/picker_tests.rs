@@ -362,3 +362,39 @@ fn the_interface_resolution_picker_writes_install_wide_and_reverts_on_a_refused_
         }
     }
 }
+
+/// **The Layout picker** (Settings > Libraries > Layout) is the seated profile's live setting, listed
+/// by the Settings root: it lists Standard then Shield, opens on the live layout, saves through the
+/// one write door (`Choice::Layout`) and pops only on a durable receipt.
+#[test]
+fn the_layout_picker_lists_standard_then_shield_and_saves_through_the_door() {
+    use plx_plex::plex::session::Layout;
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("picker-layout");
+    assert_eq!(PickerKind::Layout.kind(), None, "listed by the Settings root, not a field list");
+    assert_eq!(PickerKind::Layout.parent(), SettingsPage::Root);
+    assert_eq!(PickerKind::Layout.parent_title(), plx_platform::i18n::msg::settings_title());
+    assert_eq!(field_options(PickerKind::Layout, Quality::Original, DirectPlayMode::Auto, None), [
+        (plx_platform::i18n::msg::settings_layout_standard().to_string(), Value::Layout(Layout::Standard)),
+        (plx_platform::i18n::msg::settings_layout_shield().to_string(), Value::Layout(Layout::Shield)),
+    ]);
+    plx_media::route::restore_layout(Layout::Standard);
+    let mut page = PickerPage::new(EntryId(0), PickerKind::Layout);
+    assert_eq!(page.state.checked, 0, "opens on the live layout, Standard");
+    let emitted = drive(&mut page, ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(GroupId(0)) }), 0);
+    assert_eq!(preference_commands(&emitted), 0, "no Plex account load");
+    for ok in [false, true] {
+        let mut page = PickerPage::new(EntryId(0), PickerKind::Layout);
+        let shield = key_of(&page, &Value::Layout(Layout::Shield));
+        let emitted = drive(&mut page, ScreenEvent::Activate(shield), shield);
+        assert!(!popped(&emitted), "a write waits for its receipt");
+        let reply = emitted.into_iter().find_map(|e| match e.fx {
+            Fx::App(AppFx::Preferences(PreferenceCmd::Choose(plx_media::route::Choice::Layout(Layout::Shield), reply))) => Some(reply),
+            _ => None,
+        }).expect("the pick goes through the write door as Choice::Layout");
+        reply.send(ok).unwrap();
+        let emitted = drive(&mut page, tick(), shield);
+        assert_eq!(popped(&emitted), ok, "pops only on a durable receipt");
+    }
+    plx_media::route::restore_layout(Layout::Standard);
+}

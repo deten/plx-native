@@ -1,0 +1,7 @@
+{
+  "settings.layout.title": "Indeling",
+  "settings.layout.detail": "Hoe de pagina’s zijn ingedeeld.",
+  "settings.layout.standard": "Standaard",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Standaard is de eigen indeling van de app. Shield volgt de Plex-app op Android TV, met een zijpaneel om te navigeren."
+}

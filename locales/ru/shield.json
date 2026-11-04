@@ -1,0 +1,7 @@
+{
+  "settings.layout.title": "Макет",
+  "settings.layout.detail": "Как устроены страницы.",
+  "settings.layout.standard": "Стандартный",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Стандартный — собственный макет приложения. Shield повторяет приложение Plex на Android TV, с боковой панелью для навигации."
+}

@@ -1,0 +1,7 @@
+{
+  "settings.layout.title": "Elrendezés",
+  "settings.layout.detail": "Az oldalak elrendezése.",
+  "settings.layout.standard": "Normál",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "A Normál az alkalmazás saját elrendezése. A Shield az Android TV-s Plex alkalmazást követi, oldalsó navigációs panellel."
+}

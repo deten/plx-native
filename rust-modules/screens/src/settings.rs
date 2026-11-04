@@ -974,6 +974,7 @@ struct ServerMachineId(String);
 enum RootId {
     Favourites,
     UnderPosters,
+    Layout,
     Playback,
     AudioSubtitles,
     Language,
@@ -1011,6 +1012,7 @@ impl FormId for RootId {
             RootId::PlaybackTrace => 12,
             RootId::TraceExport => 13,
             RootId::TraceDelete => 14,
+            RootId::Layout => 15,
             // the base; `root_form` adds the position (`item_keyed`)
             RootId::Plaintext(_) => PLAINTEXT_KEY_BASE,
         })
@@ -1066,6 +1068,9 @@ struct RootState {
     /// What shows under a poster, as the Under posters row summarises it. Written to the canon only
     /// when it is not the default, so every default root's digest is unchanged.
     under_posters: plx_plex::plex::session::UnderPosters,
+    /// Which layout the browsing pages wear, as the Layout row reads it out. Written to the canon
+    /// only when it is not the default, so every default root's digest is unchanged.
+    layout: plx_plex::plex::session::Layout,
     /// Each unencrypted-connection switch, in row order. Written to the canon only when there is
     /// one, so every other root's digest is unchanged.
     plaintext: Vec<bool>,
@@ -1078,6 +1083,7 @@ impl LogicalState for RootState {
         if self.under_posters != plx_plex::plex::session::UnderPosters::DEFAULT {
             w.u8(self.under_posters.pack());
         }
+        if self.layout.is_shield() { w.u8(0x1a).u8(self.layout.index()); }
         if self.trace != plx_platform::playback_trace::Status::Off { w.u8(0xd1).u8(self.trace as u8); }
         if !self.plaintext.is_empty() {
             w.u32(self.plaintext.len() as u32);
@@ -1134,6 +1140,9 @@ struct RootInputs {
     /// What shows under a poster (the stored setting, read at the build), which the Under posters
     /// row summarises the way Language shows its name.
     under_posters: plx_plex::plex::session::UnderPosters,
+    /// Which layout the browsing pages wear (the seated profile's live setting), which the Layout
+    /// row reads out.
+    layout: plx_plex::plex::session::Layout,
     /// Unencrypted-connection switches, in row order — empty when signed out or when nobody has
     /// an answered/offered plaintext question.
     plaintext: Vec<PlaintextRowInput>,
@@ -1181,6 +1190,16 @@ fn root_form(inputs: &RootInputs) -> Form<RootId, Action, SettingsPage> {
             Row::new(plx_platform::i18n::msg::under_posters_title())
                 .detail(plx_platform::i18n::msg::under_posters_detail())
                 .value(under_posters::summary(inputs.under_posters))
+                .chevron(true),
+        )
+        // Standard or Shield: what the browsing pages wear, per profile, applied at once.
+        .item(
+            RootId::Layout,
+            RowKind::Nav(SettingsPage::Picker(PickerKind::Layout)),
+            Action::Door,
+            Row::new(plx_platform::i18n::msg::settings_layout_title())
+                .detail(plx_platform::i18n::msg::settings_layout_detail())
+                .value(super::preferences::layout_label(inputs.layout))
                 .chevron(true),
         );
     let playback = FormSection::new(plx_platform::i18n::msg::settings_playback_section())
@@ -1326,6 +1345,7 @@ impl RootPage {
                 trailer_autoplay: true,
                 language: plx_platform::i18n::Preference::System,
                 under_posters: plx_plex::plex::session::UnderPosters::DEFAULT,
+                layout: plx_plex::plex::session::Layout::Standard,
                 plaintext: Vec::new(),
                 trace: plx_platform::playback_trace::Status::Off,
             },
@@ -1355,12 +1375,13 @@ impl RootPage {
         self.state.trailer_autoplay = trailer_autoplay;
         self.state.language = plx_platform::i18n::saved_preference();
         self.state.under_posters = plx_media::route::under_posters();
+        self.state.layout = plx_media::route::layout();
         let plaintext = if signed_in { self.plaintext_inputs() } else { Vec::new() };
         let form = root_form(&RootInputs {
             trace: self.state.trace,
             signed_in, multi_user, library_count: directory.pinned_count() as i64,
             auto_sign_in, trailer_autoplay, resolution, resolution_offered, language: self.state.language,
-            under_posters: self.state.under_posters, plaintext,
+            under_posters: self.state.under_posters, layout: self.state.layout, plaintext,
         });
         let keep = self.form.selected_id().cloned();
         self.form.table.compact = false;

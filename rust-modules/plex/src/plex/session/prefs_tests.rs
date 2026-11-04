@@ -116,6 +116,7 @@ fn every_marker_names_its_own_field() {
     check_row::<super::CreditsSkipPref>(super::MarkerSkipMode::Disabled);
     check_row::<DeckPressPref>(DeckPress::Play);
     check_row::<UnderPostersPref>(UnderPosters { title: true, details: UnderPostersDetails::Genre, sort_value: false });
+    check_row::<super::LayoutPref>(super::Layout::Shield);
     check_row::<AudioEnhancementsPref>(crate::plex::AudioEnhancements { boost_dialog: true, normalize_loudness: false });
     // A5: the remaining `Copy` rows.
     check_row::<AutoSignInPref>(true);
@@ -123,13 +124,13 @@ fn every_marker_names_its_own_field() {
     check_row::<LastHeroBlurPref>(Some([[0.5, 0.25, 0.125]; 4]));
     check_row::<UiResolutionPref>(UiResolution::Hd720);
     check_row::<HoldHintTaughtPref>(HoldHintTaught { card: true, pill: false });
-    // The table lists exactly these twenty `Setting` rows, the five list rows below, the two
+    // The table lists exactly these twenty-one `Setting` rows, the five list rows below, the two
     // memory-door rows (`TrackMemoryPref`, whose field check is
     // `track_memory_tests::the_list_row_names_its_own_field`, and `SubtitleOffsetsPref`, checked by
     // `the_subtitle_offsets_row_names_its_own_field`) and the per-profile record list
     // (`ProfilePrefsPref`, `profile_prefs_tests::nothing_picked_serializes_to_no_key`): a row needs
     // its line in one of the four places.
-    assert_eq!(DESCRIPTORS.len(), 20 + 5 + 2 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
+    assert_eq!(DESCRIPTORS.len(), 21 + 5 + 2 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
 }
 
 /// The list rows do what `check_row` proves for the `Copy` ones: the marker names its own field
@@ -227,6 +228,7 @@ fn the_declared_live_and_settings_facts_are_the_ones_main_has() {
         ("credits_skip", Some(Confirm)),
         ("deck_press", Some(Confirm)),
         ("under_posters", Some(Confirm)),
+        ("layout", Some(Confirm)),
         ("subtitle_size", Some(Optimistic)),
         ("subtitle_position", Some(Optimistic)),
         ("hdr_overlay_brightness", Some(Optimistic)),
@@ -344,6 +346,7 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("credits_skip", generic()),
         ("deck_press", generic()),
         ("under_posters", generic()),
+        ("layout", generic()),
         ("audio_enhancements", generic()),
         ("hud_selection", vec![Value::Null, json!(17), json!(true), json!([1, "x"]), json!({"unexpected": 1})]),
         // A5. A switch's garbage excludes the booleans, which are VALID values for it.

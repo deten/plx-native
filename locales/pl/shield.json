@@ -1,0 +1,7 @@
+{
+  "settings.layout.title": "Układ",
+  "settings.layout.detail": "Jak rozmieszczone są strony.",
+  "settings.layout.standard": "Standardowy",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Standardowy to własny układ aplikacji. Shield naśladuje aplikację Plex na Android TV, z panelem bocznym do nawigacji."
+}

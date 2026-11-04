@@ -29,7 +29,8 @@ fn base_root_inputs() -> RootInputs {
         signed_in: true, multi_user: false, library_count: 0,
         auto_sign_in: false, trailer_autoplay: true, resolution: UiResolution::Auto, resolution_offered: true,
         language: plx_platform::i18n::Preference::System,
-        under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
+        under_posters: plx_plex::plex::session::UnderPosters::DEFAULT,
+        layout: plx_plex::plex::session::Layout::Standard, plaintext: Vec::new(),
     }
 }
 
@@ -80,6 +81,10 @@ fn every_settings_row_fits_its_column_in_every_language() {
         for resolution in UiResolution::LADDER {
             overflowing_root(&format!("{tag} resolution={resolution:?}"),
                 &RootInputs { resolution, ..base_root_inputs() }, &mut out);
+        }
+        for layout in plx_plex::plex::session::Layout::LADDER {
+            overflowing_root(&format!("{tag} layout={layout:?}"),
+                &RootInputs { layout, ..base_root_inputs() }, &mut out);
         }
         for &library_count in &[0i64, 1, 88] {
             overflowing_root(&format!("{tag} library_count={library_count}"),

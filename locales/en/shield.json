@@ -1,0 +1,22 @@
+{
+  "settings.layout.title": {
+    "value": "Layout",
+    "description": "Settings row title and picker title (Settings > Libraries): which layout the browsing pages wear, the app's own (settings.layout.standard) or the one modelled on the Plex app on Android TV (settings.layout.shield)"
+  },
+  "settings.layout.detail": {
+    "value": "How the pages are arranged.",
+    "description": "Settings row detail line under settings.layout.title"
+  },
+  "settings.layout.standard": {
+    "value": "Standard",
+    "description": "Layout picker option (the default): the app's own layout, with the top bar"
+  },
+  "settings.layout.shield": {
+    "value": "Shield",
+    "description": "Layout picker option: the layout modelled on the Plex app on Android TV as seen on an NVIDIA Shield, with an icon rail and a side panel. A product name; keep it untranslated"
+  },
+  "settings.layout.copy": {
+    "value": "Standard is the app's own layout. Shield follows the Plex app on Android TV, with a side panel for navigation.",
+    "description": "Explanation under the title of the Layout picker. It names the two options by their picker labels; keep those words identical to settings.layout.standard and settings.layout.shield"
+  }
+}
