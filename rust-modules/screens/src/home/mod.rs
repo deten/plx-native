@@ -8,6 +8,8 @@
 //! activation, but neither draws the bar nor stores a bar cursor.
 //! The container's first-`Cover`/last-`Uncover` lifecycle pauses hero auto-rotation beneath every
 //! modal style and restarts its countdown when the page becomes active again.
+//! In the Shield layout the same page wears a focused-item header and fixed-slot rows instead of
+//! the billboard and the dive (`shield`), latched per event so a live switch re-dresses it in place.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -653,6 +655,11 @@ pub struct HomeScreen {
     hold_hint: HoldHint,
     backdrop: Backdrop,
     grid: Grid,
+    /// The layout this page is laid out for (`registry::layout::shield`), latched at the top of every
+    /// event by `sync_layout`, so one event's focus geometry, layout and draw read ONE layout.
+    shield: bool,
+    /// The Shield layout's focused-item header; idle in Standard.
+    header: plx_appkit::shield_header::Header,
 }
 
 impl HomeScreen {
@@ -704,6 +711,8 @@ impl HomeScreen {
             hold_hint: HoldHint::new(),
             backdrop: Backdrop::new(),
             grid: Grid::new(),
+            shield: crate::registry::layout::shield(),
+            header: plx_appkit::shield_header::Header::new(),
         }
     }
 
@@ -1004,7 +1013,7 @@ impl HomeScreen {
             for (row, projection) in rows.iter().enumerate() {
                 // a shelf stays with its identity, wherever the row went
                 let kept = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
-                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, RowStyle::HOME).cull_margin(GLOW_PAD)
+                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, self.row_style()).cull_margin(GLOW_PAD)
                     .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching));
                 self.grid.shelves.push(shelf);
             }
@@ -1507,6 +1516,9 @@ impl HomeScreen {
     /// The heading's face: its cap top rides the row exactly as an unlinked heading does.
     fn heading_rect(&self, view: HubsView<'_>, row: usize, measure: &dyn Measure, at: At,
         focus: Option<FocusKey<u32>>) -> Option<Rect> {
+        if self.shield {
+            return self.shield_heading_rect(view, row, measure, at, focus);
+        }
         let heading = self.heading_widget(view, row)?;
         let m = heading.measure(measure);
         let focused = self.focused_heading(focus) == Some(row);
@@ -1542,6 +1554,9 @@ impl HomeScreen {
     }
 
     fn layout_grid(&mut self) {
+        if self.shield {
+            return self.shield_layout();
+        }
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(&self.rows) {
             shelf.set_caption_policy(Some(shelf_policy(hub.identity == HomeHubIdentity::ContinueWatching)));
         }
@@ -1569,7 +1584,7 @@ impl HomeScreen {
             shelf.dormant(dormant);
             let top = heading_y(shelf.base_y(), shelf.heading_lift());
             let bottom = shelf.base_y() + CARD_H + shelf.under_band();
-            let visible = !dormant && on_axis(top, bottom - top, SCR_H, 0.0);
+            let visible = !dormant && if self.shield { plx_ui::shield_rows::row_visible_at(shelf.base_y()) } else { on_axis(top, bottom - top, SCR_H, 0.0) };
             if visible {
                 on_screen = Some(on_screen.map_or((row, row), |(lo, hi)| (lo.min(row), hi.max(row))));
             }
@@ -1607,6 +1622,9 @@ impl HomeScreen {
             if let Some(hold) = self.hold.next((lo, hi), self.rows.len()) {
                 fx.push(Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo: hold.0, hi: hold.1 }))));
             }
+        }
+        if self.shield {
+            return self.shield_reveal(engine, dt);
         }
         if let Some(row) = self.rest_row(engine).filter(|row| *row < self.rows.len() && !self.free) {
             self.grid.scroll_target = rest_scroll(row, self.rows.len(), self.band_open_at(self.rows.len().checked_sub(1)));
@@ -1657,6 +1675,9 @@ impl HomeScreen {
             (0..view.hero_count()).find(|&i| view.hero(i).is_some_and(|h| Self::same_item(h.item, id)))
         }) {
             self.anchor_carousel(view, index);
+        }
+        if self.wants_shield_seat(cx.focus.current, view) {
+            self.shield_seat_first(cx, fx);
         }
         let cta_available = self.hero_len(view) > 0;
         if cta_available
@@ -1732,6 +1753,11 @@ impl HomeScreen {
         } else {
             self.hero_auto = HERO_AUTO_S;
         }
+        if self.shield && !self.rows.is_empty() {
+            // no billboard to dive from: the picture is always the shelves
+            self.snap_target = 1.0;
+            self.snap.jump(1.0);
+        }
         self.snap
             .step(pinned_snap(self.snap_target, self.rows.len()), K_SNAP, dt);
         // ONE answer for "is the dive still running", read by the present gate below. See
@@ -1770,21 +1796,25 @@ impl HomeScreen {
         };
         self.update_grid(view, &visible_cx, cx.focus.current, fx, t);
 
-        let grid_item = self
-            .focused_grid(visible_focus)
-            .and_then(|(r, c)| self.item_at(view, r, c));
-        let selected = self.selected_hero(view);
-        let outgoing = self.outgoing_hero(view);
-        self.backdrop.update(
-            selected,
-            outgoing,
-            grid_item,
-            self.carousel.as_ref(),
-            self.snap.pos,
-            dt,
-            t.ms,
-        );
-        self.prefetch(view);
+        if self.shield {
+            self.shield_header(view, visible_focus, t, fx);
+        } else {
+            let grid_item = self
+                .focused_grid(visible_focus)
+                .and_then(|(r, c)| self.item_at(view, r, c));
+            let selected = self.selected_hero(view);
+            let outgoing = self.outgoing_hero(view);
+            self.backdrop.update(
+                selected,
+                outgoing,
+                grid_item,
+                self.carousel.as_ref(),
+                self.snap.pos,
+                dt,
+                t.ms,
+            );
+            self.prefetch(view);
+        }
         let hint = self.hint_input(cx, snap_moving);
         self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev));
 
@@ -1903,6 +1933,11 @@ impl HomeScreen {
                     return Handled::No;
                 };
                 self.reseat(FocusTarget::Elem(key), cx, fx);
+            }
+            HomeCmd::Hero if self.shield && !self.rows.is_empty() => {
+                // no billboard: "the top of Home" is the first row's slot
+                self.strip_chosen = false;
+                self.shield_seat_first(cx, fx);
             }
             HomeCmd::Hero => {
                 self.strip_chosen = false;
@@ -2077,6 +2112,9 @@ impl HomeScreen {
     }
 
     fn draw_page<H: HomeLike>(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        if self.shield {
+            return self.draw_shield(f);
+        }
         plx_gfx::gfx::frame_clear(theme::CLEAR_RGB.0, theme::CLEAR_RGB.1, theme::CLEAR_RGB.2);
         let view = H::hubs(f.cx);
         let visible_focus = self.visible_focus(f.focus.current);
@@ -2225,6 +2263,9 @@ impl HomeScreen {
     /// left a heading already on screen undrawn until the first card pixel crossed the bottom
     /// edge, so it popped in mid-scroll.
     fn shelf_on_screen(&self, row: usize) -> bool {
+        if self.shield {
+            return plx_ui::shield_rows::row_visible_at(self.grid.base_y(row));
+        }
         let base_y = self.grid.base_y(row);
         let top = heading_y(base_y, self.grid.lift(row));
         let bottom = base_y + CARD_H + self.grid.under_band(row);
@@ -2291,6 +2332,9 @@ impl HomeScreen {
 
     /// Where row `row`'s tiles are drawn: the top of the tile (screen space), clipped under the top bar.
     fn section(&self, row: usize) -> SectionFrame {
+        if self.shield {
+            return self.shield_section(row);
+        }
         SectionFrame {
             y: self.grid.base_y(row) + CARD_DY,
             clip: Rect::new(0.0, plx_ui::widgets::TOP_BAR_BOTTOM, SCR_W, SCR_H - plx_ui::widgets::TOP_BAR_BOTTOM),
@@ -2348,7 +2392,9 @@ impl HomeScreen {
         // The shelves have stops under the hero too: the first one peeks under it, and a click on
         // a peeking card brings the page down to it (`reveal_press`). A hover there takes no focus
         // from the hero (`OnlyIfFocused`, `pointable` is false while the hero is up).
-        {
+        if self.shield {
+            self.record_shield_stops(f, view);
+        } else {
             let hero_up = self.snap.pos < 0.5;
             let focused_row = self.focused_grid(focus).map(|(row, _)| row).filter(|_| !hero_up);
             for (row_index, row) in self.rows.iter().enumerate() {
@@ -2473,7 +2519,7 @@ impl HomeScreen {
         };
         let view = H::hubs(f.cx);
         let p = f.painter.alpha(f.page_alpha);
-        let cut = plx_ui::widgets::TOP_BAR_BOTTOM;
+        let cut = if self.shield { plx_ui::shield_rows::ROWS_CLIP_TOP } else { plx_ui::widgets::TOP_BAR_BOTTOM };
         let _clip = f.clip(p, Rect::new(0.0, cut, SCR_W, SCR_H - cut));
         if let Some(shelf) = self.grid.shelves.get(row) {
             shelf.redraw_focused(f, p, &self.cards(view, row), self.section(row), Some(key));
@@ -2526,7 +2572,11 @@ impl LogicalState for HomeScreen {
             plaintext: _, plaintext_alert: _, clock: _,
             // The hold hint is a paint-only standing note on a `Tick` timer: no input, reveal or
             // focus decision reads it, and it is not hashed (the way `status_ms` is not).
-            hold_hint: _ } = self;
+            hold_hint: _,
+            // The layout latch is the profile's Layout preference, which the session's own state
+            // carries; the Shield header is paint state like `backdrop`. Leaving both out keeps a
+            // Standard digest (and its replay fixtures) what it was.
+            shield: _, header: _ } = self;
         c.f32(self.snap_target)
             .f32(self.snap.pos).f32(self.snap.vel)
             .f32(self.hero_flip_cd)
@@ -2646,12 +2696,12 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                     EdgeRule::Stop,
                     EdgeRule::Stop,
                 ],
-                extent: Rect::new(
+                extent: if self.shield { self.shield_extent(row, cx.focus.current) } else { Rect::new(
                     MARGIN_X,
                     top + CARD_DY,
                     SCR_W - 2.0 * MARGIN_X,
                     CARD_H + band_h_of(projection.identity == HomeHubIdentity::ContinueWatching),
-                ),
+                ) },
                 len: projection.elems.len(),
                 elem: ElemKind::Card,
             });
@@ -2747,12 +2797,12 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                 Some(Placed {
                     rect,
                     rest_rect: rect,
-                    clip: Rect::new(
+                    clip: if self.shield { plx_ui::shield_rows::rows_clip() } else { Rect::new(
                         0.0,
                         plx_ui::widgets::TOP_BAR_BOTTOM,
                         SCR_W,
                         SCR_H - plx_ui::widgets::TOP_BAR_BOTTOM,
-                    ),
+                    ) },
                     index: None,
                 })
             }
@@ -2760,6 +2810,9 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                 let shelf = self.grid.shelves.get(row)?;
                 if matches!(at, At::Drawn) {
                     return shelf.place(cx, &self.cards(view, row), key, self.section(row), At::Drawn);
+                }
+                if self.shield {
+                    return self.shield_place(row, *key, cx);
                 }
                 // Where it will settle: the dive's destination, the settled layout.
                 let col = self.item_col(row, *key)?;
@@ -2861,6 +2914,9 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                 elem: HERO_PLAY_ELEM,
             };
         };
+        if let Some(key) = self.shield.then(|| self.shield_seat(row_index, from)).flatten() {
+            return key;
+        }
         let col = ui_cards::column_near_x(
             from.rect.cx(),
             MARGIN_X,
@@ -2945,6 +3001,8 @@ impl HomeScreen {
     fn hero_slots(&self, view: HubsView<'_>) -> ([usize; HERO_NBTN], usize) {
         match status_read(view) {
             Some((_, _, action)) => ([0, 0, 0], usize::from(action.is_some())),
+            // the Shield layout draws no billboard, so it has no controls
+            None if self.shield => ([0, 0, 0], 0),
             None => self.selected_hero(view).map_or(([0, 1, 0], 2), |h| item_slots(h.item)),
         }
     }
@@ -3005,6 +3063,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
     type Ev = ScreenEvent<H>;
 
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.sync_layout(cx, fx);
         match self.plaintext_alert.step(ev, cx) {
             AlertStep::Pass => {}
             AlertStep::Done(handled) => return handled,
@@ -3062,6 +3121,9 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
             // itself, focus staying where it is: down from the hero into the shelves, then through
             // them by `ROW_PITCH` a row; up through the shelves, then back to the hero.
             ScreenEvent::Input(InputEvent { kind: InputKind::Wheel { dy }, .. }) => {
+                if self.shield {
+                    return self.shield_wheel(*dy, fx);
+                }
                 if !dy.is_finite() || self.rows.is_empty() {
                     return Handled::Yes;
                 }
@@ -3159,7 +3221,9 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                     self.restore_reveal = false;
                     self.snap.jump(self.snap_target);
                     self.visible_activation = None;
-                    if let Some(Located::Item(row, col)) = to_loc {
+                    if let (Some(Located::Item(row, col)), true) = (to_loc, self.shield) {
+                        self.shield_restore(row, col);
+                    } else if let Some(Located::Item(row, col)) = to_loc {
                         // The saved viewport is a preference, not an assertion about today's
                         // catalog order. Rest the reconciled item's shelf before first draw.
                         if let (Some(shelf), Some(hub)) =
@@ -3245,6 +3309,9 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                     },
                 ..
             }) => {
+                if self.shield && !self.rows.is_empty() {
+                    return self.shield_back(cx, fx);
+                }
                 if self.snap_target >= 0.5
                     || self.snap.pos >= 0.5
                     || self.focused_loc(cx.focus.current).is_some_and(Located::on_grid)
@@ -3303,6 +3370,9 @@ impl<H: HomeLike> Screen<H> for HomeScreen {
         self.snap.pos < 0.5
     }
     fn links(&self, out: &mut Vec<Link>) {
+        if self.shield && !self.rows.is_empty() {
+            return self.shield_links(out);
+        }
         out.push(Link {
             from: plx_ui::containers::tabs::STRIP,
             dir: Dir::Down,
@@ -3785,6 +3855,7 @@ fn hero_content(hero: &PmsMovie, source: &str, p: Painter, dx: f32, measure: &dy
         &date, length.as_deref().unwrap_or(""), plx_data::metadata::resume_ns(hero.resume_ms, hero.dur_ns / 1_000_000) > 0, &credit, measure);
 }
 
+mod shield;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

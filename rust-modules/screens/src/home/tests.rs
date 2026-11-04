@@ -5851,3 +5851,7 @@ fn the_sideways_glide_moves_the_shelf_under_the_pointer_and_a_click_brings_it_ba
     tick(&mut s, first);
     assert!(s.grid.shelves[0].scroll() < 1.0, "a click on its first card brings the shelf back to it: {}", s.grid.shelves[0].scroll());
 }
+
+/// The Shield layout's Home, on this module's fixtures.
+#[path = "shield_tests.rs"]
+mod shield_tests;
