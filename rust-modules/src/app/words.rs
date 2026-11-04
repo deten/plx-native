@@ -47,6 +47,7 @@ pub(crate) fn route_word(route: &AppArg) -> &'static str {
         | AppArg::FirstRunConsent(_)
         | AppArg::LibraryMenu(_)
         | AppArg::AccountMenu
+        | AppArg::ShieldNav(_)
         | AppArg::WatchlistMenu(_)
         | AppArg::ItemMenu(_)
         | AppArg::PlayerOverlay(_)

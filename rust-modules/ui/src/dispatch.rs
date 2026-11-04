@@ -279,6 +279,13 @@ pub trait Rig<H: Host> {
     /// BACK at the root of the root stack (§3.4): the application decides — the platform's Home
     /// on the television (`root_back_tests`); nothing, by default, in a fixture.
     fn back_at_root(&mut self) {}
+    /// **A fresh directional press that ran off the top page's content** with nothing to move to
+    /// and nothing in the page that wanted it: the surface the application presents for it, and
+    /// that surface's style, or `None` to leave the press inert (the default). The optional Shield
+    /// layout's side panel opens this way on LEFT (`shield_nav`). Asked only for the top PAGE's own
+    /// input and on the DOWN edge, so a held key that runs a row to its start stops there rather
+    /// than opening anything.
+    fn edge_surface(&mut self, _arg: &H::Arg, _dir: Dir) -> Option<(H::Arg, super::containers::modal::Style)> { None }
 }
 
 /// **The shared top bar as the page on top presents it this frame, or `None` when it is not drawn.**
@@ -2277,6 +2284,18 @@ where
     /// element on the down edge); an `Enter` seats focus; a handled `PressHold` cancels the press
     /// onto its release spring (a declined hold springs back; a taken one springs from its dip up
     /// to its pop as the menu opens, with nothing ending it early).
+    /// [`Rig::edge_surface`]'s door: a fresh press ran off `entry`'s content. Only the top PAGE asks
+    /// (a surface's own edges are its own business), and the answer is presented exactly as an
+    /// application's `NavOp::Present` is, with its style set for that commit. `true` when a surface
+    /// was asked for.
+    fn edge_surface(&mut self, rig: &mut dyn Rig<H>, entry: EntryId, dir: Dir) -> bool {
+        let Some(arg) = self.nav.top_page().filter(|page| page.id == entry).map(|page| page.arg.clone()) else { return false };
+        let Some((surface, style)) = rig.edge_surface(&arg, dir) else { return false };
+        self.nav.next_style = style;
+        self.request(MachineId::Nav, NavOp::Present(surface));
+        true
+    }
+
     fn after_step(
         &mut self,
         rig: &mut dyn Rig<H>,
@@ -2332,7 +2351,12 @@ where
             }) if handled == Handled::No && engine && *edge != Edge::Up => {
                 if let Some(dir) = Dir::of_key(*key) {
                     if *at_edge {
-                        return KeyFate::Dead; // re-delivered under EdgeRule::Screen and still unhandled: dropped
+                        // re-delivered under EdgeRule::Screen and still unhandled: dropped, unless
+                        // the application presents a surface for a press off the page's edge
+                        if *edge == Edge::Down && self.edge_surface(rig, entry, dir) {
+                            return KeyFate::Acted;
+                        }
+                        return KeyFate::Dead;
                     }
                     let mut links = Vec::new();
                     let outcome = self.focus_resolution(rig, parts, entry, 1, tap, |engine, view, cx| {
@@ -2432,9 +2456,13 @@ where
                         // direction reached a boundary and acted as the focus model says (stay
                         // put), which tapping Down past a short list's last row does at
                         // once; only a press with nothing seated to take it is dead.
-                        Outcome::Edge(_) => {}
+                        Outcome::Edge(_) => {
+                            if *edge == Edge::Down { self.edge_surface(rig, entry, dir); }
+                        }
                         Outcome::Nothing => {
-                            if self.input.engine.current(owner).is_none() {
+                            if *edge == Edge::Down && self.edge_surface(rig, entry, dir) {
+                                // a press with nothing to move to, answered by a surface
+                            } else if self.input.engine.current(owner).is_none() {
                                 fate = KeyFate::Dead;
                             }
                         }

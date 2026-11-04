@@ -317,6 +317,7 @@ pub(crate) unsafe fn run(app: &mut App) {
 fn publish_frame(bridge: &mut super::bridge::Bridge, session: &plx_media::route::PlaybackSession, was_player: bool) {
     bridge.publish_playback(session, was_player);
     bridge.publish_today(clock::today());
+    bridge.publish_time_of_day(clock::time_of_day());
 }
 
 /// **The frame's clock and the click's spring** (spec §3.3 step 3's head).
@@ -2588,6 +2589,10 @@ fn loop_requests(app: &mut App) {
             plx_screens::registry::LoopReq::AccountSendDiagnostics => {
                 crate::lab::request_upload("menu", &app.player.session);
             }
+            // The Shield layout's side panel chose a row; it dismissed itself in the same drain.
+            plx_screens::registry::LoopReq::ShieldNav(go) => {
+                super::bridge::shield_nav_go(&mut app.pages, &mut app.bridge, go);
+            }
         }
     }
 }
@@ -3350,6 +3355,7 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                 | AppArg::FirstRunConsent(_)
                 | AppArg::LibraryMenu(_)
                 | AppArg::AccountMenu
+                | AppArg::ShieldNav(_)
                 | AppArg::WatchlistMenu(_)
                 | AppArg::ItemMenu(_)
                 | AppArg::PlayerOverlay(_)

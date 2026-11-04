@@ -18,5 +18,43 @@
   "settings.layout.copy": {
     "value": "Standard is the app's own layout. Shield follows the Plex app on Android TV, with a side panel for navigation.",
     "description": "Explanation under the title of the Layout picker. It names the two options by their picker labels; keep those words identical to settings.layout.standard and settings.layout.shield"
+  },
+  "shield.nav.search": {
+    "value": "Search",
+    "description": "The Search entry of the Shield layout's side panel (a navigation destination, not a button verb)"
+  },
+  "shield.nav.libraries": {
+    "value": "Libraries",
+    "description": "Section header in the Shield layout's side panel, above the list of the profile's libraries"
+  },
+  "shield.clock.am": {
+    "value": "{hour12}:{minute} AM",
+    "args": {
+      "hour12": "str",
+      "hour24": "str",
+      "minute": "str"
+    },
+    "optional": [
+      "hour12",
+      "hour24"
+    ],
+    "description": "The Shield layout's clock pill before noon. {hour12} is the 12-hour hour (1 to 12), {hour24} the 24-hour hour (0 to 23), {minute} two digits; a language that writes a 24-hour clock uses {hour24} and leaves {hour12} out, and writes no AM"
+  },
+  "shield.clock.pm": {
+    "value": "{hour12}:{minute} PM",
+    "args": {
+      "hour12": "str",
+      "hour24": "str",
+      "minute": "str"
+    },
+    "optional": [
+      "hour12",
+      "hour24"
+    ],
+    "description": "The Shield layout's clock pill from noon. {hour12} is the 12-hour hour (1 to 12), {hour24} the 24-hour hour (12 to 23), {minute} two digits; a language that writes a 24-hour clock uses {hour24} and leaves {hour12} out, and writes no PM"
+  },
+  "shield.nav.watchlist": {
+    "value": "Watchlist",
+    "description": "The Watchlist entry of the Shield layout's side panel, the page of titles saved to watch later. It stands in a narrow column (about 240 px at 26 px type), so use the language's shortest usual name for the list"
   }
 }

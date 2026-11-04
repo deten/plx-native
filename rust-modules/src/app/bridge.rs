@@ -447,6 +447,8 @@ pub(crate) struct Bridge {
     section_hubs: plx_data::stores::browse::HubsSnapshot,
     search: plx_data::stores::search::SearchSnapshot,
     chrome: super::chrome::ChromeSnapshot,
+    /// The Shield layout's clock pill read-out, refreshed from the loop's time of day.
+    shield_clock: super::chrome::ShieldClock,
     chrome_selection: u32,
     /// The shared top bar's render state — the strip's scroll/capsules/chip unfurl and the tab
     /// track's glass band (restructure phase 12, PX-WIDGETS, review finding 10). `Bridge` is this
@@ -697,6 +699,7 @@ impl Bridge {
             section_hubs: reads.section_hubs,
             search: reads.search,
             chrome: super::chrome::ChromeSnapshot::default(),
+            shield_clock: super::chrome::ShieldClock::default(),
             chrome_selection: 0,
             strip: plx_ui::widgets::StripRender::new(),
             home_commands: std::collections::VecDeque::new(),
@@ -890,6 +893,43 @@ impl Bridge {
         let Some(page) = entry.inst.as_ref().and_then(|instance| instance.screen.as_any())
             .and_then(|page| page.downcast_ref::<plx_screens::library::LibraryScreen>()) else { return false };
         matches!(page.probe_viewport(d.input.engine.current(InputOwner::Entry(entry.id))).0, "grid" | "shelf")
+    }
+
+    /// The side panel's argument over page `arg`: which row is the current page's (the library the
+    /// store is on, inside the Library family) and the captured profile.
+    pub(crate) fn shield_nav_arg(&self, arg: &AppArg) -> plx_screens::shield_nav::ShieldNavArg {
+        use plx_screens::shield_nav::Current;
+        let directory = self.directory.view();
+        let current = match arg {
+            AppArg::Watchlist => Current::Watchlist,
+            AppArg::Search => Current::Search,
+            arg if arg.is_library_family() => directory.current()
+                .and_then(|i| directory.sections().get(i))
+                .and_then(|section| section.sid.map(|sid| Current::Library { sid, key: section.key }))
+                .unwrap_or(Current::Home),
+            _ => Current::Home,
+        };
+        plx_screens::shield_nav::ShieldNavArg { current, profile: self.chrome.shield_profile() }
+    }
+
+    /// **Show library `(sid, key)`** for the side panel: on the Library already on screen, the
+    /// header's own library switch (`AppMsg::LibrarySelect`, as the Sources menu delivers it);
+    /// otherwise the store is aimed at that library now, a dip ahead of the page (`aim_library`'s
+    /// reason), and the page enters it.
+    pub(crate) fn show_library(&mut self, d: &mut Dispatcher<AppHost>, sid: plx_plex::plex::ServerId, key: i64,
+        kind: plx_data::browse::SecKind) {
+        let Some(epoch) = self.directory.view().epoch() else { return };
+        let target = plx_data::stores::browse::SectionAddress { epoch, sid, section: key };
+        if let Some(instance) = d.nav.top_page().filter(|page| page.arg == AppArg::Library)
+            .and_then(|page| page.inst.as_ref()).map(|instance| instance.id) {
+            d.emit(MachineId::Nav, Fx::Deliver(MachineId::Instance(instance),
+                Delivery::Screen(ScreenEvent::App(AppMsg::LibrarySelect(target)))));
+            return;
+        }
+        self.enter_library(kind);
+        self.browse_run(plx_data::stores::browse::BrowseCmd::Addressed { target,
+            work: plx_data::stores::browse::LibraryWork::Commit { select: true, choice: true, query: None } });
+        nav_peer(d, AppArg::Library, None);
     }
 
     pub(crate) fn enter_library(&mut self, kind: plx_data::browse::SecKind) {
@@ -1181,6 +1221,15 @@ impl Bridge {
                 refresh_chrome(&mut self.chrome, &self.measure, self.directory.view(), None);
             }
             // The page's own pill: Home's is the first, and a library page's is its library's type.
+            if shield_layout() {
+                // **The Shield layout publishes no strip**: the rail it draws instead is never a
+                // focus stop, so there is no group above the page for UP to reach and no pill for
+                // a pointer to hit. The profile capture above still feeds the rail and the panel.
+                d.nav.tabs.strip.clear();
+                d.nav.tabs.strip_fallback = None;
+                d.nav.tabs.strip_selected = None;
+                return;
+            }
             self.chrome_selection = pill_of_arg(route, self.directory.view()).unwrap_or(0) as u32;
             let selected = self.navigation_presentation().view_tab.unwrap_or(self.chrome_selection) as i32;
             self.publish_strip(d, selected);
@@ -1229,6 +1278,11 @@ impl Bridge {
 
     pub(crate) fn update_home_chrome(&mut self, d: &mut Dispatcher<AppHost>,
         glass: &mut plx_ui::frame::glass::GlassPlan, dt: f32) {
+        if shield_layout() {
+            // no top bar to animate and no strip to publish (`capture_chrome`)
+            d.nav.tabs.strip.clear();
+            return;
+        }
         let selected = self.navigation_presentation().view_tab.unwrap_or(self.chrome_selection) as i32;
         let focus = Self::home_focus(d);
         if let Some(idx) = self.chrome.take_pulse() {
@@ -2193,6 +2247,15 @@ impl Bridge {
     pub(crate) fn publish_today(&mut self, today: Option<[i32; 3]>) {
         self.today = today;
     }
+
+    /// **Publish this frame's time of day** for the Shield layout's clock pill, from
+    /// `clock::time_of_day()` (the loop is that door's one caller). Only the Shield layout shows it,
+    /// so the Standard layout re-words nothing; a turned minute asks for a frame.
+    pub(crate) fn publish_time_of_day(&mut self, now: Option<[i32; 2]>) {
+        if shield_layout() && self.shield_clock.show(now, &self.measure) {
+            plx_machine::idle::invalidate();
+        }
+    }
 }
 
 impl Bridge {
@@ -2400,6 +2463,14 @@ impl Rig<AppHost> for Bridge {
         if !Self::draws_chrome_for(arg) { return; }
         let Some(glass) = glass else { return };
         let p = plx_ui::Painter::root().alpha(nav.chrome_alpha).translate(0.0, -nav.chrome_lift);
+        if shield_layout() {
+            // The Shield layout's chrome: the collapsed rail and the clock, in place of the bar.
+            plx_ui::shield_nav::draw_rail(p, self.chrome.profile());
+            if let Some((text, width)) = self.shield_clock.reading() {
+                plx_ui::shield_nav::draw_clock(p, text, width);
+            }
+            return;
+        }
         let chrome = self.chrome.read(self.strip.chip_expand_pos());
         self.strip.draw(chrome.labels, p, glass.tab_band_mut());
         plx_ui::widgets::profile_chip_with(
@@ -2426,6 +2497,15 @@ impl Rig<AppHost> for Bridge {
         let chrome = self.chrome.read(self.strip.chip_expand_pos());
         let p = plx_ui::Painter::root().alpha(presented.chrome_alpha).translate(0.0, -presented.chrome_lift);
         plx_ui::widgets::lift_profile_chip(p, chrome.profile, chrome.chip_expand, material, ground);
+    }
+    /// **The Shield layout's side panel**: LEFT off the left-most content of a bar-wearing page
+    /// presents it, opened on that page's row. Nothing else, and nothing at all in the Standard
+    /// layout, where the press stays inert as it always was.
+    fn edge_surface(&mut self, arg: &AppArg, dir: plx_ui::screen::Dir) -> Option<(AppArg, Style)> {
+        if dir != plx_ui::screen::Dir::Left || !shield_layout() || !Self::draws_chrome_for(arg) {
+            return None;
+        }
+        Some((AppArg::ShieldNav(self.shield_nav_arg(arg)), Style::Sheet))
     }
     fn page_alpha(&self) -> f32 { plx_ui::nav::page_alpha() }
     fn navigation_presentation(&self) -> plx_ui::screen::NavPresentation {
@@ -3908,7 +3988,11 @@ pub(crate) fn nav_tab(
             // Keep the pill the user was standing on under focus. An IDENTITY, not an index: a
             // pill can appear or disappear while the dip runs, and `HomeCmd::FocusStrip` is
             // delivered when Home MOUNTS, not now.
-            if let Some(pill) = focus_pill.filter(|pill| crate::app::chrome::pill_of(rig.directory.view(), *pill).is_some()) {
+            // The Shield layout has no strip to land on, so BACK seats the hero there, as the side
+            // panel's Home row does.
+            if shield_layout() {
+                if focus_pill.is_some() { rig.home_command(HomeCmd::Hero); }
+            } else if let Some(pill) = focus_pill.filter(|pill| crate::app::chrome::pill_of(rig.directory.view(), *pill).is_some()) {
                 let want = match pill {
                     Pill::Home => HomeTab::Home,
                     Pill::Search => HomeTab::Search,
@@ -3940,6 +4024,32 @@ pub(crate) fn nav_tab(
 /// it, which is the strip, or did nothing at all on Home. It seats the hero's action row instead,
 /// the same place the strip's DOWN link goes. The BACK key is not a press on the pill and still
 /// lands on the strip pill the user came from ([`nav_tab`]'s `focus_pill`).
+/// **A row of the Shield layout's side panel** (`LoopReq::ShieldNav`): the navigation the Standard
+/// layout's control for the same destination performs: the Home, Watchlist and Search pills, a
+/// library name, the profile chip and its menu's Settings row. The panel has already asked to be
+/// dismissed in the same drain, so a surface presented here replaces it as the account menu's
+/// Settings row's does.
+pub(crate) fn shield_nav_go(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, go: plx_screens::shield_nav::Go) {
+    use plx_screens::shield_nav::Go;
+    match go {
+        Go::Account => open_account_menu(d),
+        Go::Settings => open_settings(d),
+        Go::Home => {
+            nav_cancel(d);
+            nav_home_pill(d, rig, None);
+        }
+        Go::Watchlist => nav_tab(d, rig, HomeTab::Watchlist, None, None),
+        Go::Search => nav_tab(d, rig, HomeTab::Search, None, None),
+        Go::Library { sid, key, kind } => rig.show_library(d, sid, key, kind),
+    }
+}
+
+/// Whether the seated profile wears the Shield layout (Settings > Libraries > Layout): the one
+/// question the application's chrome asks of it.
+pub(crate) fn shield_layout() -> bool {
+    plx_media::route::layout().is_shield()
+}
+
 pub(crate) fn nav_home_pill(
     d: &mut Dispatcher<AppHost>, rig: &mut Bridge, ret: Option<ReturnState<u32, PageMemory>>,
 ) {
@@ -4628,6 +4738,10 @@ mod restore_characterisation_tests;
 #[cfg(test)]
 #[path = "bridge_test_support.rs"]
 pub(crate) mod test_support;
+
+#[cfg(test)]
+#[path = "shield_nav_tests.rs"]
+mod shield_nav_tests;
 
 #[cfg(test)]
 #[path = "deeplink_route_tests.rs"]

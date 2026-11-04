@@ -250,6 +250,20 @@ pub enum Icon {
     /// ("= Date added v"); it says "ordered by", not "filter". The Design System's own `sort.svg`
     /// byte for byte (`M4 7L20 7M7 12L17 12M10 17L14 17`, stroke 2.2, round caps), so it has no third-party entry.
     Sort,
+    // ---- the Shield layout's navigation (`shield_nav`: the collapsed rail and the side panel) ----
+    //
+    // Our own drawings, stroked at 2 units like [`Icon::Show`], so the rail's marks and the panel's
+    // leading glyphs read as one family beside [`Icon::Search`] and [`Icon::Bookmark`].
+    /// A house: the Home destination.
+    Home,
+    /// Three bars: the rail's menu mark, the one that says the panel is behind it.
+    Menu,
+    /// A film strip: a movie library's entry.
+    Film,
+    /// A television: a TV library's entry.
+    Tv,
+    /// A gear: the Settings entry.
+    Gear,
 }
 
 /// **Where a mark's INK sits inside its 24-unit viewBox**, as `(left, right)` fractions — and
@@ -370,6 +384,11 @@ fn src(id: Icon) -> &'static str {
         Icon::ServerSlash => include_str!("../../../assets/icons/server-slash.svg"),
         Icon::CircleSlash => include_str!("../../../assets/icons/circle-slash.svg"),
         Icon::Sort => include_str!("../../../assets/icons/sort.svg"),
+        Icon::Home => include_str!("../../../assets/icons/home.svg"),
+        Icon::Menu => include_str!("../../../assets/icons/menu.svg"),
+        Icon::Film => include_str!("../../../assets/icons/film.svg"),
+        Icon::Tv => include_str!("../../../assets/icons/tv.svg"),
+        Icon::Gear => include_str!("../../../assets/icons/gear.svg"),
     }
 }
 
@@ -738,6 +757,26 @@ mod ink_tests {
     /// The collection mark at the sizes its tiles draw it (`collection_tile::glyph_px` of each
     /// page's RESTING tile width; a focus pop does not change the size, the card's zoom grows the
     /// cached mask): full opacity inside, nothing on the border.
+    /// The Shield navigation marks at the sizes `shield_nav` draws them (the rail's 24 and the
+    /// panel's 32): full opacity inside, nothing on the border.
+    #[test]
+    fn the_shield_navigation_marks_rasterize_clean_at_their_draw_sizes() {
+        for id in [Icon::Home, Icon::Menu, Icon::Film, Icon::Tv, Icon::Gear] {
+            for px in [24, 32] {
+                let rgba = plx_gfx::svg::rasterize(src(id), px, px)
+                    .unwrap_or_else(|| panic!("{id:?} failed to rasterize at {px}px"));
+                let alpha = |x: i32, y: i32| rgba[((y * px + x) * 4 + 3) as usize];
+                let max_alpha = (0..px).flat_map(|y| (0..px).map(move |x| alpha(x, y))).max().unwrap();
+                assert_eq!(max_alpha, 255, "{id:?} never reaches full opacity at {px}px");
+                for i in 0..px {
+                    for (x, y) in [(i, 0), (i, px - 1), (0, i), (px - 1, i)] {
+                        assert_eq!(alpha(x, y), 0, "{id:?} has ink on the border at {px}px ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_collection_mark_rasterizes_clean_at_its_tile_sizes() {
         for px in [64, 72, 76, 80, 84] {

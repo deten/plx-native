@@ -411,7 +411,10 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
                     }
                     if *key == Key::Up && cx.focus.current == Some(self.key(FIELD)) {
                         self.keyboard(false, true, fx);
-                        self.reseat(FocusTarget::Elem(self.key(plx_ui::widgets::TAB_KEY_SEARCH)), fx);
+                        // The Shield layout draws no top bar above the field to land on.
+                        if !crate::registry::layout::shield() {
+                            self.reseat(FocusTarget::Elem(self.key(plx_ui::widgets::TAB_KEY_SEARCH)), fx);
+                        }
                         return Handled::Yes;
                     }
                     if *key == Key::Back {

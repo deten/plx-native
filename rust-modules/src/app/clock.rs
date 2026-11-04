@@ -36,6 +36,28 @@ thread_local! {
     static REPLAY: Cell<Option<u32>> = const { Cell::new(None) };
     /// The last read of the platform's calendar date and the minute (of the frame clock) it was read in.
     static TODAY: Cell<Option<(u32, Option<[i32; 3]>)>> = const { Cell::new(None) };
+    /// The last read of the platform's time of day and the second (of the frame clock) it was read in.
+    static TIME_OF_DAY: Cell<Option<(u32, Option<[i32; 2]>)>> = const { Cell::new(None) };
+}
+
+/// The time of day every replay frame answers, for the same reason as [`REPLAY_DATE`].
+pub(crate) const REPLAY_TIME: [i32; 2] = [9, 41];
+
+/// **The time of day** in the OS time zone, `[hour, minute]`, for the Shield layout's clock pill:
+/// read from the platform at most once a second of the frame clock ([`now`]), so a minute turning is
+/// shown within a second. Under a replay it is the pinned [`REPLAY_TIME`]. Like [`today`], only the
+/// loop calls it, and publishes the answer (`Bridge::publish_time_of_day`).
+pub(crate) fn time_of_day() -> Option<[i32; 2]> {
+    if REPLAY.with(|c| c.get()).is_some() {
+        return Some(REPLAY_TIME);
+    }
+    let second = now() / 1000;
+    if let Some((at, time)) = TIME_OF_DAY.with(|c| c.get()) {
+        if at == second { return time; }
+    }
+    let time = plx_platform::i18n::local_time_of_day();
+    TIME_OF_DAY.with(|c| c.set(Some((second, time))));
+    time
 }
 
 /// The date every replay frame answers: a recording has no calendar of its own, and a fixed one keeps

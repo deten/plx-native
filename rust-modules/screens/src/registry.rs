@@ -43,6 +43,7 @@ pub mod tile_facts;
 
 /// The Under posters setting read once, and the one builder of a focused poster's caption.
 pub mod captions;
+pub mod layout; // which layout the browsing pages wear, for the screens (the Shield layout's one reader)
 
 /// The application's effects (spec §3.1). `Store` since phase 4; `Consent` and `Loop` since 5b.
 pub enum AppFx {
@@ -1500,6 +1501,11 @@ pub enum LoopReq {
     /// Lab builds only, and it changes no route: the tester stays where they were and the toast
     /// says what happened.
     AccountSendDiagnostics,
+    /// **The Shield layout's side panel** (`screens::shield_nav`): a row was chosen. Each
+    /// destination is one the Standard layout's top bar already reaches (a pill, a library name,
+    /// the chip, the chip menu's Settings row), so the loop performs it the way that control does.
+    /// The panel dismisses itself in the same drain.
+    ShieldNav(crate::shield_nav::Go),
 }
 
 /// Any host that carries this bundle. The screens under `screens/` are written against it, so the
@@ -1525,6 +1531,8 @@ impl<H: Host<Elem = u32, Fx = AppFx, Msg = AppMsg>> AppLike for H {}
 /// field), so a changed spelling silently disarms a scene rather than failing anything visible.
 pub mod word {
     pub const HOME: &str = "home";
+    /// The Shield layout's side panel (`screens::shield_nav`), an `overlay=` word.
+    pub const SHIELD_NAV: &str = "shield_nav";
     /// The profile menu (`screens::account_menu`). An `overlay=` word since phase 10 — it was a
     /// `route=` word (`Route::Account`) while the menu was a legacy popover with a route of its
     /// own, and `tests/manifest.json`'s `home-acct-glass` scene was re-keyed with it.
@@ -1862,6 +1870,10 @@ pub enum AppArg {
     /// was presented over, which the container already knows and does not replace, so there is
     /// neither a host to name nor a destination to "close back to".
     AccountMenu,
+    /// The Shield layout's side panel (`screens::shield_nav`), presented on the shared
+    /// `ModalStack` over whichever bar-wearing page LEFT ran off. It carries the page it was opened
+    /// over (the row it opens focused on) and the profile the shared chrome captured.
+    ShieldNav(crate::shield_nav::ShieldNavArg),
     /// The item context menu (`screens::item_menu`), presented on the shared `ModalStack` over
     /// whichever card surface the hold happened on. **Everything the popover is about travels on
     /// the argument** — the row, its server, the anchor it hangs beside, and the two bits an
@@ -1964,7 +1976,8 @@ pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryC
      TracksPanel{page:i32},AboutPanel,PersonBio,CollectionAbout,AccountMenu,\
      ItemMenu{sid:u32,rk:str,kind:{Card{from_deck:bool,type:u32},Episode{mark:u32},Season{mark:u32},Catalog{state:u32}},\
      host:u32,focus:Option<{entry:u32,elem:u32}>,anchor:[u32;4],loaded_episode:bool,from_home:bool,catalog:Option<{guid:str}>},\
-     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]}}";
+     WatchlistMenu{host:u32,options:{type:u32,sort:u32,descending:bool,show:u32},anchor:[u32;4]},\
+     ShieldNav{current:{Home,Watchlist,Search,Library{sid:u32,key:u64}},profile:{name:str,initial:str,thumb:str,src:u32}}}";
 
 impl LogicalState for AppArg {
     fn write(&self, c: &mut Canon) {
@@ -1989,6 +2002,8 @@ impl LogicalState for AppArg {
             Self::WatchlistMenu(arg) => { c.u32(13); arg.write(c); }
             // 14, forward of the Watchlist menu's 13.
             Self::VersionsPanel(arg) => { c.u32(14); arg.write(c); }
+            // 90: the fork's Shield layout allocates its tags far forward of upstream's.
+            Self::ShieldNav(arg) => { c.u32(90); arg.write(c); }
             // The seven PAGE variants keep the canon bytes `Legacy(Route)` wrote — a `0` tag and
             // then the route's own — so a recording taken before the fold and one taken after are
             // byte-comparable at every page frame. Only the SHAPE STRING moved, which is what the
@@ -2033,6 +2048,7 @@ impl plx_ui::screen::ScreenArg for AppArg {
             | AppArg::FirstRunConsent(_)
             | AppArg::LibraryMenu(_)
             | AppArg::AccountMenu
+            | AppArg::ShieldNav(_)
             | AppArg::ItemMenu(_)
             | AppArg::WatchlistMenu(_)
             | AppArg::PlayerOverlay(_)
@@ -2063,6 +2079,8 @@ impl plx_ui::screen::ScreenArg for AppArg {
             // are allocated forward here so a retired identity is never handed to the screen
             // that replaced it, and so two lanes' surfaces cannot collide on one.
             AppArg::AccountMenu => 19,
+            // 90: far forward of upstream's ids, so a new upstream surface never collides with it.
+            AppArg::ShieldNav(_) => 90,
             // One id for all three entry points (a card, an episode still, a season tab): they are
             // three row sets of ONE screen, and `same_instance` must never let the container think
             // it is holding two of them.
@@ -2208,6 +2226,8 @@ where
         match arg {
             AppArg::LibraryMenu(arg) => Box::new(crate::library::menu::LibraryMenu::new(entry, arg.clone())),
             AppArg::AccountMenu => Box::new(crate::account_menu::AccountMenuScreen::new(entry)),
+            AppArg::ShieldNav(arg) => Box::new(crate::shield_nav::ShieldNavScreen::new(
+                entry, arg.clone(), <H as DirectoryLike>::directory(cx), cx.measure)),
             AppArg::ItemMenu(arg) => Box::new(
                 crate::item_menu::ItemMenuScreen::new(entry, arg.clone()).with_watchlist(arg.watchlist)),
             AppArg::WatchlistMenu(arg) => Box::new(crate::watchlist::menu::WatchlistMenuScreen::new(entry, *arg)),
@@ -2391,6 +2411,10 @@ pub fn every_surface_arg() -> Vec<AppArg> {
             opener: None,
         }),
         AppArg::AccountMenu,
+        AppArg::ShieldNav(crate::shield_nav::ShieldNavArg {
+            current: crate::shield_nav::Current::Home,
+            profile: Default::default(),
+        }),
         AppArg::ItemMenu(ItemMenuArg {
             sid: plx_plex::plex::ServerId::UNSET,
             rk: "1".into(),
@@ -2438,6 +2462,7 @@ pub fn every_surface_arg() -> Vec<AppArg> {
         match a {
             AppArg::LibraryMenu(_)
             | AppArg::AccountMenu
+            | AppArg::ShieldNav(_)
             | AppArg::ItemMenu(_)
             | AppArg::WatchlistMenu(_)
             | AppArg::AltSources(_)
@@ -2527,6 +2552,7 @@ pub const SCREEN_SHAPES: &[&str] = &[
     crate::watchlist::menu::SHAPE,
     crate::catalog::CatalogScreen::SHAPE,
     crate::versions_panel::SHAPE,
+    crate::shield_nav::SHAPE,
 ];
 
 /// The pin over [`SCREEN_SHAPES`] — bump it in the same edit that adds an entry, and say why.
@@ -2723,7 +2749,10 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // Incompatible replay anchors are re-recorded through tools/plxnative-rec rerecord.
 // The restored Up Next pair retains a scoped declined segment across timer/grant changes.
 // Previous screen pin: 0x1802_f17e_e583_f977; re-record incompatible replay anchors.
-const SCREEN_SHAPES_PIN: u64 = 0xf852_85cc_f116_356b;
+// The fork's Shield layout: `ARG_SHAPE` gains the `ShieldNav` side-panel surface and
+// `screens::shield_nav::SHAPE` joins the inventory; re-record the replay anchors against it.
+// Previous pin: 0xf852_85cc_f116_356b.
+const SCREEN_SHAPES_PIN: u64 = 0x76f2_0998_baa0_d16f;
 
 #[cfg(test)]
 mod arg_tests {

@@ -3,5 +3,10 @@
   "settings.layout.detail": "Como as páginas estão organizadas.",
   "settings.layout.standard": "Padrão",
   "settings.layout.shield": "Shield",
-  "settings.layout.copy": "Padrão é a disposição própria da app. Shield segue a app Plex na Android TV, com um painel lateral para navegar."
+  "settings.layout.copy": "Padrão é a disposição própria da app. Shield segue a app Plex na Android TV, com um painel lateral para navegar.",
+  "shield.nav.search": "Pesquisar",
+  "shield.nav.libraries": "Bibliotecas",
+  "shield.clock.am": "{hour24}:{minute}",
+  "shield.clock.pm": "{hour24}:{minute}",
+  "shield.nav.watchlist": "Lista para ver"
 }

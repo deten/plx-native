@@ -81,7 +81,52 @@ pub(crate) struct ChromeSnapshot {
     pulse: Option<u32>,
 }
 
+/// **The Shield layout's clock read-out**: the time of day as the clock pill shows it ("9:18 AM" in
+/// English, "9:18" where the language writes a 24-hour clock), re-worded and re-measured only when
+/// the minute turns. Owned beside the chrome publication it is drawn with; the reading itself is
+/// the loop's (`clock::time_of_day`).
+#[derive(Default)]
+pub(crate) struct ShieldClock {
+    minute: Option<[i32; 2]>,
+    text: std::ffi::CString,
+    width: f32,
+}
+
+impl ShieldClock {
+    /// Show `now`; `true` when the figures changed (the caller asks for a frame).
+    pub(crate) fn show(&mut self, now: Option<[i32; 2]>, measure: &dyn Measure) -> bool {
+        if now == self.minute {
+            return false;
+        }
+        self.minute = now;
+        self.text = now.map(|[hour, minute]| {
+            let hour12 = match hour % 12 { 0 => 12, h => h };
+            let (h12, h24, mm) = (hour12.to_string(), hour.to_string(), format!("{minute:02}"));
+            if hour < 12 { plx_platform::i18n::msg::shield_clock_am(&h12, &h24, &mm) }
+            else { plx_platform::i18n::msg::shield_clock_pm(&h12, &h24, &mm) }
+        }).and_then(|s| std::ffi::CString::new(s).ok()).unwrap_or_default();
+        self.width = measure.width(&self.text, plx_ui::shield_nav::CLOCK_SIZE, false);
+        true
+    }
+
+    /// The figures and their measured width, or `None` when there is no clock to show.
+    pub(crate) fn reading(&self) -> Option<(&std::ffi::CStr, f32)> {
+        self.minute.map(|_| (self.text.as_c_str(), self.width))
+    }
+}
+
 impl ChromeSnapshot {
+    /// The captured profile as the Shield layout's side panel shows it: the same publication the
+    /// chip and the rail draw, before the chip's elision (the panel elides to its own column).
+    pub(crate) fn shield_profile(&self) -> plx_screens::shield_nav::Profile {
+        plx_screens::shield_nav::Profile {
+            name: self.label.clone(),
+            initial: self.initial_text.clone(),
+            thumb: self.thumb.clone(),
+            src: plx_plex::plex::current_server().raw(),
+        }
+    }
+
     /// **Pulse the strip destination `key`** (~1.35x scale and a glow, decorative): the Watchlist
     /// mark after a title was put on the list. The APPLICATION asks, never a screen; the bridge
     /// hands it to the strip's renderer on its next chrome update. A frame is requested so an

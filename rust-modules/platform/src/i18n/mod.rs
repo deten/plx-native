@@ -708,6 +708,20 @@ mod tests;
 /// a machine passes it. Its one caller is the application's clock door (`app::clock::today`), which
 /// the loop calls once per frame (the door reads this at most once a minute) and publishes the
 /// date to the screens as an input, the way a frame's time arrives on a `Tick`.
+/// **The time of day in the operating system's timezone**, `[hour 0..23, minute 0..59]`: the one
+/// wall-clock read behind the Shield layout's clock pill, the twin of [`local_calendar_today`] and
+/// under the same rule (its one caller is the application's clock door, `app::clock::time_of_day`,
+/// which the loop calls and publishes from). `None` when the platform cannot say.
+pub fn local_time_of_day() -> Option<[i32; 2]> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let stamp = libc::time_t::try_from(seconds).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for localtime_r; the result is read only on success.
+    if unsafe { libc::localtime_r(&stamp, out.as_mut_ptr()) }.is_null() { return None; }
+    let time = unsafe { out.assume_init() };
+    Some([time.tm_hour, time.tm_min])
+}
+
 pub fn local_calendar_today() -> Option<[i32; 3]> {
     let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
     local_calendar_date(i64::try_from(seconds).ok()?)

@@ -3,5 +3,10 @@
   "settings.layout.detail": "Как устроены страницы.",
   "settings.layout.standard": "Стандартный",
   "settings.layout.shield": "Shield",
-  "settings.layout.copy": "Стандартный — собственный макет приложения. Shield повторяет приложение Plex на Android TV, с боковой панелью для навигации."
+  "settings.layout.copy": "Стандартный — собственный макет приложения. Shield повторяет приложение Plex на Android TV, с боковой панелью для навигации.",
+  "shield.nav.search": "Поиск",
+  "shield.nav.libraries": "Библиотеки",
+  "shield.clock.am": "{hour24}:{minute}",
+  "shield.clock.pm": "{hour24}:{minute}",
+  "shield.nav.watchlist": "Список просмотра"
 }
