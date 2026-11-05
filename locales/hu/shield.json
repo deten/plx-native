@@ -8,5 +8,7 @@
   "shield.nav.libraries": "Könyvtárak",
   "shield.clock.am": "{hour24}:{minute}",
   "shield.clock.pm": "{hour24}:{minute}",
-  "shield.nav.watchlist": "Figyelőlista"
+  "shield.nav.watchlist": "Figyelőlista",
+  "shield.library.browse": "Böngészés",
+  "shield.library.categories": "Kategóriák"
 }

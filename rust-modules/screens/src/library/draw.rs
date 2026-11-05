@@ -95,10 +95,12 @@ impl LibraryScreen {
         let layout = self.pair.layout();
         let alpha = self.page_fade.alpha() * self.grid_fade.alpha();
         layers(|layer| match layer {
+            Layer::Grid if self.categories_on() => plx_ui::profile::phase("lb.grid", || self.draw_categories(f, alpha)),
             Layer::Grid => plx_ui::profile::phase("lb.grid", || {
                 draw_faded_part_at(&mut self.pair.detail, f, layout.detail, alpha)
             }),
             Layer::Document => plx_ui::profile::phase("lb.document", || self.draw_document(f)),
+            Layer::Rail if self.categories_on() => {}
             Layer::Rail => plx_ui::profile::phase("lb.rail", || {
                 // Decoration derives from the CURRENT engine key; no remembered cursor is copied.
                 let index = f.focus.current.filter(|key| key.entry == self.entry)

@@ -56,5 +56,13 @@
   "shield.nav.watchlist": {
     "value": "Watchlist",
     "description": "The Watchlist entry of the Shield layout's side panel, the page of titles saved to watch later. It stands in a narrow column (about 240 px at 26 px type), so use the language's shortest usual name for the list"
+  },
+  "shield.library.browse": {
+    "value": "Browse",
+    "description": "The Shield layout's library tab that lists every title of the library as a captioned grid, beside the Recommended and Categories tabs (a page name, not a verb on a button)"
+  },
+  "shield.library.categories": {
+    "value": "Categories",
+    "description": "The Shield layout's library tab that lists the library's genres as tiles, beside the Recommended and Browse tabs"
   }
 }

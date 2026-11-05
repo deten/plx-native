@@ -54,13 +54,16 @@ pub(super) struct Layout {
     /// instead of 40 px, and the focused row opens [`plx_ui::cards::SORT_VALUE_BAND_H`]'s share. A pref
     /// and sort input, not motion: not in the canon.
     value_line: bool,
+    /// The page wears the Shield layout (`super::shield`): the tabs' line above the grid, and a
+    /// poster grid of captioned ring cards from x 127. A layout input, not motion: not in the canon.
+    shield: bool,
 }
 
 impl Layout {
     pub(super) const SHAPE: &'static str = "LibraryLayout{libraries:bool,rows:u32,status:bool,episodes:bool,grid_bands:[(row:u32,expansion:f32)]}";
 
     pub(super) fn write(&self, c: &mut plx_machine::machine::Canon) {
-        let Self { libraries, rows, status, episodes, grid_bands, band_h: _, value_line: _ } = self;
+        let Self { libraries, rows, status, episodes, grid_bands, band_h: _, value_line: _, shield: _ } = self;
         c.bool(*libraries).u32(*rows as u32).bool(*status).bool(*episodes);
         c.seq(grid_bands.iter().filter(|band| band.row != usize::MAX).count());
         for band in grid_bands.iter().filter(|band| band.row != usize::MAX) {
@@ -77,6 +80,7 @@ impl Layout {
             grid_bands: [GridBand::CLOSED; MAX_GRID_BANDS],
             band_h: plx_ui::cards::LEGACY_BAND_H,
             value_line: false,
+            shield: false,
         }
     }
 
@@ -89,6 +93,17 @@ impl Layout {
     pub(super) fn with_value_line(self, on: bool) -> Self { Self { value_line: on, ..self } }
 
     pub(super) fn value_line(&self) -> bool { self.value_line }
+
+    pub(super) fn with_shield(self, shield: bool) -> Self { Self { shield, ..self } }
+
+    /// The Shield layout's poster grid (its episode stills keep the Standard grid's geometry).
+    pub(super) fn shield_grid(&self) -> bool { self.shield && !self.episodes }
+
+    /// The x of the grid's first column.
+    pub(super) fn x0(&self) -> f32 { if self.shield_grid() { plx_ui::shield_browse::GRID.margin_x } else { MARGIN_X } }
+
+    /// Where the page's document starts on screen: the header row's top, or the Shield tabs' track.
+    pub(super) fn content_top(&self) -> f32 { if self.shield { plx_ui::shield_browse::TAB_TRACK_Y } else { CONTENT_TOP } }
 
     pub(super) fn with_band_h(self, band_h: f32) -> Self { Self { band_h, ..self } }
 
@@ -124,6 +139,7 @@ impl Layout {
     /// before the alphabet rail. Its height follows the shared aspect, so the grid's hit boxes,
     /// scroll window and draws all describe the same cards.
     pub(super) fn style(&self) -> RowStyle {
+        if self.shield_grid() { return plx_ui::shield_browse::GRID; }
         let style = if self.episodes {
             let base = RowStyle::EPISODE;
             let w = (GRID_RIGHT - MARGIN_X - (EPISODE_COLS - 1) as f32 * base.gap)
@@ -138,17 +154,20 @@ impl Layout {
     pub(super) fn card_h(&self) -> f32 { self.style().h }
 
     pub(super) fn grid_pitch(&self) -> f32 {
+        if self.shield_grid() { return plx_ui::shield_browse::GRID_ROW_PITCH; }
         self.card_h() + if self.value_line { plx_ui::cards::SORT_VALUE_ROW_GAP }
             else { plx_ui::cards::LABEL_BAND_COLLAPSED + plx_ui::consts::UNDER_LABEL_AIR }
     }
 
     pub(super) fn cell_x(&self, col: usize) -> f32 {
         let style = self.style();
-        MARGIN_X + col as f32 * (style.w + style.gap)
+        self.x0() + col as f32 * (style.w + style.gap)
     }
 
     pub(super) fn library_h(&self) -> f32 {
-        if self.libraries { LIBRARY_ROW_H } else { 0.0 }
+        if !self.libraries { 0.0 }
+        else if self.shield { plx_ui::shield_browse::CONTENT_TOP - plx_ui::shield_browse::TAB_TRACK_Y }
+        else { LIBRARY_ROW_H }
     }
 
     pub(super) fn grid_top(&self) -> f32 {
@@ -156,7 +175,7 @@ impl Layout {
     }
 
     pub(super) fn row_y(&self, row: usize, scroll: f32) -> f32 {
-        CONTENT_TOP + self.row_top(row) - scroll
+        self.content_top() + self.row_top(row) - scroll
     }
 
     pub(super) fn doc_to_grid(&self, scroll: f32) -> f32 { scroll - self.grid_top() }
@@ -164,7 +183,7 @@ impl Layout {
     pub(super) fn doc_h(&self) -> f32 { self.row_top(self.rows) }
 
     pub(super) fn max_scroll(&self) -> f32 {
-        (self.doc_h() - (SCR_H - CONTENT_TOP) + MARGIN_Y).max(0.0)
+        (self.doc_h() - (SCR_H - self.content_top()) + MARGIN_Y).max(0.0)
     }
 
     /// The scroll that seats `row` with its poster top where the FIRST row's is at rest (the grid
@@ -198,7 +217,7 @@ impl Layout {
     /// viewport leaves every row at least this far below it undrawn. The grid head band only
     /// pushes rows further down, so the document's head shows no more than this either.
     pub(super) fn rows_per_screen(&self) -> usize {
-        ((SCR_H - CONTENT_TOP) / self.grid_pitch()).ceil() as usize
+        ((SCR_H - self.content_top()) / self.grid_pitch()).ceil() as usize
     }
 
     pub(super) fn visible_rows(&self, scroll: f32) -> (usize, usize) {
@@ -209,7 +228,7 @@ impl Layout {
         // inverse retains only nearby rows without scanning a catalog or binary-searching it.
         let growth = self.band_growth_before(self.rows);
         let lo = ((local - self.card_h() - growth) / pitch).floor().max(0.0) as usize;
-        let hi = (((local + SCR_H - CONTENT_TOP) / pitch).ceil().max(0.0) as usize + 1).min(self.rows);
+        let hi = (((local + SCR_H - self.content_top()) / pitch).ceil().max(0.0) as usize + 1).min(self.rows);
         (lo.min(hi), hi)
     }
 

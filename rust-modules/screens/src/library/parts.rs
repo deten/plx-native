@@ -240,8 +240,8 @@ impl GridPart {
     /// where it was on screen; the caller applies it to its scroll and scroll target.
     pub(super) fn on<H: LibraryLike>(&mut self, ev: &ScreenEvent<H>, cx: &Cx<'_, H>,
         fx: &mut Effects<'_, H>, scroll: f32) -> f32 {
-        self.grid.set_page(CONTENT_TOP + self.layout.grid_top(), scroll);
-        let src = GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: caption_policy(), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions };
+        self.grid.set_page(self.layout.content_top() + self.layout.grid_top(), scroll);
+        let src = GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: super::shield::label_policy(&self.layout), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions };
         let _ = self.grid.on(ev, cx, &src, fx);
         if !matches!(ev, ScreenEvent::Tick(_)) { return 0.0; }
         // The re-list's landing started on this tick or has ended: once it is no longer playing
@@ -295,10 +295,10 @@ impl GridPart {
         self.scroll = scroll;
         self.target_layout = target_layout;
         self.scroll_target = scroll_target;
-        self.grid.set_columns(layout.cols(), layout.style(), MARGIN_X);
+        self.grid.set_columns(layout.cols(), layout.style(), layout.x0());
         self.grid.set_value_line(layout.value_line());
         self.grid.set_caption_policy(Some(caption_policy()));
-        self.grid.set_page(CONTENT_TOP + layout.grid_top(), scroll);
+        self.grid.set_page(layout.content_top() + layout.grid_top(), scroll);
     }
 
     /// The policy the grid's focused band is sized by when the listing is not on the stored setting
@@ -526,18 +526,18 @@ impl GridPart {
 
     /// The grid's content, read off the published items. O(1) to build: borrows, no copy.
     fn source<'a, 'v, H: LibraryLike>(&'a self, cx: &Cx<'v, H>) -> GridSrc<'a, 'v> {
-        GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: caption_policy(), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions }
+        GridSrc { total: self.total, windows: &self.windows, indexes: &self.indexes, view: H::listing(cx), policy: super::shield::label_policy(&self.layout), values: self.layout.value_line(), today: H::today(cx), captions: &self.captions }
     }
 
     /// The painter the grid draws and registers stops through: the page's alpha, and the stops
     /// clipped to the content panel so a row scrolled up under the heading cannot be hit there.
-    fn painter<H: LibraryLike>(f: &plx_ui::screen::DrawFrame<'_, '_, H>) -> Painter {
-        f.painter.alpha(f.page_alpha).clipped(grid_clip())
+    fn painter<H: LibraryLike>(&self, f: &plx_ui::screen::DrawFrame<'_, '_, H>) -> Painter {
+        f.painter.alpha(f.page_alpha).clipped(grid_clip(self.layout.shield_grid()))
     }
 
     #[cfg(test)]
     pub(super) fn record_stops<H: LibraryLike>(&self, f: &mut plx_ui::screen::DrawFrame<'_, '_, H>) {
-        let p = Self::painter(f);
+        let p = self.painter(f);
         let src = self.source(f.cx);
         self.grid.record_stops(f, p, &src);
     }
@@ -577,7 +577,9 @@ impl GridPart {
 }
 
 /// The content panel the grid's stops are clipped to.
-fn grid_clip() -> Rect {
+fn grid_clip(shield: bool) -> Rect {
+    // the Shield grid scrolls with the tabs' line above it: nothing stands over its top edge
+    if shield { return Rect::new(0.0, 0.0, GRID_RIGHT + 32.0, SCR_H); }
     Rect::new(MARGIN_X - 32.0, CONTENT_TOP, GRID_RIGHT - MARGIN_X + 32.0, SCR_H - CONTENT_TOP)
 }
 
@@ -720,7 +722,7 @@ impl<H: LibraryLike> Focusable<H> for GridPart {
     /// — which the grid, holding the live page, cannot say. The clip is the content panel's.
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         let index = self.index_of(*key)?;
-        let clip = grid_clip();
+        let clip = grid_clip(self.layout.shield_grid());
         match at {
             At::Drawn => self.grid.place(cx, &self.source(cx), key, at).map(|placed| Placed { clip, ..placed }),
             At::SpringTarget => {
@@ -780,7 +782,7 @@ impl<H: LibraryLike> Part<H> for GridPart {
         // keep idle uploading. The one exception is the at-rest lookahead (`prepare`, on by
         // default), whose own slots the source protects. The grid also registers the stops of the
         // cards it draws.
-        let p = Self::painter(f);
+        let p = self.painter(f);
         if self.grid.has_ghosts() {
             // Under the cards that slide over their cells.
             let view = H::listing(f.cx);

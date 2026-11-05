@@ -8,5 +8,7 @@
   "shield.nav.libraries": "Бібліятэкі",
   "shield.clock.am": "{hour24}:{minute}",
   "shield.clock.pm": "{hour24}:{minute}",
-  "shield.nav.watchlist": "Спіс для прагляду"
+  "shield.nav.watchlist": "Спіс для прагляду",
+  "shield.library.browse": "Агляд",
+  "shield.library.categories": "Катэгорыі"
 }

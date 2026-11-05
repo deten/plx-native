@@ -18,6 +18,9 @@ mod header;
 mod toolbar;
 mod status;
 pub mod menu;
+mod shield;
+#[cfg(test)]
+mod shield_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -337,6 +340,9 @@ pub struct LibraryScreen {
     /// The standing "Hold OK for options" hint over a card (`plx_ui::hold_hint`, once per
     /// install). Paint-only: not hashed, not in the shape.
     hold_hint: plx_ui::hold_hint::HoldHint,
+    /// The Shield layout's dress (`shield`): the latch, the view and the genres. Not hashed, not in
+    /// the shape, so a Standard digest does not move.
+    dress: shield::Dress,
 }
 
 impl LibraryScreen {
@@ -374,6 +380,7 @@ impl LibraryScreen {
             clock: Default::default(),
             plaintext_alert: super::plaintext_question::PlaintextAlert::new(PLAINTEXT_GROUP, PLAINTEXT_CANCEL, PLAINTEXT_CONNECT),
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
+            dress: shield::Dress::new(),
         }
     }
 
@@ -483,7 +490,7 @@ impl LibraryScreen {
 
     /// Does the page draw the scroll capsule once its chrome has tucked? The one predicate
     /// [`Self::draw`] asks: keep the current library's identity when its header scrolls away.
-    pub(super) fn capsule_wanted(&self) -> bool { self.listing != Listing::Collections && self.section.is_some() }
+    pub(super) fn capsule_wanted(&self) -> bool { self.listing != Listing::Collections && self.section.is_some() && !self.shield_page() }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn probe_capsule_wanted(&self) -> bool { self.capsule_wanted() }
@@ -549,6 +556,7 @@ impl LibraryScreen {
     /// surface (`registry::captions::still_label` words their 92 px block in the 114 px legacy band,
     /// which the policy's 80 / 40 px gap would run under the next row).
     fn grid_policy(&self) -> Option<plx_ui::caption_policy::CaptionPolicy> {
+        if self.shield_page() && self.listed != plx_data::browse::LibraryType::Episodes { return Some(shield::NO_BAND); }
         (self.listed != plx_data::browse::LibraryType::Episodes).then(parts::caption_policy)
     }
 
@@ -623,7 +631,7 @@ impl LibraryScreen {
                 self.wanted_kind = None;
             }
         }
-        let values = shows_sort_values(self.kind, self.listed, crate::registry::captions::sort_value(),
+        let values = !self.shield_page() && shows_sort_values(self.kind, self.listed, crate::registry::captions::sort_value(),
             listing.sorts().get(listing.sort_index()).map(|sort| sort.key.as_str()));
         // The rows' pitch changes with the value lines (60 <-> 40 px) under a grid that is already
         // laid out and held at a scroll of its own: not a first layout, a restore still to be
@@ -722,9 +730,9 @@ impl LibraryScreen {
             else { self.grid_policy().as_ref().map_or(plx_ui::cards::LEGACY_BAND_H, plx_ui::caption_policy::band_h) };
         self.layout = if self.readout == Readout::Failed {
             Layout::failed(true)
-        } else { Layout::new(true, rows) }.with_episodes(episodes).with_band_h(band_h).with_value_line(values)
+        } else { Layout::new(true, rows) }.with_shield(self.shield_page()).with_episodes(episodes).with_band_h(band_h).with_value_line(values)
             .with_grid_bands(self.pair.detail.band_geometry());
-        self.target_layout = Layout::new(true, rows).with_episodes(episodes).with_band_h(band_h).with_value_line(values)
+        self.target_layout = Layout::new(true, rows).with_shield(self.shield_page()).with_episodes(episodes).with_band_h(band_h).with_value_line(values)
             .with_grid_focus(grid_focus.map(|index| index / self.layout.cols()));
         if self.grid_reset_pending {
             self.scroll_target = self.target_layout.row_reveal(0);
@@ -767,15 +775,19 @@ impl LibraryScreen {
         let mut content = Vec::with_capacity(2);
         if self.readout == Readout::Failed { content.push(STATUS_GROUP); }
         if self.pair.detail.total() > 0 { content.push(self.pair.groups_config().detail); }
+        if self.categories_on() {
+            content.clear();
+            if self.categories_group().is_some() { content.push(shield::CATEGORIES_GROUP); }
+        }
         then(&PageRegions {
             header: Some(LIBRARY_GROUP),
             content: &content,
-            rail: Some(self.pair.groups_config().master),
+            rail: (!self.categories_on()).then(|| self.pair.groups_config().master),
             back_walks_header: self.listing != Listing::Collections,
             arrival: Arrival::Content,
             // The grid's cells are on their way: until they land (or the listing fails or comes back
             // empty) the page seats nothing, instead of a header control whose OK leaves the page.
-            pending: (self.readout == Readout::Loading).then_some(self.pair.groups_config().detail),
+            pending: (self.readout == Readout::Loading && !self.categories_on()).then_some(self.pair.groups_config().detail),
         })
     }
 
@@ -840,7 +852,7 @@ impl LibraryScreen {
         } else if let Some(index) = self.pair.detail.index_of(key.elem) {
             // held in the coordinates `scroll` is in until the grid's tick rebases both by a landing
             Some(self.target_layout.row_reveal(index / self.layout.cols()) - self.pair.detail.pending_shift(cx))
-        } else if let Some(top) = self.header_focus().and_then(|focus| focus.reveal(key.elem)) {
+        } else if let Some(top) = self.categories_reveal(key.elem).or_else(|| self.header_focus().and_then(|focus| focus.reveal(key.elem))) {
             Some(top)
         } else if key.elem == RETRY {
             Some(0.0)
@@ -1051,6 +1063,8 @@ impl LibraryScreen {
             }
             SORTFILTER => { self.open_menu(crate::registry::LibraryMenuKind::SortFilter, elem, cx, fx); return Handled::Yes; }
             MORE => { self.open_menu(crate::registry::LibraryMenuKind::Sources, elem, cx, fx); return Handled::Yes; }
+            shield::TAB_BROWSE | shield::TAB_CATEGORIES => return self.shield_tab(elem, cx, fx),
+            _ if self.is_tile(elem) => return self.activate_tile(elem, cx, fx),
             _ => {}
         }
         if let Some((_, index)) = self.libraries.iter().find(|(key, _)| *key == elem) {
@@ -1268,6 +1282,7 @@ impl LibraryScreen {
 impl<H: LibraryLike> Machine<H> for LibraryScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.sync_shield(cx, fx);
         let handled = self.step_event(ev, cx, fx);
         handled
     }
@@ -1305,6 +1320,8 @@ impl LibraryScreen {
                 }
             }
             BackStep::Header => self.reseat(FocusTarget::ContainerGroup(LIBRARY_GROUP), fx),
+            // the Shield layout publishes no strip: the top of the page leaves for Home
+            BackStep::Nav if self.dress.shield => fx.push(Fx::App(AppFx::Library(LibraryReq::BackToHome { kind: self.kind }))),
             BackStep::Nav => self.reseat(FocusTarget::ContainerGroup(STRIP), fx),
             BackStep::Leave => {
                 // The Collections page was pushed over the library, so it pops to it; the library
@@ -1494,7 +1511,10 @@ impl LibraryScreen {
                     // fade or the held image of a route dip (the page arrives in its first poster).
                     // A page that returns is not put to sleep (`Grid::dormant`).
                     self.pair.detail.dormant(self.page_fade.is_arriving() || plx_ui::containers::transition::page_image_held());
-                    self.handoff.step(dt, self.scroll.pos, self.scroll_target, self.layout.grid_pitch(), self.capsule_wanted());
+                    // the Shield layout tucks no chrome: its rail and clock stay where they are
+                    let (held, target) = if self.shield_page() { (0.0, 0.0) } else { (self.scroll.pos, self.scroll_target) };
+                    self.handoff.step(dt, held, target, self.layout.grid_pitch(), self.capsule_wanted());
+                    self.tick_categories(cx, fx);
                     // The grid steps its pop and bands. A content landing that moved the focused
                     // element's row (`Landed`) comes back as the document shift that keeps the
                     // tile where it was on screen; the scroll and its target both take it, so the
@@ -1617,6 +1637,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
         // The header row: the favorite names, Library options and the controls, or the
         // crumb and Sort. One group, declared by the shared `HeaderFocus`.
         out.extend(self.header_focus().and_then(|focus| focus.group_spec()));
+        if self.categories_on() { out.extend(self.categories_group()); return; }
         if self.readout == Readout::Failed {
             if let Some(rect) = self.status_rect(cx) {
                 out.push(GroupSpec { edge: [EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop, EdgeRule::Stop],
@@ -1643,11 +1664,13 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     fn group_of(&self, elem: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
         if let Some(answer) = self.plaintext_alert.group_of(*elem) { return answer; }
         if self.is_header_elem(*elem) { return Some(LIBRARY_GROUP); }
+        if self.is_tile(*elem) { return Some(shield::CATEGORIES_GROUP); }
         if self.readout == Readout::Failed && *elem == RETRY { return Some(STATUS_GROUP); }
         self.pair.group_of(elem, cx)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, H>) -> Step<u32> {
         if let Some(step) = self.plaintext_alert.neighbour(key, dir) { return step; }
+        if let Some(step) = self.categories_neighbour(key, dir) { return step; }
         if matches!(region_of_elem(key.elem), Some(KeyRegion::Grid | KeyRegion::Rail)) {
             return self.pair.neighbour(key, dir, cx);
         }
@@ -1656,6 +1679,8 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     }
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
         if let Some(placed) = self.plaintext_alert.place(*elem) { return placed; }
+        let focused = cx.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == *elem);
+        if let Some(placed) = self.categories_place(*elem, at, focused) { return Some(placed); }
         if matches!(region_of_elem(*elem), Some(KeyRegion::Grid | KeyRegion::Rail)) {
             return self.pair.place(elem, cx, at);
         }
@@ -1666,6 +1691,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     }
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if let Some(key) = self.plaintext_alert.reconcile(want) { return key; }
+        if let Some(key) = self.categories_reconcile(want) { return key; }
         if matches!(self.keys.region(want.elem).or_else(|| region_of_elem(want.elem)), Some(KeyRegion::Grid | KeyRegion::Rail)) {
             // Ownership is a typed identity query, even when group_of no longer places the key.
             let next = self.pair.reconcile(want, cx);
@@ -1684,6 +1710,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryScreen {
     }
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
         if let Some(key) = self.plaintext_alert.seat(group, self.entry) { return key; }
+        if group == shield::CATEGORIES_GROUP { return self.categories_seat(from); }
         if group == self.pair.groups_config().detail || group == self.pair.groups_config().master { return self.pair.seat(group, from, cx); }
         // The first way into the header from below lands on the library on view (else the stop
         // nearest the key); once the reader has been on the row, the engine's remembered seat (the

@@ -8,5 +8,7 @@
   "shield.nav.libraries": "Mediatheken",
   "shield.clock.am": "{hour24}:{minute}",
   "shield.clock.pm": "{hour24}:{minute}",
-  "shield.nav.watchlist": "Merkliste"
+  "shield.nav.watchlist": "Merkliste",
+  "shield.library.browse": "Durchsuchen",
+  "shield.library.categories": "Kategorien"
 }

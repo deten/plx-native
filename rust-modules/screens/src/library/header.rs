@@ -147,7 +147,7 @@ impl LibraryScreen {
     /// "312 of 1,284 films", once a filter is on and the unfiltered total is known. The noun is the
     /// listing's own (`LibraryType::count_label`, the words the Sources list's counts wear), so the
     /// read-out cannot be taken for a count of the Collections beside it.
-    fn filtered_readout<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<String> {
+    pub(super) fn filtered_readout<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> Option<String> {
         if !self.filter_active(cx) { return None; }
         let listing = H::listing(cx);
         let (_, total) = self.unfiltered.as_ref()?;
@@ -229,6 +229,7 @@ impl LibraryScreen {
         self.view_section(cx).hash(&mut h);
         self.collections.hash(&mut h);
         self.listing.hash(&mut h);
+        (self.shield_page(), self.dress.view).hash(&mut h);
         self.listed.code().hash(&mut h);
         matches!(self.kind, SecKind::Movie).hash(&mut h);
         self.switched.hash(&mut h);
@@ -279,7 +280,8 @@ impl LibraryScreen {
         // of the things it is made of changed.
         let key = self.header_key(cx);
         if self.header.is_current(key) { return; }
-        let row = if self.listing == Listing::Collections { self.collections_header(cx) } else { self.names_header(cx) };
+        let row = if self.listing == Listing::Collections { self.collections_header(cx) }
+            else if self.shield_page() { self.shield_header(cx) } else { self.names_header(cx) };
         if let Some(old) = self.header.row() {
             // The same library's row changing fades what comes and goes; a row for ANOTHER library
             // is the new page's own, and shows nothing of the one left (see `HeaderSwap::begin_switch`).
@@ -396,7 +398,7 @@ impl LibraryScreen {
     /// The row as one focus group of this page, at its scroll: what the engine's `Focusable`
     /// questions about the header are answered from (`None` before the row is built).
     pub(super) fn header_focus(&self) -> Option<HeaderFocus<'_>> {
-        self.header.row().map(|row| row.focus(self.entry, LIBRARY_GROUP, (self.scroll.pos, self.scroll_target), content_clip()))
+        self.header.row().map(|row| row.focus(self.entry, LIBRARY_GROUP, (self.scroll.pos, self.scroll_target), self.head_clip()))
     }
 
     /// Where the header control or name `elem` is, in screen space at the drawn or target scroll.
@@ -415,6 +417,7 @@ impl LibraryScreen {
     /// Paint the row at the drawn scroll. The row scrolls away with the page: only its pill and
     /// the selected plate are chrome of its own.
     pub(super) fn draw_header<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>) {
+        if self.shield_page() { return self.draw_shield_head(f); }
         let Some(row) = self.header.row() else { return };
         let top = layout::HEADER_Y - self.scroll.pos;
         // The row rides the scroll under the top fade, and keeps out of the band the returning

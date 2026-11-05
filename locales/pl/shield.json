@@ -8,5 +8,7 @@
   "shield.nav.libraries": "Biblioteki",
   "shield.clock.am": "{hour24}:{minute}",
   "shield.clock.pm": "{hour24}:{minute}",
-  "shield.nav.watchlist": "Do obejrzenia"
+  "shield.nav.watchlist": "Do obejrzenia",
+  "shield.library.browse": "Przeglądaj",
+  "shield.library.categories": "Kategorie"
 }
