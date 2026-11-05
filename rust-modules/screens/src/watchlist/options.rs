@@ -312,6 +312,7 @@ impl OptionsMenu {
     /// never narrower than the pill ([`TableView::menu_panel_width_from`], the Library's rule too)
     /// and as tall as its rows, held inside the safe frame.
     pub fn panel_rect(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
+        if crate::registry::layout::shield() { return plx_ui::side_panel::PANEL; }
         let safe = plx_ui::consts::SAFE;
         let w = self.table.menu_panel_width_from(measure, self.pill);
         let x = plx_ui::popover::hang_x(self.pill, w, safe);
@@ -327,6 +328,9 @@ impl OptionsMenu {
     /// The `row`-th row's drawn frame inside the settled panel (`OptionsRow::ALL` order), for the
     /// focus engine's placement and the hit stops.
     pub fn row_frame(&self, row: usize, measure: &dyn plx_machine::machine::Measure) -> Option<Rect> {
+        if crate::registry::layout::shield() {
+            return plx_ui::side_panel::row_rect(&self.table, msg::watchlist_page_sort_filter(), i32::try_from(row).ok()?);
+        }
         self.table.row_frame(self.panel_rect(measure), i32::try_from(row).ok()?)
     }
 
@@ -355,6 +359,11 @@ impl OptionsMenu {
         field: Option<&plx_ui::underlay::UnderlayField>,
         measure: &dyn plx_machine::machine::Measure,
     ) {
+        if crate::registry::layout::shield() {
+            // the Shield layout's right-side panel, fading with the menu's own open motion
+            let appear = self.popover.morph_progress().unwrap_or(1.0);
+            return plx_ui::side_panel::draw(base.alpha(appear), &self.table, msg::watchlist_page_sort_filter(), measure);
+        }
         let panel = self.panel_rect(measure);
         let p = self.popover.content_painter_on(base, 0.0);
         self.popover.panel(p, panel, PANEL_RAD, field, Ground::Menu);

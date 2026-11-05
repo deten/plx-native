@@ -1262,6 +1262,21 @@ pub const NAV_RAIL_INK: [f32; 4] = WHITE;
 pub const CLOCK_PILL_FILL: [f32; 4] = scrim_black(0.45);
 /// The clock's figures: white about 80% (the reading-copy stop).
 pub const CLOCK_INK: [f32; 4] = COOL_200;
+/// The right-side menu panel's ground (`side_panel`): opaque black over the dimmed page...
+pub const SIDE_PANEL_FILL: [f32; 4] = BLACK;
+/// ...its 2px border and its separators (`#1a1a1a` measured; the nearest stop).
+pub const SIDE_PANEL_EDGE: [f32; 4] = NEUTRAL_750;
+/// The panel's title and an idle row's label and glyphs.
+pub const SIDE_PANEL_INK: [f32; 4] = WHITE;
+/// A row's trailing value, a second line and a later section's title: the tertiary grey (`#999999`
+/// measured; the nearest stop).
+pub const SIDE_PANEL_VALUE_INK: [f32; 4] = COOL_400;
+/// The focused row's full-pill plate...
+pub const SIDE_PANEL_FOCUS_FILL: [f32; 4] = WHITE;
+/// ...its label and glyphs...
+pub const SIDE_PANEL_FOCUS_INK: [f32; 4] = BLACK;
+/// ...and its trailing value, a step quieter.
+pub const SIDE_PANEL_VALUE_FOCUS_INK: [f32; 4] = with_a(BLACK, 0.60);
 
 // ── Shield layout content (`shield_rows`, `shield_header`: the poster rows, the focused-item header) ──
 // Measured off the Plex app on Android TV. The focus is a flat white ring with no glow, the card

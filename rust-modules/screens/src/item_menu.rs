@@ -737,8 +737,18 @@ impl ItemMenuScreen {
     }
 
     fn frame(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
+        if crate::registry::layout::shield() { return plx_ui::side_panel::PANEL; }
         let [x, y, w, h] = self.arg.anchor.map(f32::from_bits);
         panel_at(Rect::new(x, y, w, h), self.form.table.measured_width(measure), self.form.table.measured_height())
+    }
+
+    /// The title the menu wears as the Shield layout's right-side panel: the card's own, when it
+    /// was opened on one, else the table's.
+    fn panel_title(&self) -> &str {
+        match &self.arg.kind {
+            ItemMenuKind::Card { row, .. } => row.title.as_str(),
+            _ => plx_ui::side_panel::default_title(&self.form.table),
+        }
     }
 
     /// The rows a focus stop exists for — every bound row. The separator is unfocusable, exactly
@@ -923,6 +933,7 @@ impl<H: AppLike> Focusable<H> for ItemMenuScreen {
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, _: At) -> Option<Placed> {
         <Self as Focusable<H>>::group_of(self, elem, cx)?;
         let index = self.form.index_of_key(RowKey(*elem))?;
+        if crate::registry::layout::shield() { return crate::registry::layout::side_panel_place(&self.form.table, self.panel_title(), index); }
         let rect = self.form.table.row_frame(self.frame(cx.measure), index as i32)?;
         Some(Placed {
             rect,
@@ -985,8 +996,12 @@ impl<H: AppLike + crate::registry::MetadataLike> Screen<H> for ItemMenuScreen {
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
         let p = f.painter.alpha(f.page_alpha);
         let r = self.frame(f.measure);
-        plx_ui::widgets::panel_ground(p, r, PANEL_RAD, f.underlay, plx_ui::widgets::Ground::Menu);
-        self.form.table.draw(p, r, f.measure);
+        if crate::registry::layout::shield() {
+            plx_ui::side_panel::draw(p, &self.form.table, self.panel_title(), f.measure);
+        } else {
+            plx_ui::widgets::panel_ground(p, r, PANEL_RAD, f.underlay, plx_ui::widgets::Ground::Menu);
+            self.form.table.draw(p, r, f.measure);
+        }
         for elem in self.focusable().collect::<Vec<_>>() {
             if let Some(placed) = <Self as Focusable<H>>::place(self, &elem, f.cx, At::Drawn) {
                 f.stop(
@@ -2426,5 +2441,28 @@ mod tests {
             }
         }
         plx_ui::table::assert_no_fit_failures(&out);
+    }
+
+    /// **In the Shield layout the item menu is the right-side panel**, titled with the card's own
+    /// title; the Standard popover beside the card comes back with the layout.
+    #[test]
+    fn in_the_shield_layout_the_item_menu_is_the_right_side_panel() {
+        use plx_plex::plex::session::Layout as PageLayout;
+        let _guard = plx_base::testlock::serial();
+        let mut m = item(0, PosterMark::None);
+        m.title = "A film".into();
+        let mut s = screen_with(super::build(&m, false));
+        s.arg = card_arg(&m, false);
+        let elem = s.opening();
+        with_cx(|cx| {
+            let standard = <ItemMenuScreen as Focusable<HostFixture>>::place(&s, &elem, cx, At::Drawn).unwrap().rect;
+            crate::registry::layout::with_layout(PageLayout::Shield, || {
+                assert_eq!(s.frame(cx.measure), plx_ui::side_panel::PANEL);
+                let placed = <ItemMenuScreen as Focusable<HostFixture>>::place(&s, &elem, cx, At::Drawn).unwrap();
+                assert_eq!((placed.rect.x, placed.rect.w), (plx_ui::side_panel::ITEM_X, plx_ui::side_panel::ITEM_W));
+                assert_eq!(s.panel_title(), "A film", "a card's menu is titled with the card");
+            });
+            assert_eq!(<ItemMenuScreen as Focusable<HostFixture>>::place(&s, &elem, cx, At::Drawn).unwrap().rect, standard);
+        });
     }
 }

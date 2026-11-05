@@ -465,3 +465,20 @@ fn the_menu_pill_and_readouts_fit_in_every_shipped_language() {
     }
     assert!(bad.is_empty(), "does not fit:\n  {}", bad.join("\n  "));
 }
+
+/// **In the Shield layout the Sort & Filter menu is the right-side panel**; the popover under the
+/// pill comes back with the Standard layout.
+#[test]
+fn in_the_shield_layout_the_sort_and_filter_menu_is_the_right_side_panel() {
+    use plx_plex::plex::session::Layout as PageLayout;
+    let mut menu = super::OptionsMenu::new();
+    menu.open(plx_ui::Rect::new(1500.0, 148.0, 200.0, 56.0), &super::WatchlistOptionsState::default());
+    let m = plx_ui::fixture::FixtureMeasure;
+    let standard = menu.row_frame(0, &m).unwrap();
+    crate::registry::layout::with_layout(PageLayout::Shield, || {
+        assert_eq!(menu.panel_rect(&m), plx_ui::side_panel::PANEL);
+        let r = menu.row_frame(0, &m).unwrap();
+        assert_eq!((r.x, r.w), (plx_ui::side_panel::ITEM_X, plx_ui::side_panel::ITEM_W));
+    });
+    assert_eq!(menu.row_frame(0, &m).unwrap(), standard);
+}

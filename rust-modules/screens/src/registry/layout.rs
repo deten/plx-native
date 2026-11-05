@@ -26,6 +26,14 @@ pub fn shield() -> bool {
     current().is_shield()
 }
 
+/// **A menu row's placement on the Shield layout's right-side panel** (`plx_ui::side_panel`): table
+/// row `index` of `table` under the panel titled `title`, cut at the panel's list window. The one
+/// answer every menu that presents as the panel gives its focus engine and its hit stops.
+pub fn side_panel_place(table: &plx_ui::table::TableView, title: &str, index: usize) -> Option<plx_ui::screen::Placed> {
+    let rect = plx_ui::side_panel::row_rect(table, title, i32::try_from(index).ok()?)?;
+    Some(plx_ui::screen::Placed { rect, rest_rect: rect, clip: plx_ui::side_panel::list_clip(title), index: Some(index as u32) })
+}
+
 /// Run `body` with `layout` pinned on this thread, restoring the live reading afterwards even if
 /// it panics.
 #[cfg(test)]

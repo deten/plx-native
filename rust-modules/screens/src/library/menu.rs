@@ -487,6 +487,15 @@ impl LibraryMenu {
         let [x, y, w, h] = self.arg.anchor.map(f32::from_bits);
         plx_ui::widgets::focus_pill(Rect::new(x, y, w, h))
     }
+    /// The title the menu wears as the Shield layout's right-side panel: its own name for the Sort
+    /// & Filter and Library options menus, the first section's heading for the others.
+    fn panel_title(&self) -> &str {
+        match self.kind {
+            LibraryMenuKind::SortFilter => plx_platform::i18n::msg::library_header_sort_filter(),
+            LibraryMenuKind::Sources => plx_platform::i18n::msg::browse_library_libraries(),
+            _ => plx_ui::side_panel::default_title(&self.form.table),
+        }
+    }
     /// Hugs its rows: width is the shared menu rule ([`TableView::menu_panel_width_from`]: the
     /// rows, never narrower than the control's focused pill), hung off the opener's near edge
     /// ([`plx_ui::popover::hang_x`]) and held inside the safe frame. ONE placement for every kind: the
@@ -494,6 +503,7 @@ impl LibraryMenu {
     /// ceiling, because its rows are library NAMES a user chose: as wide as the widest, up to the
     /// safe width, never cut with room to spare.
     fn frame(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
+        if crate::registry::layout::shield() { return plx_ui::side_panel::PANEL; }
         let [_, y, _, h] = self.arg.anchor.map(f32::from_bits);
         let height = self.form.table.measured_height().clamp(120.0, 740.0);
         let pill = self.pill();
@@ -790,6 +800,7 @@ impl<H: LibraryLike> Focusable<H> for LibraryMenu {
     }
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, _: At) -> Option<Placed> {
         let index = self.form.index_of_key(RowKey(*elem))?;
+        if crate::registry::layout::shield() { return crate::registry::layout::side_panel_place(&self.form.table, self.panel_title(), index); }
         let rect = self.form.table.row_frame(self.frame(cx.measure), index as i32)?;
         Some(Placed {
             rect,
@@ -821,6 +832,8 @@ impl<H: LibraryLike> Screen<H> for LibraryMenu {
     /// the scrim (`LibraryScreen::draw_header_opener`), so the control the panel is about stays
     /// lit while it is open (design review S12).
     fn opener(&self) -> Option<(EntryId, Option<FocusKey<u32>>)> {
+        // the Shield layout's panel stands at the right edge and the page's own chip stays put
+        if crate::registry::layout::shield() { return None; }
         self.arg.opener.map(|(entry, control)| (entry, Some(FocusKey { entry, elem: control })))
     }
     fn name(&self) -> &'static str {
@@ -851,10 +864,14 @@ impl<H: LibraryLike> Screen<H> for LibraryMenu {
         let field = f.underlay;
         let frame = self.frame(measure);
         let m = self.popover.content_painter_on(f.painter, 0.0);
-        plx_ui::profile::phase("lb.menu", || {
-            self.popover.panel(m, frame, PANEL_RADIUS, field, plx_ui::widgets::Ground::Menu);
-            self.popover.morph_rows(m, frame, PANEL_RADIUS, |m| self.form.table.draw(m, frame, measure));
-        });
+        if crate::registry::layout::shield() {
+            plx_ui::profile::phase("lb.menu", || plx_ui::side_panel::draw(p, &self.form.table, self.panel_title(), measure));
+        } else {
+            plx_ui::profile::phase("lb.menu", || {
+                self.popover.panel(m, frame, PANEL_RADIUS, field, plx_ui::widgets::Ground::Menu);
+                self.popover.morph_rows(m, frame, PANEL_RADIUS, |m| self.form.table.draw(m, frame, measure));
+            });
+        }
         for index in 0..self.form.table.n_rows() as usize {
             let Some(key) = self.form.key_at(index) else { continue };
             if let Some(placed) = <Self as Focusable<H>>::place(self, &key.0, f.cx, At::Drawn) {
@@ -1794,5 +1811,38 @@ mod tests {
             }
         }
         plx_ui::table::assert_no_fit_failures(&out);
+    }
+
+    /// **In the Shield layout a Library menu is the right-side panel**: its frame, its rows and its
+    /// stops are the panel's, it lifts no header control, and the popover's own frame comes back
+    /// with the Standard layout.
+    #[test]
+    fn in_the_shield_layout_the_menu_is_the_right_side_panel() {
+        use plx_plex::plex::session::Layout as PageLayout;
+        let _guard = plx_base::testlock::serial();
+        let arg = LibraryMenuArg {
+            host: plx_machine::machine::InstanceId(8),
+            target: SectionAddress { epoch: 11, sid: ServerId::from_raw(1), section: 7 },
+            kind: LibraryMenuKind::SortFilter,
+            anchor: [1640.0f32.to_bits(), 148.0f32.to_bits(), 150.0f32.to_bits(), 56.0f32.to_bits()],
+            folded: Vec::new(),
+            opener: Some((EntryId(3), 5)),
+        };
+        let mut menu = LibraryMenu::new(EntryId(7), arg);
+        menu.apply_draft(filter_draft(false, None, true));
+        let standard = menu.frame(&FixtureMeasure);
+        let key = menu.form.opening_key().expect("a focusable row").0;
+        let index = menu.form.index_of_key(RowKey(key)).unwrap();
+        crate::registry::layout::with_layout(PageLayout::Shield, || {
+            assert_eq!(menu.frame(&FixtureMeasure), plx_ui::side_panel::PANEL);
+            assert_eq!(<LibraryMenu as Screen<HostFixture>>::opener(&menu), None, "no control is lifted out of the page");
+            with_cx(|cx| {
+                let placed = <LibraryMenu as Focusable<HostFixture>>::place(&menu, &key, cx, At::Drawn).unwrap();
+                assert_eq!(Some(placed.rect), plx_ui::side_panel::row_rect(&menu.form.table, menu.panel_title(), index as i32));
+                assert_eq!((placed.rect.x, placed.rect.w), (plx_ui::side_panel::ITEM_X, plx_ui::side_panel::ITEM_W));
+            });
+        });
+        assert_eq!(menu.frame(&FixtureMeasure), standard, "Standard keeps the popover");
+        assert!(<LibraryMenu as Screen<HostFixture>>::opener(&menu).is_some());
     }
 }
