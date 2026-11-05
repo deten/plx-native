@@ -56,6 +56,11 @@ thread_local! {
 }
 
 
+/// Ask the Library beneath the Recommended page to show its Categories view when it is on top again.
+pub(super) fn want_categories() {
+    CATEGORIES_WANTED.with(|cell| cell.set(true));
+}
+
 /// Which of the page's own two views the Shield layout shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) enum View {

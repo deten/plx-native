@@ -55,6 +55,8 @@ use crate::registry::{
     KEY_PRUNE_BATCH,
 };
 
+mod shield;
+
 /// Where the page's title stands: the same top the library's header row has.
 const CONTENT_TOP: f32 = plx_ui::page_header::TOP;
 /// The run's start under [`CONTENT_TOP`]: the first shelf's HEADING (drawn [`TITLE_DY`] above its
@@ -217,6 +219,9 @@ pub struct RecommendedScreen {
     /// the rows in view outgrow the band last sent (`ui_cards::HoldBand`), or the section changes.
     /// Derived from what is on screen; not canon.
     hold_sent: Option<(SectionAddress, ui_cards::HoldBand)>,
+    /// The Shield layout's dress (`shield`): the latch, the focused-item header and the tab row.
+    /// Not hashed, not in the shape.
+    dress: shield::Dress,
     /// Rows the document draw and the stop recorder looked at, for the windowing test.
     #[cfg(test)]
     pub(super) shelf_visits: std::cell::Cell<usize>,
@@ -289,7 +294,9 @@ pub(super) fn shelf_pitch(landscape: bool, band_h: f32, expanded: f32) -> f32 {
     TITLE_DY + CARD_DY + art + ui_cards::under_band_for(band_h, expanded) + UNDER_LABEL_AIR
 }
 
-fn hub_style(landscape: bool) -> &'static RowStyle { if landscape { &RowStyle::EPISODE } else { &RowStyle::HOME } }
+fn hub_style(landscape: bool) -> &'static RowStyle {
+    if !landscape && shield::shield() { return &plx_ui::shield_rows::POSTER; }
+    if landscape { &RowStyle::EPISODE } else { &RowStyle::HOME } }
 
 fn row_style(row: &Row) -> &'static RowStyle { hub_style(row.landscape) }
 
@@ -301,6 +308,7 @@ fn hub_cards(entry: EntryId, landscape: bool) -> ui_cards::Shelf {
 
 /// The panel the rows' cards are placed and hit-tested in: everything under the top bar.
 fn content_clip() -> Rect {
+    if shield::shield() { return plx_ui::shield_rows::rows_clip(); }
     Rect::new(0.0, plx_ui::widgets::TOP_BAR_BOTTOM, SCR_W, SCR_H - plx_ui::widgets::TOP_BAR_BOTTOM)
 }
 
@@ -309,13 +317,14 @@ fn row_on_screen(origin: f32, pitch: f32) -> bool {
 }
 
 /// Screen y of the run's start at `scroll`.
-fn run_top(scroll: f32) -> f32 { CONTENT_TOP + HEAD_H - scroll }
+fn run_top(scroll: f32) -> f32 { if shield::shield() { shield::run_top(scroll) } else { CONTENT_TOP + HEAD_H - scroll } }
 
 /// Screen y of row `index`'s origin (its card tops sit [`CARD_DY`] below it).
 fn shelf_y(run: &ShelfRun, index: usize, scroll: f32) -> f32 { run_top(scroll) + run.origin(index) }
 
 /// The furthest the document scrolls: its end sits at the bottom margin.
 fn max_scroll(run: &ShelfRun) -> f32 {
+    if shield::shield() { return shield::max_scroll(run); }
     (HEAD_H + run.height() - (SCR_H - CONTENT_TOP) + MARGIN_Y).max(0.0)
 }
 
@@ -353,7 +362,7 @@ impl RecommendedScreen {
             header_capsules: plx_ui::widgets::TabStrip::new(), header_pop: plx_ui::widgets::CtlPop::new(),
             header_row: plx_ui::page_header::SharedRow::new(),
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
-            hold_sent: None, rows_stale: false,
+            hold_sent: None, rows_stale: false, dress: shield::Dress::new(),
             #[cfg(test)] shelf_visits: std::cell::Cell::new(0),
         }
     }
@@ -546,6 +555,7 @@ impl RecommendedScreen {
     }
 
     fn relayout(&mut self, focus: Option<FocusKey<u32>>) {
+        if self.dress.shield { return self.shield_relayout(); }
         // The poster rows follow the Under posters setting; a landscape row (an episode still) is
         // not a poster and keeps its own two-line block and band.
         let policy = crate::registry::captions::policy();
@@ -618,6 +628,8 @@ impl RecommendedScreen {
             }
             BackStep::Content => self.reseat_first(fx),
             BackStep::Header => self.reseat(FocusTarget::ContainerGroup(CRUMB_GROUP), fx),
+            // the Shield layout publishes no strip: the top of the page pops to the Library
+            BackStep::Nav if self.dress.shield => fx.push(Fx::App(AppFx::Content(ContentReq::Back))),
             BackStep::Nav => self.reseat(FocusTarget::ContainerGroup(STRIP), fx),
             BackStep::Leave => fx.push(Fx::App(AppFx::Content(ContentReq::Back))),
         }
@@ -856,6 +868,7 @@ impl RecommendedScreen {
     }
 
     fn activate<H: LibraryLike>(&mut self, elem: u32, held: bool, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        if let Some(handled) = self.shield_tab(elem, fx) { return handled; }
         if elem == CRUMB_ELEM {
             // The crumb's root link: back to the library page below.
             fx.push(Fx::App(AppFx::Content(ContentReq::Back)));
@@ -958,6 +971,7 @@ impl RecommendedScreen {
             }
             ScreenEvent::Tick(tick) => {
                 self.sync(cx);
+                self.tick_shield(cx, *tick, fx);
                 // The shelves dissolve in once the first publication is there (no swap is ever
                 // scheduled on this fader, so there is never a commit frame to apply).
                 self.fade.tick(tick.dt(), self.readout != Readout::Loading);
@@ -1041,6 +1055,7 @@ impl RecommendedScreen {
 impl<H: LibraryLike> Machine<H> for RecommendedScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.sync_shield(cx, fx);
         self.step_event(ev, cx, fx)
     }
 }
@@ -1050,7 +1065,7 @@ impl<H: LibraryLike> Machine<H> for RecommendedScreen {
 impl RecommendedScreen {
     fn row_elems(&self, group: Option<GroupId>) -> Vec<u32> {
         let Some(group) = group else { return Vec::new() };
-        if group == CRUMB_GROUP { return vec![CRUMB_ELEM]; }
+        if group == CRUMB_GROUP { return self.head_elems(); }
         self.shelves.iter().find_map(|row| {
             if row.group == group { return Some(row.elems.clone()); }
             row.heading.filter(|(heading, _)| *heading == group).map(|(_, elem)| vec![elem])
@@ -1082,6 +1097,7 @@ impl RecommendedScreen {
     /// Where card `col` of row `index` is GOING: the settled rect at the scroll target, with the
     /// row scrolled to bring the focused card into view.
     fn shelf_rect_at<H: LibraryLike>(&self, index: usize, col: usize, cx: &Cx<'_, H>) -> Rect {
+        if let Some(rect) = self.shield_rect_at(index, col, cx) { return rect; }
         let row = &self.shelves[index];
         let style = row_style(row);
         let focused = cx.focus.current.filter(|key| key.entry == self.entry)
@@ -1133,16 +1149,16 @@ impl<H: LibraryLike> Focusable<H> for RecommendedScreen {
         self.with_regions(|regions| regions.declare_pending(out));
     }
     fn group_of(&self, elem: &u32, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        if *elem == CRUMB_ELEM { return Some(CRUMB_GROUP); }
+        if self.is_head(*elem) { return Some(CRUMB_GROUP); }
         if let Some(row) = self.shelves.iter().find(|row| row.elems.contains(elem)) { return Some(row.group); }
         self.shelves.iter().find_map(|row| row.heading.filter(|(_, e)| e == elem)).map(|(group, _)| group)
     }
     fn neighbour(&self, key: FocusKey<u32>, dir: Dir, cx: &Cx<'_, H>) -> Step<u32> {
-        if key.elem == CRUMB_ELEM { return self.header_focus(&self.header(cx)).neighbour(key, dir); }
+        if self.is_head(key.elem) { return self.header_focus(&self.header(cx)).neighbour(key, dir); }
         plx_ui::page_regions::row_neighbour(self.entry, &self.row_elems(self.group_of(&key.elem, cx)), key, dir)
     }
     fn place(&self, elem: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let rect = if *elem == CRUMB_ELEM {
+        let rect = if self.is_head(*elem) {
             return self.header_focus(&self.header(cx)).place(*elem, at);
         } else if let Some((row, col)) = self.cell_of(*elem) {
             if at == At::Drawn { return self.shelf_placed(row, elem, cx); }
@@ -1196,6 +1212,7 @@ impl RecommendedScreen {
     /// the locale changes and held until then ([`Self::header_key`]); its one stop is the crumb's
     /// root.
     fn header<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> std::rc::Rc<HeaderRow> {
+        if self.dress.shield { return self.shield_head(cx); }
         self.header_row.get(self.header_key(cx), || {
             let crumb = Crumb::new(
                 super::collections_page::root_label(Self::library_title(cx), self.kind),
@@ -1220,7 +1237,7 @@ impl RecommendedScreen {
 
     /// `row` as this page's header focus group, at its scroll.
     fn header_focus<'a>(&self, row: &'a HeaderRow) -> HeaderFocus<'a> {
-        row.focus(self.entry, CRUMB_GROUP, (self.scroll.pos, self.scroll_target), content_clip())
+        row.focus(self.entry, CRUMB_GROUP, (self.scroll.pos, self.scroll_target), self.head_clip())
     }
 
     /// The page's title row: "<Library> › Recommended".
@@ -1235,6 +1252,7 @@ impl RecommendedScreen {
     }
 
     fn draw_page<H: LibraryLike>(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        if self.dress.shield { return self.draw_shield(f); }
         plx_ui::profile::phase("rc.clear", || {
             plx_gfx::gfx::frame_clear(plx_ui::theme::CLEAR_RGB.0, plx_ui::theme::CLEAR_RGB.1, plx_ui::theme::CLEAR_RGB.2);
         });

@@ -97,3 +97,16 @@ fn a_live_layout_switch_re_dresses_the_page() {
     assert!(!page.header_elems().contains(&TAB_BROWSE));
 }
 
+/// The Recommended page's Categories tab leaves a request the Library takes up on its next event:
+/// it shows its Categories view.
+#[test]
+fn the_recommended_pages_categories_tab_opens_the_library_on_categories() {
+    let _guard = plx_base::testlock::serial();
+    let fixture = Fixture::new();
+    crate::registry::layout::with_layout(PageLayout::Shield, || {
+        let mut page = fixture.screen();
+        super::shield::want_categories();
+        step(&mut page, &fixture, None, ScreenEvent::Tick(plx_machine::machine::Tick::default()));
+        assert!(page.categories_on());
+    });
+}

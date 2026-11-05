@@ -167,6 +167,17 @@ impl Header {
         changed
     }
 
+    /// [`Self::step`] for a page whose cards are held by value rather than shared (a library's hub
+    /// rows): the focused item is copied only when it is not the subject already. A republished copy
+    /// of the subject (a moved resume point) keeps the facts the subject was shown with.
+    pub fn step_owned(&mut self, focused: Option<&PmsMovie>, t: Tick) -> bool {
+        let shared = focused.map(|item| match &self.subject {
+            Some(subject) if subject.sid == item.sid && subject.rk == item.rk => Arc::clone(subject),
+            _ => Arc::new(item.clone()),
+        });
+        self.step(shared.as_ref(), t)
+    }
+
     fn show(&mut self, item: &Arc<PmsMovie>) {
         let first = self.subject.is_none();
         self.facts = Facts::of(item);
