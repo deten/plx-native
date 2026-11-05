@@ -407,18 +407,23 @@ pub struct Geom {
     /// The grid shows a sort value under every poster ([`card_row::SortValue`]): a collapsed row
     /// keeps [`card_row::SORT_VALUE_ROW_GAP`] under its posters instead of 40 px.
     pub value_line: bool,
+    /// The cells wear the ring treatment ([`card_row::Treatment::Ring`], the Shield layout's): every
+    /// card is captioned, and a row keeps [`crate::shield_browse::GRID_CAPTION_BAND`] under it.
+    pub ring: bool,
 }
 
 impl Geom {
     #[cfg(test)]
-    pub const DEFAULT: Self = Self { cols: COLS, left: MARGIN_X, w: CARD_W, h: CARD_H, gap: GAP, value_line: false };
+    pub const DEFAULT: Self = Self { cols: COLS, left: MARGIN_X, w: CARD_W, h: CARD_H, gap: GAP, value_line: false, ring: false };
 
     pub const fn of(cols: usize, left: f32, style: &RowStyle) -> Self {
-        Self { cols, left, w: style.w, h: style.h, gap: style.gap, value_line: false }
+        let ring = matches!(style.treatment, card_row::Treatment::Ring);
+        Self { cols, left, w: style.w, h: style.h, gap: style.gap, value_line: false, ring }
     }
 
     /// A COLLAPSED row's pitch.
     pub fn pitch(&self) -> f32 {
+        if self.ring { return self.h + crate::shield_browse::GRID_CAPTION_BAND; }
         self.h + if self.value_line { card_row::SORT_VALUE_ROW_GAP }
             else { LABEL_BAND_COLLAPSED + UNDER_LABEL_AIR }
     }
@@ -426,6 +431,7 @@ impl Geom {
     /// How far under a card's unscaled bottom the focused row's caption reaches for a band of
     /// `band_h`: what the page must keep on screen, and what paging counts back from.
     fn under_reach(&self, band_h: f32) -> f32 {
+        if self.ring { return crate::shield_browse::CAPTION_REACH; }
         if self.value_line { card_row::SORT_VALUE_REACH } else { shown_band(band_h) }
     }
 }

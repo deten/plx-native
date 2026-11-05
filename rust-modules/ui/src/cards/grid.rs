@@ -1035,7 +1035,9 @@ impl Grid {
                 .map(|(_, _, open)| open)
         };
         let rect = super::to_local(p, self.slot(i, src.len(), bands)).scaled(s);
-        let visible = if self.spec.value_line {
+        let visible = if self.spec.style.treatment == card_row::Treatment::Ring {
+            card_row::paint_visible_with_label_h(p, rect, s, crate::shield_browse::CAPTION_REACH)
+        } else if self.spec.value_line {
             card_row::paint_visible_with_label_h(p, rect, s, card_row::SORT_VALUE_REACH)
         } else { card_row::paint_visible(p, rect, s, open.is_some()) };
         if !visible { return None; }
@@ -1076,7 +1078,7 @@ impl Grid {
         if focused { crate::card_probe::begin_card(); }
         #[cfg(not(feature = "devtriggers"))]
         let _ = focused;
-        if self.spec.value_line { return; }
+        if self.spec.value_line || self.spec.style.treatment == card_row::Treatment::Ring { return; }
         self.with_caption(src, i, paint, |label| {
             card_row::draw_label(paint.p, paint.rect, s, &self.spec.style, label, f.measure);
         });
@@ -1087,6 +1089,11 @@ impl Grid {
     fn draw_value<H: Host, S: CardSource<H> + ?Sized>(
         &self, f: &DrawFrame<'_, '_, H>, src: &S, i: usize, paint: &CardPaint, s: f32, focused: bool,
     ) {
+        if self.spec.style.treatment == card_row::Treatment::Ring {
+            // a ring grid captions every card, title and details, over the row's band
+            src.with_label(i, |label| crate::shield_browse::draw_caption(paint.p, paint.rect, s, label, focused, f.measure));
+            return;
+        }
         if !self.spec.value_line { return; }
         src.with_label(i, |label| {
             if let Some(value) = &label.value {
