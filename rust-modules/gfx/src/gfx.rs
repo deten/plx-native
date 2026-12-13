@@ -5,6 +5,7 @@
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use crate::gl_boundary::gl_imports;
 
 use plx_base::surface::{LOGICAL_H as SCR_H, LOGICAL_W as SCR_W};
 use crate::overdraw::{
@@ -18,6 +19,11 @@ use crate::overdraw::{
 /// The live-backdrop walk: layer/damage algebra, the discovery pass and the retained glass sources.
 pub mod backdrop;
 mod geom;
+pub mod scrim;
+/// The straight-alpha compositor's half of the frame: the pass that un-premultiplies the surface over
+/// the bound video plane, and the ledger of what every draw wrote that decides whether a frame needs
+/// it and where.
+pub mod straighten;
 /// Draw-phase instrumentation (`phase`, the GPU timer / HWCNT / CPU profilers) and the LOAD DIAL's
 /// published state.
 pub mod profile;
@@ -71,6 +77,81 @@ macro_rules! glsl {
 }
 pub(crate) use glsl;
 
+/// `src` with every line that is only a `//` comment left out, behind `prefix`, as the bytes of a
+/// NUL-terminated GLSL source. The driver ignores those lines, so the program is the same; the binary
+/// does not carry them. `fs_img.frag` is embedded once per program variant (plain, dissolve, still,
+/// focus, inset) and ~13 KB of it is the prose that explains it, so the comments are cut at compile
+/// time rather than carried five times (the armv7 binary budget, `ci/build-budgets.json`, is
+/// measured on the stripped binary). Trailing `//` comments stay: they are part of a statement's line.
+const fn lean_glsl<const N: usize>(prefix: &str, src: &str) -> [u8; N] {
+    let (prefix, src) = (prefix.as_bytes(), src.as_bytes());
+    let mut out = [0u8; N];
+    let mut n = 0;
+    let mut i = 0;
+    while i < prefix.len() {
+        out[n] = prefix[i];
+        n += 1;
+        i += 1;
+    }
+    let mut line = 0;
+    while line < src.len() {
+        let mut end = line;
+        while end < src.len() && src[end] != b'\n' {
+            end += 1;
+        }
+        let keep_to = if end < src.len() { end + 1 } else { end };
+        let mut first = line;
+        while first < end && (src[first] == b' ' || src[first] == b'\t') {
+            first += 1;
+        }
+        let comment_only = first + 1 < end && src[first] == b'/' && src[first + 1] == b'/';
+        if !comment_only {
+            let mut k = line;
+            while k < keep_to {
+                out[n] = src[k];
+                n += 1;
+                k += 1;
+            }
+        }
+        line = keep_to;
+    }
+    out
+}
+
+/// How many bytes [`lean_glsl`] writes (its output length, without the terminating NUL).
+const fn lean_glsl_len(prefix: &str, src: &str) -> usize {
+    let (prefix, src) = (prefix.as_bytes(), src.as_bytes());
+    let mut n = prefix.len();
+    let mut line = 0;
+    while line < src.len() {
+        let mut end = line;
+        while end < src.len() && src[end] != b'\n' {
+            end += 1;
+        }
+        let keep_to = if end < src.len() { end + 1 } else { end };
+        let mut first = line;
+        while first < end && (src[first] == b' ' || src[first] == b'\t') {
+            first += 1;
+        }
+        let comment_only = first + 1 < end && src[first] == b'/' && src[first + 1] == b'/';
+        if !comment_only {
+            n += keep_to - line;
+        }
+        line = keep_to;
+    }
+    n
+}
+
+/// [`glsl`] through [`lean_glsl`]: the same source without its full-line comments.
+macro_rules! glsl_lean {
+    ($file:literal, $prefix:literal) => {{
+        const LEN: usize = lean_glsl_len($prefix, include_str!($file)) + 1;
+        const BYTES: [u8; LEN] = lean_glsl::<LEN>($prefix, include_str!($file));
+        // SAFETY: GLSL sources contain no interior NUL, and `BYTES` ends in the one `lean_glsl` leaves (zero).
+        unsafe { ::std::ffi::CStr::from_bytes_with_nul_unchecked(&BYTES) }
+    }};
+}
+
 /// [`glsl`] with the SHARED OUTPUT DITHER prepended — `shaders/dither.glsl`, whose header is the
 /// argument for all of it.
 ///
@@ -97,15 +178,30 @@ pub(crate) use glsl;
 /// tile arrived with (bisected 2026-09-04; `docs/backdrop-blur-profiling.md`). The test
 /// `every_dithered_program_carries_the_one_shared_dither_and_no_hash_of_its_own` pins both lists.
 /// [`glsl_dithered`]'s twin: the SAME fragment source behind `shaders/dither_stub.glsl`, whose
-/// `plx_dither` is the identity — so one file links as two programs, and the plain one (the hero
-/// scrim's, `draw_grad4`) has no
-/// uniform, no sampler and no fetch. See [`ambient_program`] for why OFF is a program, not a zero.
+/// `plx_dither` is the identity — so one file links as two programs, and the plain one (the corner
+/// fade's, `draw_grad4`) has no uniform, no sampler and no fetch. See [`ambient_program`] for why OFF is a program, not a zero.
 macro_rules! glsl_undithered {
     ($file:literal) => {
         // SAFETY: as `glsl!` — GLSL sources contain no interior NUL.
         unsafe {
             ::std::ffi::CStr::from_bytes_with_nul_unchecked(
                 concat!(include_str!("shaders/dither_stub.glsl"), include_str!($file), "\0").as_bytes(),
+            )
+        }
+    };
+}
+
+/// The FROST variant of the glass fragment source ([`GLASS_FROST`]): [`glsl_dithered`] with
+/// `#define PLX_FROST` in front of the dither prelude, so `fs_glass.frag`'s `#ifdef PLX_FROST` code (the
+/// frosted body's bare return: the baked body takes no dim and no ceiling at composite) is part of
+/// this program and of no other. The plain glass program is [`glsl_dithered`] of the same file and
+/// carries none of it.
+macro_rules! glsl_dithered_frost {
+    ($file:literal) => {
+        // SAFETY: as `glsl!` — GLSL sources contain no interior NUL.
+        unsafe {
+            ::std::ffi::CStr::from_bytes_with_nul_unchecked(
+                concat!("#define PLX_FROST\n", include_str!("shaders/dither.glsl"), include_str!($file), "\0").as_bytes(),
             )
         }
     };
@@ -139,8 +235,27 @@ macro_rules! glsl_vs_dithered {
     };
 }
 
+/// The ROUNDED-CLIP variant of a fragment source: the same file behind `#define PLX_RCLIP` with
+/// `shaders/rclip.glsl` (the coverage mask and its two uniforms) in front of it, whose header is the
+/// argument for all of it. A masked variant is its own program, bound only while [`rclip_set`] holds a
+/// clip (`dither.glsl` cost rule 1: a program per variant, never a uniform branch in the plain one).
+macro_rules! glsl_rclip {
+    ($file:literal) => {
+        // SAFETY: as `glsl!` — GLSL sources contain no interior NUL.
+        unsafe {
+            ::std::ffi::CStr::from_bytes_with_nul_unchecked(
+                concat!("#define PLX_RCLIP\n", include_str!("shaders/rclip.glsl"), include_str!($file), "\0").as_bytes(),
+            )
+        }
+    };
+}
+
 const VS_SRC: &CStr = glsl!("shaders/vs_src.vert");
 const FS_SRC: &CStr = glsl!("shaders/fs_src.frag");
+/// The rect program under a rounded clip ([`RECT_RC`]): `vs_src.vert` handing the fragment its
+/// authored px, and `fs_src.frag` writing every fragment through `rclip_out`.
+const VS_SRC_RC: &CStr = glsl!("shaders/vs_src.vert", "#define PLX_RCLIP\n");
+const FS_SRC_RC: &CStr = glsl_rclip!("shaders/fs_src.frag");
 const FS_AMBIENT: &CStr = glsl_dithered!("shaders/fs_ambient.frag");
 const FS_AMBIENT_PLAIN: &CStr = glsl_undithered!("shaders/fs_ambient.frag");
 const VS_AMBIENT: &CStr = glsl!("shaders/vs_ambient.vert");
@@ -150,15 +265,30 @@ const VS_IMG: &CStr = glsl!("shaders/vs_img.vert");
 /// ([`draw_ambient_inked`]) — the plain twin behind `draw_grad4` has real corner alpha and no ramp.
 const VS_AMBIENT_DITHERED: &CStr =
     glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n");
+/// [`VS_AMBIENT_DITHERED`] with the continuous edge scrim (`scrim::EdgeShade`).
+const VS_AMBIENT_EDGE: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_EDGE\n");
+/// [`VS_AMBIENT_DITHERED`] with the unrolled six-block scrim (`scrim::ShadeBlock`).
+const VS_AMBIENT_BLOCKS: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_BLOCKS\n");
+/// The ground scrim drawn ALONE as a blended layer ([`draw_scrim_layer`]): `vs_ambient.vert`'s
+/// unrolled block field as the colour the plain, undithered fragment blends. For the frames the
+/// ground cannot carry the scrim in its own pass (a hero slide's two art layers; a resting hero
+/// whose opaque art hides the wash, so there is no ground pass).
+const VS_SCRIM_LAYER: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_SCRIM_BLOCKS\n#define PLX_SCRIM_LAYER\n");
+/// [`VS_SCRIM_LAYER`] for an [`EdgeShade`](scrim::EdgeShade) field.
+const VS_SCRIM_LAYER_EDGE: &CStr =
+    glsl!("shaders/vs_ambient.vert", "#define PLX_SCRIM_EDGE\n#define PLX_SCRIM_LAYER\n");
 const VS_IMG_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_img.vert");
 const VS_SRC_DITHERED: &CStr = glsl_vs_dithered!("shaders/vs_src.vert");
-const FS_IMG: &CStr = glsl!("shaders/fs_img.frag");
+const FS_IMG: &CStr = glsl_lean!("shaders/fs_img.frag", "");
 const FS_DISSOLVE_PLAIN: &CStr = glsl!("shaders/fs_tex.frag", "#define PLX_DISSOLVE\n");
-const FS_DISSOLVE: &CStr = glsl!("shaders/fs_img.frag", "#define PLX_DISSOLVE\n");
+const FS_DISSOLVE: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_DISSOLVE\n");
 const FS_FIELD: &CStr = glsl_dithered!("shaders/fs_field.frag");
 const FS_FIELD_PANEL: &CStr = glsl_dithered!("shaders/fs_field_panel.frag");
 const VS_STILL: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_STILL_GROUND\n");
-const FS_STILL: &CStr = glsl!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n");
+const FS_STILL: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n");
 /// The FOCUSED-tile specialization: the lit-glass edge + risen shadow, in their own program rather
 /// than a branch every plain IPROG draw paid for (when this was measured, that was every resting
 /// card, glyph, blur reduction, `field_kick` and `FrameCache` quad; the square-cornered ones among
@@ -169,8 +299,11 @@ const FS_STILL: &CStr = glsl!("shaders/fs_img.frag", "#define PLX_STILL_GROUND\n
 /// focused or risen (`focus > 0.0 || dy > 0.0` — at most one card on screen), falling back to
 /// [`IPROG`] with the plain look if it fails to link, same as [`STILL_IMAGE`]'s own fallback.
 const VS_FOCUS: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_FOCUS\n");
-const FS_FOCUS: &CStr = glsl!("shaders/fs_img.frag", "#define PLX_FOCUS\n");
-const FS_HERO: &CStr = glsl!("shaders/fs_hero.frag");
+const FS_FOCUS: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_FOCUS\n");
+/// [`FS_FOCUS`] with a second picture laid whole inside the card ([`draw_tex_carded_inset`]): the
+/// FOCUSED tile of a row whose art is contained over its own backdrop (a blurred copy or a flat
+/// ground), lit as one card.
+const FS_INSET: &CStr = glsl_lean!("shaders/fs_img.frag", "#define PLX_FOCUS\n#define PLX_INSET\n");
 /// The wash with its photograph dissolved into it (`draw_art_wash`): dithered, because the wash it
 /// carries always dithers, over `vs_ambient.vert`'s field mesh so its colour is the wash's own
 /// per-vertex field.
@@ -179,15 +312,44 @@ const VS_ART_WASH: &CStr = glsl!(
     "shaders/vs_ambient.vert",
     "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_ART_WASH\n"
 );
+const VS_ART_WASH_EDGE: &CStr = glsl!(
+    "shaders/vs_ambient.vert",
+    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_EDGE\n#define PLX_ART_WASH\n"
+);
+const VS_ART_WASH_BLOCKS: &CStr = glsl!(
+    "shaders/vs_ambient.vert",
+    "#define PLX_DITHER_NC\n#define PLX_WASH_INK\n#define PLX_SCRIM_BLOCKS\n#define PLX_ART_WASH\n"
+);
 const FS_BLUR: &CStr = glsl!("shaders/fs_blur.frag");
 const FS_GLASS: &CStr = glsl_dithered!("shaders/fs_glass.frag");
+/// [`FS_GLASS`] behind `PLX_FROST`: the glass a menu's frosted body is drawn with ([`GLASS_FROST`]).
+const FS_GLASS_FROST: &CStr = glsl_dithered_frost!("shaders/fs_glass.frag");
+/// Lean settled-frost glass composite (`GLASS_FROST_SETTLED`): `FS_GLASS_FROST` without morph join,
+/// 5-tap deep blur, wash delta, clear face or specular `pow`, avoiding Midgard register spilling.
+const FS_GLASS_SETTLED: &CStr = glsl_dithered!("shaders/fs_glass_settled.frag");
+/// Plain texture + affine gloss for a split focused card's interior (`FOCUS_INTERIOR`), on `VS_FOCUS`.
+const FS_TEX_GLOSS: &CStr = glsl!("shaders/fs_tex_gloss.frag");
+/// The frost's BODY BAKE ([`FrostBake`]): the retained blur dimmed and capped once, at 1/8 resolution.
+const FS_FROST_BAKE: &CStr = glsl!("shaders/fs_frost_bake.frag");
 const FS_FLAT: &CStr = glsl!("shaders/fs_flat.frag");
 const FS_RAMP: &CStr = glsl!("shaders/fs_ramp.frag");
 /// The PLAIN TEXTURE program's fragment half ([`PLAIN_IMAGE`]): `fs_img.frag`'s `u_card.z < 0.5`
 /// exit as a whole program, linked against [`VS_IMG`] like every other image program.
 const FS_TEX: &CStr = glsl!("shaders/fs_tex.frag");
+/// The plain texture program under a rounded clip ([`PLAIN_IMAGE_RC`]): the same two files behind
+/// `PLX_RCLIP`, like [`VS_SRC_RC`] / [`FS_SRC_RC`].
+const VS_IMG_RC: &CStr = glsl!("shaders/vs_img.vert", "#define PLX_RCLIP\n");
+const FS_TEX_RC: &CStr = glsl_rclip!("shaders/fs_tex.frag");
 const VS_ART_SCRIM: &CStr = glsl!("shaders/vs_art_scrim.vert");
 const FS_ART_SCRIM: &CStr = glsl!("shaders/fs_art_scrim.frag");
+/// The straighten pass (`gfx/straighten.rs`): one vertex shader that stretches the unit quad over a box
+/// of the viewport and two fragment sources in three programs. The fetch programs are one source picked by a
+/// `#define` prefix and read the frame in place; the copy program is a source of its own with no directive
+/// (`fs_straighten_copy.frag` says why) and samples a copy of the frame.
+const VS_STRAIGHTEN: &CStr = glsl!("shaders/vs_straighten.vert");
+const FS_STRAIGHTEN_ARM: &CStr = glsl!("shaders/fs_straighten.frag", "#define PLX_STRAIGHTEN_ARM\n");
+const FS_STRAIGHTEN_EXT: &CStr = glsl!("shaders/fs_straighten.frag", "#define PLX_STRAIGHTEN_EXT\n");
+const FS_STRAIGHTEN_COPY: &CStr = glsl!("shaders/fs_straighten_copy.frag");
 const GL_VERTEX_SHADER: c_uint = 0x8B31;
 const GL_FRAGMENT_SHADER: c_uint = 0x8B30;
 const GL_COMPILE_STATUS: c_uint = 0x8B81;
@@ -199,14 +361,11 @@ const GL_STATIC_DRAW: c_uint = 0x88E4;
 const GL_FLOAT: c_uint = 0x1406;
 const GL_FALSE: u8 = 0;
 const GL_TRIANGLE_STRIP: c_uint = 0x0005;
-const GL_TRIANGLES: c_uint = 0x0004;
 const GL_BLEND: c_uint = 0x0BE2;
 const GL_DITHER: c_uint = 0x0BD0;
 const GL_ONE: c_uint = 0x0001;
 const GL_SRC_ALPHA: c_uint = 0x0302;
 const GL_ONE_MINUS_SRC_ALPHA: c_uint = 0x0303;
-#[cfg(feature = "hostsim")]
-const GL_ONE_MINUS_DST_ALPHA: c_uint = 0x0305;
 const GL_TEXTURE_2D: c_uint = 0x0DE1;
 const GL_TEXTURE0: c_uint = 0x84C0;
 const GL_TEXTURE1: c_uint = 0x84C1;
@@ -215,66 +374,65 @@ const GL_TEXTURE2: c_uint = 0x84C2;
 /// `fs_glass.frag`'s composite-time dim field — see `draw_blur_backdrop`.
 const GL_TEXTURE3: c_uint = 0x84C3;
 
-extern "C" {
-    fn glGetString(name: c_uint) -> *const c_char;
-    fn glCreateShader(ty: c_uint) -> c_uint;
-    fn glShaderSource(
-        shader: c_uint,
+gl_imports! {
+    fn glGetString(name: c_uint) -> *const c_char; std::ptr::null();
+    fn glCreateShader(ty: c_uint) -> c_uint; 0;
+    fn glShaderSource(shader: c_uint,
         count: c_int,
         string: *const *const c_char,
-        length: *const c_int,
-    );
-    fn glCompileShader(shader: c_uint);
-    fn glGetShaderiv(shader: c_uint, pname: c_uint, params: *mut c_int);
-    fn glGetShaderInfoLog(shader: c_uint, bufsize: c_int, length: *mut c_int, infolog: *mut c_char);
-    fn glCreateProgram() -> c_uint;
-    fn glAttachShader(program: c_uint, shader: c_uint);
-    fn glBindAttribLocation(program: c_uint, index: c_uint, name: *const c_char);
-    fn glLinkProgram(program: c_uint);
-    fn glGetProgramiv(program: c_uint, pname: c_uint, params: *mut c_int);
-    fn glUseProgram(program: c_uint);
-    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int;
-    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32);
-    fn glUniform2f(loc: c_int, x: f32, y: f32);
-    fn glUniform3f(loc: c_int, x: f32, y: f32, z: f32);
-    fn glUniform1f(loc: c_int, x: f32);
-    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32);
-    fn glUniform1i(loc: c_int, x: c_int);
-    fn glGenBuffers(n: c_int, buffers: *mut c_uint);
-    fn glBindBuffer(target: c_uint, buffer: c_uint);
-    fn glBufferData(target: c_uint, size: isize, data: *const c_void, usage: c_uint);
-    fn glEnableVertexAttribArray(index: c_uint);
-    fn glVertexAttribPointer(
-        index: c_uint,
+        length: *const c_int,); ();
+    fn glCompileShader(shader: c_uint); ();
+    fn glGetShaderiv(shader: c_uint, pname: c_uint, params: *mut c_int); ();
+    fn glGetShaderInfoLog(shader: c_uint, bufsize: c_int, length: *mut c_int, infolog: *mut c_char); ();
+    fn glCreateProgram() -> c_uint; 0;
+    fn glAttachShader(program: c_uint, shader: c_uint); ();
+    fn glBindAttribLocation(program: c_uint, index: c_uint, name: *const c_char); ();
+    fn glLinkProgram(program: c_uint); ();
+    fn glGetProgramiv(program: c_uint, pname: c_uint, params: *mut c_int); ();
+    fn glUseProgram(program: c_uint); ();
+    fn glGetUniformLocation(program: c_uint, name: *const c_char) -> c_int; 0;
+    fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32); ();
+    fn glUniform2f(loc: c_int, x: f32, y: f32); ();
+    fn glUniform3f(loc: c_int, x: f32, y: f32, z: f32); ();
+    fn glUniform1f(loc: c_int, x: f32); ();
+    fn glUniform4fv(loc: c_int, count: c_int, value: *const f32); ();
+    fn glUniform1i(loc: c_int, x: c_int); ();
+    fn glGenBuffers(n: c_int, buffers: *mut c_uint); ();
+    fn glBindBuffer(target: c_uint, buffer: c_uint); ();
+    fn glBufferData(target: c_uint, size: isize, data: *const c_void, usage: c_uint); ();
+    fn glEnableVertexAttribArray(index: c_uint); ();
+    fn glVertexAttribPointer(index: c_uint,
         size: c_int,
         ty: c_uint,
         normalized: u8,
         stride: c_int,
-        pointer: *const c_void,
-    );
-    fn glDrawArrays(mode: c_uint, first: c_int, count: c_int);
-    fn glBindTexture(target: c_uint, texture: c_uint);
-    fn glActiveTexture(texture: c_uint);
-    fn glEnable(cap: c_uint);
-    fn glDisable(cap: c_uint);
-    fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int);
-    fn glBlendFuncSeparate(src_rgb: c_uint, dst_rgb: c_uint, src_a: c_uint, dst_a: c_uint);
-    fn glClearColor(r: f32, g: f32, b: f32, a: f32);
-    fn glClear(mask: c_uint);
+        pointer: *const c_void,); ();
+    /// The raw import. Nothing but [`glDrawArrays`] below (and the straighten pass's own quads over the
+    /// boxes the frame drew into, which are not content) calls it: see that wrapper.
+    fn glDrawArrays_raw link "glDrawArrays" (mode: c_uint, first: c_int, count: c_int); ();
+    fn glBindTexture(target: c_uint, texture: c_uint); ();
+    fn glActiveTexture(texture: c_uint); ();
+    fn glEnable(cap: c_uint); ();
+    fn glDisable(cap: c_uint); ();
+    fn glScissor(x: c_int, y: c_int, w: c_int, h: c_int); ();
+    fn glBlendFuncSeparate(src_rgb: c_uint, dst_rgb: c_uint, src_a: c_uint, dst_a: c_uint); ();
+    fn glClearColor(r: f32, g: f32, b: f32, a: f32); ();
+    /// The raw import: only [`glClear`] below calls it.
+    fn glClear_raw link "glClear" (mask: c_uint); ();
     #[cfg(feature = "devtriggers")]
-    fn glFinish();
+    fn glFinish(); ();
     #[cfg(feature = "devtriggers")]
-    fn glFlush();
-    fn glGenTextures(n: c_int, textures: *mut c_uint);
-    // `#[allow(dead_code)]` — the same shape as `app/mod.rs`'s SDL text-input externs: the sole
-    // caller (`delete_tex`, below) compiles its real call out under `cfg(test)`, so this
-    // declaration loses its only use in the TEST build alone and warns there. It stays live on
-    // device and in the simulator, where `delete_tex` still calls it for real.
+    fn glFlush(); ();
+    fn glGenTextures(n: c_int, textures: *mut c_uint); ();
+    // `#[allow(dead_code)]` — the same shape as `plx_shell_sdl`'s SDL text-input externs (`sys.rs`).
+    // `delete_tex`, below, is the sole caller in this file and still compiles its real call out under
+    // `cfg(any(test, feature = "test-support"))`, so this name can lose its only use in a rendering
+    // build of some feature set. It stays live on device and in the simulator, where `delete_tex`
+    // calls it for real; the host-test half declares an inert one that `delete_tex` never reaches.
     #[allow(dead_code)]
-    fn glDeleteTextures(n: c_int, textures: *const c_uint);
-    fn glPixelStorei(pname: c_uint, param: c_int);
-    fn glTexImage2D(
-        target: c_uint,
+    fn glDeleteTextures(n: c_int, textures: *const c_uint); ();
+    fn glPixelStorei(pname: c_uint, param: c_int); ();
+    fn glTexImage2D(target: c_uint,
         level: c_int,
         ifmt: c_int,
         w: c_int,
@@ -282,42 +440,79 @@ extern "C" {
         border: c_int,
         format: c_uint,
         ty: c_uint,
-        pixels: *const c_void,
-    );
-    fn glTexParameteri(target: c_uint, pname: c_uint, param: c_int);
+        pixels: *const c_void,); ();
+    fn glTexParameteri(target: c_uint, pname: c_uint, param: c_int); ();
     // UI self-capture (the "cap_*" section at the bottom of this file)
-    fn glGenFramebuffers(n: c_int, ids: *mut c_uint);
-    fn glDeleteFramebuffers(n: c_int, ids: *const c_uint);
-    fn glBindFramebuffer(target: c_uint, framebuffer: c_uint);
-    fn glFramebufferTexture2D(
-        target: c_uint,
+    fn glGenFramebuffers(n: c_int, ids: *mut c_uint); ();
+    fn glDeleteFramebuffers(n: c_int, ids: *const c_uint); ();
+    /// The raw import: only [`glBindFramebuffer`] below calls it.
+    fn glBindFramebuffer_raw link "glBindFramebuffer" (target: c_uint, framebuffer: c_uint); ();
+    fn glFramebufferTexture2D(target: c_uint,
         attachment: c_uint,
         textarget: c_uint,
         texture: c_uint,
-        level: c_int,
-    );
-    fn glCheckFramebufferStatus(target: c_uint) -> c_uint;
-    fn glReadPixels(
-        x: c_int,
+        level: c_int,); ();
+    fn glCheckFramebufferStatus(target: c_uint) -> c_uint; 0;
+    fn glReadPixels(x: c_int,
         y: c_int,
         w: c_int,
         h: c_int,
         format: c_uint,
         ty: c_uint,
-        pixels: *mut c_void,
-    );
-    fn glCopyTexSubImage2D(
-        target: c_uint,
+        pixels: *mut c_void,); ();
+    fn glCopyTexSubImage2D(target: c_uint,
         level: c_int,
         xoff: c_int,
         yoff: c_int,
         x: c_int,
         y: c_int,
         w: c_int,
-        h: c_int,
-    );
-    fn glGetError() -> c_uint;
-    fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int);
+        h: c_int,); ();
+    fn glGetError() -> c_uint; 0;
+    fn glViewport(x: c_int, y: c_int, w: c_int, h: c_int); ();
+}
+
+/// **Every draw call this module issues, with the extent it writes.** `glDrawArrays` is shadowed by this
+/// wrapper so that every call site keeps its spelling, adds one argument and books itself in
+/// [`straighten::note_draw`]: the straighten pass draws over the boxes the frame drew into and
+/// nowhere else, so a draw that did not say where it lands would be a translucent pixel the pass
+/// skipped. The `extent` is [`set_rect`]'s answer for every quad placed by a rect uniform (the numbers
+/// the vertex shader places the quad with, not the logical rect it was asked for) and
+/// [`straighten::Extent::Target`], the whole target, for a draw with none. A test pins that the raw
+/// import is called nowhere else in this file.
+#[allow(non_snake_case)]
+#[inline(always)]
+unsafe fn glDrawArrays(mode: c_uint, first: c_int, count: c_int, extent: straighten::Extent) {
+    straighten::note_draw(extent);
+    glDrawArrays_raw(mode, first, count)
+}
+
+/// Set a program's rect uniform (`u_rect` / `u_trect`: the authored-pixel quad the vertex shader
+/// places the unit quad over) and return the extent that quad writes, for the draw that follows. The
+/// one function that does both, so the extent a draw books cannot differ from the rect the shader
+/// draws.
+#[inline(always)]
+pub(crate) unsafe fn set_rect(loc: c_int, x: f32, y: f32, w: f32, h: f32) -> straighten::Extent {
+    glUniform4f(loc, x, y, w, h);
+    straighten::Extent::quad(x, y, w, h)
+}
+
+/// `glClear`, shadowed so a clear of the surface to a colour the straighten pass does not leave alone
+/// is booked ([`straighten::note_clear`]); the colour is the one [`set_clear_color`] left.
+#[allow(non_snake_case)]
+#[inline(always)]
+unsafe fn glClear(mask: c_uint) {
+    straighten::note_clear(CLEAR_COLOR[3]);
+    glClear_raw(mask)
+}
+
+/// `glBindFramebuffer`, shadowed so the straighten pass's ledger knows whether gfx is drawing into
+/// the surface or into a target of its own ([`straighten::note_bind`]).
+#[allow(non_snake_case)]
+#[inline(always)]
+unsafe fn glBindFramebuffer(target: c_uint, framebuffer: c_uint) {
+    straighten::note_bind(framebuffer);
+    glBindFramebuffer_raw(target, framebuffer)
 }
 
 const GL_RGBA: c_uint = 0x1908;
@@ -378,6 +573,87 @@ unsafe fn scissor_box(x: c_int, y: c_int, w: c_int, h: c_int) {
 unsafe fn scissor_off() {
     glDisable(GL_SCISSOR_TEST);
     LIVE_SCISSOR = None;
+}
+
+/// A ROUNDED CLIP in authored px: the rounded rect the draws that carry a coverage mask are cut by,
+/// edge-anti-aliased, on top of the scissor box ([`clip_set`]), which stays the cheap bounding-box cut
+/// for every program and is what holds the draws that have no mask. `radius` is held to the half
+/// extents by [`rclip_fold`], like an ink shape's. The first user is the glass menu's morph: its rows
+/// are cut by the lens's round edge instead of an inscribed rect (`ui::screen::ClipScope::
+/// open_rounded_in`). Which programs wear it is `shaders/rclip.glsl`'s header.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RClip {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub radius: f32,
+}
+
+/// The rounded clip in force, if any: authored px, so it needs no map into the bound target (the
+/// masked programs read their coordinate from a varying, not `gl_FragCoord`). Written only by
+/// [`rclip_set`].
+static mut LIVE_RCLIP: Option<RClip> = None;
+
+/// Counts the changes of [`LIVE_RCLIP`]: a masked program uploads its two uniforms only when the
+/// generation it last saw is not this one, so a menu's hundred row draws send them once.
+static mut RCLIP_GEN: u32 = 0;
+
+/// **The one writer of the rounded clip.** Called by `ui::screen::ClipScope` (open and close) and by
+/// the guards that switch the target under a page ([`RegionTarget`], `DirectPass`); the scissor pair
+/// ([`clip_set`] / [`clip_clear`]) never touches it, so a nested rect scope narrows the box and keeps
+/// the rounding. The generation moves only on a real change.
+pub fn rclip_set(c: Option<RClip>) {
+    // SAFETY: written and read on the render thread only, like every static in this file.
+    unsafe {
+        let live = LIVE_RCLIP;
+        if live != c {
+            LIVE_RCLIP = c;
+            RCLIP_GEN = RCLIP_GEN.wrapping_add(1);
+        }
+    }
+}
+
+/// The rounded clip in force, if any (see [`LIVE_RCLIP`]).
+#[inline]
+pub fn rclip() -> Option<RClip> {
+    // SAFETY: as `rclip_set`; a `Copy` read by value, never a reference to the static.
+    unsafe { LIVE_RCLIP }
+}
+
+/// The rounded clip as the shader takes it: `(centre.xy, half extent - radius)` and the radius, held
+/// to the half extents (a capsule at most; `text::bind_ink`'s clamp) and to 0 from below. An inverted
+/// box has no extent to round.
+pub fn rclip_fold(c: RClip) -> ([f32; 4], f32) {
+    let (hw, hh) = ((c.x1 - c.x0) * 0.5, (c.y1 - c.y0) * 0.5);
+    let r = c.radius.min(hw).min(hh).max(0.0);
+    ([(c.x0 + c.x1) * 0.5, (c.y0 + c.y1) * 0.5, (hw - r).max(0.0), (hh - r).max(0.0)], r)
+}
+
+/// `shaders/rclip.glsl`'s `rclip_cover` on the CPU: the share of a pixel at `p` (authored px) the
+/// clip keeps. 1 half a pixel inside the edge, 0.5 on it, 0 half a pixel outside.
+pub fn rclip_cover(p: [f32; 2], c: RClip) -> f32 {
+    let (k, r) = rclip_fold(c);
+    let q = [(p[0] - k[0]).abs() - k[2], (p[1] - k[1]).abs() - k[3]];
+    let d = (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)).sqrt() + q[0].max(q[1]).min(0.0) - r;
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Send the live rounded clip to a masked program's two uniforms, once per generation: `seen` is that
+/// program's own record of the last one it was sent (`u32::MAX` at link, which no generation reaches
+/// before it wraps). A `-1` location (the plain twin of a program that shares a draw function with its
+/// masked variant) is skipped by GL itself; the caller only reaches here with a clip live.
+#[inline]
+unsafe fn rclip_upload(rc: c_int, rr: c_int, seen: *mut u32) {
+    if *seen == RCLIP_GEN {
+        return;
+    }
+    if let Some(c) = rclip() {
+        let (k, r) = rclip_fold(c);
+        glUniform4f(rc, k[0], k[1], k[2], k[3]);
+        glUniform1f(rr, r);
+    }
+    *seen = RCLIP_GEN;
 }
 
 /// The clear colour the GL context holds, as the last [`set_clear_color`] left it (GL's initial
@@ -566,9 +842,11 @@ fn probed_clear(presented: impl FnOnce() -> bool, clear: impl FnOnce()) {
 
 /// The frame's first framebuffer-0 command is where this driver parks the wait for a free back
 /// buffer, and on every route but the player it is the page's [`frame_clear`]. The dev frame
-/// probe (`/tmp/plxnative-framecb`) prices that wait, but its clock is `platform`'s and this
-/// crate does not depend on `platform`, so the application hands the two edges down once at boot:
-/// `waiting` runs just before the clear, `acquired` just after it returns.
+/// probe (`/tmp/plxnative-framecb`) prices that wait, but its clock is the platform's
+/// (the webOS platform crate's `system`, which the loop reaches as `app::platform::FrameProbe`), in
+/// the crates above this one, so the platform's entry (`port::plex_main`) hands the two
+/// edges down once, before `run_application`: `waiting` runs just before the clear, `acquired`
+/// just after it returns.
 pub fn install_clear_probe(waiting: fn(), acquired: fn()) {
     CLEAR_PROBE.with(|p| p.hooks.set(Some((waiting, acquired))));
 }
@@ -612,24 +890,100 @@ pub fn gl_flush() {
 }
 
 static mut PROG: c_uint = 0;
-static mut LOC_RECT: c_int = 0;
-static mut LOC_SCREEN: c_int = 0;
-static mut LOC_SIZE: c_int = 0;
-static mut LOC_PAD: c_int = 0;
-static mut LOC_RADIUS: c_int = 0;
-static mut LOC_COLTOP: c_int = 0;
-static mut LOC_COLBOT: c_int = 0;
-static mut LOC_FOCUS: c_int = 0;
-static mut LOC_RGB_CAP: c_int = 0;
-static mut LOC_RADR: c_int = 0;
-static mut LOC_RIMW: c_int = 0;
-static mut LOC_RIMCOL: c_int = 0;
-static mut LOC_RIMTOP: c_int = 0;
-/// The capsule outline's two solved vectors and the focused face's inner glow — see
-/// `shaders/fs_src.frag`, and [`pill_off`] for the default every other draw sends.
-static mut LOC_PILL1: c_int = 0;
-static mut LOC_PILL2: c_int = 0;
-static mut LOC_GLOW: c_int = 0;
+/// The rect program's uniform locations ([`FS_SRC`] behind [`VS_SRC`]): one `Copy` struct, so the
+/// ROUNDED-CLIP twin ([`RECT_RC`], the same sources behind `PLX_RCLIP`) can carry its own — two
+/// programs linked from one source are not promised the same locations. Obtained by value from
+/// [`rect_program`] and nowhere else, which binds the program the live clip calls for: a draw that
+/// wrote the plain program's locations while the masked one is bound would be a silent miss.
+#[derive(Clone, Copy)]
+struct RectUniforms {
+    rect: c_int,
+    screen: c_int,
+    size: c_int,
+    pad: c_int,
+    radius: c_int,
+    col_top: c_int,
+    col_bot: c_int,
+    focus: c_int,
+    rgb_cap: c_int,
+    rad_r: c_int,
+    rimw: c_int,
+    rimcol: c_int,
+    rimtop: c_int,
+    /// The capsule outline's two solved vectors and the focused face's inner glow — see
+    /// `shaders/fs_src.frag`, and [`pill_off`] for the default every other draw sends.
+    pill1: c_int,
+    pill2: c_int,
+    glow: c_int,
+    /// The rounded clip's two uniforms (`shaders/rclip.glsl`): `-1` on the plain program, which has none.
+    rc: c_int,
+    rr: c_int,
+}
+
+impl RectUniforms {
+    const NONE: RectUniforms = RectUniforms {
+        rect: 0, screen: 0, size: 0, pad: 0, radius: 0, col_top: 0, col_bot: 0, focus: 0, rgb_cap: 0,
+        rad_r: 0, rimw: 0, rimcol: 0, rimtop: 0, pill1: 0, pill2: 0, glow: 0, rc: -1, rr: -1,
+    };
+
+    /// Look every location up in `program`.
+    unsafe fn of(program: c_uint) -> RectUniforms {
+        let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+        RectUniforms {
+            rect: loc(c"u_rect"),
+            screen: loc(c"u_screen"),
+            size: loc(c"u_size"),
+            pad: loc(c"u_pad"),
+            radius: loc(c"u_radius"),
+            col_top: loc(c"u_colTop"),
+            col_bot: loc(c"u_colBot"),
+            focus: loc(c"u_focus"),
+            rgb_cap: loc(c"u_rgb_cap"),
+            rad_r: loc(c"u_radR"),
+            rimw: loc(c"u_rimw"),
+            rimcol: loc(c"u_rimcol"),
+            rimtop: loc(c"u_rimtop"),
+            pill1: loc(c"u_pill1"),
+            pill2: loc(c"u_pill2"),
+            glow: loc(c"u_glow"),
+            rc: loc(c"u_rc"),
+            rr: loc(c"u_rr"),
+        }
+    }
+}
+
+/// [`PROG`]'s locations, written once at [`init_gl`].
+static mut RECT_UNIFORMS: RectUniforms = RectUniforms::NONE;
+/// The rect program under a ROUNDED CLIP ([`VS_SRC_RC`] / [`FS_SRC_RC`]), linked at boot beside the
+/// plain one so the first menu open pays no compile hitch. Bound by [`rect_program`] only while
+/// [`rclip`] is `Some`; `None` (a driver that refused it) keeps the plain program and the scissor box.
+static mut RECT_RC: Option<(c_uint, RectUniforms)> = None;
+/// The generation of [`RCLIP_GEN`] the masked rect program was last sent ([`rclip_upload`]).
+static mut RECT_RC_SEEN: u32 = u32::MAX;
+
+/// **The rect program for this draw, bound, with its uniform locations**: the masked variant while a
+/// rounded clip is live (and linked), else the plain program. The ONLY way a draw obtains the rect
+/// program's locations. Under a clip it also sends the clip's two uniforms when they changed.
+#[inline]
+unsafe fn rect_program() -> RectUniforms {
+    if rclip().is_some() {
+        if let Some((program, u)) = std::ptr::addr_of!(RECT_RC).read() {
+            use_prog(program);
+            rclip_upload(u.rc, u.rr, std::ptr::addr_of_mut!(RECT_RC_SEEN));
+            return u;
+        }
+    }
+    use_prog(PROG);
+    std::ptr::addr_of!(RECT_UNIFORMS).read()
+}
+
+/// Is the masked rect program the one a rect draw takes right now? A flat or ramp rect then goes
+/// through it ([`rect_fill`]): `fs_flat` and `fs_ramp` stay branch-free and unmasked.
+#[inline]
+fn rect_masked() -> bool {
+    // SAFETY: as every static here: render thread only; read by value.
+    rclip().is_some() && unsafe { std::ptr::addr_of!(RECT_RC).read() }.is_some()
+}
 
 static mut APROG: c_uint = 0;
 static mut AL_RECT: c_int = 0;
@@ -664,8 +1018,38 @@ static mut AL_DITHER: c_int = 0;
 /// The dithered wash program's ink-ramp uniforms (`u_ink`, `u_inka`) — see [`draw_ambient_inked`].
 static mut AL_INK: c_int = -1;
 static mut AL_INKA: c_int = -1;
-/// The ambient field's PLAIN program (`FS_AMBIENT_PLAIN`) — the hero scrim's (`draw_grad4`), never
-/// the wash's — and its uniforms; 0 when the link failed, in which case `APROG` serves the scrim
+/// Dithered wash variants that also carry a ground scrim (`PLX_SCRIM_EDGE` / `PLX_SCRIM_BLOCKS`).
+static mut APROG_EDGE: Option<AmbientScrimProgram> = None;
+static mut APROG_BLOCKS: Option<AmbientScrimProgram> = None;
+/// The scrim LAYER programs ([`draw_scrim_layer`]); `None` when the link failed.
+static mut SCRIM_PROG: Option<ScrimLayerProgram> = None;
+static mut SCRIM_EDGE_PROG: Option<ScrimLayerProgram> = None;
+/// What each of the six scrim-carrying programs (`APROG_EDGE`, `APROG_BLOCKS`, `ART_WASH_EDGE`,
+/// `ART_WASH_BLOCKS`, `SCRIM_EDGE_PROG`, `SCRIM_PROG`) was last given, so a frame's dozen cells
+/// upload it once. A fresh program's uniforms are zero, which is [`scrim::GroundShade::NONE`], so
+/// that is what an unwritten slot holds; `init_*` resets them.
+static mut SCRIM_SENT: [scrim::GroundShade; 6] = [scrim::GroundShade::NONE; 6];
+
+#[derive(Clone, Copy)]
+struct AmbientScrimProgram {
+    prog: c_uint,
+    rect: c_int,
+    corners: [c_int; 4],
+    dither: c_int,
+    ink: c_int,
+    inka: c_int,
+    scrim: ScrimLoc,
+}
+
+#[derive(Clone, Copy)]
+struct ScrimLayerProgram {
+    prog: c_uint,
+    rect: c_int,
+    ink: c_int,
+    scrim: ScrimLoc,
+}
+/// The ambient field's PLAIN program (`FS_AMBIENT_PLAIN`) — the corner fade's (`draw_grad4`), never
+/// the wash's — and its uniforms; 0 when the link failed, in which case `APROG` serves the fade
 /// with `u_dither` at 0.
 static mut APROG_PLAIN: c_uint = 0;
 static mut PL_RECT: c_int = 0;
@@ -808,10 +1192,18 @@ struct ImageUniforms {
 static mut DISSOLVE_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_PLAIN: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut DISSOLVE_TRIED: bool = false;
+/// Optional focused-card specialization with a contained picture ([`FS_INSET`], over [`VS_FOCUS`]):
+/// the program, its uniforms and its `u_inset` location. Linked at init beside [`FOCUS_IMAGE`], never
+/// on the first focused draw (that is mid-animation); `None` when it did not link, and the caller
+/// keeps its two-quad composition.
+static mut INSET_IMAGE: Option<(c_uint, ImageUniforms, c_int)> = None;
 static mut STILL_IMAGE: Option<(c_uint, ImageUniforms, c_int, c_int)> = None;
 /// Optional FOCUSED-card specialization ([`VS_FOCUS`]/[`FS_FOCUS`]) — [`IPROG`] remains the
 /// fallback (the plain look, same as before this program existed) if this fails to link.
 static mut FOCUS_IMAGE: Option<(c_uint, ImageUniforms)> = None;
+/// Optional lean interior program for a split focused card ([`VS_FOCUS`]/[`FS_TEX_GLOSS`]):
+/// runs only `texture2D * u_tint` + affine `v_gloss` mix without `FS_FOCUS`'s SDF/rim/shadow registers.
+static mut FOCUS_INTERIOR: Option<(c_uint, ImageUniforms)> = None;
 /// What the plain texture program reads per draw: the quad ([`VS_IMG`]'s `u_trect`), the source
 /// window it samples (`u_uvrect`) and the tint (`fs_tex.frag`'s `u_tint`). Its screen size and
 /// sampler unit are set once at link time, like every image program's. Nothing else: no card
@@ -819,6 +1211,8 @@ static mut FOCUS_IMAGE: Option<(c_uint, ImageUniforms)> = None;
 #[derive(Clone, Copy)]
 struct PlainUniforms {
     rect: c_int, tint: c_int, uvrect: c_int,
+    /// The rounded clip's two uniforms (`shaders/rclip.glsl`): `-1` on the plain program, which has none.
+    rc: c_int, rr: c_int,
 }
 /// Optional PLAIN TEXTURE program ([`VS_IMG`]/[`FS_TEX`]): a picture that `fs_img.frag` would leave
 /// through its `u_card.z < 0.5` exit for every fragment — a square-cornered image (the Home hero's
@@ -828,30 +1222,21 @@ struct PlainUniforms {
 /// draws go here is [`plain_texture_program`]. [`IPROG`] remains the fallback — the same picture,
 /// drawn by the larger program — if this fails to link.
 static mut PLAIN_IMAGE: Option<(c_uint, PlainUniforms)> = None;
-// ---- hero-ground program: the backdrop art with both scrim fields folded into it (fs_hero.frag).
-// Its own program because it is the SAME quad the art already draws, only carrying two more
-// closed-form fields — nothing else in the app wants them, and the card composite must not pay for
-// them. Off unless `ui::widgets::hero_ground` is armed; `HPROG == 0` falls the caller back to the
-// four-quad path, which is the shipped picture.
-static mut HPROG: c_uint = 0;
-/// Has [`init_hero`] already run? The link is LAZY — see that function for why.
-static mut HERO_TRIED: bool = false;
-static mut HL_RECT: c_int = 0;
-static mut HL_SCREEN: c_int = 0;
-static mut HL_TINT: c_int = 0;
-static mut HL_UVRECT: c_int = 0;
-static mut HL_TEX: c_int = 0;
-static mut HL_ORG: c_int = 0;
-static mut HL_INK: c_int = 0;
-static mut HL_RAMP: c_int = 0;
-static mut HL_RAMPA: c_int = 0;
-static mut HL_WEDGE: c_int = 0;
+/// [`PLAIN_IMAGE`] under a ROUNDED CLIP ([`VS_IMG_RC`] / [`FS_TEX_RC`]): the same texture x tint with
+/// the clip's coverage in its alpha, so a glyph-less icon in the glass menu's rows is cut by the lens's
+/// arc like its labels. Linked at boot; [`plain_program_for_clip`] picks it while [`rclip`] is `Some`,
+/// and `None` (a driver that refused it) leaves the draw on the plain program and its scissor box.
+static mut PLAIN_IMAGE_RC: Option<(c_uint, PlainUniforms)> = None;
+/// The generation of [`RCLIP_GEN`] the masked plain program was last sent ([`rclip_upload`]).
+static mut PLAIN_RC_SEEN: u32 = u32::MAX;
 
 /// The wash-with-art program — see [`draw_art_wash`]. Linked at [`init_image`] beside the image
 /// programs, not lazily: it serves shipped frames (Home's dive, Detail's scroll), and a link on
 /// first use would be a compile stall on the first frame of the very motion it exists to keep
 /// inside budget. `None` (a driver that refused it) keeps the two layers, which is the same picture.
 static mut ART_WASH: Option<ArtWashProgram> = None;
+static mut ART_WASH_EDGE: Option<ArtWashProgram> = None;
+static mut ART_WASH_BLOCKS: Option<ArtWashProgram> = None;
 
 #[derive(Clone, Copy)]
 struct ArtWashProgram {
@@ -863,7 +1248,27 @@ struct ArtWashProgram {
     tint: c_int,
     ink: c_int,
     inka: c_int,
+    scrim: ScrimLoc,
     dither: c_int,
+}
+
+/// Where a program built from `vs_ambient.vert` with `PLX_SCRIM_EDGE` or `PLX_SCRIM_BLOCKS` keeps
+/// the ground shade: `u_sc` (`5` vectors for edge, [`scrim::VEC4S`] for blocks) and `u_scn`
+/// (`-1` for edge; live-block count for blocks).
+#[derive(Clone, Copy)]
+struct ScrimLoc {
+    sc: c_int,
+    scn: c_int,
+}
+
+impl ScrimLoc {
+    /// The locations in `prog`, which need not be the program in use.
+    unsafe fn of(prog: c_uint) -> ScrimLoc {
+        ScrimLoc {
+            sc: glGetUniformLocation(prog, c"u_sc".as_ptr()),
+            scn: glGetUniformLocation(prog, c"u_scn".as_ptr()),
+        }
+    }
 }
 
 /// The `#version` + compatibility preamble prepended to every shader, chosen by the DRIVER's GLSL
@@ -889,10 +1294,11 @@ struct ArtWashProgram {
 /// desktop-GL webOS, a Mesa GLES2 box, or anything else — there is one arm, so nothing can rot.
 /// Is this context an OpenGL **ES** driver, asked of the driver once?
 ///
-/// Hoisted out of `glsl_preamble` so the two GL-flavour adaptations cannot disagree. They very
-/// nearly did: the preamble probes, while `bind_core_profile_vao` trusted `cfg!(hostsim)` — so a
+/// Hoisted out of `glsl_preamble` so the GL-flavour adaptations cannot disagree. They very
+/// nearly did: the preamble probes, while the desktop's vertex-array bind trusted a build flag — so a
 /// host build against a Mesa GLES2 driver (a Pi, a Linux VM) would have bound a VAO into a context
-/// that has none *while* compiling ES shaders. A nonsense state that compiles clean.
+/// that has none *while* compiling ES shaders. A nonsense state that compiles clean. (The desktop
+/// platform's bind now asks the driver the same question itself.)
 fn gl_is_es() -> bool {
     use std::sync::OnceLock;
     static ES: OnceLock<bool> = OnceLock::new();
@@ -903,7 +1309,7 @@ fn gl_is_es() -> bool {
         // and therefore the safe default — a wrong guess there changes nothing.
         // `starts_with`, not a substring scan: the ES spec mandates this exact prefix, while a
         // desktop vendor string containing "ES" anywhere would otherwise skip the preamble and
-        // hard-exit at the first shader compile.
+        // fail the boot at the first shader compile.
         v.is_null() || CStr::from_ptr(v).to_bytes().starts_with(b"OpenGL ES")
     })
 }
@@ -924,7 +1330,7 @@ fn glsl_preamble(ty: c_uint) -> &'static CStr {
 /// (`surface::render_scale`, simulator only), so every rounded corner would come out `n` times
 /// softer than the render it sits in. Narrow exactly that ramp to one physical pixel. `None` —
 /// the source untouched — at scale 1, so the default simulator compiles what the television does.
-#[cfg(feature = "hostsim")]
+#[cfg(feature = "sim")]
 unsafe fn supersample_aa(src: *const c_char) -> Option<std::ffi::CString> {
     let n = plx_base::surface::render_scale();
     if n <= 1 {
@@ -939,20 +1345,61 @@ unsafe fn supersample_aa(src: *const c_char) -> Option<std::ffi::CString> {
     std::ffi::CString::new(text.replace(EDGE, &format!("smoothstep(-{w:.6}, {w:.6}, d)"))).ok()
 }
 
-pub fn gfx_compile(ty: c_uint, src: *const c_char) -> c_uint {
-    try_compile(ty, src).unwrap_or_else(|| plx_base::process::exit_now(1))
+/// A required shader program the driver refused: the typed form of the two `exit_now(1)` calls
+/// this module made (a compile rejection inside `gfx_compile`, the base program's link failure in
+/// `init_gl`). [`init_gl`], [`init_text`](crate::text::init_text) and [`init_image`] return it and
+/// the application's entry turns it into its exit, so a process that hosts the app is told instead
+/// of being killed under its host. What each refusal costs is unchanged: a compile rejection of
+/// any program linked through [`link_program`] is a fault; a link failure is one only for the base
+/// program, and the others degrade ([`degrade_on_link_failure`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GfxFault {
+    /// The driver rejected a shader's source (the compile log is already in the event log).
+    Compile,
+    /// The driver compiled both shaders and refused to link them.
+    Link,
 }
 
-/// Optional programs may degrade on a driver's compile rejection; required shaders keep the
-/// existing exit policy through `gfx_compile` above.
+impl std::fmt::Display for GfxFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GfxFault::Compile => f.write_str("a required shader failed to compile"),
+            GfxFault::Link => f.write_str("a required shader program failed to link"),
+        }
+    }
+}
+
+/// The two driver steps a program's bring-up takes, so what a refusal costs is decided in
+/// [`link_required`] and graded without a GL context (`fault_tests`).
+trait ProgramDriver {
+    /// Compile one shader; `None` is the driver's rejection.
+    fn compile(&self, ty: c_uint, src: *const c_char) -> Option<c_uint>;
+    /// Link a program from two compiled shaders; `None` is the driver's refusal.
+    fn link(&self, vs: c_uint, fs: c_uint) -> Option<c_uint>;
+}
+
+/// The GLES driver.
+struct Gles;
+
+impl ProgramDriver for Gles {
+    fn compile(&self, ty: c_uint, src: *const c_char) -> Option<c_uint> {
+        try_compile(ty, src)
+    }
+    fn link(&self, vs: c_uint, fs: c_uint) -> Option<c_uint> {
+        link_shaders(vs, fs)
+    }
+}
+
+/// Optional programs may degrade on a driver's compile rejection; required shaders report it as a
+/// [`GfxFault`] through [`link_required`].
 fn try_compile(ty: c_uint, src: *const c_char) -> Option<c_uint> {
     unsafe {
         let s = glCreateShader(ty);
         // Two source strings rather than a concatenation: GL joins them itself, so the preamble
         // needs no allocation and the original `&CStr` sources stay untouched.
-        #[cfg(feature = "hostsim")]
+        #[cfg(feature = "sim")]
         let supersampled = supersample_aa(src);
-        #[cfg(feature = "hostsim")]
+        #[cfg(feature = "sim")]
         let src = supersampled.as_ref().map_or(src, |c| c.as_ptr());
         let srcs: [*const c_char; 2] = [glsl_preamble(ty).as_ptr(), src];
         glShaderSource(s, 2, srcs.as_ptr(), std::ptr::null());
@@ -987,10 +1434,33 @@ fn try_compile(ty: c_uint, src: *const c_char) -> Option<c_uint> {
 }
 
 /// Shared program bring-up for every shader pair: create → attach VS/FS → bind `a_pos`
-/// (attrib 0, the shared unit quad) → link. `None` = link failure; each caller keeps its
-/// own failure policy (hard-exit, degrade to 0, or early-return).
-pub fn link_program(vs: *const c_char, fs: *const c_char) -> Option<c_uint> {
-    link_shaders(gfx_compile(GL_VERTEX_SHADER, vs), gfx_compile(GL_FRAGMENT_SHADER, fs))
+/// (attrib 0, the shared unit quad) → link. A compile rejection is `Err(GfxFault::Compile)` for
+/// every caller; a link failure is `Err(GfxFault::Link)` and each caller keeps its own policy
+/// (return the fault, degrade to 0 through [`degrade_on_link_failure`], or early-return).
+///
+/// **Boot only.** The frame loop must not link a required program: it would have to end the loop
+/// with a fault where boot returns one. The program a frame links on demand takes
+/// [`link_optional_program`] (`blur_lazy_init`) and degrades on either refusal.
+pub fn link_program(vs: *const c_char, fs: *const c_char) -> Result<c_uint, GfxFault> {
+    link_required(&Gles, vs, fs)
+}
+
+fn link_required(driver: &dyn ProgramDriver, vs: *const c_char, fs: *const c_char) -> Result<c_uint, GfxFault> {
+    let vs = driver.compile(GL_VERTEX_SHADER, vs).ok_or(GfxFault::Compile)?;
+    let fs = driver.compile(GL_FRAGMENT_SHADER, fs).ok_or(GfxFault::Compile)?;
+    driver.link(vs, fs).ok_or(GfxFault::Link)
+}
+
+/// The policy of a required program that the frame can do without: a link failure is logged with
+/// `note` and answered `0` ("no program"), a compile rejection stays a fault.
+pub(crate) fn degrade_on_link_failure(program: Result<c_uint, GfxFault>, note: &str) -> Result<c_uint, GfxFault> {
+    program.or_else(|fault| match fault {
+        GfxFault::Link => {
+            log(note);
+            Ok(0)
+        }
+        GfxFault::Compile => Err(fault),
+    })
 }
 
 fn link_optional_program(vs: *const c_char, fs: *const c_char) -> Option<c_uint> {
@@ -1018,6 +1488,10 @@ static mut CUR_PROG: c_uint = 0;
 #[inline]
 pub fn use_prog(p: c_uint) {
     unsafe {
+        #[cfg(debug_assertions)]
+        if rclip().is_some() {
+            rclip_note_unmasked(p);
+        }
         if CUR_PROG != p {
             glUseProgram(p);
             CUR_PROG = p;
@@ -1025,27 +1499,81 @@ pub fn use_prog(p: c_uint) {
     }
 }
 
+/// The programs that wear the rounded clip's mask, for [`rclip_note_unmasked`] to tell from the ones
+/// that are only bounded by its scissor box: the two linked here and the ink text program, which
+/// registers itself ([`rclip_masked_program`]).
+#[cfg(debug_assertions)]
+static mut RCLIP_MASKED_PROGS: [c_uint; 4] = [0; 4];
+/// The programs [`rclip_note_unmasked`] has already named, so each is logged once.
+#[cfg(debug_assertions)]
+static mut RCLIP_NAMED_PROGS: [c_uint; 24] = [0; 24];
+
+/// Register `p` as a program that wears the rounded clip's mask. A no-op in a release build.
+pub fn rclip_masked_program(p: c_uint) {
+    #[cfg(debug_assertions)]
+    // SAFETY: render thread only, like every static here.
+    unsafe {
+        if p != 0 {
+            let table = &mut *std::ptr::addr_of_mut!(RCLIP_MASKED_PROGS);
+            if let Some(slot) = table.iter_mut().find(|s| **s == 0 || **s == p) {
+                *slot = p;
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = p;
+}
+
+/// **Debug only: a program is bound while a rounded clip is live and it does not wear the mask.** It
+/// is then bounded by the clip's scissor box and nothing else (the image, shadow, glass, blur, field,
+/// art and fade-text programs, and a masked program that did not link), which is the v1 contract: the
+/// rows of a rounded scope draw rects, labels and icons. The first bind of each program says so once
+/// in the event log, so a draw that grows into the scope shows itself instead of leaking a corner.
+/// Never panics.
+#[cfg(debug_assertions)]
+fn rclip_note_unmasked(p: c_uint) {
+    // SAFETY: render thread only, like every static here.
+    unsafe {
+        if (*std::ptr::addr_of!(RCLIP_MASKED_PROGS)).contains(&p) {
+            return;
+        }
+        let named = &mut *std::ptr::addr_of_mut!(RCLIP_NAMED_PROGS);
+        if let Some(slot) = named.iter_mut().find(|s| **s == 0 || **s == p) {
+            if *slot == p {
+                return;
+            }
+            *slot = p;
+            log(&format!("rclip: GL program {p} is bound under a rounded clip and is not masked; the scissor box bounds it"));
+        }
+    }
+}
+
 static QUAD: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
 
-/// Cells per side of the FIELD MESH — the grid the four-corner programs (`draw_ambient`,
-/// `draw_grad4`) are drawn as instead of one quad. See [`field_mesh`].
+/// Cells per side of the full-resolution field mesh — the grid the four-corner programs
+/// (`draw_ambient`, `draw_grad4`) and block-scrim cells are drawn as instead of one quad.
 const FIELD_N: usize = 16;
-/// Vertices in the field mesh: two triangles a cell.
+/// Vertices in the unindexed reference `field_mesh`: two triangles a cell.
+#[cfg(any(test, feature = "test-support"))]
 const FIELD_VERTS: usize = FIELD_N * FIELD_N * 6;
 
+/// VBO vertex offset of the `16×16` `GL_TRIANGLE_STRIP` field mesh (right after the 4-vertex unit
+/// quad): stride `2 * FIELD_N + 4 = 36` vertices per row, 16 rows (`576` vertices).
+const STRIP_16_BASE: usize = 4;
+/// VBO vertex offset of the `4×12` `GL_TRIANGLE_STRIP` mesh for `EdgeShade` cells (stride `12`,
+/// 12 rows = `144` vertices).
+const STRIP_4X12_BASE: usize = STRIP_16_BASE + FIELD_N * (2 * FIELD_N + 4);
+/// VBO vertex offset of the `4×4` `GL_TRIANGLE_STRIP` mesh for unreached ground cells (stride `12`,
+/// 4 rows = `48` vertices).
+const STRIP_4X4_BASE: usize = STRIP_4X12_BASE + 12 * (2 * 4 + 4);
+/// VBO vertex offset of the `1×12` column `GL_TRIANGLE_STRIP` for x-invariant `EdgeShade` cells
+/// (`13 * 2 = 26` vertices).
+const STRIP_1X12_BASE: usize = STRIP_4X4_BASE + 4 * (2 * 4 + 4);
+
 /// **The unit square as `FIELD_N`² cells of two triangles each**, as `GL_TRIANGLES` positions.
-///
-/// The four-corner field is bilinear, and the cheapest place to evaluate it is per VERTEX: the
-/// fragment then reads one interpolated colour and does no arithmetic on it at all. One quad
-/// cannot carry that — a triangle interpolates linearly and the field is not linear — which is why
-/// the quad form kept `top(u)`/`bot(u)` as two varyings plus `v_uv` and mixed them per fragment.
-/// On a grid the linear interpolant is within `twist·h²/4` of the field (`h = 1/FIELD_N`), under
-/// half an 8-bit code at 16 for the largest twist a colour can have; the test
-/// `the_field_mesh_is_the_bilinear_field_within_half_a_code` walks this very list.
-///
-/// Measured on the set (2026-09-19, `plxnative-hwcnt`, `docs/backdrop-blur-profiling.md`): the
-/// full-screen wash drawn this way cost ~0.4M fewer GPU cycles a frame on Home's fold and grid —
-/// four varyings down to two — for 1536 vertices the vertex stage does not notice.
+/// Retained under `test` / `test-support` as the reference triangle set for `mesh_error` and strip
+/// verification; runtime draws use the `GL_TRIANGLE_STRIP` grids built by [`strip_grid_mesh`].
+#[cfg(any(test, feature = "test-support"))]
 fn field_mesh() -> Vec<f32> {
     let mut v = Vec::with_capacity(FIELD_VERTS * 2);
     let f = |i: usize| i as f32 / FIELD_N as f32;
@@ -1058,83 +1586,89 @@ fn field_mesh() -> Vec<f32> {
     v
 }
 
-/// Bind the one vertex array object a desktop core profile requires.
-///
-/// **GLES2 has no VAOs and a core profile has no DEFAULT one**, and the difference is silent: with
-/// VAO 0 bound, `glVertexAttribPointer` and `glDrawArrays` raise `GL_INVALID_OPERATION` and draw
-/// nothing at all. `glClear` is unaffected, so the symptom is a window painted the clear colour and
-/// a completely empty interface — which is exactly what the first simulator screenshots were, at
-/// every frame sampled.
-///
-/// One VAO for the process is enough and is not a simplification: this renderer has a single
-/// attribute layout — attribute 0, the shared unit quad in one static VBO, set up immediately
-/// below and never rebound. There is nothing for a second VAO to describe.
-///
-/// `#[cfg]` rather than a runtime check because these two entry points do not EXIST in GLES2; the
-/// television's libGLESv2 exports neither, so merely naming them in the shared `extern` block
-/// would be a link-time undefined symbol on the device.
-#[cfg(feature = "hostsim")]
-fn bind_core_profile_vao() {
-    extern "C" {
-        fn glGenVertexArrays(n: c_int, arrays: *mut c_uint);
-        fn glBindVertexArray(array: c_uint);
+/// **The unit square as `cols × rows` cells stored row-by-row as a `GL_TRIANGLE_STRIP`**, matching
+/// `field_mesh()`'s exact `(0, y1)-(x1, y0)` diagonal in every cell. Each row stores a leading
+/// bridge vertex `(0, y0)`, `2 * (cols + 1)` strip vertices alternating `(x_i, y0), (x_i, y1)`, and
+/// a trailing bridge vertex `(1, y1)` (`stride = 2 * cols + 4`, always even), so any contiguous run
+/// `r0..r1` issues in one `glDrawArrays(GL_TRIANGLE_STRIP, base + r0 * stride + 1, rows * stride - 2)`.
+fn strip_grid_mesh(cols: usize, rows: usize) -> Vec<f32> {
+    let stride = 2 * cols + 4;
+    let mut v = Vec::with_capacity(rows * stride * 2);
+    for j in 0..rows {
+        let y0 = j as f32 / rows as f32;
+        let y1 = (j + 1) as f32 / rows as f32;
+        v.extend_from_slice(&[0.0, y0]);
+        for i in 0..=cols {
+            let x = i as f32 / cols as f32;
+            v.extend_from_slice(&[x, y0, x, y1]);
+        }
+        v.extend_from_slice(&[1.0, y1]);
     }
-    // A hostsim build is not necessarily a core profile — Mesa GLES2 exists on desktops too, and
-    // there VAO 0 is legal and these entry points are absent. Ask the driver, like the preamble.
-    if gl_is_es() {
-        return;
-    }
-    unsafe {
-        let mut vao: c_uint = 0;
-        glGenVertexArrays(1, &mut vao);
-        glBindVertexArray(vao);
-    }
+    v
 }
 
-pub fn init_gl() {
+/// **A single-column `1 × rows` `GL_TRIANGLE_STRIP`** (`2 * (rows + 1)` vertices), for
+/// x-invariant `EdgeShade` cells where only vertical subdivision is needed.
+fn strip_col_mesh(rows: usize) -> Vec<f32> {
+    let mut v = Vec::with_capacity((rows + 1) * 4);
+    for j in 0..=rows {
+        let y = j as f32 / rows as f32;
+        v.extend_from_slice(&[0.0, y, 1.0, y]);
+    }
+    v
+}
+
+pub fn init_gl() -> Result<(), GfxFault> {
     unsafe {
         WARM_TARGET = None;
-        // Before any buffer or attribute state is touched — in a core profile the calls below are
-        // errors without it.
-        #[cfg(feature = "hostsim")]
-        bind_core_profile_vao();
-
-        PROG = link_program(VS_SRC.as_ptr(), FS_SRC.as_ptr()).unwrap_or_else(|| {
-            // Logged for the same reason as the compile failure in `gfx_compile`: stderr is not the
-            // event log and a clean exit is not a crash, so this line is the only trace the death
-            // leaves. The base program is the one every draw needs, hence the exit where the
-            // ambient/shadow/image programs below merely degrade.
-            log("base prog link FAILED — exiting");
-            eprintln!("link failed");
-            plx_base::process::exit_now(1);
-        });
+        // A desktop core profile needs a vertex array object bound before any buffer or attribute state
+        // is touched, and the platform that links desktop GL binds it: the shell crate ran the platform's
+        // `after_context` step right behind the context's creation, which is before this call. The two entry
+        // points it needs do not exist in GLES2, so they are not named here (the television's libGLESv2
+        // exports neither).
+        PROG = link_program(VS_SRC.as_ptr(), FS_SRC.as_ptr()).map_err(|fault| {
+            // A compile rejection logged itself in `try_compile`. A link failure is logged here,
+            // for the same reason: stderr is not the event log and a clean exit is not a crash, so
+            // this line is the only trace the death leaves. The base program is the one every draw
+            // needs, hence the fault where the ambient/shadow/image programs below merely degrade.
+            if fault == GfxFault::Link {
+                log("base prog link FAILED — exiting");
+                eprintln!("link failed");
+            }
+            fault
+        })?;
         use_prog(PROG);
-        LOC_RECT = glGetUniformLocation(PROG, c"u_rect".as_ptr());
-        LOC_SCREEN = glGetUniformLocation(PROG, c"u_screen".as_ptr());
-        LOC_SIZE = glGetUniformLocation(PROG, c"u_size".as_ptr());
-        LOC_PAD = glGetUniformLocation(PROG, c"u_pad".as_ptr());
-        LOC_RADIUS = glGetUniformLocation(PROG, c"u_radius".as_ptr());
-        LOC_COLTOP = glGetUniformLocation(PROG, c"u_colTop".as_ptr());
-        LOC_COLBOT = glGetUniformLocation(PROG, c"u_colBot".as_ptr());
-        LOC_FOCUS = glGetUniformLocation(PROG, c"u_focus".as_ptr());
-        LOC_RGB_CAP = glGetUniformLocation(PROG, c"u_rgb_cap".as_ptr());
-        LOC_RADR = glGetUniformLocation(PROG, c"u_radR".as_ptr());
-        LOC_RIMW = glGetUniformLocation(PROG, c"u_rimw".as_ptr());
-        LOC_RIMCOL = glGetUniformLocation(PROG, c"u_rimcol".as_ptr());
-        LOC_RIMTOP = glGetUniformLocation(PROG, c"u_rimtop".as_ptr());
-        LOC_PILL1 = glGetUniformLocation(PROG, c"u_pill1".as_ptr());
-        LOC_PILL2 = glGetUniformLocation(PROG, c"u_pill2".as_ptr());
-        LOC_GLOW = glGetUniformLocation(PROG, c"u_glow".as_ptr());
-        glUniform2f(LOC_SCREEN, SCR_W, SCR_H);
+        RECT_UNIFORMS = RectUniforms::of(PROG);
+        glUniform2f(RECT_UNIFORMS.screen, SCR_W, SCR_H);
+        // The same program behind `PLX_RCLIP`, for the draws made under a rounded clip. Optional:
+        // the plain program and the scissor box are the fallback, and `use_prog` logs the first
+        // unmasked bind under a clip.
+        RECT_RC = link_optional_program(VS_SRC_RC.as_ptr(), FS_SRC_RC.as_ptr()).map(|program| {
+            use_prog(program);
+            let u = RectUniforms::of(program);
+            glUniform2f(u.screen, SCR_W, SCR_H);
+            (program, u)
+        });
+        RECT_RC_SEEN = u32::MAX;
+        if let Some((program, _)) = std::ptr::addr_of!(RECT_RC).read() {
+            rclip_masked_program(program);
+        }
+        if std::ptr::addr_of!(RECT_RC).read().is_none() {
+            log("rect rclip prog unavailable — a rounded clip bounds the rows by its scissor box only");
+        }
+        use_prog(PROG);
 
         let mut vbo: c_uint = 0;
         glGenBuffers(1, &mut vbo);
         glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        // ONE buffer, one attribute layout: the unit quad at vertex 0 and the field mesh right
-        // after it at vertex 4, so a field draw is `glDrawArrays(GL_TRIANGLES, 4, ..)` against the
-        // same pointer and nothing is ever rebound (see `bind_core_profile_vao`).
+        // ONE buffer, one attribute layout: the unit quad at vertex 0 followed by the static
+        // `GL_TRIANGLE_STRIP` meshes (`STRIP_16_BASE`, `STRIP_4X12_BASE`, `STRIP_4X4_BASE`,
+        // `STRIP_1X12_BASE`), so every draw shares the same bound VBO and vertex attrib pointer.
         let mut verts: Vec<f32> = QUAD.to_vec();
-        verts.extend(field_mesh());
+        verts.extend(strip_grid_mesh(FIELD_N, FIELD_N));
+        verts.extend(strip_grid_mesh(4, 12));
+        verts.extend(strip_grid_mesh(4, 4));
+        verts.extend(strip_col_mesh(12));
         glBufferData(
             GL_ARRAY_BUFFER,
             std::mem::size_of_val(verts.as_slice()) as isize,
@@ -1144,10 +1678,11 @@ pub fn init_gl() {
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, std::ptr::null());
 
-        APROG = link_program(VS_AMBIENT_DITHERED.as_ptr(), FS_AMBIENT.as_ptr()).unwrap_or_else(|| {
-            log("ambient prog link failed");
-            0 // draw_ambient then binds program 0 and draws nothing — the corner wash is a nicety
-        });
+        APROG = degrade_on_link_failure(
+            link_program(VS_AMBIENT_DITHERED.as_ptr(), FS_AMBIENT.as_ptr()),
+            // draw_ambient then binds program 0 and draws nothing — the corner wash is a nicety
+            "ambient prog link failed",
+        )?;
         if APROG != 0 {
             AL_RECT = glGetUniformLocation(APROG, c"u_rect".as_ptr());
             AL_SCREEN = glGetUniformLocation(APROG, c"u_screen".as_ptr());
@@ -1159,12 +1694,59 @@ pub fn init_gl() {
             AL_INK = glGetUniformLocation(APROG, c"u_ink".as_ptr());
             AL_INKA = glGetUniformLocation(APROG, c"u_inka".as_ptr());
         }
+        let init_ambient_scrim = |vs: &CStr, msg: &str| -> Result<Option<AmbientScrimProgram>, GfxFault> {
+            let prog = degrade_on_link_failure(link_program(vs.as_ptr(), FS_AMBIENT.as_ptr()), msg)?;
+            if prog == 0 {
+                return Ok(None);
+            }
+            let dither = dither_uniforms(prog); // binds `prog`
+            glUniform2f(glGetUniformLocation(prog, c"u_screen".as_ptr()), SCR_W, SCR_H);
+            Ok(Some(AmbientScrimProgram {
+                prog,
+                rect: glGetUniformLocation(prog, c"u_rect".as_ptr()),
+                corners: [
+                    glGetUniformLocation(prog, c"u_atl".as_ptr()),
+                    glGetUniformLocation(prog, c"u_atr".as_ptr()),
+                    glGetUniformLocation(prog, c"u_abr".as_ptr()),
+                    glGetUniformLocation(prog, c"u_abl".as_ptr()),
+                ],
+                dither,
+                ink: glGetUniformLocation(prog, c"u_ink".as_ptr()),
+                inka: glGetUniformLocation(prog, c"u_inka".as_ptr()),
+                scrim: ScrimLoc::of(prog),
+            }))
+        };
+        APROG_EDGE = init_ambient_scrim(VS_AMBIENT_EDGE, "ambient (edge) prog link failed")?;
+        APROG_BLOCKS = init_ambient_scrim(VS_AMBIENT_BLOCKS, "ambient (blocks) prog link failed")?;
+        SCRIM_SENT = [scrim::GroundShade::NONE; 6];
+        let init_scrim_layer = |vs: &CStr, msg: &str| -> Result<Option<ScrimLayerProgram>, GfxFault> {
+            let prog = degrade_on_link_failure(link_program(vs.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()), msg)?;
+            if prog == 0 {
+                return Ok(None);
+            }
+            use_prog(prog);
+            glUniform2f(glGetUniformLocation(prog, c"u_screen".as_ptr()), SCR_W, SCR_H);
+            Ok(Some(ScrimLayerProgram {
+                prog,
+                rect: glGetUniformLocation(prog, c"u_rect".as_ptr()),
+                ink: glGetUniformLocation(prog, c"u_ink".as_ptr()),
+                scrim: ScrimLoc::of(prog),
+            }))
+        };
+        SCRIM_PROG = init_scrim_layer(
+            VS_SCRIM_LAYER,
+            "scrim layer prog link failed — a layered hero draws no scrim over its art",
+        )?;
+        SCRIM_EDGE_PROG = init_scrim_layer(
+            VS_SCRIM_LAYER_EDGE,
+            "scrim layer (edge) prog link failed — a layered hero draws no edge scrim over its art",
+        )?;
         bind_dither_tile();
 
-        APROG_PLAIN = link_program(VS_AMBIENT.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()).unwrap_or_else(|| {
-            log("ambient (plain) prog link failed — the dithered program serves every frame");
-            0
-        });
+        APROG_PLAIN = degrade_on_link_failure(
+            link_program(VS_AMBIENT.as_ptr(), FS_AMBIENT_PLAIN.as_ptr()),
+            "ambient (plain) prog link failed — the dithered program serves every frame",
+        )?;
         if APROG_PLAIN != 0 {
             PL_RECT = glGetUniformLocation(APROG_PLAIN, c"u_rect".as_ptr());
             PL_TL = glGetUniformLocation(APROG_PLAIN, c"u_atl".as_ptr());
@@ -1176,10 +1758,11 @@ pub fn init_gl() {
         }
 
         // Soft-shadow program (own program so the hot FS_SRC pays nothing; mirrors init_image).
-        SPROG = link_program(VS_SRC.as_ptr(), FS_SHADOW.as_ptr()).unwrap_or_else(|| {
-            log("shadow prog link failed");
-            0 // draw_shadow no-ops → cards simply lose the drop-shadow, nothing else breaks
-        });
+        SPROG = degrade_on_link_failure(
+            link_program(VS_SRC.as_ptr(), FS_SHADOW.as_ptr()),
+            // draw_shadow no-ops → cards simply lose the drop-shadow, nothing else breaks
+            "shadow prog link failed",
+        )?;
         if SPROG != 0 {
             SL_RECT = glGetUniformLocation(SPROG, c"u_rect".as_ptr());
             SL_SCREEN = glGetUniformLocation(SPROG, c"u_screen".as_ptr());
@@ -1192,10 +1775,10 @@ pub fn init_gl() {
             SL_COL = glGetUniformLocation(SPROG, c"u_col".as_ptr());
         }
 
-        FPROG = link_program(VS_SRC.as_ptr(), FS_FLAT.as_ptr()).unwrap_or_else(|| {
-            log("flat prog link failed — uniform rects take the fill program's flat path");
-            0
-        });
+        FPROG = degrade_on_link_failure(
+            link_program(VS_SRC.as_ptr(), FS_FLAT.as_ptr()),
+            "flat prog link failed — uniform rects take the fill program's flat path",
+        )?;
         if FPROG != 0 {
             FL_RECT = glGetUniformLocation(FPROG, c"u_rect".as_ptr());
             FL_COL = glGetUniformLocation(FPROG, c"u_col".as_ptr());
@@ -1203,8 +1786,8 @@ pub fn init_gl() {
             glUniform2f(glGetUniformLocation(FPROG, c"u_screen".as_ptr()), SCR_W, SCR_H);
         }
 
-        // Optional on purpose: `link_program` exits the process on a compile rejection
-        // (`gfx_compile`), which would make `draw_ramp`'s fallback unreachable for the failure a
+        // Optional on purpose: `link_program` makes a compile rejection a fault boot returns
+        // (`link_required`), which would make `draw_ramp`'s fallback unreachable for the failure a
         // driver is likeliest to give a new program. `try_compile` logs the compile error itself.
         RPROG = link_optional_program(VS_SRC.as_ptr(), FS_RAMP.as_ptr()).unwrap_or_else(|| {
             log("ramp prog compile/link failed — square gradients take the fill program's flat path");
@@ -1222,10 +1805,10 @@ pub fn init_gl() {
         // unit quad IS the texture coordinate and there is nothing for a `u_uvrect` to express.
         // DITHERED: `fs_field.frag` is built with `glsl_dithered!`, so its paired vertex source
         // must be the `PLX_DITHER_NC` variant that supplies `v_dither_nc` (cost rule 4).
-        UPROG = link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD.as_ptr()).unwrap_or_else(|| {
-            log("field prog link failed — an underlay field draws nothing");
-            0
-        });
+        UPROG = degrade_on_link_failure(
+            link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD.as_ptr()),
+            "field prog link failed — an underlay field draws nothing",
+        )?;
         if UPROG != 0 {
             UL_RECT = glGetUniformLocation(UPROG, c"u_rect".as_ptr());
             UL_TINT = glGetUniformLocation(UPROG, c"u_tint".as_ptr());
@@ -1238,10 +1821,10 @@ pub fn init_gl() {
         // The same field as a popover's material — `draw_field_panel`. DITHERED, same contract as
         // `UPROG` above: `fs_field_panel.frag` is built with `glsl_dithered!`, so it must link
         // against the `PLX_DITHER_NC` vertex variant.
-        PPROG = link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD_PANEL.as_ptr()).unwrap_or_else(|| {
-            log("field-panel prog link failed — popover panels fall back to the flat sheet");
-            0
-        });
+        PPROG = degrade_on_link_failure(
+            link_program(VS_SRC_DITHERED.as_ptr(), FS_FIELD_PANEL.as_ptr()),
+            "field-panel prog link failed — popover panels fall back to the flat sheet",
+        )?;
         if PPROG != 0 {
             FP_RECT = glGetUniformLocation(PPROG, c"u_rect".as_ptr());
             FP_TINT = glGetUniformLocation(PPROG, c"u_tint".as_ptr());
@@ -1298,12 +1881,19 @@ pub fn init_gl() {
         // 33 is ~2× in luminance down there. Found through the search screen's navigation-bar scrim
         // (reported as "on screenshot capture I see a pleasing fade, but on TV it is like a shadow"),
         // but it was never that screen's bug: EVERY partial-alpha draw in this app punched the same
-        // hole — the Library's scrim, both hero scrims, `art_scrim`, every popover scrim, every page
+        // hole — the Library's scrim, the hero scrims, `art_scrim`, every popover scrim, every page
         // and content fade, every glyph drawn at less than full alpha. Fades have always come out a
         // shade darker than authored on the panel and nothing but a photograph could show it.
         //
         // The player's transparent clear is unaffected in the right direction: over `dst.a = 0`,
         // accumulating alpha gives `src.a`, which is what a HUD drawn over the video plane means.
+        //
+        // **What that leaves in the framebuffer is PREMULTIPLIED colour** — `(rgb * a, a)` over the
+        // clear — and the television's compositor takes it as STRAIGHT (`panel = ui.rgb * ui.a +
+        // video * (1 - ui.a)`, measured on the dev set: the 43 -> 33 above is that multiply, 43 x 0.76).
+        // The two read the same pixel differently, so over the BOUND video plane the frame's last draw
+        // is the straighten pass (`straighten.rs`), which divides the colour by its alpha for the
+        // compositor to multiply back. Over an opaque ground `a` is 1 and the two agree.
         glBlendFuncSeparate(
             GL_SRC_ALPHA,
             GL_ONE_MINUS_SRC_ALPHA,
@@ -1314,7 +1904,10 @@ pub fn init_gl() {
         // penumbra) into a regular ordered-dither dot pattern visible along tile edges. The panel is
         // 888 and SURFACE_APP is snapped to exact 8-bit codes, so dithering buys nothing here — off.
         glDisable(GL_DITHER);
+        // Last: it reads GL's extension string and links against the context just built.
+        straighten::init();
     }
+    Ok(())
 }
 
 /// The CAPSULE OUTLINE's solved geometry as the shader takes it — `[R, f, r, big centre y, end
@@ -1331,31 +1924,31 @@ pub type GlowArgs = [f32; 4];
 /// the capsule's must leave behind. Uniforms are per-PROGRAM and persist across draws, so a shape
 /// left armed would put the last capsule's outline on the next scrim.
 #[inline]
-unsafe fn pill_off() {
+unsafe fn pill_off(u: &RectUniforms) {
     unsafe {
-        glUniform4f(LOC_PILL1, 0.0, 0.0, 0.0, 0.0);
-        glUniform4f(LOC_PILL2, 0.0, 0.0, 0.0, 0.0);
-        glUniform4f(LOC_GLOW, 0.0, 0.0, 0.0, 0.0);
+        glUniform4f(u.pill1, 0.0, 0.0, 0.0, 0.0);
+        glUniform4f(u.pill2, 0.0, 0.0, 0.0, 0.0);
+        glUniform4f(u.glow, 0.0, 0.0, 0.0, 0.0);
     }
 }
 
 /// [`pill_off`]'s opposite: arm an outline and a glow, either of which may be absent.
 #[inline]
-unsafe fn pill_on(pill: Option<&PillArgs>, glow: Option<&GlowArgs>) {
+unsafe fn pill_on(u: &RectUniforms, pill: Option<&PillArgs>, glow: Option<&GlowArgs>) {
     unsafe {
         match pill {
             Some(p) => {
-                glUniform4f(LOC_PILL1, p[0], p[1], p[2], p[3]);
-                glUniform4f(LOC_PILL2, p[4], p[5], p[6], p[7]);
+                glUniform4f(u.pill1, p[0], p[1], p[2], p[3]);
+                glUniform4f(u.pill2, p[4], p[5], p[6], p[7]);
             }
             None => {
-                glUniform4f(LOC_PILL1, 0.0, 0.0, 0.0, 0.0);
-                glUniform4f(LOC_PILL2, 0.0, 0.0, 0.0, 0.0);
+                glUniform4f(u.pill1, 0.0, 0.0, 0.0, 0.0);
+                glUniform4f(u.pill2, 0.0, 0.0, 0.0, 0.0);
             }
         }
         match glow {
-            Some(g) => glUniform4f(LOC_GLOW, g[0], g[1], g[2], g[3]),
-            None => glUniform4f(LOC_GLOW, 0.0, 0.0, 0.0, 0.0),
+            Some(g) => glUniform4f(u.glow, g[0], g[1], g[2], g[3]),
+            None => glUniform4f(u.glow, 0.0, 0.0, 0.0, 0.0),
         }
     }
 }
@@ -1394,7 +1987,12 @@ enum RectFill {
 /// `u_focus < 0.001` may compare in fp16 and round a focus just under 1e-3 differently; no caller
 /// passes such a value on a square rect, and `draw_flat` already had the same property.
 #[inline]
-fn rect_fill(radius: f32, focus: f32, one_colour: bool) -> RectFill {
+fn rect_fill(radius: f32, focus: f32, one_colour: bool, clipped: bool) -> RectFill {
+    // Under a rounded clip the masked rect program draws every rect (`rect_masked`): its flat fast
+    // path IS the flat and ramp programs' expression, and it carries the mask they do not.
+    if clipped {
+        return RectFill::Sdf;
+    }
     if radius < 0.5 && focus < 0.001 {
         if one_colour {
             RectFill::Flat
@@ -1406,31 +2004,41 @@ fn rect_fill(radius: f32, focus: f32, one_colour: bool) -> RectFill {
     }
 }
 
+/// The dedicated flat and ramp shaders emit only their input colour(s). Exact black blended
+/// over transparent black still has zero RGB at every alpha. Previously drawn colour keeps
+/// its existing conversion coverage, including where the black overlay changes its alpha.
+unsafe fn black_fill_extent(extent: straighten::Extent, top: *const f32, bottom: *const f32) -> straighten::Extent {
+    // Both uniforms point to four floats, as required by these draw calls.
+    let black = |c: *const f32| *c == 0.0 && *c.add(1) == 0.0 && *c.add(2) == 0.0;
+    if black(top) && black(bottom) { straighten::Extent::BlackFill } else { extent }
+}
+
 /// One colour over an axis-aligned quad through `shaders/fs_flat.frag` — the cheapest fragment this
 /// renderer has, and the one every full-screen scrim is. Falls back to the fill program's flat path
 /// (same pixels, ~2 shader words a fragment dearer) when the flat program failed to link.
 unsafe fn draw_flat(x: f32, y: f32, w: f32, h: f32, col: *const f32) {
-    if FPROG == 0 {
-        use_prog(PROG);
-        glUniform4f(LOC_RECT, x, y, w, h);
-        glUniform2f(LOC_SIZE, w, h);
-        glUniform1f(LOC_PAD, 0.0);
-        glUniform1f(LOC_RADIUS, 0.0);
-        glUniform1f(LOC_RADR, 0.0);
-        glUniform4fv(LOC_COLTOP, 1, col);
-        glUniform4fv(LOC_COLBOT, 1, col);
-        glUniform1f(LOC_FOCUS, 0.0);
-        glUniform1f(LOC_RIMW, 0.0);
-        glUniform4f(LOC_RIMCOL, 0.0, 0.0, 0.0, 0.0);
-        glUniform1f(LOC_RIMTOP, 0.0);
-        pill_off();
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if FPROG == 0 || rect_masked() {
+        let u = rect_program();
+        let ext = set_rect(u.rect, x, y, w, h);
+        glUniform2f(u.size, w, h);
+        glUniform1f(u.pad, 0.0);
+        glUniform1f(u.radius, 0.0);
+        glUniform1f(u.rad_r, 0.0);
+        glUniform4fv(u.col_top, 1, col);
+        glUniform4fv(u.col_bot, 1, col);
+        glUniform1f(u.focus, 0.0);
+        glUniform1f(u.rimw, 0.0);
+        glUniform4f(u.rimcol, 0.0, 0.0, 0.0, 0.0);
+        glUniform1f(u.rimtop, 0.0);
+        pill_off(&u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         return;
     }
     use_prog(FPROG); // u_screen is set once at init (uniforms are per-program state)
-    glUniform4f(FL_RECT, x, y, w, h);
+    let ext = set_rect(FL_RECT, x, y, w, h);
     glUniform4fv(FL_COL, 1, col);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    let ext = black_fill_extent(ext, col, col);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
 }
 
 /// A top-to-bottom two-stop gradient over an axis-aligned quad through `shaders/fs_ramp.frag` — the
@@ -1438,28 +2046,29 @@ unsafe fn draw_flat(x: f32, y: f32, w: f32, h: f32, col: *const f32) {
 /// fragment) when the ramp program failed to compile or link. The quad is exactly `x, y, w, h` on both paths,
 /// the AA bleed being the SDF path's alone.
 unsafe fn draw_ramp(x: f32, y: f32, w: f32, h: f32, top: *const f32, bot: *const f32) {
-    if RPROG == 0 {
-        use_prog(PROG);
-        glUniform4f(LOC_RECT, x, y, w, h);
-        glUniform2f(LOC_SIZE, w, h);
-        glUniform1f(LOC_PAD, 0.0);
-        glUniform1f(LOC_RADIUS, 0.0);
-        glUniform1f(LOC_RADR, 0.0);
-        glUniform4fv(LOC_COLTOP, 1, top);
-        glUniform4fv(LOC_COLBOT, 1, bot);
-        glUniform1f(LOC_FOCUS, 0.0);
-        glUniform1f(LOC_RIMW, 0.0);
-        glUniform4f(LOC_RIMCOL, 0.0, 0.0, 0.0, 0.0);
-        glUniform1f(LOC_RIMTOP, 0.0);
-        pill_off();
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if RPROG == 0 || rect_masked() {
+        let u = rect_program();
+        let ext = set_rect(u.rect, x, y, w, h);
+        glUniform2f(u.size, w, h);
+        glUniform1f(u.pad, 0.0);
+        glUniform1f(u.radius, 0.0);
+        glUniform1f(u.rad_r, 0.0);
+        glUniform4fv(u.col_top, 1, top);
+        glUniform4fv(u.col_bot, 1, bot);
+        glUniform1f(u.focus, 0.0);
+        glUniform1f(u.rimw, 0.0);
+        glUniform4f(u.rimcol, 0.0, 0.0, 0.0, 0.0);
+        glUniform1f(u.rimtop, 0.0);
+        pill_off(&u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         return;
     }
     use_prog(RPROG); // u_screen is set once at init (uniforms are per-program state)
-    glUniform4f(RP_RECT, x, y, w, h);
+    let ext = set_rect(RP_RECT, x, y, w, h);
     glUniform4fv(RP_TOP, 1, top);
     glUniform4fv(RP_BOT, 1, bot);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    let ext = black_fill_extent(ext, top, bot);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
 }
 
 /// Only the bottom band and its AA fringe are rasterized; the shader clips to the full card.
@@ -1508,11 +2117,11 @@ pub fn draw_art_scrim(
         use_prog(AS_PROG);
         let radius = radius.max(0.0).min(w * 0.5).min(h * 0.5);
         let inner = art_scrim_inner(w, h, radius);
-        glUniform4f(AS_RECT, qx, qy, qw, qh);
+        let ext = set_rect(AS_RECT, qx, qy, qw, qh);
         glUniform4f(AS_SIZE, w, h, w * 0.5 - radius, h * 0.5 - radius);
         glUniform4f(AS_BAND, band.min(h), radius, inner[0], inner[1]);
         glUniform4fv(AS_COL, 1, col.as_ptr());
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
     true
 }
@@ -1537,7 +2146,7 @@ pub fn draw_rect(
         // `pad` is not an input to the routing: `fs_src.frag`'s own flat path never reads it
         // either, so the programs draw the same quad for a square, unfocused rect whatever it was
         // given. A uniform one goes to the flat program, a two-stop gradient to the ramp program.
-        match rect_fill(radius, focus, same_colour(top, bot)) {
+        match rect_fill(radius, focus, same_colour(top, bot), rect_masked()) {
             RectFill::Flat => {
                 draw_flat(x, y, w, h, top);
                 return;
@@ -1557,7 +2166,7 @@ pub fn draw_rect(
         // lowered the occupancy of a path that never ran them, and the uniform test ahead of the
         // `mix` ran on every fragment. `draw_ramp` is the same `mix` in a program with nothing else
         // in it, which is why it, and not the ambient field, is where a square gradient goes.
-        use_prog(PROG);
+        let u = rect_program();
         // Only the rounded/focus SDF path needs the AA bleed; a plain rect (the flat and ramp
         // programs above, `fs_src.frag`'s own fast path) must stay exactly its bounds (a 1px
         // overhang would fatten scrims/backgrounds).
@@ -1566,23 +2175,23 @@ pub fn draw_rect(
         } else {
             0.0
         };
-        glUniform4f(LOC_RECT, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform2f(LOC_SIZE, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform1f(LOC_PAD, pad + aa);
-        glUniform1f(LOC_RADIUS, radius);
-        glUniform1f(LOC_RADR, radius);
-        glUniform4fv(LOC_COLTOP, 1, top);
-        glUniform4fv(LOC_COLBOT, 1, bot);
-        glUniform1f(LOC_FOCUS, focus);
+        let ext = set_rect(u.rect, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform2f(u.size, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform1f(u.pad, pad + aa);
+        glUniform1f(u.radius, radius);
+        glUniform1f(u.rad_r, radius);
+        glUniform4fv(u.col_top, 1, top);
+        glUniform4fv(u.col_bot, 1, bot);
+        glUniform1f(u.focus, focus);
         // Fill/rim colours arrive pre-scaled by the Painter's RGB gain; `rgb_cap` is that gain
         // itself, the ceiling the shader holds the SUM of fill, rim, glow and focus ring to (see
         // `fs_src.frag`'s `u_rgb_cap`). Every PROG draw sets it: uniforms persist per program.
-        glUniform1f(LOC_RGB_CAP, rgb_cap);
-        glUniform1f(LOC_RIMW, 0.0);
-        glUniform4f(LOC_RIMCOL, 0.0, 0.0, 0.0, 0.0); // no edge-sheen (default)
-        glUniform1f(LOC_RIMTOP, 0.0);
-        pill_off();
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glUniform1f(u.rgb_cap, rgb_cap);
+        glUniform1f(u.rimw, 0.0);
+        glUniform4f(u.rimcol, 0.0, 0.0, 0.0, 0.0); // no edge-sheen (default)
+        glUniform1f(u.rimtop, 0.0);
+        pill_off(&u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
 }
 
@@ -1632,22 +2241,22 @@ pub fn draw_rect_shaped(
         return;
     }
     unsafe {
-        use_prog(PROG);
+        let u = rect_program();
         let aa = AA_BLEED; // a sheened tile is always rounded → always SDF path
-        glUniform4f(LOC_RECT, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform2f(LOC_SIZE, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform1f(LOC_PAD, aa);
-        glUniform1f(LOC_RADIUS, radius);
-        glUniform1f(LOC_RADR, radius);
-        glUniform4fv(LOC_COLTOP, 1, top);
-        glUniform4fv(LOC_COLBOT, 1, bot);
-        glUniform1f(LOC_FOCUS, 0.0);
-        glUniform1f(LOC_RIMW, rimw);
-        glUniform4fv(LOC_RIMCOL, 1, rimcol);
-        glUniform1f(LOC_RIMTOP, rimtop);
-        glUniform1f(LOC_RGB_CAP, rgb_cap);
-        pill_on(pill, glow);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = set_rect(u.rect, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform2f(u.size, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform1f(u.pad, aa);
+        glUniform1f(u.radius, radius);
+        glUniform1f(u.rad_r, radius);
+        glUniform4fv(u.col_top, 1, top);
+        glUniform4fv(u.col_bot, 1, bot);
+        glUniform1f(u.focus, 0.0);
+        glUniform1f(u.rimw, rimw);
+        glUniform4fv(u.rimcol, 1, rimcol);
+        glUniform1f(u.rimtop, rimtop);
+        glUniform1f(u.rgb_cap, rgb_cap);
+        pill_on(&u, pill, glow);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
 }
 
@@ -1666,7 +2275,7 @@ pub fn draw_ambient(
     br: *const f32,
     bl: *const f32,
 ) {
-    draw_ambient_impl(x, y, w, h, dim, tl, tr, br, bl, None);
+    draw_ambient_impl(x, y, w, h, dim, tl, tr, br, bl, None, &scrim::GroundShade::NONE);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1681,6 +2290,7 @@ fn draw_ambient_impl(
     br: *const f32,
     bl: *const f32,
     ink: Option<([f32; 3], [f32; 2])>,
+    scrim: &scrim::GroundShade,
 ) {
     if culled(x, y, w, h) || gate(Class::Ambient, x, y, w, h) {
         return;
@@ -1711,8 +2321,32 @@ fn draw_ambient_impl(
         // (`bind_dither_tile`), so the dithered draw is one uniform and no binding.
         let amp = DITHER_LSB;
         let (prog, l_rect, l_tl, l_tr, l_br, l_bl) = ambient_program(amp);
+        let has_scrim = !scrim.is_none() && scrim.reaches([x, y, w, h]);
+        let mesh = plan_ground_mesh(w, h, scrim, has_scrim);
+        if prog == APROG && APROG != 0 && has_scrim {
+            let variant = if scrim.is_edge() {
+                std::ptr::addr_of!(APROG_EDGE).read().map(|p| (p, 0usize))
+            } else {
+                std::ptr::addr_of!(APROG_BLOCKS).read().map(|p| (p, 1usize))
+            };
+            if let Some((v, slot)) = variant {
+                use_prog(v.prog); // u_screen is set once per program at init
+                let ext = set_rect(v.rect, x, y, w, h);
+                glUniform4f(v.corners[0], c3(tl, 0) * dim, c3(tl, 1) * dim, c3(tl, 2) * dim, 1.0);
+                glUniform4f(v.corners[1], c3(tr, 0) * dim, c3(tr, 1) * dim, c3(tr, 2) * dim, 1.0);
+                glUniform4f(v.corners[2], c3(br, 0) * dim, c3(br, 1) * dim, c3(br, 2) * dim, 1.0);
+                glUniform4f(v.corners[3], c3(bl, 0) * dim, c3(bl, 1) * dim, c3(bl, 2) * dim, 1.0);
+                glUniform1f(v.dither, amp);
+                let (ink, inka) = ink.unwrap_or(([0.0; 3], [0.0; 2]));
+                glUniform3f(v.ink, ink[0], ink[1], ink[2]);
+                glUniform2f(v.inka, inka[0], inka[1]);
+                send_scrim(slot, v.scrim, scrim);
+                draw_scrim_mesh(mesh, ext);
+                return;
+            }
+        }
         use_prog(prog); // u_screen is set once per program at init
-        glUniform4f(l_rect, x, y, w, h);
+        let ext = set_rect(l_rect, x, y, w, h);
         glUniform4f(l_tl, c3(tl, 0) * dim, c3(tl, 1) * dim, c3(tl, 2) * dim, 1.0);
         glUniform4f(l_tr, c3(tr, 0) * dim, c3(tr, 1) * dim, c3(tr, 2) * dim, 1.0);
         glUniform4f(l_br, c3(br, 0) * dim, c3(br, 1) * dim, c3(br, 2) * dim, 1.0);
@@ -1723,7 +2357,7 @@ fn draw_ambient_impl(
             glUniform3f(AL_INK, ink[0], ink[1], ink[2]);
             glUniform2f(AL_INKA, inka[0], inka[1]);
         }
-        draw_field_mesh();
+        draw_scrim_mesh(mesh, ext);
     }
 }
 
@@ -1813,12 +2447,39 @@ unsafe fn clear_flat_ground(x: f32, y: f32, w: f32, h: f32, rgb: [f32; 3]) {
     set_clear_color(held[0], held[1], held[2], held[3]);
 }
 
-/// Can the wash carry an ink ramp ([`draw_ambient_inked`])? Only the dithered program has one; if
-/// it failed to link, the plain twin draws the wash and the caller keeps the ramp as its own layer.
+/// Can the wash carry an ink ramp and scrim ([`draw_ambient_inked`])? Only the dithered programs
+/// have them; if any failed to link, the caller keeps the ramp and scrim as separate layers.
 #[inline]
 pub fn wash_ink_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
-    unsafe { APROG != 0 }
+    unsafe {
+        APROG != 0
+            && std::ptr::addr_of!(APROG_EDGE).read().is_some()
+            && std::ptr::addr_of!(APROG_BLOCKS).read().is_some()
+    }
+}
+
+/// Give the program in use its scrim field if it does not hold it already (`slot`: 0/1 the wash
+/// edge/blocks, 2/3 the art wash edge/blocks, 4/5 the scrim layer edge/blocks): one `glUniform4fv`
+/// of [`scrim::EDGE_VEC4S`] vectors when `loc.scn < 0` (`EDGE` variant), or [`scrim::VEC4S`]
+/// vectors plus `u_scn` (`BLOCKS` variant), and none at all for the next cell of the same frame —
+/// nor, for a screen with no scrim, on any frame after the first. The cache compares the whole
+/// shade, which fixes the count with it, so the two uniforms are never out of step; a fresh
+/// program holds zeros, which is [`scrim::GroundShade::NONE`]'s.
+#[inline]
+unsafe fn send_scrim(slot: usize, loc: ScrimLoc, want: &scrim::GroundShade) {
+    let sent = &mut *std::ptr::addr_of_mut!(SCRIM_SENT[slot]);
+    if loc.sc < 0 || *sent == *want {
+        return;
+    }
+    let u = want.uniforms();
+    if loc.scn < 0 {
+        glUniform4fv(loc.sc, scrim::EDGE_VEC4S as c_int, u.as_ptr().cast());
+    } else {
+        glUniform4fv(loc.sc, scrim::VEC4S as c_int, u.as_ptr().cast());
+        glUniform1f(loc.scn, want.shader_count());
+    }
+    *sent = *want;
 }
 
 /// [`draw_ambient`] with a vertical INK RAMP laid over the field in the same pass: `ink` (rgb) at an
@@ -1833,6 +2494,10 @@ pub fn wash_ink_ok() -> bool {
 /// passes were most of what still carried the frame over budget once the art had joined the wash
 /// (`draw_art_wash`). Callers must check [`wash_ink_ok`] first — without the dithered program
 /// there is no ramp to carry, and this draws the wash alone.
+///
+/// `scrim` is the ground scrim ([`scrim::GroundShade`]) laid over the field in the same pass, with
+/// the same ink and the ramp folded in: [`scrim::GroundShade::NONE`] for none, which the shader
+/// evaluates to exactly zero.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_ambient_inked(
     x: f32,
@@ -1843,20 +2508,275 @@ pub fn draw_ambient_inked(
     corners: [*const f32; 4],
     ink: [f32; 3],
     inka: [f32; 2],
+    scrim: &scrim::GroundShade,
 ) {
     let [tl, tr, br, bl] = corners;
-    draw_ambient_impl(x, y, w, h, dim, tl, tr, br, bl, Some((ink, inka)));
+    draw_ambient_impl(x, y, w, h, dim, tl, tr, br, bl, Some((ink, inka)), scrim);
 }
 
-/// Issue the field mesh (see [`field_mesh`]) — every four-corner draw goes through this.
+/// Can the scrim be drawn as a layer of its own ([`draw_scrim_layer`])?
 #[inline]
-unsafe fn draw_field_mesh() {
-    glDrawArrays(GL_TRIANGLES, 4, FIELD_VERTS as c_int);
+pub fn scrim_layer_ok() -> bool {
+    // SAFETY: written once at init on the render thread, read on the render thread.
+    unsafe {
+        std::ptr::addr_of!(SCRIM_PROG).read().is_some()
+            && std::ptr::addr_of!(SCRIM_EDGE_PROG).read().is_some()
+    }
+}
+
+/// **The ground scrim alone, blended over whatever is under it**: `ink` (rgb) at the stacked alpha
+/// of `scrim` ([`scrim::GroundShade::at`]) over `(x, y, w, h)`, evaluated per vertex of the field
+/// mesh like the ground's own. It is the same field the ground carries in its one pass
+/// ([`draw_ambient_inked`], [`draw_art_wash`]), for the frames that pass cannot take it: a hero
+/// slide, which has two art layers and needs the scrim OVER both, and a resting hero whose opaque
+/// photograph covers the wash, so that no ground pass is drawn for the scrim to ride in
+/// (Home's `wash_hidden`). Not dithered (a translucent scrim over a photograph has nothing to
+/// band, as [`draw_grad4`]'s). It draws nothing when the program did not link
+/// ([`scrim_layer_ok`] says so; no caller needs to ask first).
+///
+/// **It draws only where the shade is, with adaptive strip meshes.** A full `16×16` strip grid
+/// is 574 vertices (down from 1,536 `GL_TRIANGLES`), and cells the shade cannot reach (including
+/// against the live source-pass `CULL_RECT`) are dropped before any GL state is touched. For
+/// reached block-scrim cells only [`scrim::GroundShade::reached_rows`] intersected with `CULL_RECT`
+/// are drawn; for [`scrim::EdgeShade`] cells, [`scrim::GroundShade::edge_invariance`] picks a
+/// 4-vertex quad when constant on both axes (or skips when zero), a `1×12` column strip when
+/// x-invariant, or a `4×12` strip grid otherwise. The caller still declares every cell
+/// (`Painter::scrim_layer` records before it gets here), so the recorded stream does not depend on
+/// this optimization.
+pub fn draw_scrim_layer(x: f32, y: f32, w: f32, h: f32, ink: [f32; 3], scrim: &scrim::GroundShade) {
+    if scrim.is_none() || culled(x, y, w, h) {
+        return;
+    }
+    let cull = unsafe { std::ptr::addr_of!(CULL_RECT).read() };
+    let Some(mesh) = plan_scrim_layer_mesh([x, y, w, h], cull, scrim) else {
+        return;
+    };
+    if gate(Class::Grad, x, y, w, h) {
+        return;
+    }
+    unsafe {
+        let (p, slot) = if scrim.is_edge() {
+            (std::ptr::addr_of!(SCRIM_EDGE_PROG).read(), 4usize)
+        } else {
+            (std::ptr::addr_of!(SCRIM_PROG).read(), 5usize)
+        };
+        let Some(p) = p else {
+            return;
+        };
+        use_prog(p.prog);
+        let ext = set_rect(p.rect, x, y, w, h);
+        glUniform3f(p.ink, ink[0], ink[1], ink[2]);
+        send_scrim(slot, p.scrim, scrim);
+        draw_scrim_mesh(mesh, ext);
+    }
+}
+
+/// Static strip mesh chosen for a scrim layer or ground draw.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ScrimMesh {
+    Quad,
+    Col1x12(std::ops::Range<usize>),
+    Grid4x12(std::ops::Range<usize>),
+    Grid4x4(std::ops::Range<usize>),
+    Grid16x16(std::ops::Range<usize>),
+}
+
+#[cfg(test)]
+impl ScrimMesh {
+    fn vertex_count(&self) -> usize {
+        match self {
+            ScrimMesh::Quad => 4,
+            ScrimMesh::Col1x12(rows) => (rows.len() + 1) * 2,
+            ScrimMesh::Grid4x12(rows) | ScrimMesh::Grid4x4(rows) => rows.len() * (2 * 4 + 4) - 2,
+            ScrimMesh::Grid16x16(rows) => rows.len() * (2 * FIELD_N + 4) - 2,
+        }
+    }
+}
+
+/// Restrict `rows` (in `0..total_rows` over `rect`) to rows whose vertical span intersects
+/// `cull` expanded by `SLACK = 4.0`, matching [`culled`].
+fn clip_rows_to_cull(
+    rect: [f32; 4],
+    total_rows: usize,
+    rows: std::ops::Range<usize>,
+    cull: Option<[f32; 4]>,
+) -> Option<std::ops::Range<usize>> {
+    if rows.is_empty() || total_rows == 0 {
+        return None;
+    }
+    let Some([_, cy, _, ch]) = cull else {
+        return Some(rows);
+    };
+    const SLACK: f32 = 4.0;
+    let [_, y, _, h] = rect;
+    let lo = cy - SLACK;
+    let hi = cy + ch + SLACK;
+    let edge = |j: usize| y + h * j as f32 / total_rows as f32;
+    let mut kept = rows.filter(|&j| edge(j + 1) > lo && edge(j) < hi);
+    let first = kept.next()?;
+    Some(first..kept.last().unwrap_or(first) + 1)
+}
+
+/// Choose the coarsest exact/bounded-error strip mesh for [`draw_scrim_layer`], or `None` when
+/// the visible intersection is outside the shade's support.
+fn plan_scrim_layer_mesh(
+    rect: [f32; 4],
+    cull: Option<[f32; 4]>,
+    scrim: &scrim::GroundShade,
+) -> Option<ScrimMesh> {
+    if scrim.is_none() {
+        return None;
+    }
+    let [x, y, w, h] = rect;
+    if !(w > 0.0 && h > 0.0) {
+        return None;
+    }
+    let vis = match cull {
+        Some([cx, cy, cw, ch]) => {
+            const SLACK: f32 = 4.0;
+            let (vx0, vy0) = (x.max(cx - SLACK), y.max(cy - SLACK));
+            let (vx1, vy1) = ((x + w).min(cx + cw + SLACK), (y + h).min(cy + ch + SLACK));
+            if !(vx1 > vx0 && vy1 > vy0) {
+                return None;
+            }
+            [vx0, vy0, vx1 - vx0, vy1 - vy0]
+        }
+        None => rect,
+    };
+    if !scrim.reaches(vis) {
+        return None;
+    }
+    if !scrim.is_edge() {
+        let rows = scrim.reached_rows(rect, FIELD_N)?;
+        let rows = clip_rows_to_cull(rect, FIELD_N, rows, cull)?;
+        return Some(ScrimMesh::Grid16x16(rows));
+    }
+    let (x_inv, y_inv) = scrim.edge_invariance(rect);
+    if x_inv && y_inv {
+        if scrim.at(x, y) <= 0.0 {
+            return None;
+        }
+        return Some(ScrimMesh::Quad);
+    }
+    if x_inv {
+        const COL_ROWS: usize = 12;
+        let rows = scrim.reached_rows(rect, COL_ROWS)?;
+        let rows = clip_rows_to_cull(rect, COL_ROWS, rows, cull)?;
+        return Some(ScrimMesh::Col1x12(rows));
+    }
+    if w <= 500.0 && h <= 300.0 {
+        const EDGE_ROWS: usize = 12;
+        let rows = scrim.reached_rows(rect, EDGE_ROWS)?;
+        let rows = clip_rows_to_cull(rect, EDGE_ROWS, rows, cull)?;
+        Some(ScrimMesh::Grid4x12(rows))
+    } else {
+        let rows = scrim.reached_rows(rect, FIELD_N)?;
+        let rows = clip_rows_to_cull(rect, FIELD_N, rows, cull)?;
+        Some(ScrimMesh::Grid16x16(rows))
+    }
+}
+
+/// Choose the strip mesh for a ground wash (`draw_ambient_impl`, `draw_art_wash`). Small cells
+/// with an edge scrim use `4×12`, unreached scrim cells drop to `4×4`, and full-screen or
+/// block-scrimmed draws keep `16×16`.
+fn plan_ground_mesh(w: f32, h: f32, scrim: &scrim::GroundShade, has_scrim: bool) -> ScrimMesh {
+    if !has_scrim {
+        if w <= 500.0 && h <= 300.0 && !scrim.is_none() {
+            ScrimMesh::Grid4x4(0..4)
+        } else {
+            ScrimMesh::Grid16x16(0..FIELD_N)
+        }
+    } else if scrim.is_edge() && w <= 500.0 && h <= 300.0 {
+        ScrimMesh::Grid4x12(0..12)
+    } else {
+        ScrimMesh::Grid16x16(0..FIELD_N)
+    }
+}
+
+/// Issue the chosen [`ScrimMesh`] as a single `GL_TRIANGLE_STRIP` draw.
+#[inline]
+unsafe fn draw_scrim_mesh(mesh: ScrimMesh, ext: straighten::Extent) {
+    match mesh {
+        ScrimMesh::Quad => glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext),
+        ScrimMesh::Col1x12(rows) => draw_strip_col_rows(rows, 12, ext),
+        ScrimMesh::Grid4x12(rows) => draw_strip_grid_rows(STRIP_4X12_BASE, 4, 12, rows, ext),
+        ScrimMesh::Grid4x4(rows) => draw_strip_grid_rows(STRIP_4X4_BASE, 4, 4, rows, ext),
+        ScrimMesh::Grid16x16(rows) => draw_strip_grid_rows(STRIP_16_BASE, FIELD_N, FIELD_N, rows, ext),
+    }
+}
+
+/// Issue the `16×16` `GL_TRIANGLE_STRIP` mesh (see [`strip_grid_mesh`]) for `draw_grad4`;
+/// four-corner ground washes (`draw_ambient*`, `draw_art_wash`) and `draw_scrim_layer` dispatch
+/// through [`draw_scrim_mesh`].
+#[inline]
+unsafe fn draw_field_mesh(ext: straighten::Extent) {
+    draw_strip_grid_rows(STRIP_16_BASE, FIELD_N, FIELD_N, 0..FIELD_N, ext);
+}
+
+/// Issue rows `rows` of a `cols × total_rows` strip grid stored at `base` (stride `2 * cols + 4`).
+/// `ext` is the rect the program places the whole mesh over ([`set_rect`]'s answer); the draw
+/// books the part of it the rows reach ([`rows_extent_n`]).
+#[inline]
+unsafe fn draw_strip_grid_rows(
+    base: usize,
+    cols: usize,
+    total_rows: usize,
+    rows: std::ops::Range<usize>,
+    ext: straighten::Extent,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let stride = 2 * cols + 4;
+    glDrawArrays(
+        GL_TRIANGLE_STRIP,
+        (base + rows.start * stride + 1) as c_int,
+        (rows.len() * stride - 2) as c_int,
+        rows_extent_n(ext, &rows, total_rows),
+    );
+}
+
+/// Issue rows `rows` of the `1 × total_rows` column strip stored at [`STRIP_1X12_BASE`].
+#[inline]
+unsafe fn draw_strip_col_rows(rows: std::ops::Range<usize>, total_rows: usize, ext: straighten::Extent) {
+    if rows.is_empty() {
+        return;
+    }
+    glDrawArrays(
+        GL_TRIANGLE_STRIP,
+        (STRIP_1X12_BASE + rows.start * 2) as c_int,
+        ((rows.len() + 1) * 2) as c_int,
+        rows_extent_n(ext, &rows, total_rows),
+    );
+}
+
+/// The part of the mesh's rect `ext` that rows `rows` cover: row `j` spans `j / total_rows ..
+/// (j + 1) / total_rows` of the rect's height. A whole-target extent has no rect to cut.
+fn rows_extent_n(
+    ext: straighten::Extent,
+    rows: &std::ops::Range<usize>,
+    total_rows: usize,
+) -> straighten::Extent {
+    match ext {
+        straighten::Extent::Quad([x, y, w, h]) => {
+            if rows.start == 0 && rows.end == total_rows {
+                return ext;
+            }
+            let n = total_rows as f32;
+            straighten::Extent::quad(x, y + h * rows.start as f32 / n, w, h * rows.len() as f32 / n)
+        }
+        whole => whole,
+    }
+}
+
+#[cfg(test)]
+fn rows_extent(ext: straighten::Extent, rows: &std::ops::Range<usize>) -> straighten::Extent {
+    rows_extent_n(ext, rows, FIELD_N)
 }
 
 /// Which of the two ambient programs draws a field, with its uniform locations: the dithered one
 /// (`APROG`) for the wash's gradient, which always dithers, and the plain twin (`APROG_PLAIN`, the
-/// same source behind the no-op stub) for the hero scrim (`draw_grad4`) — each the other's fallback
+/// same source behind the no-op stub) for the corner fade (`draw_grad4`) — each the other's fallback
 /// when one failed to link, in which case the caller sets `u_dither` itself.
 ///
 /// The prelude has no off switch of its own — it is straight-line, because a uniform branch there
@@ -1874,7 +2794,7 @@ unsafe fn ambient_program(amp: f32) -> (c_uint, c_int, c_int, c_int, c_int, c_in
     }
 }
 
-/// The 4-corner bilinear gradient with REAL per-corner ALPHA (rgba each) — the hero corner scrim's
+/// The 4-corner bilinear gradient with REAL per-corner ALPHA (rgba each) — the corner fade's
 /// primitive, and the reason `fs_ambient.frag` mixes vec4 instead of vec3. [`draw_ambient`] is this
 /// with every corner forced opaque; the two share one program because they are one field.
 ///
@@ -1899,7 +2819,7 @@ pub fn draw_grad4(
         // plain twin when it linked.
         let (prog, l_rect, l_tl, l_tr, l_br, l_bl) = ambient_program(0.0);
         use_prog(prog); // u_screen is set once per program at init
-        glUniform4f(l_rect, x, y, w, h);
+        let ext = set_rect(l_rect, x, y, w, h);
         glUniform4fv(l_tl, 1, tl);
         glUniform4fv(l_tr, 1, tr);
         glUniform4fv(l_br, 1, br);
@@ -1907,7 +2827,7 @@ pub fn draw_grad4(
         if prog == APROG {
             glUniform1f(AL_DITHER, 0.0);
         }
-        draw_field_mesh();
+        draw_field_mesh(ext);
     }
 }
 
@@ -1920,28 +2840,28 @@ pub fn draw_rrect(x: f32, y: f32, w: f32, h: f32, rad_l: f32, rad_r: f32, col: *
             draw_flat(x, y, w, h, col);
             return;
         }
-        use_prog(PROG);
+        let u = rect_program();
         // Rounded corners always take the SDF path, so always give the edge band its bleed.
         let aa = if rad_l >= 0.5 || rad_r >= 0.5 {
             AA_BLEED
         } else {
             0.0
         };
-        glUniform4f(LOC_RECT, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform2f(LOC_SIZE, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform1f(LOC_PAD, aa);
-        glUniform1f(LOC_RADIUS, rad_l);
-        glUniform1f(LOC_RADR, rad_r);
-        glUniform4fv(LOC_COLTOP, 1, col);
-        glUniform4fv(LOC_COLBOT, 1, col);
+        let ext = set_rect(u.rect, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform2f(u.size, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform1f(u.pad, aa);
+        glUniform1f(u.radius, rad_l);
+        glUniform1f(u.rad_r, rad_r);
+        glUniform4fv(u.col_top, 1, col);
+        glUniform4fv(u.col_bot, 1, col);
         // A single colour: no ramp to quantise, so the policy answers 0 and the branch is skipped.
-        glUniform1f(LOC_FOCUS, 0.0);
-        glUniform1f(LOC_RIMW, 0.0);
-        glUniform4f(LOC_RIMCOL, 0.0, 0.0, 0.0, 0.0); // no edge-sheen (default)
-        glUniform1f(LOC_RIMTOP, 0.0);
-        glUniform1f(LOC_RGB_CAP, 1.0); // no rim, glow or ring to hold
-        pill_off();
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glUniform1f(u.focus, 0.0);
+        glUniform1f(u.rimw, 0.0);
+        glUniform4f(u.rimcol, 0.0, 0.0, 0.0, 0.0); // no edge-sheen (default)
+        glUniform1f(u.rimtop, 0.0);
+        glUniform1f(u.rgb_cap, 1.0); // no rim, glow or ring to hold
+        pill_off(&u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
 }
 
@@ -1963,23 +2883,23 @@ pub fn draw_rrect_sheened(
         return;
     }
     unsafe {
-        use_prog(PROG);
+        let u = rect_program();
         let aa = AA_BLEED;
-        glUniform4f(LOC_RECT, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform2f(LOC_SIZE, w + 2.0 * aa, h + 2.0 * aa);
-        glUniform1f(LOC_PAD, aa);
-        glUniform1f(LOC_RADIUS, rad_l);
-        glUniform1f(LOC_RADR, rad_r);
-        glUniform4fv(LOC_COLTOP, 1, col);
-        glUniform4fv(LOC_COLBOT, 1, col);
+        let ext = set_rect(u.rect, x - aa, y - aa, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform2f(u.size, w + 2.0 * aa, h + 2.0 * aa);
+        glUniform1f(u.pad, aa);
+        glUniform1f(u.radius, rad_l);
+        glUniform1f(u.rad_r, rad_r);
+        glUniform4fv(u.col_top, 1, col);
+        glUniform4fv(u.col_bot, 1, col);
         // A single colour: no ramp to quantise, so the policy answers 0 and the branch is skipped.
-        glUniform1f(LOC_FOCUS, 0.0);
-        glUniform1f(LOC_RIMW, rimw);
-        glUniform4fv(LOC_RIMCOL, 1, rimcol);
-        glUniform1f(LOC_RIMTOP, rimtop);
-        glUniform1f(LOC_RGB_CAP, rgb_cap);
-        pill_off();
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glUniform1f(u.focus, 0.0);
+        glUniform1f(u.rimw, rimw);
+        glUniform4fv(u.rimcol, 1, rimcol);
+        glUniform1f(u.rimtop, rimtop);
+        glUniform1f(u.rgb_cap, rgb_cap);
+        pill_off(&u);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
 }
 
@@ -2041,9 +2961,9 @@ pub fn draw_shadow(
         let (bands, n) = shadow_bands([qx, qy, qw, qh], inner, target_map().2);
         let (cx, cy) = (qx + qw * 0.5, qy + qh * 0.5);
         for r in &bands[..n] {
-            glUniform4f(SL_RECT, r[0], r[1], r[2], r[3]);
+            let ext = set_rect(SL_RECT, r[0], r[1], r[2], r[3]);
             glUniform4f(SL_MAP, r[0] - cx, r[1] - cy, r[2], r[3]);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         }
     }
 }
@@ -2147,7 +3067,7 @@ pub fn spring(pos: *mut f32, vel: *mut f32, target: f32, k: f32, dt: f32) {
         *vel = (*vel - w * b * dt) * e;
         // Every animation in the app lands here or in `spring_zeta`, which is what lets
         // `plx_machine::idle` know EXACTLY whether the screen is still moving without any screen opting in.
-        plx_machine::idle::note_spring(*pos, target, *vel);
+        plx_machine::motion::report::note_spring(*pos, target, *vel);
     }
 }
 
@@ -2173,7 +3093,7 @@ pub fn spring_zeta(pos: *mut f32, vel: *mut f32, target: f32, k: f32, zeta: f32,
         let b = (v0 + z * w * x0) / wd;
         *pos = target + e * (a * c + b * s);
         *vel = e * ((b * wd - z * w * a) * c - (a * wd + z * w * b) * s);
-        plx_machine::idle::note_spring(*pos, target, *vel); // see the note in `spring`
+        plx_machine::motion::report::note_spring(*pos, target, *vel); // see the note in `spring`
     }
 }
 
@@ -2240,14 +3160,15 @@ pub fn draw_number(mut n: i32, right_x: f32, y: f32, s: f32, col: *const f32) {
 }
 
 // ---- image program: RGBA textures (posters/logos/backdrop) with rounded corners ----
-pub fn init_image() {
+pub fn init_image() -> Result<(), GfxFault> {
     unsafe {
         IPROG = match link_program(VS_IMG.as_ptr(), FS_IMG.as_ptr()) {
-            Some(p) => p,
-            None => {
+            Ok(p) => p,
+            Err(GfxFault::Link) => {
                 log("image prog link failed");
-                return;
+                return Ok(());
             }
+            Err(fault) => return Err(fault),
         };
         IL_RECT = glGetUniformLocation(IPROG, c"u_trect".as_ptr());
         IL_SCREEN = glGetUniformLocation(IPROG, c"u_tscreen".as_ptr());
@@ -2297,152 +3218,97 @@ pub fn init_image() {
         if std::ptr::addr_of!(FOCUS_IMAGE).read().is_none() {
             log("focus image prog unavailable — focused cards keep the plain look");
         }
+        FOCUS_INTERIOR = link_optional_program(VS_FOCUS.as_ptr(), FS_TEX_GLOSS.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            let uniforms = ImageUniforms {
+                rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                card: loc(c"u_card"), rimw: -1, rimcol: -1,
+                shinv: -1, shcol: -1, focus: loc(c"u_focus"),
+            };
+            use_prog(program);
+            glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+            glUniform1i(loc(c"u_tex"), 0);
+            (program, uniforms)
+        });
+
+        INSET_IMAGE = link_optional_program(VS_FOCUS.as_ptr(), FS_INSET.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            let uniforms = ImageUniforms {
+                rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                card: loc(c"u_card"), rimw: loc(c"u_rimw"), rimcol: loc(c"u_rimcol"),
+                shinv: loc(c"u_shinv"), shcol: loc(c"u_shcol"), focus: loc(c"u_focus"),
+            };
+            use_prog(program);
+            glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
+            glUniform1i(loc(c"u_tex"), 0);
+            glUniform1i(loc(c"u_next"), 1);
+            (program, uniforms, loc(c"u_inset"))
+        });
+        if std::ptr::addr_of!(INSET_IMAGE).read().is_none() {
+            log("inset image prog unavailable - contained art keeps its two plain quads");
+        }
 
         PLAIN_IMAGE = link_optional_program(VS_IMG.as_ptr(), FS_TEX.as_ptr()).map(|program| {
             let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
             use_prog(program);
             glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
             glUniform1i(loc(c"u_tex"), 0);
-            (program, PlainUniforms { rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect") })
+            (program, PlainUniforms { rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"), rc: -1, rr: -1 })
         });
         if std::ptr::addr_of!(PLAIN_IMAGE).read().is_none() {
             log("plain image prog unavailable — square-cornered pictures and card interiors stay on the image program");
         }
-
-        ART_WASH = link_optional_program(VS_ART_WASH.as_ptr(), FS_ART_WASH.as_ptr()).map(|prog| {
-            let loc = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
-            // Binds `prog`, which the two constant uniforms below are then written to.
-            let dither = dither_uniforms(prog);
-            glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
+        PLAIN_IMAGE_RC = link_optional_program(VS_IMG_RC.as_ptr(), FS_TEX_RC.as_ptr()).map(|program| {
+            let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+            use_prog(program);
+            glUniform2f(loc(c"u_tscreen"), SCR_W, SCR_H);
             glUniform1i(loc(c"u_tex"), 0);
-            ArtWashProgram {
-                prog,
-                rect: loc(c"u_rect"),
-                corners: [loc(c"u_atl"), loc(c"u_atr"), loc(c"u_abr"), loc(c"u_abl")],
-                art: loc(c"u_art"),
-                uvrect: loc(c"u_uvrect"),
-                tint: loc(c"u_tint"),
-                ink: loc(c"u_ink"),
-                inka: loc(c"u_inka"),
-                dither,
-            }
+            (program, PlainUniforms {
+                rect: loc(c"u_trect"), tint: loc(c"u_tint"), uvrect: loc(c"u_uvrect"),
+                rc: loc(c"u_rc"), rr: loc(c"u_rr"),
+            })
         });
-        if std::ptr::addr_of!(ART_WASH).read().is_none() {
+        PLAIN_RC_SEEN = u32::MAX;
+        if let Some((program, _)) = std::ptr::addr_of!(PLAIN_IMAGE_RC).read() {
+            rclip_masked_program(program);
+        }
+        if std::ptr::addr_of!(PLAIN_IMAGE_RC).read().is_none() {
+            log("plain image rclip prog unavailable — icons under a rounded clip are bounded by its scissor box only");
+        }
+
+        let init_art_wash = |vs: &CStr| -> Option<ArtWashProgram> {
+            link_optional_program(vs.as_ptr(), FS_ART_WASH.as_ptr()).map(|prog| {
+                let loc = |name: &CStr| glGetUniformLocation(prog, name.as_ptr());
+                // Binds `prog`, which the two constant uniforms below are then written to.
+                let dither = dither_uniforms(prog);
+                glUniform2f(loc(c"u_screen"), SCR_W, SCR_H);
+                glUniform1i(loc(c"u_tex"), 0);
+                ArtWashProgram {
+                    prog,
+                    rect: loc(c"u_rect"),
+                    corners: [loc(c"u_atl"), loc(c"u_atr"), loc(c"u_abr"), loc(c"u_abl")],
+                    art: loc(c"u_art"),
+                    uvrect: loc(c"u_uvrect"),
+                    tint: loc(c"u_tint"),
+                    ink: loc(c"u_ink"),
+                    inka: loc(c"u_inka"),
+                    scrim: ScrimLoc::of(prog),
+                    dither,
+                }
+            })
+        };
+        ART_WASH = init_art_wash(VS_ART_WASH);
+        ART_WASH_EDGE = init_art_wash(VS_ART_WASH_EDGE);
+        ART_WASH_BLOCKS = init_art_wash(VS_ART_WASH_BLOCKS);
+        SCRIM_SENT[2] = scrim::GroundShade::NONE;
+        SCRIM_SENT[3] = scrim::GroundShade::NONE;
+        if !art_wash_ok() {
             log("art-wash prog unavailable — the wash and its artwork stay two passes");
         }
 
         use_prog(PROG);
     }
-}
-
-/// Link the hero-ground program. A failure is not fatal and is not a hole in the picture: the
-/// caller keeps the four-quad path, which is what every build has always drawn.
-///
-/// **LAZY, called from [`draw_hero_ground`]'s first draw rather than from [`init_image`].** This
-/// program serves ONE experiment behind one dev trigger, and `devtriggers` is compiled out of a
-/// release build — so linking it at boot would compile and link a shader that build can never
-/// reach, on every launch, for a path that does not exist in it. Deferring it also means an
-/// ordinary dev boot that never arms the trigger pays nothing either.
-fn init_hero() {
-    unsafe {
-        HERO_TRIED = true;
-        HPROG = match link_program(VS_IMG.as_ptr(), FS_HERO.as_ptr()) {
-            Some(p) => p,
-            None => {
-                log("hero-ground prog link failed — the four-quad hero path stays");
-                return;
-            }
-        };
-        HL_RECT = glGetUniformLocation(HPROG, c"u_trect".as_ptr());
-        HL_SCREEN = glGetUniformLocation(HPROG, c"u_tscreen".as_ptr());
-        HL_TINT = glGetUniformLocation(HPROG, c"u_tint".as_ptr());
-        HL_UVRECT = glGetUniformLocation(HPROG, c"u_uvrect".as_ptr());
-        HL_TEX = glGetUniformLocation(HPROG, c"u_tex".as_ptr());
-        HL_ORG = glGetUniformLocation(HPROG, c"u_org".as_ptr());
-        HL_INK = glGetUniformLocation(HPROG, c"u_ink".as_ptr());
-        HL_RAMP = glGetUniformLocation(HPROG, c"u_ramp".as_ptr());
-        HL_RAMPA = glGetUniformLocation(HPROG, c"u_rampa".as_ptr());
-        HL_WEDGE = glGetUniformLocation(HPROG, c"u_wedge".as_ptr());
-        use_prog(HPROG);
-        glUniform2f(HL_SCREEN, SCR_W, SCR_H);
-        glUniform1i(HL_TEX, 0);
-    }
-}
-
-/// Is the hero-ground program usable? `false` means its link failed and the caller must draw the
-/// art and the scrims the way it always has.
-#[inline]
-pub fn hero_ground_ok() -> bool {
-    // Not `HPROG != 0`: the link has not been attempted until the first draw, so before that the
-    // honest answer is "nothing has refused it yet". A refusal latches through `HERO_TRIED`.
-    unsafe { HPROG != 0 || !HERO_TRIED }
-}
-
-/// Draw the hero ground: the art quad `(x,y,w,h)` with the atmospheric ramp and the corner wedge
-/// evaluated per fragment. `ramp` is `(y0, knee, alpha_at_knee, alpha_at_foot)` and `wedge` is
-/// `(peak, width, feather_top, feather_knee)`, both in authored pixels with the alphas already
-/// carrying the painter's cascade. See `fs_hero.frag` for the composite this replaces.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_hero_ground(
-    tex: c_uint,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-    tint: *const f32,
-    ink: *const f32,
-    ramp: [f32; 4],
-    wedge: [f32; 4],
-) {
-    if tex == 0 || culled(x, y, w, h) {
-        return;
-    }
-    // THE LINK IS ATTEMPTED BEFORE THE LEDGER IS TOLD ANYTHING. The caller has already skipped
-    // both `backdrop_art` and the scrim block on the strength of `hero_ground_ok`, which answers
-    // optimistically until the first attempt — so a program that turns out not to link must be
-    // discovered here, not after this quad has been booked as drawn. Booking first left the
-    // ledger carrying an `image` quad that was never submitted, on the one frame where the
-    // picture also lost its hero entirely.
-    unsafe {
-        if !HERO_TRIED {
-            init_hero();
-        }
-        if HPROG == 0 {
-            return;
-        }
-    }
-    if gate(Class::Image, x, y, w, h) {
-        return;
-    }
-    // Reciprocals on the CPU: Midgard has no uniform pre-shader, so a divide written in the
-    // fragment shader is paid on every one of two million fragments (the same fold `draw_tex_impl`
-    // makes for the card composite's `shinv`).
-    let inv = |d: f32| if d.abs() > 0.001 { 1.0 / d } else { 0.0 };
-    unsafe {
-        use_prog(HPROG);
-        glUniform4fv(HL_TINT, 1, tint);
-        glUniform4fv(HL_INK, 1, ink);
-        glUniform4f(HL_UVRECT, 0.0, 0.0, 1.0, 1.0);
-        glUniform2f(HL_ORG, x + w * 0.5, y + h * 0.5);
-        glUniform4f(
-            HL_RAMP,
-            ramp[0],
-            inv(ramp[1] - ramp[0]),
-            ramp[1],
-            inv(SCR_H - ramp[1]),
-        );
-        glUniform2f(HL_RAMPA, ramp[2], ramp[3] - ramp[2]);
-        glUniform4f(
-            HL_WEDGE,
-            wedge[0],
-            inv(wedge[1]),
-            wedge[2],
-            inv(wedge[3] - wedge[2]),
-        );
-        glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform4f(HL_RECT, x, y, w, h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    }
+    Ok(())
 }
 
 /// Can the wash carry its artwork in one pass? `false` means the caller draws [`draw_ambient`] and
@@ -2450,7 +3316,11 @@ pub fn draw_hero_ground(
 #[inline]
 pub fn art_wash_ok() -> bool {
     // SAFETY: written once at init on the render thread, read on the render thread.
-    unsafe { std::ptr::addr_of!(ART_WASH).read().is_some() }
+    unsafe {
+        std::ptr::addr_of!(ART_WASH).read().is_some()
+            && std::ptr::addr_of!(ART_WASH_EDGE).read().is_some()
+            && std::ptr::addr_of!(ART_WASH_BLOCKS).read().is_some()
+    }
 }
 
 /// **The wash with a photograph dissolved into it, in ONE opaque pass**: the four-corner field
@@ -2475,7 +3345,8 @@ pub fn art_wash_ok() -> bool {
 /// values at its own corners — the field is bilinear, so that is exact), already through the
 /// painter's cascade exactly as [`draw_ambient`] takes them; `tint` is the art's, likewise; and
 /// `ink`/`inka` the screen's ramp over both, exactly as [`draw_ambient_inked`] takes it (zero
-/// alphas for none).
+/// alphas for none), and `scrim` the ground scrim over both with the same ink
+/// ([`scrim::GroundShade::NONE`] for none).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_art_wash(
     (x, y, w, h): (f32, f32, f32, f32),
@@ -2486,16 +3357,34 @@ pub fn draw_art_wash(
     tint: *const f32,
     ink: [f32; 3],
     inka: [f32; 2],
+    scrim: &scrim::GroundShade,
 ) {
+    let has_scrim = !scrim.is_none() && scrim.reaches([x, y, w, h]);
     // SAFETY: render thread; see `art_wash_ok`.
-    let Some(g) = (unsafe { std::ptr::addr_of!(ART_WASH).read() }) else { return };
+    let (g, slot) = unsafe {
+        if !has_scrim {
+            (std::ptr::addr_of!(ART_WASH).read(), None)
+        } else if scrim.is_edge() {
+            match std::ptr::addr_of!(ART_WASH_EDGE).read() {
+                Some(g) => (Some(g), Some(2usize)),
+                None => (std::ptr::addr_of!(ART_WASH).read(), None),
+            }
+        } else {
+            match std::ptr::addr_of!(ART_WASH_BLOCKS).read() {
+                Some(g) => (Some(g), Some(3usize)),
+                None => (std::ptr::addr_of!(ART_WASH).read(), None),
+            }
+        }
+    };
+    let Some(g) = g else { return };
     if tex == 0 || culled(x, y, w, h) || gate(Class::Ambient, x, y, w, h) {
         return;
     }
+    let mesh = plan_ground_mesh(w, h, scrim, has_scrim);
     let inv = |d: f32| if d.abs() > 0.001 { 1.0 / d } else { 0.0 };
     unsafe {
         use_prog(g.prog);
-        glUniform4f(g.rect, x, y, w, h);
+        let ext = set_rect(g.rect, x, y, w, h);
         for (loc, c) in g.corners.iter().zip(corners) {
             glUniform4f(*loc, c[0], c[1], c[2], 1.0);
         }
@@ -2505,8 +3394,11 @@ pub fn draw_art_wash(
         glUniform4fv(g.tint, 1, tint);
         glUniform3f(g.ink, ink[0], ink[1], ink[2]);
         glUniform2f(g.inka, inka[0], inka[1]);
+        if let Some(slot) = slot {
+            send_scrim(slot, g.scrim, scrim);
+        }
         glBindTexture(GL_TEXTURE_2D, tex);
-        draw_field_mesh();
+        draw_scrim_mesh(mesh, ext);
     }
 }
 
@@ -2521,7 +3413,7 @@ pub fn draw_art_wash(
 /// of a logical one, and the textures are rasterised at `n`x to match, so that is what it snaps to.
 #[inline]
 pub fn snap(v: f32) -> f32 {
-    #[cfg(feature = "hostsim")]
+    #[cfg(feature = "sim")]
     {
         let n = plx_base::surface::render_scale();
         if n > 1 {
@@ -2531,9 +3423,11 @@ pub fn snap(v: f32) -> f32 {
     v.round()
 }
 
-/// Upload a straight-alpha RGBA8 bitmap (`w`×`h`, tightly packed) into a GL texture. Reuses
-/// `prev` if non-zero (re-specs it), else allocates a new id. Returns the texture id. Used for
-/// image-subtitle (PGS/VobSub) overlays and the text glyph-cache textures. Main-thread only.
+/// Upload an RGBA8 bitmap (`w`×`h`, tightly packed) into a GL texture. Reuses `prev` if non-zero
+/// (re-specs it), else allocates a new id. Returns the texture id. The bytes are neither converted
+/// nor interpreted: image-subtitle (PGS/VobSub) overlays and the text glyph-cache textures are
+/// straight alpha and drawn with [`draw_tex`]; the libass regions are premultiplied and drawn with
+/// [`draw_tex_premultiplied`]. Main-thread only.
 pub fn upload_rgba(prev: c_uint, w: c_int, h: c_int, pixels: *const u8) -> c_uint {
     unsafe {
         let mut tex = prev;
@@ -2797,8 +3691,12 @@ static mut WARM_TARGET: Option<Option<(c_uint, c_uint)>> = None;
 /// lldb — `EXC_BAD_ACCESS` inside `libGL.dylib`, not anywhere in this crate). The device and the
 /// simulator both keep the real delete (`cfg(not(test))` is false for both — the ARM cross build
 /// doesn't run `cargo test`, and `make sim` boots through a live SDL/GL context before anything
-/// calls this), so nothing about actual texture lifetime on either target changes. Removing this
-/// guard resurrects the crash the moment a host test calls `delete_tex` with a nonzero id again.
+/// calls this), so nothing about actual texture lifetime on either target changes.
+///
+/// `crate::gl_boundary` has since made this boundary structural: EVERY GL import is inert in a
+/// host test build, so removing the guard immediately below would no longer resurrect the crash on
+/// its own. It stays because it is also what keeps the ledger's delete from reaching a driver, and
+/// because the reasoning above is the finding the whole boundary rests on.
 pub fn delete_tex(tex: c_uint) {
     if tex != 0 {
         tex_ledger::deleted(tex);
@@ -2885,6 +3783,26 @@ fn plain_texture_program<P>(plain: Option<P>, overridden: bool, radius: f32) -> 
     plain.filter(|_| !overridden && takes_plain_exit(radius))
 }
 
+/// The plain texture program a draw starts from: the ROUNDED-CLIP variant while a clip is live and it
+/// linked, else the plain one (`None` when neither did, or no clip is live and it did not link). The
+/// choice [`plain_texture_program`] then admits or refuses for the draw's own radius and override is
+/// made on whichever this returns, so a rounded card under a clip still keeps the image program.
+#[inline]
+fn plain_program_for_clip<P>(plain: Option<P>, masked: Option<P>, clipped: bool) -> Option<P> {
+    if clipped { masked.or(plain) } else { plain }
+}
+
+/// The plain texture program a split card's INTERIOR piece draws with: `unmasked` (never the
+/// clip's variant, [`plain_program_for_clip`]) when the card carries no `overridden` program. The
+/// ring pieces stay on the draw's image program, which has no rounded-clip slot, so a card is
+/// either wholly bounded by its scissor or wholly masked: its middle is not cut by a lens's round
+/// edge while its ring is cut by the scissor's rectangle. The interior has radius 0, so it always
+/// takes the plain exit ([`plain_texture_program`]).
+#[inline]
+fn interior_plain_program<P>(unmasked: Option<P>, overridden: bool) -> Option<P> {
+    plain_texture_program(unmasked, overridden, 0.0)
+}
+
 /// Bind the plain texture program for one quad and send it everything it reads that changes from
 /// draw to draw: the quad, the source window and the tint (its screen size and sampler unit were
 /// set at link time). Uniforms persist per program, so all three go on every call.
@@ -2894,6 +3812,9 @@ unsafe fn bind_plain_image(program: c_uint, loc: PlainUniforms, tint: *const f32
     glUniform4fv(loc.tint, 1, tint);
     glUniform4f(loc.uvrect, uv[0], uv[1], uv[2], uv[3]);
     glUniform4f(loc.rect, quad[0], quad[1], quad[2], quad[3]);
+    if loc.rc >= 0 {
+        rclip_upload(loc.rc, loc.rr, std::ptr::addr_of_mut!(PLAIN_RC_SEEN));
+    }
 }
 
 /// `u_focus`, the focused tile's lit-glass edge AND its risen shadow (see `fs_img.frag`'s FOCUS
@@ -3006,7 +3927,8 @@ fn draw_tex_core_in(
         // card's interior piece below. It is chosen here, after `gate` has booked the quad and
         // before the card-path ledger below books the card, and neither depends on it: the
         // ledger counts the same draws with either program behind them.
-        let plain = std::ptr::addr_of!(PLAIN_IMAGE).read();
+        let plain_unmasked = std::ptr::addr_of!(PLAIN_IMAGE).read();
+        let plain = plain_program_for_clip(plain_unmasked, std::ptr::addr_of!(PLAIN_IMAGE_RC).read(), rclip().is_some());
         if let Some((program, loc)) = plain_texture_program(plain, image.is_some(), radius) {
             bind_plain_image(program, loc, tint, uv, quad);
         } else {
@@ -3025,6 +3947,7 @@ fn draw_tex_core_in(
             glUniform4f(loc.rect, qx, qy, qw, qh);
         }
         glBindTexture(GL_TEXTURE_2D, tex);
+        let mut focus_split = false;
         let boxes = match card {
             CardCut::None => None,
             CardCut::Whole(path) => {
@@ -3032,7 +3955,28 @@ fn draw_tex_core_in(
                 if card_whole_refused(path, masked_part) {
                     return;
                 }
-                None
+                if path == CardPath::Focus
+                    && card_split()
+                    && radius >= 0.5
+                    && std::ptr::addr_of!(FOCUS_IMAGE).read().is_some_and(|(fp, _)| fp == program)
+                    && std::ptr::addr_of!(FOCUS_INTERIOR).read().is_some()
+                {
+                    let card_rect = [
+                        qx + qw * 0.5 - chw,
+                        qy + qh * 0.5 - dy - chh,
+                        2.0 * chw,
+                        2.0 * chh,
+                    ];
+                    match card_boxes([qx, qy, qw, qh], card_rect, radius.max(12.0), rimw) {
+                        Ok(b) => {
+                            focus_split = true;
+                            Some(b)
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                }
             }
             CardCut::Pieces(rect) => match card_boxes([qx, qy, qw, qh], rect, radius, rimw) {
                 Ok(boxes) => {
@@ -3046,10 +3990,14 @@ fn draw_tex_core_in(
             },
         };
         let Some(boxes) = boxes else {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(quad));
             return;
         };
-        let plan = card_plan(&boxes, LIVE_SCISSOR, masked_part);
+        let plan = if focus_split {
+            card_plan(&boxes, LIVE_SCISSOR, |_| false)
+        } else {
+            card_plan(&boxes, LIVE_SCISSOR, masked_part)
+        };
         // A card wholly outside the clip the caller holds, or whose every piece a `drawmask` leg
         // refuses, shades nothing: leave the scissor alone.
         if plan.pieces.iter().all(Option::is_none) {
@@ -3063,15 +4011,29 @@ fn draw_tex_core_in(
             // else through the image program with a `u_card.z` of 0, the shader's own plain exit.
             // A still-fused card's interior is neither: its override keeps it on the still program
             // (`plain_texture_program` refuses it), whose `u_card.z` of 0 exits through `stillOver`.
+            // The UNMASKED plain program, never the clip's variant: the ring is on the image program,
+            // which has no clip slot, and a card is masked wholly or bounded by its scissor wholly.
             if piece.interior {
-                match plain_texture_program(plain, image.is_some(), 0.0) {
-                    Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
-                    None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                if focus_split {
+                    if let Some((fprog, floc)) = std::ptr::addr_of!(FOCUS_INTERIOR).read() {
+                        use_prog(fprog);
+                        glUniform4fv(floc.tint, 1, tint);
+                        glUniform4f(floc.uvrect, uv[0], uv[1], uv[2], uv[3]);
+                        glUniform4fv(floc.card, 1, image_card_geometry(chw, chh, radius).as_ptr());
+                        let uf = image_focus_geometry(focus, chw, chh, dy);
+                        glUniform3f(floc.focus, uf[0], uf[1], uf[2]);
+                        glUniform4f(floc.rect, qx, qy, qw, qh);
+                    }
+                } else {
+                    match interior_plain_program(plain_unmasked, image.is_some()) {
+                        Some((program, loc)) => bind_plain_image(program, loc, tint, uv, quad),
+                        None => glUniform4fv(loc.card, 1, image_card_geometry(chw, chh, 0.0).as_ptr()),
+                    }
                 }
             }
             let b = piece.scissor;
             glScissor(b[0], b[1], b[2] - b[0], b[3] - b[1]);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Quad(quad));
         }
         // The clip the caller had (a scrolling list's, a source pass's box) is theirs: put it back,
         // through the two functions that keep `LIVE_SCISSOR` honest.
@@ -3274,7 +4236,7 @@ fn draw_tex_impl(
     // never onto all of it unless that is what `crop` says (a cover crop keeps the aspect).
     let uv = uv_compose(crop, uv_rect_padded(w, h, sides, top, qw, qh));
     let shinv = if shblur > 0.0 { 0.5 / shblur } else { 0.0 };
-    // An explicit `image` override (the still-fusion program) always wins — it is a whole different
+    // An explicit `image` override (the still-fusion, dissolve and inset programs) always wins — it is a whole different
     // specialization, never the plain/focus choice below. Otherwise, only a draw that is actually
     // focused or risen reaches for `FOCUS_IMAGE`; every other draw passes `None`, which
     // `draw_tex_core_in` resolves. A rounded resting card keeps drawing through the smaller `IPROG`
@@ -3348,6 +4310,34 @@ pub fn draw_tex_uv(
     );
 }
 
+/// The tint [`draw_tex_premultiplied`] gives the shader for a STRAIGHT-alpha `tint` `[r, g, b, a]`:
+/// `[r * a, g * a, b * a, a]`. The texel is `(rgb * A, A)`, so texel x tint is `(rgb * A * r * a, A * a)`:
+/// the colour a straight draw of the straight texel `(rgb, A)` blends in `r * a * A`, and the alpha it
+/// blends with, `A * a`. A fade (`a` below 1) and an ink (`r`, `g`, `b` below 1) therefore dim a
+/// premultiplied picture exactly as they dim a straight one; scaling the colour alone would leave the
+/// picture as opaque as before.
+pub fn premultiplied_tint(tint: [f32; 4]) -> [f32; 4] {
+    [tint[0] * tint[3], tint[1] * tint[3], tint[2] * tint[3], tint[3]]
+}
+
+/// **Draw a texture that holds PREMULTIPLIED RGBA** (`(rgb * a, a)` per texel, no channel above its
+/// alpha) as one square-cornered quad: `(x, y, w, h)` in logical px, `tint` the STRAIGHT ink and fade
+/// `[r, g, b, a]` every other primitive takes ([`premultiplied_tint`] turns it into the shader's).
+/// It blends `(ONE, ONE_MINUS_SRC_ALPHA)` and restores the ordinary blend, so the framebuffer comes out
+/// as a straight-alpha draw of the same picture would have left it (the unit test
+/// `a_premultiplied_draw_leaves_the_framebuffer_a_straight_draw_would` pins that to one code value)
+/// without the texture ever being converted to straight alpha, and bilinear filtering of it
+/// averages colour weighted by coverage, so a soft edge is not darkened by its transparent neighbours.
+///
+/// This is the draw for a producer that composes in premultiplied space (the libass facade's regions,
+/// `src/ass.c`); an image or glyph texture uploaded straight (PGS and VobSub bitmaps, the glyph cache)
+/// stays on [`draw_tex`]. A premultiplied texture drawn there is too dark at every soft edge.
+pub fn draw_tex_premultiplied(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint: [f32; 4]) {
+    let tint = premultiplied_tint(tint);
+    let _blend = PremultipliedBlend::enter();
+    draw_tex_uv(tex, UV_FULL, x, y, w, h, 0.0, tint.as_ptr());
+}
+
 /// Two equally sized images through the ordinary card compositor. One coverage/opacity
 /// calculation follows the image mix. A failed optional shader leaves the caller's static image.
 #[allow(clippy::too_many_arguments)]
@@ -3394,19 +4384,88 @@ pub fn draw_tex_carded_blend(tex: c_uint, next: c_uint, mix: f32, crop: [f32; 4]
     }
 }
 
-/// **Simulator only: composite `tex` UNDER everything drawn so far this frame** — the television
-/// compositor's arithmetic for its hardware video plane beneath our UI plane. The UI plane holds
-/// premultiplied colour over a transparent clear (see the blend note in the GL setup above), so
-/// the panel shows `ui.rgb + video.rgb * (1 - ui.a)`; drawing the picture with
-/// `(ONE_MINUS_DST_ALPHA, ONE)` computes exactly that, and leaves the surface opaque. Used by
-/// `player::sim_video` for the screenshot pipeline's player figure; restores the app's blend.
-#[cfg(feature = "hostsim")]
-pub fn draw_under(tex: c_uint, x: f32, y: f32, w: f32, h: f32) {
+/// **A FOCUSED card whose art is contained: the card's backdrop texture `tex` (windowed by `crop`
+/// to the whole card) with the picture `inner_tex` laid whole in the placed box `inner`
+/// (`x, y, w, h`), composed INSIDE the one card pass.** The rim glow, the sheen and glare crown and
+/// the gloss ramp of a focused card are computed in that pass from the card's own outline, so they
+/// light the whole tile; the picture drawn as a second quad over a card pass painted over them
+/// inside its box (the side glow, the top gloss step).
+///
+/// `tint` inks the whole card (the picture and its backdrop) and carries its fade. Returns `false`,
+/// drawing nothing, when the draw is not a focused or risen one (a resting card has no glow, crown or
+/// gloss to lose, though the picture's edge covers the constant 1px sheen where it touches the tile,
+/// and the caller's two plain quads are the cheaper program) or the specialization did not link; the
+/// caller then draws those two quads.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tex_carded_inset(tex: c_uint, inner_tex: c_uint, inner: [f32; 4], crop: [f32; 4],
+    x: f32, y: f32, w: f32, h: f32, radius: f32, tint: *const f32,
+    rimw: f32, rimcol: *const f32, pad: f32, blur: f32, shcol: *const f32, f: f32, dy: f32) -> bool {
+    if tex == 0 || inner_tex == 0 || inner[2] <= 0.0 || inner[3] <= 0.0 || !wants_focus_program(f, dy) {
+        return false;
+    }
+    // SAFETY: the same render-thread-only lifecycle as the other image specializations.
+    let Some((program, uniforms, loc_inset)) = (unsafe { std::ptr::addr_of!(INSET_IMAGE).read() }) else {
+        return false;
+    };
+    // The picture's box from the CARD's centre, and its inverse size: the shader's own coordinate is
+    // card-centred (`v_p` shifted by the shadow's dy), so the CPU folds the placement once here.
+    let inset = [
+        inner[0] + inner[2] * 0.5 - (x + w * 0.5),
+        inner[1] + inner[3] * 0.5 - (y + h * 0.5),
+        1.0 / inner[2],
+        1.0 / inner[3],
+    ];
+    note_card(x, y, w, h, pad, dy);
+    // SAFETY: as above.
     unsafe {
-        glBlendFuncSeparate(GL_ONE_MINUS_DST_ALPHA, GL_ONE, GL_ONE_MINUS_DST_ALPHA, GL_ONE);
-        draw_tex(tex, x, y, w, h, 0.0, [1.0f32; 4].as_ptr());
+        use_prog(program);
+        glUniform4f(loc_inset, inset[0], inset[1], inset[2], inset[3]);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, inner_tex);
+        glActiveTexture(GL_TEXTURE0);
+        draw_tex_impl(tex, crop, x, y, w, h, radius, tint, rimw, rimcol, pad, blur, shcol, f, dy,
+            Some((program, uniforms)));
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+    true
+}
+
+/// Run `draw` with the simulator's compositor blend ([`straighten::UNDER`]) set and the app's own put
+/// back after.
+#[cfg(feature = "sim")]
+fn under_blend(draw: impl FnOnce()) {
+    let [src_rgb, dst_rgb, src_a, dst_a] = straighten::UNDER.gl();
+    unsafe {
+        glBlendFuncSeparate(src_rgb, dst_rgb, src_a, dst_a);
+        draw();
         glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     }
+}
+
+/// **Simulator only: composite `tex` UNDER everything drawn so far this frame** — the television
+/// compositor's arithmetic for its hardware video plane beneath our UI plane, which is STRAIGHT alpha:
+/// `panel = ui.rgb * ui.a + video * (1 - ui.a)`, measured on the dev set. The factors are
+/// [`straighten::UNDER`], `(ONE_MINUS_DST_ALPHA, DST_ALPHA)` for colour, and they leave the surface
+/// opaque. This is the compositor, not the intended picture: a premultiplied frame handed to it comes
+/// out darker by its own alpha, which is the television's fault and exactly what the straighten pass
+/// ([`straighten::straighten_surface`], run first) removes, so the simulator shows both. Used by
+/// `app::adapters::hostsim::sim_video` for the screenshot pipeline's player figure and, with no
+/// picture, by [`draw_under_black`]; restores the app's blend.
+#[cfg(feature = "sim")]
+pub fn draw_under(tex: c_uint, x: f32, y: f32, w: f32, h: f32) {
+    under_blend(|| draw_tex(tex, x, y, w, h, 0.0, [1.0f32; 4].as_ptr()));
+}
+
+/// **Simulator only: the same compositor over an empty plane** — black. A bound-plane frame is
+/// straightened (the pass has no simulator switch), so it has to go through the compositor model
+/// whether or not the simulator holds a decoded picture, or a screenshot would read the straight
+/// buffer itself.
+#[cfg(feature = "sim")]
+pub fn draw_under_black() {
+    let black = [0.0f32, 0.0, 0.0, 1.0];
+    under_blend(|| draw_rect(0.0, 0.0, SCR_W, SCR_H, 0.0, 0.0, black.as_ptr(), black.as_ptr(), 0.0, 1.0));
 }
 
 /// **A texture the renderer fills once and serves as one quad**, in one of two modes. They share the
@@ -3458,6 +4517,25 @@ pub struct FrameCache {
     /// where it was drawn, and the pixels are PREMULTIPLIED (the frame is drawn onto a transparent
     /// clear, so what the blend leaves is `(rgb * a, a)`).
     region: [c_int; 4],
+    /// **The retained FROST** (a glass menu's body): a blur of the page snapshot's `frost_rect`, its
+    /// own texture and FBO, at 1/8 of that rect. Built ONCE per snapshot ([`frost_build_owed`](Self::frost_build_owed)
+    /// at the head of a later frame), never per frame, and given back by [`release_frost`](Self::release_frost).
+    /// `frost_key` is the snapshot's epoch it was built from, `frost_want` the region the standing
+    /// menu asked for, `frost_off` the latch after a failed build.
+    frost: c_uint,
+    frost_fbo: c_uint,
+    frost_dim: (c_int, c_int),
+    frost_rect: [c_int; 4],
+    frost_key: u32,
+    frost_want: Option<[c_int; 4]>,
+    frost_off: bool,
+    /// **The frost's BODY**: the retained frost dimmed by the modal dim and held under its ceiling, the
+    /// texture the menu's glass actually draws ([`frost_read`](Self::frost_read)), at the frost's own
+    /// size and orientation. Baked by [`frost_bake_owed`](Self::frost_bake_owed) at the head of a frame
+    /// whenever its inputs ([`BodyKey`]) change, and given back with the frost.
+    body: c_uint,
+    body_fbo: c_uint,
+    body_key: Option<BodyKey>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -3476,7 +4554,239 @@ impl FrameCache {
             prev: 0,
             prev_w: 0,
             prev_h: 0,
+            frost: 0,
+            frost_fbo: 0,
+            frost_dim: (0, 0),
+            frost_rect: [0; 4],
+            frost_key: 0,
+            frost_want: None,
+            frost_off: false,
+            body: 0,
+            body_fbo: 0,
+            body_key: None,
         }
+    }
+
+    /// The standing menu's settled panel, `[x, y, w, h]` authored px: the region the frost is owed over.
+    pub fn frost_want(&mut self, panel: [f32; 4]) {
+        self.frost_want = Some(frost_region(panel));
+    }
+
+    /// The frost as the glass reads it: its texture and canvas rect, whatever snapshot it was built
+    /// from (a stale one is kept until its replacement lands). `None`: none yet, or it failed.
+    ///
+    /// The texture is the BODY ([`frost_bake_owed`](Self::frost_bake_owed)): what the glass draws is the
+    /// frost already dimmed and capped, so a frost with no bake yet answers `None` (the field ground)
+    /// rather than an undimmed, uncapped picture the composite has no code to fix.
+    pub fn frost_read(&self) -> Option<(c_uint, [f32; 4], u32)> {
+        (self.frost != 0 && self.frost_rect[2] > 0 && self.body != 0 && self.body_key.is_some()).then(|| {
+            let r = self.frost_rect;
+            (self.body, [r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32], self.frost_key)
+        })
+    }
+
+    /// Could a frost be built at all (no latched failure, an FBO backend, and the glass program's frost
+    /// variant linked, [`glass_frost_linked`]: a menu whose frost nobody can draw keeps the field
+    /// ground and its heavier face)? Host tests' stand-in says no.
+    pub fn frost_possible(&self) -> bool {
+        !self.off && !self.fbo_off && !self.frost_off && glass_frost_linked()
+    }
+
+    /// Is the baked body the one for `dim`, the dim the glass is about to draw under? `false` is a body
+    /// baked from a PREDICTION that did not hold (the dim's field latched after the frame's head): the
+    /// glass draws it for this one frame and the next head's bake replaces it.
+    pub fn frost_body_for(&self, dim: Option<backdrop::Dim>) -> bool {
+        self.body_key.is_some_and(|k| k.dim == BodyKey::dim_key(dim))
+    }
+
+    /// Is the frost the one for snapshot `key` over the region the menu wants?
+    pub fn frost_fresh(&self, key: u32) -> bool {
+        self.frost != 0 && self.frost_key == key && self.frost_want == Some(self.frost_rect)
+    }
+
+    /// Give the frost's texture back: it goes with its host.
+    pub fn release_frost(&mut self) {
+        if self.frost_fbo != 0 {
+            // SAFETY: render thread, current context, like every GL resource here.
+            unsafe { glDeleteFramebuffers(1, &self.frost_fbo) };
+            self.frost_fbo = 0;
+        }
+        delete_tex(self.frost);
+        self.frost = 0;
+        self.frost_rect = [0; 4];
+        self.frost_want = None;
+        if self.body_fbo != 0 {
+            // SAFETY: as above.
+            unsafe { glDeleteFramebuffers(1, &self.body_fbo) };
+            self.body_fbo = 0;
+        }
+        delete_tex(self.body);
+        self.body = 0;
+        self.body_key = None;
+    }
+
+    /// **Build the frost a standing menu is owed**, if the page snapshot (epoch `key`) holds and none
+    /// is fresh for it. Called at the HEAD of a frame (before any draw reaches the frame's
+    /// framebuffer, so there is no mid-frame render-target switch to resolve), which is also always
+    /// a LATER frame than the capture it reads. `true` once a build ran.
+    pub fn frost_build_owed(&mut self, key: u32) -> bool {
+        let Some(want) = self.frost_want else { return false };
+        if self.frost_fresh(key) || self.frost_off || !self.valid || self.tex == 0 || self.region != [0; 4] {
+            return false;
+        }
+        if blur_source_pass() || backdrop::discovering() || unsafe { LIVE_SCISSOR }.is_some() {
+            return false;
+        }
+        if video_plane_refuses("FrameCache::frost_build_owed") || !blur_lazy_init() || !glass_frost_linked() {
+            return false;
+        }
+        let ok = profile::phase("glass.frost_build", || unsafe { self.frost_passes(want) });
+        if ok {
+            self.frost_rect = want;
+            self.frost_key = key;
+        } else {
+            self.frost_off = true;
+            log("frost: build failed — menus keep the field ground");
+        }
+        ok
+    }
+
+    /// **Bake the frost's body** if a frost stands and the body is not already the one for `dim` and the
+    /// ceiling `(knee, ceiling)`: the retained frost dimmed by `dim` (the frame's lowest modal dim, as
+    /// the glass would have applied it at composite), THEN held under the ceiling, into [`body`](Self::frost_read)
+    /// at 1/8 resolution (one 240x135 pass). Called at the HEAD of a frame beside
+    /// [`frost_build_owed`](Self::frost_build_owed), before any draw reaches the frame's framebuffer, so
+    /// the frame's render pass is not split. Runs when the snapshot, the dim (every frame of its ramp)
+    /// or the ceiling changed; at rest, never. `true` once a bake ran.
+    ///
+    /// The precondition is "a frost EXISTS", not "the page is held": a closing menu is served the stale
+    /// frost while its dim ramps down, and every frame of that ramp owes a bake.
+    pub fn frost_bake_owed(&mut self, dim: Option<backdrop::Dim>, knee: f32, ceiling: f32) -> bool {
+        if self.frost == 0 || self.frost_rect[2] <= 0 || self.frost_off || self.off {
+            return false;
+        }
+        let cap = frost_cap_uniform(knee, ceiling);
+        let key = BodyKey::of(self.frost_key, self.frost_rect, dim, cap);
+        if self.body_key == Some(key) {
+            return false;
+        }
+        if blur_source_pass() || backdrop::discovering() || unsafe { LIVE_SCISSOR }.is_some() {
+            return false;
+        }
+        if video_plane_refuses("FrameCache::frost_bake_owed") {
+            return false;
+        }
+        let Some((_, _, bake)) = (unsafe { std::ptr::addr_of!(GLASS_FROST).read() }) else { return false };
+        let ok = profile::phase("glass.bake", || unsafe { self.bake_passes(&bake, dim, cap) });
+        if ok {
+            self.body_key = Some(key);
+        } else {
+            self.frost_off = true;
+            self.body_key = None;
+            log("frost: body bake failed — menus keep the field ground");
+        }
+        ok
+    }
+
+    /// The bake's one pass: the frost into the body target with `fs_frost_bake.frag`, the quad's flip
+    /// undone by the program's UV window so the body is stored the way the frost is ([`FROST_BOTTOM_UP`]),
+    /// which is the orientation every glass mapping already assumes.
+    unsafe fn bake_passes(&mut self, bake: &FrostBake, dim: Option<backdrop::Dim>, cap: [f32; 2]) -> bool {
+        let (w8, h8) = self.frost_dim;
+        if w8 <= 0 || h8 <= 0 {
+            return false;
+        }
+        while glGetError() != GL_NO_ERROR {}
+        if self.body == 0 || self.body_fbo == 0 {
+            delete_tex(self.body);
+            let Some((t, f)) = fbo_target(w8, h8, "frost") else { return false };
+            (self.body, self.body_fbo) = (t, f);
+        }
+        glDisable(GL_BLEND);
+        use_prog(bake.prog);
+        glBindFramebuffer(GL_FRAMEBUFFER, self.body_fbo);
+        glViewport(0, 0, w8, h8);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUniform2f(bake.cap, cap[0], cap[1]);
+        match dim.filter(|d| d.tint[3] > 0.0) {
+            Some(d) => {
+                glUniform4f(bake.dim, d.tint[0], d.tint[1], d.tint[2], d.tint[3]);
+                let r = self.frost_rect;
+                let u = snapshot_to_screen([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32], [1.0, 1.0], FROST_BOTTOM_UP);
+                glUniform4f(bake.dim_uv, u[0], u[1], u[2], u[3]);
+                glUniform1f(bake.dim_field, if d.tex != 0 { 1.0 } else { 0.0 });
+                if d.tex != 0 {
+                    glActiveTexture(GL_TEXTURE3);
+                    glBindTexture(GL_TEXTURE_2D, d.tex);
+                    glActiveTexture(GL_TEXTURE0);
+                }
+            }
+            None => {
+                glUniform4f(bake.dim, 0.0, 0.0, 0.0, 0.0);
+                glUniform1f(bake.dim_field, 0.0);
+            }
+        }
+        note_px(Class::Blur, (w8 as f64) * (h8 as f64));
+        glBindTexture(GL_TEXTURE_2D, self.frost);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
+        glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
+        let (vx, vy, vw, vh) = plx_base::surface::viewport();
+        glViewport(vx, vy, vw, vh);
+        glEnable(GL_BLEND);
+        glGetError() == GL_NO_ERROR
+    }
+
+    /// The chain: the snapshot's window to 1/4 (four taps one authored px out: the exact 4x4 box),
+    /// to 1/8 (one bilinear tap on the shared corner: the 2x2 box), then [`FROST_TAPS`] at 1/8. The
+    /// last pass lands in the retained texture; the scratch targets are given back. See
+    /// [`FROST_TAPS`] for sigma. Every pass is a full quad into an exactly-sized target with BPROG, the
+    /// live chain's own shader, so the orientation rule is [`blur_bottom_up`] of [`FROST_PASSES`].
+    unsafe fn frost_passes(&mut self, want: [c_int; 4]) -> bool {
+        let [rx, ry, rw, rh] = want;
+        if rw < 8 || rh < 8 || rw % 8 != 0 || rh % 8 != 0 {
+            return false;
+        }
+        let ((w4, h4), (w8, h8)) = ((rw / 4, rh / 4), (rw / 8, rh / 8));
+        while glGetError() != GL_NO_ERROR {}
+        if self.frost == 0 || self.frost_dim != (w8, h8) {
+            self.release_frost();
+            let Some((t, f)) = fbo_target(w8, h8, "frost") else { return false };
+            (self.frost, self.frost_fbo, self.frost_dim) = (t, f, (w8, h8));
+        }
+        let Some((t4, f4)) = fbo_target(w4, h4, "frost") else { return false };
+        let Some((ts, fs)) = fbo_target(w8, h8, "frost") else {
+            glDeleteFramebuffers(1, &f4);
+            delete_tex(t4);
+            return false;
+        };
+        glDisable(GL_BLEND);
+        use_prog(BPROG);
+        let pass = |fbo: c_uint, src: c_uint, w: c_int, h: c_int, uv: [f32; 4], texel: [f32; 2]| {
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glViewport(0, 0, w, h);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glUniform4f(BL_UVRECT, uv[0], uv[1], uv[2], uv[3]);
+            glUniform2f(BL_TEXEL, texel[0], texel[1]);
+            note_px(Class::Blur, (w as f64) * (h as f64));
+            glBindTexture(GL_TEXTURE_2D, src);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
+        };
+        // The snapshot is bottom-up: the region's bottom edge sits at v = 1 - (y + h) / H.
+        let win = [rx as f32 / SCR_W, 1.0 - (ry + rh) as f32 / SCR_H, rw as f32 / SCR_W, rh as f32 / SCR_H];
+        pass(f4, self.tex, w4, h4, win, [1.0 / SCR_W, 1.0 / SCR_H]);
+        pass(self.frost_fbo, t4, w8, h8, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0]);
+        let (d1, d2) = (FROST_TAPS[0], FROST_TAPS[1]);
+        pass(fs, self.frost, w8, h8, [0.0, 0.0, 1.0, 1.0], [d1 / w8 as f32, d1 / h8 as f32]);
+        pass(self.frost_fbo, ts, w8, h8, [0.0, 0.0, 1.0, 1.0], [d2 / w8 as f32, d2 / h8 as f32]);
+        glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
+        let (vx, vy, vw, vh) = plx_base::surface::viewport();
+        glViewport(vx, vy, vw, vh);
+        glEnable(GL_BLEND);
+        glDeleteFramebuffers(1, &f4);
+        glDeleteFramebuffers(1, &fs);
+        delete_tex(t4);
+        delete_tex(ts);
+        glGetError() == GL_NO_ERROR
     }
 
     /// Copy the framebuffer into the retained second slot. `false` (nothing retained) in a blur
@@ -3530,6 +4840,7 @@ impl FrameCache {
         self.valid = false;
         self.checked = false;
         self.region = [0; 4];
+        self.release_frost();
     }
 
     /// Draw the second slot across the canvas at `alpha`, over what is drawn so far.
@@ -3687,7 +4998,11 @@ impl FrameCache {
                 clip_target: CLIP_TARGET,
                 cull: CULL_RECT,
                 clear: CLEAR_COLOR,
+                rclip: rclip(),
             };
+            // The fill draws a page layer into the region's own texture: a rounded clip held by the
+            // frame is not that layer's, and the guard puts it back.
+            rclip_set(None);
             // Authored y counts down from the canvas top and GL's rows count up, so the rect's bottom
             // edge sits `vh - y - h` rows above the canvas bottom, which must land on the target's row 0.
             let (ox, oy) = (-x, -(vh - y - h));
@@ -3716,7 +5031,7 @@ impl FrameCache {
 
     /// Put the region on the frame as ONE textured quad with its top-left at `at`, `tint` being the
     /// PREMULTIPLIED group tint `[g, g, g, a]` (`g` = the colour gain times the alpha): the texture
-    /// holds `(rgb * a, a)`, so the blend is `(ONE, ONE_MINUS_SRC_ALPHA)` ([`StillBlend`]) and the
+    /// holds `(rgb * a, a)`, so the blend is `(ONE, ONE_MINUS_SRC_ALPHA)` ([`PremultipliedBlend`]) and the
     /// tint scales colour AND alpha. Unlike [`draw_alpha`](Self::draw_alpha) this is page CONTENT, not
     /// the page itself: it does not lift [`page_frozen`], so a frozen host refuses it as it refuses
     /// every other primitive.
@@ -3725,7 +5040,7 @@ impl FrameCache {
             return false;
         }
         let (w, h) = (self.region[2] as f32, self.region[3] as f32);
-        let _blend = StillBlend::enter();
+        let _blend = PremultipliedBlend::enter();
         draw_tex_core(
             Class::Image, self.tex, at[0], at[1], w, h, frame_cache_uv(), 0.0, tint.as_ptr(), 0.0,
             NO_RIM.as_ptr(), w * 0.5, h * 0.5, 0.0, NO_RIM.as_ptr(), 0.0, 0.0, None,
@@ -3791,7 +5106,8 @@ impl FrameCache {
 
     pub fn resident_bytes(&self) -> usize {
         let one = |t: c_uint, w: c_int, h: c_int| if t == 0 { 0 } else { w as usize * h as usize * 4 };
-        one(self.tex, self.w, self.h) + one(self.prev, self.prev_w, self.prev_h)
+        one(self.tex, self.w, self.h) + one(self.prev, self.prev_w, self.prev_h) + one(self.frost, self.frost_dim.0, self.frost_dim.1)
+            + one(self.body, self.frost_dim.0, self.frost_dim.1)
     }
 
     /// Draw the cached viewport across the authored canvas. A framebuffer copy is bottom-up;
@@ -3845,7 +5161,7 @@ fn frame_cache_uv() -> [f32; 4] {
 }
 
 /// A [`FrameCache::render_region`] in progress: dropping it puts back everything the fill borrowed
-/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the clear colour) and rebinds the
+/// (the viewport, [`CLIP_TARGET`], [`CULL_RECT`], the scissor box, the rounded clip, the clear colour) and rebinds the
 /// frame's framebuffer. `BLUR_IN_PASS` is never touched: the region is drawn at full resolution, as
 /// the frame is.
 pub struct RegionTarget {
@@ -3854,6 +5170,7 @@ pub struct RegionTarget {
     clip_target: Option<(c_int, c_int, f32, c_int, c_int)>,
     cull: Option<[f32; 4]>,
     clear: [f32; 4],
+    rclip: Option<RClip>,
 }
 
 impl Drop for RegionTarget {
@@ -3862,6 +5179,7 @@ impl Drop for RegionTarget {
         unsafe {
             CLIP_TARGET = self.clip_target;
             CULL_RECT = self.cull;
+            rclip_set(self.rclip);
             let (vx, vy, vw, vh) = plx_base::surface::viewport();
             glViewport(vx, vy, vw, vh);
             match self.scissor {
@@ -3879,6 +5197,12 @@ impl Drop for RegionTarget {
 /// the picture the texture holds. Both Under posters pages ask for the SAME picture (a page whose art
 /// is still dissolving has no key and draws live, it never asks for a different one), so one slot
 /// serves a push and a pop; a picture that changes is a new key and one fill.
+///
+/// **One slot means one picture on screen at a time, by design.** The two callers never stand on the
+/// same frame: the Under posters preview (a 668x564 rect, 1.4 MiB) is Settings', and Home's parked
+/// backdrop (the whole canvas, 1928x1088, 8.0 MiB: `Painter::cached_ground`) is Home's, drawn under
+/// nothing that asks for the preview. A page that did ask for both in one frame would refill the
+/// texture, at its other size, on each ask: correct, and dearer than drawing live.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RegionSlot {
     key: Option<u64>,
@@ -3962,6 +5286,30 @@ fn region_mix(key: u64, extent: [c_int; 4]) -> u64 {
     extent.iter().fold(key, |h, v| (h ^ (*v as u32 as u64)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
+/// **A cached GROUND's name, with the renderer's own state folded in.** A caller names a picture by
+/// what IT holds (`Painter::cached_ground` hands over the name and the texture ids the picture
+/// samples); what only the renderer knows is added here, where it is held:
+/// each texture's revision ([`tex_ledger::revision`]: a texture re-specified under the same name is
+/// another picture) and the two program switches the ground's paths read ([`art_wash_ok`] and
+/// [`wash_ink_ok`]: which of the one-pass or layered draws the picture is made of). A screen reads
+/// none of them, so its name holds only the screen's own state.
+pub fn region_ground_key(key: u64, textures: &[c_uint]) -> u64 {
+    ground_key_of(key, textures, art_wash_ok(), wash_ink_ok())
+}
+
+/// [`region_ground_key`] over the switches it was handed (the pure part: a host build has neither
+/// program, so the one rule that reads them is pinned with them as arguments).
+fn ground_key_of(key: u64, textures: &[c_uint], art_wash: bool, wash_ink: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    for tex in textures {
+        (*tex, tex_ledger::revision(*tex)).hash(&mut h);
+    }
+    (art_wash, wash_ink).hash(&mut h);
+    h.finish()
+}
+
 /// **Paint a rect of the page once, then serve it as one textured quad.** `key` names the picture:
 /// it must change with everything `paint` draws (`None`: the picture is not settled, draw it live).
 /// `rect` is where the picture stands on the PAGE (`x, y, w, h` logical px), `shift` the painter's
@@ -4037,9 +5385,12 @@ pub fn region_paint(
 }
 
 /// A frame ended: if no page asked for the region during it, the texture goes back to the driver
-/// (1.4 MiB that nothing is showing), and the next ask fills again. Called once per presented frame,
-/// beside the other frame-end hooks. A push, a pop and a transition between the two pages ask on every
-/// frame (one page or the other always draws), so it never frees mid-transition.
+/// (1.4 MiB for the Under posters preview, 8.0 MiB for Home's backdrop, that nothing is showing), and
+/// the next ask fills again. Called once per presented frame,
+/// beside the other frame-end hooks. A push, a pop and a transition between the two Under posters pages
+/// ask on every frame (one page or the other always draws), so the preview never frees mid-transition.
+/// Home's backdrop asks only through a plain painter (`Painter::is_plain`), so a Home dip or slide frame
+/// does not ask and the texture goes back until the first plain frame fills it again.
 pub fn region_frame_end() {
     REGION.with(|cell| {
         let Ok(mut set) = cell.try_borrow_mut() else { return };
@@ -4149,17 +5500,19 @@ fn still_fusion_eligible(tex: c_uint, tint: [f32; 4], available: bool) -> bool {
     tex != 0 && tint == [1.0; 4] && available
 }
 
-/// The still program emits premultiplied RGB, and so does a region cache's quad
-/// ([`FrameCache::draw_region`]): its texture holds `(rgb * a, a)`. Restore the ordinary blend even
-/// during unwinding; no caller and no following text/overlay draw inherits this primitive's private state.
-struct StillBlend;
-impl StillBlend {
+/// The blend of a draw whose fragment colour is already PREMULTIPLIED: `(ONE, ONE_MINUS_SRC_ALPHA)`.
+/// The still program emits premultiplied RGB, a region cache's quad ([`FrameCache::draw_region`])
+/// samples a texture that holds `(rgb * a, a)`, and so does any texture [`draw_tex_premultiplied`] is
+/// handed. Restore the ordinary blend even during unwinding; no caller and no following text/overlay
+/// draw inherits this primitive's private state.
+struct PremultipliedBlend;
+impl PremultipliedBlend {
     fn enter() -> Self {
         unsafe { glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
         Self
     }
 }
-impl Drop for StillBlend {
+impl Drop for PremultipliedBlend {
     fn drop(&mut self) {
         unsafe { glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA); }
     }
@@ -4192,7 +5545,7 @@ pub fn draw_tex_carded_still(
         glUniform4fv(loc_col, 1, scrim.as_ptr());
     }
     note_card(x, y, w, h, pad, dy);
-    let _blend = StillBlend::enter();
+    let _blend = PremultipliedBlend::enter();
     draw_tex_impl(tex, crop, x, y, w, h, radius, tint.as_ptr(), rimw, rimcol.as_ptr(), pad,
         shblur, shcol.as_ptr(), f, dy, Some((program, uniforms)));
     true
@@ -4936,43 +6289,252 @@ fn chamfer() -> ([f32; 4], [f32; 3]) {
 }
 
 static mut GPROG: c_uint = 0;
-static mut GL_RECT: c_int = 0;
-static mut GL_SCREEN: c_int = 0;
-static mut GL_UVRECT: c_int = 0;
-static mut GL_TEX: c_int = 0;
-static mut GL_TINT: c_int = 0;
-static mut GL_RADIUS: c_int = 0;
-static mut GL_CH: c_int = 0;
-static mut GL_UVPX: c_int = 0;
-static mut GL_BEVEL: c_int = 0;
-static mut GL_LENS: c_int = 0;
-static mut GL_EDGE: c_int = 0;
-static mut GL_LIGHT: c_int = 0;
-static mut GL_SPEC: c_int = 0;
-static mut GL_DITHER_AMT: c_int = 0;
-static mut GL_SCRIM_TOP: c_int = 0;
-static mut GL_SCRIM_BOT: c_int = 0;
-static mut GL_RIMCOL_G: c_int = 0;
-static mut GL_RIMLIT_G: c_int = 0;
-static mut GL_RIMW_G: c_int = 0;
-static mut GL_SHARP: c_int = 0;
-static mut GL_SHARP_RECT: c_int = 0;
-static mut GL_SHARP_PX: c_int = 0;
-static mut GL_SHARPW: c_int = 0;
-static mut GL_RIMCLEAR: c_int = 0;
-static mut GL_DEEP: c_int = 0;
-static mut GL_SOURCE_ALPHA: c_int = 0;
-static mut GL_SOURCE_GROUND: c_int = 0;
-static mut GL_DIM: c_int = 0;
-static mut GL_DIM_UV: c_int = 0;
-static mut GL_DIM_FIELD: c_int = 0;
-static mut GL_DIM_TEX: c_int = 0;
-static mut GL_DIM_SHARP: c_int = 0;
-static mut GL_WASH_ON: c_int = 0;
-static mut GL_WASH_UV: c_int = 0;
-/// `u_wash_tl`, `u_wash_tr`, `u_wash_br`, `u_wash_bl`.
-static mut GL_WASH_K: [c_int; 4] = [0; 4];
-static mut GL_WASH_W: c_int = 0;
+
+/// The glass program's uniform locations ([`FS_GLASS`] behind [`VS_IMG_DITHERED`]): one `Copy` struct,
+/// so the FROST variant ([`GLASS_FROST`], the same source behind `PLX_FROST`) carries its own — two
+/// programs linked from one source are not promised the same locations. Obtained by value
+/// from [`glass_program`] and nowhere else, which binds the program the draw calls for. The same
+/// shape as [`RectUniforms`]; `-1` is a location GL ignores.
+///
+/// `boff`, `mrg`, `mrg_rk`, `mrg_tint`, `clear`: a morphing menu glass's join, the colour the joined
+/// shape wears and the clarity ([`GlassMorph`]: a morphing menu sets only the join, its clarity is
+/// always 0; clarity 1 is the profile chip's lift on the host snapshot). Uniforms are per-program
+/// state, so EVERY draw of a glass program sets them: the ones at their off values (no offset, `k` 0,
+/// tint amount 0, clear 0) are today's glass. `wash_k` is `u_wash_tl`, `u_wash_tr`, `u_wash_br`, `u_wash_bl`.
+#[derive(Clone, Copy)]
+struct GlassUniforms {
+    rect: c_int,
+    screen: c_int,
+    uvrect: c_int,
+    tex: c_int,
+    tint: c_int,
+    radius: c_int,
+    ch: c_int,
+    uvpx: c_int,
+    bevel: c_int,
+    lens: c_int,
+    edge: c_int,
+    light: c_int,
+    spec: c_int,
+    scrim_top: c_int,
+    scrim_bot: c_int,
+    rimcol: c_int,
+    rimlit: c_int,
+    rimw: c_int,
+    sharp: c_int,
+    sharp_rect: c_int,
+    sharp_px: c_int,
+    sharpw: c_int,
+    rimclear: c_int,
+    boff: c_int,
+    mrg: c_int,
+    mrg_rk: c_int,
+    mrg_tint: c_int,
+    clear: c_int,
+    deep: c_int,
+    source_alpha: c_int,
+    source_ground: c_int,
+    dim: c_int,
+    dim_uv: c_int,
+    dim_field: c_int,
+    dim_tex: c_int,
+    dim_sharp: c_int,
+    wash_on: c_int,
+    wash_uv: c_int,
+    wash_w: c_int,
+    dither_amt: c_int,
+    wash_k: [c_int; 4],
+}
+
+impl GlassUniforms {
+    const NONE: GlassUniforms = GlassUniforms {
+        rect: 0,
+        screen: 0,
+        uvrect: 0,
+        tex: 0,
+        tint: 0,
+        radius: 0,
+        ch: 0,
+        uvpx: 0,
+        bevel: 0,
+        lens: 0,
+        edge: 0,
+        light: 0,
+        spec: 0,
+        scrim_top: 0,
+        scrim_bot: 0,
+        rimcol: 0,
+        rimlit: 0,
+        rimw: 0,
+        sharp: 0,
+        sharp_rect: 0,
+        sharp_px: 0,
+        sharpw: 0,
+        rimclear: 0,
+        boff: 0,
+        mrg: 0,
+        mrg_rk: 0,
+        mrg_tint: 0,
+        clear: 0,
+        deep: 0,
+        source_alpha: 0,
+        source_ground: 0,
+        dim: 0,
+        dim_uv: 0,
+        dim_field: 0,
+        dim_tex: 0,
+        dim_sharp: 0,
+        wash_on: 0,
+        wash_uv: 0,
+        wash_w: 0,
+        dither_amt: 0,
+        wash_k: [0; 4],
+    };
+
+    /// Look every location up in `program`, and give it its dither tile (`u_dither_tex` on unit 2).
+    unsafe fn of(program: c_uint) -> GlassUniforms {
+        let loc = |name: &CStr| glGetUniformLocation(program, name.as_ptr());
+        GlassUniforms {
+            rect: loc(c"u_trect"),
+            screen: loc(c"u_tscreen"),
+            uvrect: loc(c"u_uvrect"),
+            tex: loc(c"u_tex"),
+            tint: loc(c"u_tint"),
+            radius: loc(c"u_iradius"),
+            ch: loc(c"u_ch"),
+            uvpx: loc(c"u_uvpx"),
+            bevel: loc(c"u_bevel"),
+            lens: loc(c"u_lens"),
+            edge: loc(c"u_edge"),
+            light: loc(c"u_light"),
+            spec: loc(c"u_spec"),
+            scrim_top: loc(c"u_scrim_top"),
+            scrim_bot: loc(c"u_scrim_bot"),
+            rimcol: loc(c"u_rimcol"),
+            rimlit: loc(c"u_rimlit"),
+            rimw: loc(c"u_rimw"),
+            sharp: loc(c"u_sharp"),
+            sharp_rect: loc(c"u_sharp_rect"),
+            sharp_px: loc(c"u_sharp_px"),
+            sharpw: loc(c"u_sharpw"),
+            rimclear: loc(c"u_rimclear"),
+            boff: loc(c"u_boff"),
+            mrg: loc(c"u_mrg"),
+            mrg_rk: loc(c"u_mrg_rk"),
+            mrg_tint: loc(c"u_mrg_tint"),
+            clear: loc(c"u_clear"),
+            deep: loc(c"u_deep"),
+            source_alpha: loc(c"u_source_alpha"),
+            source_ground: loc(c"u_source_ground"),
+            dim: loc(c"u_dim"),
+            dim_uv: loc(c"u_dim_uv"),
+            dim_field: loc(c"u_dim_field"),
+            dim_tex: loc(c"u_dim_tex"),
+            dim_sharp: loc(c"u_dim_sharp"),
+            wash_on: loc(c"u_wash_on"),
+            wash_uv: loc(c"u_wash_uv"),
+            wash_w: loc(c"u_wash_w"),
+            dither_amt: dither_uniforms(program),
+            wash_k: [c"u_wash_tl", c"u_wash_tr", c"u_wash_br", c"u_wash_bl"].map(loc),
+        }
+    }
+
+    /// The constants a glass program holds for life, set once at link (uniforms are per-program
+    /// state, so none of THESE belongs in the draw): the screen, the snapshot on unit 0, the dim's
+    /// field on unit 3 (0 is the snapshot, 1 the sharp grab, 2 the dither tile; bound per draw, and
+    /// only by a draw that owes a field dim), the rim's second source on unit 1 (only the texture
+    /// bound there changes, and only when a chain is rebuilt), and the material constants. `u_bevel`
+    /// and `u_lens` are the exception and are set per draw — see [`GlassRim`], which is the one thing
+    /// a surface gets to say about the material. `uvpx` is NOT set here: the snapshot is a REGION and
+    /// that ratio moves with it, so it belongs to the draw (`draw_blur_backdrop` says what goes wrong
+    /// if it is left behind).
+    unsafe fn init(&self, program: c_uint) {
+        use_prog(program);
+        glUniform2f(self.screen, SCR_W, SCR_H);
+        glUniform1i(self.tex, 0);
+        glUniform1i(self.dim_tex, 3);
+        glUniform1i(self.sharp, 1);
+        let (edge, light) = chamfer();
+        glUniform4fv(self.edge, 1, edge.as_ptr());
+        glUniform3f(self.light, light[0], light[1], light[2]);
+    }
+}
+
+/// [`GPROG`]'s locations, written once at [`blur_lazy_init`].
+static mut GLASS_UNIFORMS: GlassUniforms = GlassUniforms::NONE;
+/// The glass program for a FROSTED BODY ([`FS_GLASS_FROST`]: `fs_glass.frag` behind
+/// `PLX_FROST`), linked at boot beside the plain one so the first menu open pays no compile hitch.
+/// Bound by [`glass_program`] only for a draw that has a [`GlassFrost`]; `None` (a driver that
+/// refused it) leaves every glass surface on [`GPROG`], and [`glass_frost_linked`] tells the frost's
+/// owner not to build a frost nobody can draw.
+static mut GLASS_FROST: Option<(c_uint, GlassUniforms, FrostBake)> = None;
+/// Lean settled-frost glass program ([`FS_GLASS_SETTLED`]), bound by `draw_glass_frozen` when a
+/// frosted menu is at rest (no morph join, no clear face, no specular lobe).
+static mut GLASS_FROST_SETTLED: Option<(c_uint, GlassUniforms)> = None;
+
+/// **The frost's body bake program** (`fs_frost_bake.frag` on [`VS_IMG`], the blur chain's own vertex
+/// half) and its locations, linked with [`GLASS_FROST`]'s variant and part of the same optional unit: a
+/// driver that refuses either leaves menus the field ground, since the variant's composite no longer
+/// dims or caps the body itself.
+#[derive(Clone, Copy)]
+struct FrostBake {
+    prog: c_uint,
+    trect: c_int,
+    tscreen: c_int,
+    uvrect: c_int,
+    dim: c_int,
+    dim_uv: c_int,
+    dim_field: c_int,
+    cap: c_int,
+}
+
+impl FrostBake {
+    /// Link the bake and set its per-program constants (the full-target quad, its samplers' units).
+    unsafe fn link() -> Option<Self> {
+        let prog = link_optional_program(VS_IMG.as_ptr(), FS_FROST_BAKE.as_ptr())?;
+        let loc = |n: &CStr| glGetUniformLocation(prog, n.as_ptr());
+        let b = Self {
+            prog,
+            trect: loc(c"u_trect"),
+            tscreen: loc(c"u_tscreen"),
+            uvrect: loc(c"u_uvrect"),
+            dim: loc(c"u_dim"),
+            dim_uv: loc(c"u_dim_uv"),
+            dim_field: loc(c"u_dim_field"),
+            cap: loc(c"u_frost_cap"),
+        };
+        use_prog(prog);
+        glUniform1i(loc(c"u_tex"), 0);
+        glUniform1i(loc(c"u_dim_tex"), 3);
+        glUniform2f(b.tscreen, SCR_W, SCR_H);
+        glUniform4f(b.trect, 0.0, 0.0, SCR_W, SCR_H);
+        // The frost texel's own UV with the quad's flip undone: the body is stored the way the frost is.
+        glUniform4f(b.uvrect, 0.0, 1.0, 1.0, -1.0);
+        Some(b)
+    }
+}
+
+/// **The glass program for this draw, bound, with its uniform locations**, and whether it is the
+/// frost variant: the variant when `frost` asks for it and it linked, else the plain program. The
+/// ONLY way a draw obtains the glass program's locations (a draw that wrote the plain program's
+/// locations while the variant is bound would be a silent miss).
+#[inline]
+unsafe fn glass_program(frost: bool) -> (GlassUniforms, bool) {
+    if frost {
+        if let Some((program, u, _)) = std::ptr::addr_of!(GLASS_FROST).read() {
+            use_prog(program);
+            return (u, true);
+        }
+    }
+    use_prog(GPROG);
+    (std::ptr::addr_of!(GLASS_UNIFORMS).read(), false)
+}
+
+/// Is the glass program's frost variant linked? A menu's frost is only built when it is
+/// ([`FrameCache::frost_possible`]); without the variant menus keep the field look and its face.
+pub fn glass_frost_linked() -> bool {
+    unsafe { std::ptr::addr_of!(GLASS_FROST).read().is_some() }
+}
 
 /// Invalidate the scratch snapshot used by the synthetic load dial and navigation experiments.
 /// Live surfaces own separate retained outputs through the frame's layer/region registry.
@@ -5249,7 +6811,10 @@ fn blur_lazy_init() -> bool {
         if (*std::ptr::addr_of!(BLURST)).is_some() {
             return true;
         }
-        BPROG = match link_program(VS_IMG.as_ptr(), FS_BLUR.as_ptr()) {
+        // OPTIONAL, both programs: this runs from the frame (`draw_blur_backdrop`) as well as from
+        // boot, and a frame has no way to return a fault, so a compile rejection degrades exactly
+        // as a link failure does (`link_program` is boot-only).
+        BPROG = match link_optional_program(VS_IMG.as_ptr(), FS_BLUR.as_ptr()) {
             Some(p) => p,
             None => {
                 log("blur: prog link failed — backdrop blur off");
@@ -5270,7 +6835,7 @@ fn blur_lazy_init() -> bool {
         glUniform4f(BL_RECT, 0.0, 0.0, SCR_W, SCR_H);
         glUniform4f(BL_UVRECT, 0.0, 0.0, 1.0, 1.0);
 
-        GPROG = match link_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS.as_ptr()) {
+        GPROG = match link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS.as_ptr()) {
             Some(p) => p,
             None => {
                 log("blur: glass prog link failed — backdrop blur off");
@@ -5278,63 +6843,25 @@ fn blur_lazy_init() -> bool {
                 return false;
             }
         };
-        GL_RECT = glGetUniformLocation(GPROG, c"u_trect".as_ptr());
-        GL_SCREEN = glGetUniformLocation(GPROG, c"u_tscreen".as_ptr());
-        GL_UVRECT = glGetUniformLocation(GPROG, c"u_uvrect".as_ptr());
-        GL_TEX = glGetUniformLocation(GPROG, c"u_tex".as_ptr());
-        GL_TINT = glGetUniformLocation(GPROG, c"u_tint".as_ptr());
-        GL_RADIUS = glGetUniformLocation(GPROG, c"u_iradius".as_ptr());
-        GL_CH = glGetUniformLocation(GPROG, c"u_ch".as_ptr());
-        GL_UVPX = glGetUniformLocation(GPROG, c"u_uvpx".as_ptr());
-        GL_BEVEL = glGetUniformLocation(GPROG, c"u_bevel".as_ptr());
-        GL_LENS = glGetUniformLocation(GPROG, c"u_lens".as_ptr());
-        GL_EDGE = glGetUniformLocation(GPROG, c"u_edge".as_ptr());
-        GL_LIGHT = glGetUniformLocation(GPROG, c"u_light".as_ptr());
-        GL_SPEC = glGetUniformLocation(GPROG, c"u_spec".as_ptr());
-        GL_DITHER_AMT = dither_uniforms(GPROG);
-        GL_SCRIM_TOP = glGetUniformLocation(GPROG, c"u_scrim_top".as_ptr());
-        GL_SCRIM_BOT = glGetUniformLocation(GPROG, c"u_scrim_bot".as_ptr());
-        GL_RIMCOL_G = glGetUniformLocation(GPROG, c"u_rimcol".as_ptr());
-        GL_RIMLIT_G = glGetUniformLocation(GPROG, c"u_rimlit".as_ptr());
-        GL_RIMW_G = glGetUniformLocation(GPROG, c"u_rimw".as_ptr());
-        GL_SHARP = glGetUniformLocation(GPROG, c"u_sharp".as_ptr());
-        GL_SHARP_RECT = glGetUniformLocation(GPROG, c"u_sharp_rect".as_ptr());
-        GL_SHARP_PX = glGetUniformLocation(GPROG, c"u_sharp_px".as_ptr());
-        GL_SHARPW = glGetUniformLocation(GPROG, c"u_sharpw".as_ptr());
-        GL_RIMCLEAR = glGetUniformLocation(GPROG, c"u_rimclear".as_ptr());
-        GL_DEEP = glGetUniformLocation(GPROG, c"u_deep".as_ptr());
-        GL_SOURCE_ALPHA = glGetUniformLocation(GPROG, c"u_source_alpha".as_ptr());
-        GL_SOURCE_GROUND = glGetUniformLocation(GPROG, c"u_source_ground".as_ptr());
-        GL_DIM = glGetUniformLocation(GPROG, c"u_dim".as_ptr());
-        GL_DIM_UV = glGetUniformLocation(GPROG, c"u_dim_uv".as_ptr());
-        GL_DIM_FIELD = glGetUniformLocation(GPROG, c"u_dim_field".as_ptr());
-        GL_DIM_TEX = glGetUniformLocation(GPROG, c"u_dim_tex".as_ptr());
-        GL_DIM_SHARP = glGetUniformLocation(GPROG, c"u_dim_sharp".as_ptr());
-        GL_WASH_ON = glGetUniformLocation(GPROG, c"u_wash_on".as_ptr());
-        GL_WASH_UV = glGetUniformLocation(GPROG, c"u_wash_uv".as_ptr());
-        GL_WASH_K = [c"u_wash_tl", c"u_wash_tr", c"u_wash_br", c"u_wash_bl"]
-            .map(|name| glGetUniformLocation(GPROG, name.as_ptr()));
-        GL_WASH_W = glGetUniformLocation(GPROG, c"u_wash_w".as_ptr());
-        use_prog(GPROG);
-        glUniform2f(GL_SCREEN, SCR_W, SCR_H);
-        glUniform1i(GL_TEX, 0);
-        // The composite-time dim's field, on unit 3 (0 is the snapshot, 1 the sharp grab, 2 the
-        // dither tile). Bound per draw, and only by a draw that owes a field dim.
-        glUniform1i(GL_DIM_TEX, 3);
-        // The rim's second source lives on unit 1 for the life of the program; only the texture
-        // bound there changes, and only when a chain is rebuilt.
-        glUniform1i(GL_SHARP, 1);
-        // Material constants and the orientation term: fixed for the life of the process, and
-        // uniforms are per-program state, so none of THESE belongs in the draw. `u_bevel`/`u_lens`
-        // are the exception and are set per draw — see [`GlassRim`], which is the one thing a
-        // surface gets to say about the material.
-        let (edge, light) = chamfer();
-        glUniform4fv(GL_EDGE, 1, edge.as_ptr());
-        glUniform3f(GL_LIGHT, light[0], light[1], light[2]);
-        // `GL_UVPX` is NOT set here. It was, back when the grab was always the whole screen and one
-        // authored pixel was therefore always `1/SCR_W` of the texture — but the snapshot is a
-        // REGION now and that ratio moves with it, so it belongs to the draw. `draw_blur_backdrop`
-        // says what goes wrong if it is left behind.
+        let plain = GlassUniforms::of(GPROG);
+        plain.init(GPROG);
+        GLASS_UNIFORMS = plain;
+        // The same source behind `PLX_FROST`, for the menus' frosted body. Optional: a compiler that
+        // refuses the variant must cost the menus their frost and not every glass surface its program.
+        GLASS_FROST = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_FROST.as_ptr()).and_then(|program| {
+            let bake = FrostBake::link()?;
+            let u = GlassUniforms::of(program);
+            u.init(program);
+            Some((program, u, bake))
+        });
+        GLASS_FROST_SETTLED = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_SETTLED.as_ptr()).map(|program| {
+            let u = GlassUniforms::of(program);
+            u.init(program);
+            (program, u)
+        });
+        if !glass_frost_linked() {
+            log("glass frost prog unavailable — menus keep the field ground and the heavier face");
+        }
         use_prog(PROG);
 
         let (gx, gy, gw, gh) = plx_base::surface::viewport();
@@ -5624,7 +7151,7 @@ fn blur_snapshot_with_taps(reg: [f32; 4], taps: &[f32]) {
                 let tap = tap * plx_base::surface::render_scale() as f32;
                 glUniform2f(BL_TEXEL, tap / c.sw as f32, tap / c.sh as f32);
                 glBindTexture(GL_TEXTURE_2D, src);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
             });
         }
 
@@ -5648,7 +7175,7 @@ fn blur_snapshot_with_taps(reg: [f32; 4], taps: &[f32]) {
             // The Settings kernel adds an even pair of extra passes, so both the ordinary and
             // modal chains finish in `a`. The assertion at entry keeps that property structural.
             glBindTexture(GL_TEXTURE_2D, c.a);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
         });
 
         glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
@@ -6700,7 +8227,7 @@ static mut CULL_RECT: Option<[f32; 4]> = None;
 // and its two accessors live in `plx_machine::idle`, the machine layer: `idle::invalidate` has to read it,
 // and this module may name that layer but not the reverse. Every primitive below consults it
 // through these two names exactly as it did when the flag was declared here.
-pub use plx_machine::idle::{page_frozen, set_page_frozen};
+pub use plx_machine::motion::report::{page_frozen, set_page_frozen};
 
 thread_local! {
     /// **This frame's picture is a hardware VIDEO PLANE** (restructure spec §9), armed for the
@@ -6740,20 +8267,36 @@ pub fn video_plane_frame() -> bool {
 /// cache is therefore a photograph of transparent black, served back over the video for as long as
 /// the cache lives.
 ///
+/// **The doors also stay shut past the straighten pass** (`straighten.rs`), which is the frame's
+/// last draw while the plane is bound: from then until the next `frame_begin` framebuffer 0 holds
+/// STRAIGHT colour for the television's compositor, not the premultiplied picture every consumer of
+/// a snapshot composites, so a read of it is just as wrong, in another way.
+///
 /// **A debug build PANICS**, because reaching one of these is a structural mistake — a screen that
 /// declared `RenderStrategy::VideoPlane` and then asked for a snapshot — and the picture it
 /// produces on a television is a black rectangle nobody can explain from a log. A release build
 /// logs ONCE and refuses; the once is deliberate, since a door reached at all is reached every
 /// frame and a per-frame line would bury the event log during playback.
 pub fn video_plane_refuses(what: &str) -> bool {
-    if !video_plane_frame() {
+    // **Past the straighten pass the doors are shut too** (`straighten.rs`): the frame's last draw
+    // turned framebuffer 0 into STRAIGHT colour for the compositor, so a read of it is not the
+    // premultiplied picture every consumer composites. The pass is the one deliberate read of the
+    // framebuffer on a video-plane frame, and it caches nothing: it copies into its own texture and
+    // draws straight back.
+    let straight = straighten::straightened();
+    if !video_plane_frame() && !straight {
         return false;
     }
     // Under `cargo test` these doors are driven ON PURPOSE — the point of
     // `a_video_plane_screen_replaces_its_host_and_takes_no_snapshot` is to watch each one refuse —
     // so the assertion is the SHIPPING debug build's, not the harness's.
     #[cfg(all(debug_assertions, not(any(test, feature = "test-support"))))]
-    panic!("{what} on a VIDEO PLANE frame: the plane is not in our framebuffer to sample");
+    {
+        if straight {
+            panic!("{what} after the straighten pass: framebuffer 0 holds straight colour for the compositor");
+        }
+        panic!("{what} on a VIDEO PLANE frame: the plane is not in our framebuffer to sample");
+    }
     #[allow(unreachable_code)]
     {
         if !VIDEO_PLANE_TOLD.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -6799,6 +8342,25 @@ pub fn culled(x: f32, y: f32, w: f32, h: f32) -> bool {
     }
 }
 
+/// Temporarily overrides [`CULL_RECT`] for host tests that exercise source-pass culling without
+/// constructing a GL FBO. Restores the previous rect on drop.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_cull_rect<R>(rect: Option<[f32; 4]>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<[f32; 4]>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            unsafe { CULL_RECT = self.0; }
+        }
+    }
+    let prev = unsafe {
+        let prev = CULL_RECT;
+        CULL_RECT = rect;
+        prev
+    };
+    let _restore = Restore(prev);
+    f()
+}
+
 /// Restores framebuffer 0 and everything the source pass changed, ON EVERY EXIT PATH.
 ///
 /// This is a `Drop` guard and not straight-line code for one specific reason: `home_draw` opens
@@ -6815,6 +8377,7 @@ impl Drop for DirectPass {
             CLIP_TARGET = None;
             CULL_RECT = None;
             scissor_off();
+            rclip_set(None);
             glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
             let (vx, vy, vw, vh) = plx_base::surface::viewport();
             glViewport(vx, vy, vw, vh);
@@ -6933,6 +8496,8 @@ pub fn blur_snapshot_direct(reg: [f32; 4], draw_scene: &mut dyn FnMut()) -> bool
             // Armed before anything else, and disarmed by `DirectPass::drop` however this exits.
             BLUR_IN_PASS = true;
             let _restore = DirectPass;
+            // The replayed page is not the rows a rounded clip was opened for.
+            rclip_set(None);
             glBindFramebuffer(GL_FRAMEBUFFER, c.a_fbo);
             glViewport(vx, vy, c.gw / step, c.gh / step);
             // The viewport places the image; the scissor is what stops the rest of the page
@@ -6990,7 +8555,7 @@ pub fn blur_snapshot_direct(reg: [f32; 4], draw_scene: &mut dyn FnMut()) -> bool
                 note_px(Class::Blur, (tw as f64) * (th as f64));
                 glUniform2f(BL_TEXEL, off / c.sw as f32, off / c.sh as f32);
                 glBindTexture(GL_TEXTURE_2D, src);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
             });
         }
 
@@ -7012,7 +8577,7 @@ pub fn blur_snapshot_direct(reg: [f32; 4], draw_scene: &mut dyn FnMut()) -> bool
                 BLUR_UP_TAP / c.mh as f32,
             );
             glBindTexture(GL_TEXTURE_2D, c.a);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, straighten::Extent::Target);
         });
 
         glBindFramebuffer(GL_FRAMEBUFFER, plx_base::surface::default_fb());
@@ -7073,6 +8638,144 @@ impl GlassFace {
         rim_lit: [0.0; 4],
         rim_w: 1.0,
     };
+}
+
+/// **The second shape a morphing menu's glass is joined to** ([`GlassMorph`]): a rounded rect
+/// (`rect`, corner `radius`) that `fs_glass.frag` unions with the panel through a polynomial smooth
+/// minimum reaching `k` px, so the two read as one body with a neck between them (a metaball).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassMerge {
+    pub rect: Rect,
+    pub radius: f32,
+    pub k: f32,
+    /// The colour the joined shape's face blends toward, straight RGB, and HOW MUCH of it in the
+    /// alpha (0 = the glass's own face, the join as it always was; 1 = this flat colour). The
+    /// shader weighs it per pixel by how much of the pixel is the joined shape rather than the
+    /// panel (the smooth minimum's own blend factor, `1 - hb`), so the neck shades from one face
+    /// into the other. It is an amount, not an opacity: the painter's alpha does not scale it.
+    pub tint: [f32; 4],
+}
+
+/// **What a menu glass does while its morph runs** (`ui::popover_morph::Frame`): optionally JOINED
+/// to a second shape ([`GlassMerge`]) and CLEAR — the sharp page over the whole face instead of the
+/// frosted material. A morphing menu is joined but never clear (its body is the frost on every frame,
+/// `ui::popover_morph`); clarity is the opener chip's lift on the host snapshot, before the field
+/// latches (`ui::widgets::LiftGround::Snapshot`). [`GlassMorph::NONE`] (no join, clarity 0) is the glass
+/// every settled menu and every chip wears, bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassMorph {
+    pub merge: Option<GlassMerge>,
+    /// 0 = the frosted material, 1 = clear (the sharp source over the whole face, no scrim). Held
+    /// at 0 when the draw has no sharp source.
+    pub clear: f32,
+}
+impl GlassMorph {
+    pub const NONE: Self = Self { merge: None, clear: 0.0 };
+
+    /// The quad the glass is drawn on for a body at `(x, y, w, h)`: the body itself, or the
+    /// bounding box of the body and the joined shape, grown by the join's reach (a quarter of `k`
+    /// is the most the smooth minimum can pull the union outward) and the edge's antialiasing.
+    pub fn quad(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
+        let Some(m) = self.merge.filter(|m| m.k > 0.0) else {
+            return Rect::new(x, y, w, h);
+        };
+        let pad = m.k * 0.25 + 2.0;
+        let (x0, y0) = (x.min(m.rect.x) - pad, y.min(m.rect.y) - pad);
+        let (x1, y1) = ((x + w).max(m.rect.x + m.rect.w) + pad, (y + h).max(m.rect.y + m.rect.h) + pad);
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+}
+
+/// **A menu's FROST** (`ui::popover::host`'s retained blur of its frozen page, [`FrameCache::frost_read`]):
+/// the texture the glass body shows INSTEAD of the latched field ground, the canvas rect it holds,
+/// and the body's brightness ceiling. [`GlassFrost::NONE`] (`tex` 0) is the field ground, bit for bit.
+///
+/// The texture is the region's own, [`FROST_PASSES`] flips from the bottom-up snapshot it was drawn from
+/// ([`FROST_BOTTOM_UP`]); the glass samples it through a UV window ([`blur_uv_rect`]) and
+/// `CLAMP_TO_EDGE` is what a fragment of the (rare) overshoot past the region reads, which is the
+/// region's edge texel, so the body never goes black or wraps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassFrost {
+    pub tex: c_uint,
+    /// The canvas rect `tex` holds, authored px `[x, y, w, h]`, top-down.
+    pub rect: [f32; 4],
+    /// The body's soft knee: the brightest channel below this is untouched.
+    pub knee: f32,
+    /// The hard ceiling no body channel reaches (`ui::theme::FROST_BODY_CEILING`); 0 = no cap.
+    pub ceiling: f32,
+    /// The snapshot epoch the frost was built from: a rebuild into the same texture is a different draw.
+    pub rev: u32,
+}
+impl GlassFrost {
+    pub const NONE: Self = Self { tex: 0, rect: [0.0; 4], knee: 0.0, ceiling: 0.0, rev: 0 };
+    /// `(knee, headroom)` of `fs_frost_bake.frag`'s `u_frost_cap`: `y = knee + headroom * o / (o + headroom)`
+    /// above the knee, `o = m - knee`. Slope 1 at the knee and never the ceiling, so a body of 1.0
+    /// lands just under it. `[0, 0]` = no cap.
+    fn cap_uniform(&self) -> [f32; 2] {
+        if self.tex == 0 { [0.0, 0.0] } else { frost_cap_uniform(self.knee, self.ceiling) }
+    }
+    /// The same cap on one body channel, for host tests (the shader's rule on its brightest channel).
+    pub fn cap(&self, m: f32) -> f32 {
+        let [k, d] = self.cap_uniform();
+        if d <= 0.0 { return m; }
+        let o = (m - k).max(0.0);
+        m.min(k) + d * (o / (o + d))
+    }
+}
+
+/// `(knee, headroom)` of `fs_frost_bake.frag`'s `u_frost_cap` for a body ceiling: `[0, 0]` (no cap) when
+/// the ceiling is not above the knee or the knee is not below 1. Pure.
+pub fn frost_cap_uniform(knee: f32, ceiling: f32) -> [f32; 2] {
+    let d = ceiling - knee;
+    if ceiling <= 0.0 || d <= 0.0 || knee >= 1.0 {
+        return [0.0, 0.0];
+    }
+    [knee, d]
+}
+
+/// **What a frost body was baked from**: when this equals the key of a bake that is due, the body
+/// texture is still right and nothing runs. `frost` is the snapshot epoch the blur was built from, `rect`
+/// its region, `dim` the modal dim applied (its field texture, that texture's content revision and the
+/// tint's bits), `cap` the ceiling's `(knee, headroom)` bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BodyKey {
+    frost: u32,
+    rect: [c_int; 4],
+    dim: Option<(u32, u64, [u32; 4])>,
+    cap: [u32; 2],
+}
+
+impl BodyKey {
+    /// The dim's share of the key: none for no dim (or a transparent one), else its field texture, that
+    /// texture's content revision (a field re-latched in place is a different ink) and its tint's bits.
+    fn dim_key(dim: Option<backdrop::Dim>) -> Option<(u32, u64, [u32; 4])> {
+        dim.filter(|d| d.tint[3] > 0.0).map(|d| (d.tex, tex_ledger::revision(d.tex), d.tint.map(f32::to_bits)))
+    }
+    fn of(frost: u32, rect: [c_int; 4], dim: Option<backdrop::Dim>, cap: [f32; 2]) -> Self {
+        Self { frost, rect, dim: Self::dim_key(dim), cap: cap.map(f32::to_bits) }
+    }
+}
+
+/// Passes the frost's chain runs from the bottom-up page snapshot: 1/4, 1/8, then two Kawase taps.
+const FROST_PASSES: usize = 4;
+/// Is the retained frost stored bottom-up? The parity of [`FROST_PASSES`], as the live chain reads its own.
+const FROST_BOTTOM_UP: bool = blur_bottom_up(FROST_PASSES);
+/// The two Kawase offsets at the frost's 1/8 resolution, in texels. Per axis a pass at offset `d`
+/// has variance `d^2 + 1/4` (four bilinear taps on the diagonals), so `[1.5, 2.5]` give
+/// `2.5 + 6.5 = 9` texel^2: sigma 3 texels = 24 px at 1/8, the Gaussian the owner approved.
+const FROST_TAPS: [f32; 2] = [1.5, 2.5];
+/// How far past a menu's settled panel the frost's region reaches, authored px (a multiple of 8):
+/// 72 (3 sigma, where the clamped region edge stops mattering) plus the lens' push and a morph's overshoot.
+pub const FROST_MARGIN: f32 = 120.0;
+
+/// The frost's region for a settled panel `[x, y, w, h]`: grown by [`FROST_MARGIN`], clamped to the
+/// canvas and aligned OUT to multiples of 8, so every 1/8 texel is whole authored pixels. Pure.
+pub fn frost_region(panel: [f32; 4]) -> [c_int; 4] {
+    let lo = |v: f32, max: f32| ((v - FROST_MARGIN).max(0.0).min(max) / 8.0).floor() as c_int * 8;
+    let hi = |v: f32, max: f32| (((v + FROST_MARGIN).min(max).max(0.0)) / 8.0).ceil() as c_int * 8;
+    let (x0, y0) = (lo(panel[0], SCR_W), lo(panel[1], SCR_H));
+    let (x1, y1) = (hi(panel[0] + panel[2], SCR_W), hi(panel[1] + panel[3], SCR_H));
+    [x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)]
 }
 
 /// **Snapshot UV back to the screen**: `(su, sv, ou, ov)` with `screen_uv = uv * (su, sv) + (ou, ov)`
@@ -7194,13 +8897,13 @@ pub fn draw_blur_backdrop(
             (c.rh / 2) as f32 / c.mh as f32,
         ];
         let uv = blur_uv_rect(x, y, w, h, c.reg, span, c.bottom_up);
-        use_prog(GPROG);
+        let (gu, _) = glass_program(false);
         let source_alpha = if retained.as_ref().is_some_and(|image| image.alpha_invariant) {
             live.and_then(|request| backdrop::source_alpha(request.z)).unwrap_or(1.0)
         } else { 1.0 };
         let ground = tokens::CLEAR_RGB;
-        glUniform1f(GL_SOURCE_ALPHA, source_alpha);
-        glUniform3f(GL_SOURCE_GROUND, ground.0, ground.1, ground.2);
+        glUniform1f(gu.source_alpha, source_alpha);
+        glUniform3f(gu.source_ground, ground.0, ground.1, ground.2);
         // THE MODAL DIM, at composite. A band whose dim is the last draw under it filters the
         // UNDIMMED prefix once (`backdrop::dim_deferred` skipped the dim in the replay) and takes
         // this frame's dim here, in `srcRGB`, before the sharp rim mix — the sharp grab is off the
@@ -7214,17 +8917,17 @@ pub fn draw_blur_backdrop(
         };
         match dim {
             Some(d) if d.tint[3] > 0.0 => {
-                glUniform4f(GL_DIM, d.tint[0], d.tint[1], d.tint[2], d.tint[3]);
-                glUniform1f(GL_DIM_FIELD, if d.tex != 0 { 1.0 } else { 0.0 });
+                glUniform4f(gu.dim, d.tint[0], d.tint[1], d.tint[2], d.tint[3]);
+                glUniform1f(gu.dim_field, if d.tex != 0 { 1.0 } else { 0.0 });
                 if d.tex != 0 {
                     let [su, sv, ou, ov] = snapshot_to_screen(c.reg, span, c.bottom_up);
-                    glUniform4f(GL_DIM_UV, su, sv, ou, ov);
+                    glUniform4f(gu.dim_uv, su, sv, ou, ov);
                     glActiveTexture(GL_TEXTURE3);
                     glBindTexture(GL_TEXTURE_2D, d.tex);
                     glActiveTexture(GL_TEXTURE0);
                 }
             }
-            _ => glUniform4f(GL_DIM, 0.0, 0.0, 0.0, 0.0),
+            _ => glUniform4f(gu.dim, 0.0, 0.0, 0.0, 0.0),
         }
         // THE PAGE WASH, as a delta, in the same slot of the same expression (`backdrop::Ground`):
         // the image keeps the wash it was drawn under and the composite owes this frame's
@@ -7237,23 +8940,29 @@ pub fn draw_blur_backdrop(
                 let [rx, ry, rw, rh] = d.rect;
                 // Snapshot UV -> screen UV (0..1 over the canvas) -> the wash's own frame.
                 let (kx, ky) = (SCR_W / rw.max(1.0), SCR_H / rh.max(1.0));
-                glUniform1f(GL_WASH_ON, 1.0);
-                glUniform4f(GL_WASH_UV, su * kx, sv * ky, ou * kx - rx / rw.max(1.0), ov * ky - ry / rh.max(1.0));
-                for (loc, k) in (*std::ptr::addr_of!(GL_WASH_K)).iter().zip(d.corners) {
+                glUniform1f(gu.wash_on, 1.0);
+                glUniform4f(gu.wash_uv, su * kx, sv * ky, ou * kx - rx / rw.max(1.0), ov * ky - ry / rh.max(1.0));
+                for (loc, k) in gu.wash_k.iter().zip(d.corners) {
                     glUniform3f(*loc, k[0], k[1], k[2]);
                 }
-                glUniform2f(GL_WASH_W, d.weight[0], d.weight[1]);
+                glUniform2f(gu.wash_w, d.weight[0], d.weight[1]);
             }
-            None => glUniform1f(GL_WASH_ON, 0.0),
+            None => glUniform1f(gu.wash_on, 0.0),
         }
         // The sharp grab below is off the finished framebuffer: the dim is in it already.
-        glUniform1f(GL_DIM_SHARP, 0.0);
+        glUniform1f(gu.dim_sharp, 0.0);
+        // A live glass is never a morphing menu's: the join and the clear glass are OFF, so a
+        // frozen menu's last draw (the uniforms are the program's) cannot reach this surface.
+        glUniform2f(gu.boff, 0.0, 0.0);
+        glUniform2f(gu.mrg_rk, 0.0, 0.0);
+        glUniform4f(gu.mrg_tint, 0.0, 0.0, 0.0, 0.0);
+        glUniform1f(gu.clear, 0.0);
         // A BLUR is the slowest field the app produces, so the policy is the area test, per draw
         // — moving or not: a panel's glass is a fraction of the screen and the tile is one fetch,
         // and gating it on motion (one day, 2026-09-04) flickered the bands in and out on every
         // appear spring. It was `GLASS_NOISE` (½ LSB, uniform) feeding an unconditional sine
         // hash, then a constant set once at link.
-        glUniform1f(GL_DITHER_AMT, dither_for_field(w, h));
+        glUniform1f(gu.dither_amt, dither_for_field(w, h));
         glBindTexture(GL_TEXTURE_2D, c.out);
         // **Per DRAW, not per init.** This is the UV travelled by one authored screen pixel, and it
         // is what turns the lens's displacement (in px) into a texture offset. It was a boot-time
@@ -7262,7 +8971,7 @@ pub fn draw_blur_backdrop(
         // the 38px lens would have silently become a ~15px one — the rim would still refract, just
         // less, with nothing anywhere to say so.
         glUniform2f(
-            GL_UVPX,
+            gu.uvpx,
             span[0] / c.reg[2],
             if c.bottom_up {
                 -span[1] / c.reg[3]
@@ -7338,10 +9047,10 @@ pub fn draw_blur_backdrop(
             glActiveTexture(GL_TEXTURE0);
         }
         let suv = blur_uv_rect(x, y, w, h, sreg, sspan, true);
-        glUniform4f(GL_SHARP_RECT, suv[0], suv[1], suv[2], suv[3]);
-        glUniform2f(GL_SHARP_PX, sspan[0] / sreg[2], -sspan[1] / sreg[3]);
-        glUniform1f(GL_SHARPW, sharpw);
-        glUniform1f(GL_RIMCLEAR, rim.rimclear());
+        glUniform4f(gu.sharp_rect, suv[0], suv[1], suv[2], suv[3]);
+        glUniform2f(gu.sharp_px, sspan[0] / sreg[2], -sspan[1] / sreg[3]);
+        glUniform1f(gu.sharpw, sharpw);
+        glUniform1f(gu.rimclear, rim.rimclear());
         // `deep` is authored px; the snapshot's own UV-per-authored-pixel is already in hand, and
         // its v may be negative, so the radius is taken on the ABSOLUTE step or the cross collapses
         // to a line on one axis.
@@ -7349,7 +9058,7 @@ pub fn draw_blur_backdrop(
         // **BOTH axes, and it was one for a while.** The cross was offset by `vec2(d, d)` from the
         // U step alone, but an authored pixel is `1/SCR_W` of the texture across and `1/SCR_H` of it
         // down — so the four extra taps landed the full radius sideways and 56% of it vertically,
-        // and the "softer material" was squashed. `GL_UVPX` two lines up already computes the pair;
+        // and the "softer material" was squashed. `gu.uvpx` two lines up already computes the pair;
         // this is the same expression, rectified. The shader reads the ON/OFF state off `.x` now,
         // which is why there is no flag component left to carry.
         let dpx = if deep > 0.0 {
@@ -7358,7 +9067,7 @@ pub fn draw_blur_backdrop(
             0.0
         };
         glUniform2f(
-            GL_DEEP,
+            gu.deep,
             dpx * (span[0] / c.reg[2]).abs(),
             dpx * (span[1] / c.reg[3]).abs(),
         );
@@ -7370,21 +9079,21 @@ pub fn draw_blur_backdrop(
             glActiveTexture(GL_TEXTURE0);
         }
         let (bevel, lens, spec) = rim.params();
-        glUniform1f(GL_BEVEL, bevel);
-        glUniform1f(GL_LENS, lens);
-        glUniform4fv(GL_SPEC, 1, spec.as_ptr());
-        glUniform4fv(GL_TINT, 1, tint);
-        glUniform4fv(GL_SCRIM_TOP, 1, face.scrim_top.as_ptr());
-        glUniform4fv(GL_SCRIM_BOT, 1, face.scrim_bot.as_ptr());
-        glUniform4fv(GL_RIMCOL_G, 1, face.rim.as_ptr());
-        glUniform4fv(GL_RIMLIT_G, 1, face.rim_lit.as_ptr());
-        glUniform1f(GL_RIMW_G, face.rim_w);
-        glUniform4f(GL_UVRECT, uv[0], uv[1], uv[2], uv[3]);
-        glUniform1f(GL_RADIUS, radius);
-        glUniform2f(GL_CH, w * 0.5, h * 0.5);
-        glUniform4f(GL_RECT, x, y, w, h);
+        glUniform1f(gu.bevel, bevel);
+        glUniform1f(gu.lens, lens);
+        glUniform4fv(gu.spec, 1, spec.as_ptr());
+        glUniform4fv(gu.tint, 1, tint);
+        glUniform4fv(gu.scrim_top, 1, face.scrim_top.as_ptr());
+        glUniform4fv(gu.scrim_bot, 1, face.scrim_bot.as_ptr());
+        glUniform4fv(gu.rimcol, 1, face.rim.as_ptr());
+        glUniform4fv(gu.rimlit, 1, face.rim_lit.as_ptr());
+        glUniform1f(gu.rimw, face.rim_w);
+        glUniform4f(gu.uvrect, uv[0], uv[1], uv[2], uv[3]);
+        glUniform1f(gu.radius, radius);
+        glUniform2f(gu.ch, w * 0.5, h * 0.5);
+        let ext = set_rect(gu.rect, x, y, w, h);
         profile::phase("glass.composite", || {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         });
         true
     }
@@ -7394,18 +9103,22 @@ pub fn draw_blur_backdrop(
 /// [`draw_blur_backdrop`] (the face gradient, the rim, the lit edge, the lens), fed two pictures
 /// the frame already holds instead of a blur chain: `ground`, the latched underlay field
 /// (`ui::underlay`'s 60x32 reconstruction of the undimmed host page, mapped over the whole screen
-/// top-down), as the backdrop the panel's body shows, and `sharp`, the host snapshot
-/// (`ui::popover::host`'s one page-sized capture, bottom-up as [`FrameCache`] holds it), as the
-/// rim's sharp source. Neither is taken here and neither is a function of this frame's page:
+/// top-down), as the backdrop the panel's body shows (unless a `frost` stands in for it, below), and
+/// `sharp`, the host snapshot (`ui::popover::host`'s one page-sized capture, bottom-up as
+/// [`FrameCache`] holds it), as the rim's sharp source. Neither is taken here and neither is a function of this frame's page:
 /// nothing is copied off the framebuffer, no source pass runs and no backdrop entry is requested,
 /// so a menu standing over its host costs one panel quad however long it stands, and its morph or
 /// slide moves that quad over pictures that do not change.
 ///
-/// Both pictures are UNDIMMED, so the modal dim the frame drew under the panel is applied to both
-/// at composite (`dim`, the [`backdrop::Dim`] a glass over a live band applies the same way):
-/// blur is linear and the dim's ink is a smooth field, so the panel shows the dimmed page it
-/// stands on. `sharp` 0 draws the single-source material (the host holds no undimmed page this
-/// frame).
+/// Without a `frost`, both pictures are UNDIMMED, so the modal dim the frame drew under the panel
+/// is applied to both at composite (`dim`, the [`backdrop::Dim`] a glass over a live band applies
+/// the same way): blur is linear and the dim's ink is a smooth field, so the panel shows the dimmed
+/// page it stands on. With a `frost` ([`GlassFrost`]: the host's retained blur of its page, on the
+/// frost variant of the glass program) the body is that texture instead of `ground`, the BAKED body
+/// ([`FrameCache::frost_bake_owed`]): already dimmed by the frame's lowest modal dim and held
+/// under its ceiling, so the composite dims only `sharp` (`ground` is still required, and is the
+/// body again when the frost variant did not link). `sharp` 0 draws the single-source material
+/// (the host holds no undimmed page this frame).
 ///
 /// Returns whether the material was handled, a culled or `drawmask`ed quad included (as
 /// [`draw_field_panel`] answers). `false` — no glass program, no ground, a video-plane frame —
@@ -7422,6 +9135,10 @@ fn frozen_dim_field(ground: c_uint, dim_tex: c_uint) -> f32 {
     }
 }
 
+/// The draw [the block above](frozen_dim_field) describes, for a body at `(x, y, w, h)`. `morph`
+/// is [`GlassMorph::NONE`] for every menu at rest and every chip; a MORPHING menu joins the body to
+/// a second shape and/or draws it clear (`fs_glass.frag`'s `u_mrg*`, `u_clear`), on a quad that
+/// grows to hold both ([`GlassMorph::quad`]).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_frozen(
     x: f32,
@@ -7435,6 +9152,8 @@ pub fn draw_glass_frozen(
     tint: *const f32,
     rim: GlassRim,
     face: GlassFace,
+    morph: GlassMorph,
+    frost: GlassFrost,
 ) -> bool {
     if ground == 0 || unsafe { GPROG } == 0 || unsafe { BLUR_OFF } {
         return false;
@@ -7444,67 +9163,128 @@ pub fn draw_glass_frozen(
     if video_plane_refuses("Glass::frozen") {
         return false;
     }
-    if culled(x, y, w, h) || gate(Class::Glass, x, y, w, h) {
+    // The quad this draws on: the panel's own rect, or — while a morph joins it to a second shape —
+    // the box around both, so the neck has pixels to live on. Everything below that is the PANEL's
+    // (radius, half-size, the snapshot window) stays the panel's; only the quad and its UV window
+    // grow, and `u_boff` says where the panel sits in it.
+    let merge = morph.merge.filter(|m| m.k > 0.0 && m.rect.w > 0.0 && m.rect.h > 0.0);
+    let morph = GlassMorph { merge, ..morph };
+    let q = morph.quad(x, y, w, h);
+    if culled(q.x, q.y, q.w, q.h) || gate(Class::Glass, q.x, q.y, q.w, q.h) {
         return true;
     }
     unsafe {
-        use_prog(GPROG);
-        glUniform1f(GL_SOURCE_ALPHA, 1.0);
+        // The body's picture: the menu's FROST (a retained blur of its page, drawn through a UV
+        // window of its region) or the latched field. Unit 0 is whichever, so the dim's field is its
+        // own texture (mode 1) over a frost and the body's own texel (mode 2) over the field. Only a
+        // draw WITH a frost takes the frost variant of the glass program (the one that draws the
+        // baked body as it is); every other glass draw keeps the plain program, and a driver that
+        // refused the variant leaves a frost nobody can draw, so it falls back to the field here too.
+        let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;
+        let (bevel, lens, spec) = rim.params();
+        let settled_frost = want_frost
+            && morph.merge.is_none()
+            && morph.clear <= 0.0
+            && spec[3] <= 0.0;
+        let (gu, framed) = if settled_frost {
+            if let Some((prog, u)) = std::ptr::addr_of!(GLASS_FROST_SETTLED).read() {
+                use_prog(prog);
+                (u, true)
+            } else {
+                glass_program(want_frost)
+            }
+        } else {
+            glass_program(want_frost)
+        };
+        let body = if framed { frost.tex } else { ground };
+        // A frost body is the BAKED texel (`FrameCache::frost_bake_owed`): its dim and its ceiling are in
+        // it, and the variant's composite carries neither. The dim set below is for the SHARP source
+        // (the rim band and the clear face), which is the undimmed page.
+        glUniform1f(gu.source_alpha, 1.0);
         let g = tokens::CLEAR_RGB;
-        glUniform3f(GL_SOURCE_GROUND, g.0, g.1, g.2);
+        glUniform3f(gu.source_ground, g.0, g.1, g.2);
         // `v_cuv` IS the screen point over the screen, top-down (the field's own mapping), so the
         // dim's field is read at `v_cuv` itself.
         match dim {
             Some(d) if d.tint[3] > 0.0 => {
-                glUniform4f(GL_DIM, d.tint[0], d.tint[1], d.tint[2], d.tint[3]);
-                let mode = frozen_dim_field(ground, d.tex);
-                glUniform1f(GL_DIM_FIELD, mode);
+                glUniform4f(gu.dim, d.tint[0], d.tint[1], d.tint[2], d.tint[3]);
+                let mode = frozen_dim_field(body, d.tex);
+                glUniform1f(gu.dim_field, mode);
                 if mode == 1.0 {
-                    glUniform4f(GL_DIM_UV, 1.0, 1.0, 0.0, 0.0);
+                    let u = if framed { snapshot_to_screen(frost.rect, [1.0, 1.0], FROST_BOTTOM_UP) } else { [1.0, 1.0, 0.0, 0.0] };
+                    glUniform4f(gu.dim_uv, u[0], u[1], u[2], u[3]);
                     glActiveTexture(GL_TEXTURE3);
                     glBindTexture(GL_TEXTURE_2D, d.tex);
                     glActiveTexture(GL_TEXTURE0);
                 }
             }
-            _ => glUniform4f(GL_DIM, 0.0, 0.0, 0.0, 0.0),
+            _ => glUniform4f(gu.dim, 0.0, 0.0, 0.0, 0.0),
         }
         // A frozen page carries its wash in the snapshot: no delta (the uniform is the program's,
         // so the last live glass's `1` would otherwise stay).
-        glUniform1f(GL_WASH_ON, 0.0);
-        glUniform1f(GL_DIM_SHARP, if sharp != 0 { 1.0 } else { 0.0 });
-        glUniform1f(GL_DITHER_AMT, dither_for_field(w, h));
-        glBindTexture(GL_TEXTURE_2D, ground);
-        glUniform2f(GL_UVPX, 1.0 / SCR_W, 1.0 / SCR_H);
+        glUniform1f(gu.wash_on, 0.0);
+        glUniform1f(gu.dim_sharp, if sharp != 0 { 1.0 } else { 0.0 });
+        glUniform1f(gu.dither_amt, dither_for_field(q.w, q.h));
+        glBindTexture(GL_TEXTURE_2D, body);
+        if framed {
+            let sy = if FROST_BOTTOM_UP { -1.0 } else { 1.0 };
+            glUniform2f(gu.uvpx, 1.0 / frost.rect[2], sy / frost.rect[3]);
+        } else {
+            glUniform2f(gu.uvpx, 1.0 / SCR_W, 1.0 / SCR_H);
+        }
         let sharpw = if sharp != 0 { rim.sharp() } else { 0.0 };
         // The snapshot is the whole drawable, bottom-up: its window is the screen rect over the
         // screen, with the row order flipped (`frame_cache_uv`).
         let full = [0.0, 0.0, SCR_W, SCR_H];
         let suv = blur_uv_rect(x, y, w, h, full, [1.0, 1.0], true);
-        glUniform4f(GL_SHARP_RECT, suv[0], suv[1], suv[2], suv[3]);
-        glUniform2f(GL_SHARP_PX, 1.0 / SCR_W, -1.0 / SCR_H);
-        glUniform1f(GL_SHARPW, sharpw);
+        glUniform4f(gu.sharp_rect, suv[0], suv[1], suv[2], suv[3]);
+        glUniform2f(gu.sharp_px, 1.0 / SCR_W, -1.0 / SCR_H);
+        glUniform1f(gu.sharpw, sharpw);
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, if sharp != 0 { sharp } else { ground });
         glActiveTexture(GL_TEXTURE0);
-        glUniform1f(GL_RIMCLEAR, rim.rimclear());
+        glUniform1f(gu.rimclear, rim.rimclear());
         // The field is already the softest picture of the page there is: no deep cross.
-        glUniform2f(GL_DEEP, 0.0, 0.0);
-        let (bevel, lens, spec) = rim.params();
-        glUniform1f(GL_BEVEL, bevel);
-        glUniform1f(GL_LENS, lens);
-        glUniform4fv(GL_SPEC, 1, spec.as_ptr());
-        glUniform4fv(GL_TINT, 1, tint);
-        glUniform4fv(GL_SCRIM_TOP, 1, face.scrim_top.as_ptr());
-        glUniform4fv(GL_SCRIM_BOT, 1, face.scrim_bot.as_ptr());
-        glUniform4fv(GL_RIMCOL_G, 1, face.rim.as_ptr());
-        glUniform4fv(GL_RIMLIT_G, 1, face.rim_lit.as_ptr());
-        glUniform1f(GL_RIMW_G, face.rim_w);
-        glUniform4f(GL_UVRECT, x / SCR_W, y / SCR_H, w / SCR_W, h / SCR_H);
-        glUniform1f(GL_RADIUS, radius);
-        glUniform2f(GL_CH, w * 0.5, h * 0.5);
-        glUniform4f(GL_RECT, x, y, w, h);
+        glUniform2f(gu.deep, 0.0, 0.0);
+        glUniform1f(gu.bevel, bevel);
+        glUniform1f(gu.lens, lens);
+        glUniform4fv(gu.spec, 1, spec.as_ptr());
+        glUniform4fv(gu.tint, 1, tint);
+        glUniform4fv(gu.scrim_top, 1, face.scrim_top.as_ptr());
+        glUniform4fv(gu.scrim_bot, 1, face.scrim_bot.as_ptr());
+        glUniform4fv(gu.rimcol, 1, face.rim.as_ptr());
+        glUniform4fv(gu.rimlit, 1, face.rim_lit.as_ptr());
+        glUniform1f(gu.rimw, face.rim_w);
+        if framed {
+            let uv = blur_uv_rect(q.x, q.y, q.w, q.h, frost.rect, [1.0, 1.0], FROST_BOTTOM_UP);
+            glUniform4f(gu.uvrect, uv[0], uv[1], uv[2], uv[3]);
+        } else {
+            glUniform4f(gu.uvrect, q.x / SCR_W, q.y / SCR_H, q.w / SCR_W, q.h / SCR_H);
+        }
+        glUniform1f(gu.radius, radius);
+        glUniform2f(gu.ch, w * 0.5, h * 0.5);
+        // The join and the clarity, set on EVERY draw (the program's state): the panel's centre in
+        // the quad's own frame, the joined shape's centre, half-size, radius and reach (`k` 0 = no
+        // join), the colour the joined shape wears (amount 0 = none), and the clarity, which needs
+        // a sharp source to show.
+        let (qcx, qcy) = (q.x + q.w * 0.5, q.y + q.h * 0.5);
+        glUniform2f(gu.boff, x + w * 0.5 - qcx, y + h * 0.5 - qcy);
+        match merge {
+            Some(m) => {
+                glUniform4f(gu.mrg, m.rect.x + m.rect.w * 0.5 - qcx, m.rect.y + m.rect.h * 0.5 - qcy, m.rect.w * 0.5, m.rect.h * 0.5);
+                glUniform2f(gu.mrg_rk, m.radius, m.k);
+                glUniform4f(gu.mrg_tint, m.tint[0], m.tint[1], m.tint[2], m.tint[3].clamp(0.0, 1.0));
+            }
+            None => {
+                glUniform4f(gu.mrg, 0.0, 0.0, 0.0, 0.0);
+                glUniform2f(gu.mrg_rk, 0.0, 0.0);
+                glUniform4f(gu.mrg_tint, 0.0, 0.0, 0.0, 0.0);
+            }
+        }
+        glUniform1f(gu.clear, if sharp != 0 { morph.clear.clamp(0.0, 1.0) } else { 0.0 });
+        let ext = set_rect(gu.rect, q.x, q.y, q.w, q.h);
         profile::phase("glass.frozen", || {
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         });
     }
     true
@@ -8182,11 +9962,11 @@ pub fn draw_field(x: f32, y: f32, w: f32, h: f32, tex: c_uint, tint: *const f32)
     }
     unsafe {
         use_prog(UPROG); // u_screen and the sampler unit are set once at init
-        glUniform4f(UL_RECT, x, y, w, h);
+        let ext = set_rect(UL_RECT, x, y, w, h);
         glUniform4fv(UL_TINT, 1, tint);
         glUniform1f(UL_DITHER, dither_for_field(w, h));
         glBindTexture(GL_TEXTURE_2D, tex);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
 }
 
@@ -8218,14 +9998,14 @@ pub fn draw_field_panel(
     }
     unsafe {
         use_prog(PPROG); // u_screen and the sampler unit are set once at init
-        glUniform4f(FP_RECT, x, y, w, h);
+        let ext = set_rect(FP_RECT, x, y, w, h);
         glUniform4fv(FP_TINT, 1, tint);
         glUniform4f(FP_UVRECT, uv[0], uv[1], uv[2], uv[3]);
         glUniform2f(FP_SIZE, w, h);
         glUniform1f(FP_RADIUS, radius.min(w.min(h) * 0.5));
         glUniform1f(FP_DITHER, dither_for_field(w, h));
         glBindTexture(GL_TEXTURE_2D, tex);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
     true
 }
@@ -8233,6 +10013,33 @@ pub fn draw_field_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A cached ground is named by what its caller holds AND by what only the renderer knows**
+    /// ([`region_ground_key`]): each texture's revision (one re-specified under the same name is
+    /// another picture) and the two program switches the ground's paths read. Every one of them
+    /// changes the name, and nothing else does.
+    #[test]
+    fn a_ground_key_folds_in_the_renderers_own_state() {
+        let tex = 9_101;
+        tex_ledger::specified(tex, 16, 9);
+        let base = ground_key_of(7, &[tex], true, true);
+        assert_eq!(ground_key_of(7, &[tex], true, true), base, "the same inputs, the same name");
+        assert_eq!(region_ground_key(7, &[tex]), ground_key_of(7, &[tex], art_wash_ok(), wash_ink_ok()));
+        let mut seen = vec![base];
+        let mut differs = |what: &str, key: u64| {
+            assert!(!seen.contains(&key), "{what}: the name did not change");
+            seen.push(key);
+        };
+        differs("the caller's own name", ground_key_of(8, &[tex], true, true));
+        differs("another texture", ground_key_of(7, &[tex + 1], true, true));
+        differs("no texture", ground_key_of(7, &[], true, true));
+        differs("the art-in-wash program missing", ground_key_of(7, &[tex], false, true));
+        differs("the wash's ink program missing", ground_key_of(7, &[tex], true, false));
+        tex_ledger::specified(tex, 16, 9);
+        differs("the same texture name re-specified with other pixels", ground_key_of(7, &[tex], true, true));
+        tex_ledger::deleted(tex);
+        differs("the texture freed", ground_key_of(7, &[tex], true, true));
+    }
 
     /// **[`enc_u8`] is `(enc(v).clamp(0, 1) * 255 + 0.5) as u8` to the bit, without a `powf`.**
     /// Every threshold is checked from both sides (the last float below it and the threshold
@@ -8376,28 +10183,326 @@ mod tests {
     /// directory, so a new shader is covered by being added.
     #[test]
     fn no_shader_source_names_a_dev_trigger() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
-        let mut scanned = 0;
         let mut found = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let path = entry.expect("a directory entry").path();
-            // Lossy: a stray non-UTF-8 file (a Finder `.DS_Store`) is not a shader and must not
-            // turn this red; the bytes the scan reads are the same either way.
-            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let text = String::from_utf8_lossy(&bytes);
-            scanned += 1;
+        for (path, text) in shader_files() {
             for (n, line) in text.lines().enumerate() {
                 if line.contains("plxnative-") {
                     found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
                 }
             }
         }
-        assert!(scanned > 0, "no shader sources under {}", dir.display());
         assert!(
             found.is_empty(),
             "shader sources are embedded verbatim in the binary, comments included, and the \
              stable/nightly package scan (ci/check-package.py) refuses any dev-trigger name in it; \
              reword these without the `plxnative-` name:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// Every file under `shaders/`, as (path, text), in path order: the one directory walk the
+    /// whole-directory source scans share, so a new shader is covered by being added.
+    fn shader_files() -> Vec<(std::path::PathBuf, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.expect("a directory entry").path();
+            // Lossy: a stray non-UTF-8 file (a Finder `.DS_Store`) is not a shader and must not
+            // turn a scan red; the bytes a scan reads are the same either way.
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            files.push((path, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+        assert!(!files.is_empty(), "no shader sources under {}", dir.display());
+        files.sort();
+        files
+    }
+
+    /// The `uniform` / `varying` / `attribute` statements in `src` that declare more than one name
+    /// (`uniform vec4 a, b;`), as (line of the storage keyword, the statement on one line).
+    ///
+    /// Comments and preprocessor lines are blanked first (a trailing `// (x, y, 1/w, 1/h)` note
+    /// holds commas), then the text is cut into statements at `;`, `{` and `}`; a statement
+    /// holding a storage keyword as a whole word is multi-declarator when a comma sits outside
+    /// every `(…)` and `[…]`, which keeps an array size such as `u_sc[12]` out of the count and
+    /// catches `u_a[2], u_b` and a statement that runs over several lines.
+    /// Pass 1 of the shader source scanners: blank `//` and `/* ... */` comments and `#...`
+    /// preprocessor lines, keeping every newline so line numbers hold.
+    fn strip_comments_and_directives(src: &str) -> String {
+        let mut code = String::with_capacity(src.len());
+        let mut chars = src.chars().peekable();
+        let mut line_start = true;
+        while let Some(c) = chars.next() {
+            match (c, chars.peek().copied()) {
+                ('/', Some('/')) => {
+                    while chars.peek().is_some_and(|&n| n != '\n') {
+                        chars.next();
+                    }
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    let mut prev = ' ';
+                    for n in chars.by_ref() {
+                        if n == '\n' {
+                            code.push('\n');
+                        }
+                        if prev == '*' && n == '/' {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                ('#', _) if line_start => {
+                    // A directive runs to the end of its line, or past a `\` continuation.
+                    let mut prev = ' ';
+                    while let Some(&n) = chars.peek() {
+                        if n == '\n' && prev != '\\' {
+                            break;
+                        }
+                        if n == '\n' {
+                            code.push('\n');
+                        }
+                        prev = n;
+                        chars.next();
+                    }
+                }
+                _ => {
+                    code.push(c);
+                    if c == '\n' {
+                        line_start = true;
+                    } else if !c.is_whitespace() {
+                        line_start = false;
+                    }
+                }
+            }
+        }
+        code
+    }
+
+    fn multi_declarator_statements(src: &str) -> Vec<(usize, String)> {
+        let code = strip_comments_and_directives(src);
+        // Pass 2: statements, and the commas at depth 0 of the storage-qualified ones.
+        let mut found = Vec::new();
+        let mut line = 1;
+        let mut stmt = String::new();
+        let mut stmt_line = 1;
+        for c in code.chars().chain(std::iter::once(';')) {
+            if !matches!(c, ';' | '{' | '}') {
+                if stmt.is_empty() && c.is_whitespace() {
+                    if c == '\n' {
+                        line += 1;
+                    }
+                    continue;
+                }
+                if stmt.is_empty() {
+                    stmt_line = line;
+                }
+                stmt.push(c);
+                if c == '\n' {
+                    line += 1;
+                }
+                continue;
+            }
+            let storage = stmt
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|w| matches!(w, "uniform" | "varying" | "attribute"));
+            if storage {
+                let mut depth = 0i32;
+                let mut multi = false;
+                for ch in stmt.chars() {
+                    match ch {
+                        '(' | '[' => depth += 1,
+                        ')' | ']' => depth -= 1,
+                        ',' if depth == 0 => multi = true,
+                        _ => {}
+                    }
+                }
+                if multi {
+                    found.push((stmt_line, stmt.split_whitespace().collect::<Vec<_>>().join(" ")));
+                }
+            }
+            stmt.clear();
+        }
+        found
+    }
+
+    /// **The scan that keeps a shader to one name per `uniform` / `varying` / `attribute`
+    /// statement is itself right.** It must count `uniform vec4 a, b;` and its array and multi-line
+    /// forms, and must not count a comma in a comment, a function's parameter list, an array
+    /// size, a local declaration or a longer identifier that merely contains a storage keyword.
+    #[test]
+    fn the_one_name_per_declaration_scan_counts_exactly_the_storage_statements_with_two_names() {
+        let hits = |src: &str| multi_declarator_statements(src).len();
+        for src in [
+            "uniform vec4 a, b;",
+            "varying highp vec2 a, b;",
+            "attribute vec2 a, b;",
+            "uniform vec4 u_a[2], u_b;",
+            "uniform vec4 u_a, u_b[2];",
+            "invariant varying vec4 a, b;",
+            "uniform float a,\n  b;",
+            "uniform vec4 a, b, c;",
+            "#ifdef X\nuniform vec4 a, b;\n#endif",
+            "float f(int i) { return 1.0; }\nuniform vec4 a, b;",
+        ] {
+            assert_eq!(hits(src), 1, "must count: {src:?}");
+        }
+        for src in [
+            "uniform vec4 a;\nuniform vec4 b;",
+            "uniform vec4 u_sc[12];",
+            "uniform highp vec4 u_art;    // the art quad: (x, y, 1/w, 1/h) in authored pixels",
+            "// uniform vec4 a, b;",
+            "/* uniform vec4 a,\n b; */ uniform vec4 c;",
+            "float shade_block(int i, vec2 px) { return 1.0; }",
+            "void main(){ vec2 a, b; a = b; }",
+            "float uniform_scale = 1.0, y;",
+            "#define PAIR uniform vec4 a, b;",
+            "#define LONG(a) \\\n  uniform vec4 a, b;\nuniform vec4 c;",
+            "uniform vec4 u_m[2 * (1 + 2)];",
+            "",
+        ] {
+            assert_eq!(hits(src), 0, "must not count: {src:?}");
+        }
+        // The line is that of the storage keyword, past the blanked comments and directives.
+        assert_eq!(
+            multi_declarator_statements("// note\n#define A 1\n\nuniform vec4 a,\n  b;\nuniform vec4 c;"),
+            vec![(4, "uniform vec4 a, b".to_string())]
+        );
+    }
+
+    /// **A shader declares one name per `uniform` / `varying` / `attribute` statement.** The Samsung
+    /// TV 10.0 emulator (YaGL over Mesa llvmpipe) rejected `VS_AMBIENT_DITHERED` at
+    /// `varying highp vec2 v_dither_nc;` ("syntax error, unexpected NEW_IDENTIFIER"), and a required
+    /// shader's rejection stops the app from starting. `vs_ambient.vert`'s
+    /// `uniform vec4 u_atl, u_atr, u_abr, u_abl;` was the only multi-declarator in `shaders/`, and
+    /// splitting it is what made the program compile there. Measured on that emulator with the Tizen
+    /// hello-world probe (`samsung/hello-tpk` at `e8da14ce6`): the unsplit source failed, the split
+    /// source compiled, a cut-down variant did the same, and with the split all 14 required programs
+    /// compiled and linked and `plx_gfx` drew. Why YaGL rejects the statement is not established (the
+    /// message is the one Mesa gives for raw desktop GLSL 1.10, where `highp` is an ordinary
+    /// identifier), and an optional program, the straighten copy variant, still fails there with the
+    /// same kind of error and no multi-declarator, its cause not established; its suspect was the `#extension`
+    /// lines in the shared source's inactive branches, so the copy program is a source of its own
+    /// (`fs_straighten_copy.frag`) with no directive in it. Every other source
+    /// already spelled one name per statement, and a driver that reads either spelling sees the same
+    /// program, so the sources keep to the spelling the other drivers have read. It lists the
+    /// directory, so a new shader is covered by being added.
+    #[test]
+    fn every_shader_keeps_one_name_per_declaration_in_a_uniform_varying_or_attribute_statement() {
+        let mut found = Vec::new();
+        for (path, text) in shader_files() {
+            for (line, stmt) in multi_declarator_statements(&text) {
+                found.push(format!("{}:{line}: {stmt}", path.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a multi-declarator made the TV 10.0 emulator (YaGL) reject `vs_ambient.vert` until it \
+             was split, so a `uniform` / `varying` / `attribute` statement names one variable; \
+             split these:\n{}",
+            found.join("\n")
+        );
+    }
+
+    fn dynamic_uniform_array_subscripts(src: &str) -> Vec<(usize, String)> {
+        let code = strip_comments_and_directives(src);
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let mut names: Vec<String> = Vec::new();
+        for stmt in code.split([';', '{', '}']) {
+            let has_uniform = stmt
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|w| w == "uniform");
+            if !has_uniform {
+                continue;
+            }
+            let bytes = stmt.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b != b'[' {
+                    continue;
+                }
+                let mut end = idx;
+                while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                    end -= 1;
+                }
+                let mut start = end;
+                while start > 0 && is_ident(bytes[start - 1]) {
+                    start -= 1;
+                }
+                if start < end {
+                    let name = &stmt[start..end];
+                    if !names.iter().any(|n| n == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+        }
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        let bytes = code.as_bytes();
+        let mut line = 1usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'\n' {
+                line += 1;
+                i += 1;
+                continue;
+            }
+            if is_ident(bytes[i]) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &code[start..i];
+                if names.iter().any(|n| n == ident) {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'[' {
+                        let sub_start = j + 1;
+                        let mut depth = 1usize;
+                        let mut k = sub_start;
+                        while k < bytes.len() && depth > 0 {
+                            match bytes[k] {
+                                b'[' => depth += 1,
+                                b']' => depth -= 1,
+                                _ => {}
+                            }
+                            if depth > 0 {
+                                k += 1;
+                            }
+                        }
+                        if depth == 0 {
+                            let inner = &code[sub_start..k];
+                            if inner.trim().is_empty()
+                                || !inner
+                                    .chars()
+                                    .all(|c| c.is_ascii_digit() || c.is_whitespace())
+                            {
+                                hits.push((line, format!("{ident}[{inner}]")));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            i += 1;
+        }
+        hits
+    }
+
+    #[test]
+    fn no_shader_dynamically_indexes_a_uniform_array() {
+        let mut found = Vec::new();
+        for (path, text) in shader_files() {
+            for (line, expr) in dynamic_uniform_array_subscripts(&text) {
+                found.push(format!("{}:{line}: {expr}", path.display()));
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "dynamic uniform-array indexing triggers stack-spill / DRAM write stalls on Mali:\n{}",
             found.join("\n")
         );
     }
@@ -8482,12 +10587,16 @@ mod tests {
         }
         let code = shader_code(FS_GLASS);
         let main = &code[code.find("void main(){").expect("main")..];
-        let guard = main.find("if (!all(lessThan(abs(v_p), u_ch - vec2(max(u_iradius, u_bevel) + 1.0))))").expect("the pre-test");
-        let sdf = main.find("d = sdBox(v_p, u_ch, u_iradius);").expect("the guarded sdBox");
+        let guard = main.find("if (!all(lessThan(abs(pb), u_ch - vec2(max(u_iradius, u_bevel) + 1.0))))").expect("the pre-test");
+        let sdf = main.find("d = sdBox(pb, u_ch, u_iradius);").expect("the guarded sdBox");
         let exit = main.find("if (d < -u_bevel)").expect("the interior exit");
         assert!(guard < sdf && sdf < exit, "the pre-test guards the sdBox, and both precede the exit");
         assert!(main.starts_with("void main(){\n  highp float d = -u_bevel - 1.0;"), "the skipped d is an interior value");
-        assert_eq!(main.matches("sdBox(").count(), 1, "main evaluates sdBox once, behind the pre-test");
+        // Two sites, both behind the pre-test: the panel's, and the joined shape's (a morph's
+        // second shape, behind its own uniform branch, which sees only fragments the pre-test left).
+        assert_eq!(main.matches("sdBox(").count(), 2, "main evaluates sdBox behind the pre-test only");
+        let join = main.find("sdBox(v_p - u_mrg.xy").expect("the join's sdBox");
+        assert!(sdf < join && join < exit, "the joined shape's distance is computed inside the pre-test's guard");
         assert_eq!(GlassRim::Menu.params().0, tokens::MENU_BEVEL);
         for (case, &(w, h, r, bevel)) in [
             (382.0f32, 339.0f32, 20.0f32, tokens::MENU_BEVEL),
@@ -8583,6 +10692,248 @@ mod tests {
         assert!(worst * 255.0 <= 0.5, "worst deviation {:.3} codes", worst * 255.0);
     }
 
+    /// **The mesh is stored row by row**, `FIELD_N` squares of 6 vertices to a row, top to bottom —
+    /// and [`strip_grid_mesh`] preserves that row-by-row order so [`draw_strip_grid_rows`] can
+    /// address any run of rows as one contiguous `GL_TRIANGLE_STRIP` `glDrawArrays` range.
+    #[test]
+    fn the_field_mesh_is_stored_row_by_row() {
+        let v = field_mesh();
+        let row_verts = FIELD_N * 6;
+        assert_eq!(v.len(), FIELD_N * row_verts * 2);
+        for (j, row) in v.chunks(row_verts * 2).enumerate() {
+            let (top, bottom) = (j as f32 / FIELD_N as f32, (j + 1) as f32 / FIELD_N as f32);
+            for p in row.chunks(2) {
+                assert!(p[1] >= top && p[1] <= bottom, "row {j}: a vertex at y {}", p[1]);
+            }
+            assert!(row.chunks(2).any(|p| p[1] == top) && row.chunks(2).any(|p| p[1] == bottom), "row {j} spans its strip");
+        }
+    }
+
+    #[test]
+    fn strip_grid_mesh_matches_field_mesh_triangles_exactly() {
+        fn decode_strip(verts: &[f32], first: usize, count: usize) -> Vec<[(u32, u32); 3]> {
+            let mut tris = Vec::new();
+            for k in 0..count.saturating_sub(2) {
+                let pt = |idx: usize| [verts[(first + idx) * 2], verts[(first + idx) * 2 + 1]];
+                let (a, b, c) = (pt(k), pt(k + 1), pt(k + 2));
+                let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs();
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let mut tri = [
+                    (a[0].to_bits(), a[1].to_bits()),
+                    (b[0].to_bits(), b[1].to_bits()),
+                    (c[0].to_bits(), c[1].to_bits()),
+                ];
+                tri.sort();
+                tris.push(tri);
+            }
+            tris
+        }
+
+        let v16 = strip_grid_mesh(FIELD_N, FIELD_N);
+        let v4x12 = strip_grid_mesh(4, 12);
+        let v4x4 = strip_grid_mesh(4, 4);
+        let v1x12 = strip_col_mesh(12);
+        assert_eq!(STRIP_16_BASE, QUAD.len() / 2);
+        assert_eq!(STRIP_4X12_BASE, STRIP_16_BASE + v16.len() / 2);
+        assert_eq!(STRIP_4X4_BASE, STRIP_4X12_BASE + v4x12.len() / 2);
+        assert_eq!(STRIP_1X12_BASE, STRIP_4X4_BASE + v4x4.len() / 2);
+
+        let ref_mesh = field_mesh();
+        let row_floats = FIELD_N * 6 * 2;
+        for rows in [0..FIELD_N, 0..1, 3..9, 6..16] {
+            let stride = 2 * FIELD_N + 4;
+            let first = rows.start * stride + 1;
+            let count = rows.len() * stride - 2;
+            let mut got = decode_strip(&v16, first, count);
+            let mut want = Vec::new();
+            for tri in ref_mesh[rows.start * row_floats..rows.end * row_floats].chunks_exact(6) {
+                let mut t = [
+                    (tri[0].to_bits(), tri[1].to_bits()),
+                    (tri[2].to_bits(), tri[3].to_bits()),
+                    (tri[4].to_bits(), tri[5].to_bits()),
+                ];
+                t.sort();
+                want.push(t);
+            }
+            assert_eq!(got.len(), rows.len() * FIELD_N * 2, "rows {rows:?}");
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "strip_grid_mesh(16, 16) rows {rows:?} mismatch field_mesh()");
+        }
+
+        for (verts, cols, total_rows, range) in [
+            (&v4x12, 4usize, 12usize, 0..12),
+            (&v4x12, 4, 12, 4..9),
+            (&v4x4, 4, 4, 0..4),
+        ] {
+            let stride = 2 * cols + 4;
+            let got = decode_strip(verts, range.start * stride + 1, range.len() * stride - 2);
+            assert_eq!(got.len(), range.len() * cols * 2);
+            let area: f32 = got
+                .iter()
+                .map(|tri| {
+                    let p = tri.map(|(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+                    ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() * 0.5
+                })
+                .sum();
+            assert!((area - range.len() as f32 / total_rows as f32).abs() < 1e-5, "area {area}");
+        }
+
+        for range in [0..12, 3..9] {
+            let got = decode_strip(&v1x12, range.start * 2, (range.len() + 1) * 2);
+            assert_eq!(got.len(), range.len() * 2);
+            let area: f32 = got
+                .iter()
+                .map(|tri| {
+                    let p = tri.map(|(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+                    ((p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1)).abs() * 0.5
+                })
+                .sum();
+            assert!((area - range.len() as f32 / 12.0).abs() < 1e-5, "col area {area}");
+        }
+    }
+
+    #[test]
+    fn edge_scrim_cells_cut_vertex_count_by_over_ninety_percent_and_hold_precision() {
+        use scrim::{EdgeShade, GroundShade, SideShade};
+
+        let home = GroundShade::from_edge(EdgeShade::new(
+            SideShade::Box { horizontal: [850.0, 1650.0], vertical: [110.0, 405.0] },
+            None,
+            [(768.0, 0.0), (886.0, 0.25), (1012.0, 0.93)],
+            0.59,
+            0.10,
+        ));
+        let detail = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 960.0], 380.0),
+            None,
+            [(300.0, 0.0), (650.0, 0.66), (1080.0, 0.86)],
+            0.65,
+            0.10,
+        ));
+        let detail_mid = GroundShade::from_edge(EdgeShade::new(
+            SideShade::ellipse([0.0, 1080.0], [2200.0, 1090.0], 380.0),
+            Some(([20.0, 245.0], 0.45 * 1.35 * 0.5)),
+            [(410.0, 0.0), (640.0, 0.66), (1080.0, 0.86)],
+            0.65 * 0.5,
+            0.10,
+        ));
+
+        let v16 = strip_grid_mesh(FIELD_N, FIELD_N);
+        let v4x12 = strip_grid_mesh(4, 12);
+        let v4x4 = strip_grid_mesh(4, 4);
+        let v1x12 = strip_col_mesh(12);
+
+        let eval_mesh_worst = |shade: &GroundShade, cell: [f32; 4], mesh: &ScrimMesh| -> f32 {
+            let [cx, cy, cw, ch] = cell;
+            let (verts, first, count): (&[f32], usize, usize) = match mesh {
+                ScrimMesh::Quad => (&QUAD, 0, 4),
+                ScrimMesh::Col1x12(rows) => (&v1x12, rows.start * 2, (rows.len() + 1) * 2),
+                ScrimMesh::Grid4x12(rows) => {
+                    let stride = 2 * 4 + 4;
+                    (&v4x12, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+                ScrimMesh::Grid4x4(rows) => {
+                    let stride = 2 * 4 + 4;
+                    (&v4x4, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+                ScrimMesh::Grid16x16(rows) => {
+                    let stride = 2 * FIELD_N + 4;
+                    (&v16, rows.start * stride + 1, rows.len() * stride - 2)
+                }
+            };
+            let mut worst = 0.0f32;
+            for k in 0..count.saturating_sub(2) {
+                let pt = |idx: usize| [verts[(first + idx) * 2], verts[(first + idx) * 2 + 1]];
+                let (p0, p1, p2) = (pt(k), pt(k + 1), pt(k + 2));
+                let area2 = ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1])).abs();
+                if area2 <= 1e-12 {
+                    continue;
+                }
+                let at_uv = |uv: [f32; 2]| shade.at(cx + uv[0] * cw, cy + uv[1] * ch);
+                let (f0, f1, f2) = (at_uv(p0), at_uv(p1), at_uv(p2));
+                for i in 0..=4 {
+                    for j in 0..=(4 - i) {
+                        let (a, b) = (i as f32 / 4.0, j as f32 / 4.0);
+                        let c = 1.0 - a - b;
+                        let u = a * p0[0] + b * p1[0] + c * p2[0];
+                        let v = a * p0[1] + b * p1[1] + c * p2[1];
+                        worst = worst.max((a * f0 + b * f1 + c * f2 - at_uv([u, v])).abs());
+                    }
+                }
+            }
+            worst
+        };
+
+        for (name, shade, cap) in [
+            ("home", home, 1_800usize),
+            ("detail", detail, 1_800usize),
+            ("detail_mid", detail_mid, 2_458usize),
+        ] {
+            let mut total_verts = 0usize;
+            let mut worst = 0.0f32;
+            for cj in 0..4 {
+                for ci in 0..4 {
+                    let cell = [ci as f32 * 480.0, cj as f32 * 270.0, 480.0, 270.0];
+                    match plan_scrim_layer_mesh(cell, None, &shade) {
+                        None => {
+                            for iy in 0..=16 {
+                                for ix in 0..=16 {
+                                    let px = cell[0] + cell[2] * ix as f32 / 16.0;
+                                    let py = cell[1] + cell[3] * iy as f32 / 16.0;
+                                    worst = worst.max(shade.at(px, py).abs());
+                                }
+                            }
+                        }
+                        Some(mesh) => {
+                            total_verts += mesh.vertex_count();
+                            worst = worst.max(eval_mesh_worst(&shade, cell, &mesh));
+                        }
+                    }
+                }
+            }
+            assert!(
+                total_verts < cap,
+                "{name}: expected < {cap} vertices across 16 cells, got {total_verts}"
+            );
+            assert!(
+                worst <= 0.020,
+                "{name}: worst deviation {worst:.5} ({:.2} codes) exceeds 0.020",
+                worst * 255.0
+            );
+        }
+
+        // Home's top-bar source pass must emit 0 vertices across all 16 cells.
+        let top_bar_cull = Some([28.0, 20.0, 1389.0, 84.0]);
+        let mut top_bar_verts = 0usize;
+        for cj in 0..4 {
+            for ci in 0..4 {
+                let cell = [ci as f32 * 480.0, cj as f32 * 270.0, 480.0, 270.0];
+                if let Some(mesh) = plan_scrim_layer_mesh(cell, top_bar_cull, &home) {
+                    top_bar_verts += mesh.vertex_count();
+                }
+            }
+        }
+        assert_eq!(top_bar_verts, 0, "Home top-bar source pass must emit 0 vertices");
+
+        let blocks = GroundShade::from_blocks(&[scrim::ShadeBlock::new([100.0, 100.0, 200.0, 80.0], 16.0, 80.0, 0.5)]);
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &home, true), ScrimMesh::Grid4x12(0..12));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &home, false), ScrimMesh::Grid4x4(0..4));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &GroundShade::NONE, false), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(plan_ground_mesh(480.0, 270.0, &blocks, true), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(plan_ground_mesh(1920.0, 1080.0, &home, true), ScrimMesh::Grid16x16(0..FIELD_N));
+        assert_eq!(
+            clip_rows_to_cull([0.0, 0.0, 480.0, 270.0], 12, 0..12, Some([0.0, 50.0, 480.0, 60.0])),
+            Some(2..6)
+        );
+        assert_eq!(
+            clip_rows_to_cull([0.0, 270.0, 480.0, 270.0], 12, 0..12, Some([0.0, 0.0, 480.0, 100.0])),
+            None
+        );
+    }
+
     /// **The shared output dither, graded across every program that carries it.**
     ///
     /// Written as one case over a LIST rather than five cases, because the failure this guards is
@@ -8631,7 +10982,11 @@ mod tests {
         // measured to remove.
         for (name, vs) in [
             ("vs_ambient.vert", VS_AMBIENT_DITHERED),
+            ("vs_ambient.vert (edge)", VS_AMBIENT_EDGE),
+            ("vs_ambient.vert (blocks)", VS_AMBIENT_BLOCKS),
             ("vs_ambient.vert (art wash)", VS_ART_WASH),
+            ("vs_ambient.vert (art wash edge)", VS_ART_WASH_EDGE),
+            ("vs_ambient.vert (art wash blocks)", VS_ART_WASH_BLOCKS),
             ("vs_img.vert", VS_IMG_DITHERED),
             ("vs_src.vert", VS_SRC_DITHERED),
         ] {
@@ -8662,6 +11017,8 @@ mod tests {
             ("fs_field.frag", FS_FIELD),
             ("fs_field_panel.frag", FS_FIELD_PANEL),
             ("fs_glass.frag", FS_GLASS),
+            ("fs_glass.frag (frost)", FS_GLASS_FROST),
+            ("fs_glass_settled.frag", FS_GLASS_SETTLED),
             ("fs_art_wash.frag", FS_ART_WASH),
         ] {
             let code = shader_code(src);
@@ -8722,6 +11079,141 @@ mod tests {
         assert!(fs.contains("mix(g, u_ink, v_inka)"), "the ink goes over the art, not under it");
         assert!(fs.contains("c.a * u_tint.a"), "the art's own alpha times the dissolve");
         assert!(fs.contains(", 1.0);"), "one opaque fragment: nothing below it is read");
+    }
+
+    /// Evaluate `#define`, `#ifdef`, `#ifndef`, `#if defined(...)`, `#else`, `#endif` on `src` and
+    /// strip `//` comment lines, so tests can inspect the code a specific shader variant actually
+    /// compiles.
+    fn preprocessed_shader_code(src: &CStr) -> String {
+        let mut defines = std::collections::HashSet::<String>::new();
+        let mut stack: Vec<(bool, bool)> = Vec::new();
+        let mut out = String::new();
+        let is_active = |s: &[(bool, bool)]| s.iter().all(|&(a, _)| a);
+        let eval_if = |expr: &str, defs: &std::collections::HashSet<String>| {
+            expr.split("||").any(|term| {
+                let t = term.trim();
+                if let Some(rest) = t.strip_prefix("defined(").and_then(|r| r.strip_suffix(')')) {
+                    defs.contains(rest.trim())
+                } else {
+                    false
+                }
+            })
+        };
+        for line in src.to_str().unwrap().lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#define ") {
+                if is_active(&stack) {
+                    if let Some(name) = rest.split_whitespace().next() {
+                        defines.insert(name.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#ifdef ") {
+                let parent = is_active(&stack);
+                let cond = parent && defines.contains(rest.trim());
+                stack.push((cond, cond));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#ifndef ") {
+                let parent = is_active(&stack);
+                let cond = parent && !defines.contains(rest.trim());
+                stack.push((cond, cond));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("#if ") {
+                let parent = is_active(&stack);
+                let cond = parent && eval_if(rest, &defines);
+                stack.push((cond, cond));
+                continue;
+            }
+            if trimmed == "#else" {
+                let parent = stack[..stack.len().saturating_sub(1)].iter().all(|&(a, _)| a);
+                if let Some((cur, taken)) = stack.last_mut() {
+                    let next = parent && !*taken;
+                    *cur = next;
+                    *taken |= next;
+                }
+                continue;
+            }
+            if trimmed == "#endif" {
+                stack.pop();
+                continue;
+            }
+            if is_active(&stack) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// **Every program that carries the ground shade keeps edge and unrolled-block variants apart,
+    /// and plain washes carry no scrim at all.**
+    /// - `VS_AMBIENT_DITHERED`, `VS_ART_WASH`, and `VS_AMBIENT` carry neither `PLX_SCRIM_EDGE`,
+    ///   `PLX_SCRIM_BLOCKS`, nor `u_sc`.
+    /// - `VS_AMBIENT_EDGE`, `VS_ART_WASH_EDGE`, `VS_SCRIM_LAYER_EDGE` define `PLX_SCRIM_EDGE`,
+    ///   declare `uniform vec4 u_sc[5];`, and omit `shade_block` and `u_scn`.
+    /// - `VS_AMBIENT_BLOCKS`, `VS_ART_WASH_BLOCKS`, `VS_SCRIM_LAYER` define `PLX_SCRIM_BLOCKS`,
+    ///   declare `uniform vec4 u_sc[12];` and `u_scn`, unroll all 6 `shade_block(` calls with
+    ///   constant indices `0..=11`, and have no `for` loop.
+    #[test]
+    fn the_scrim_programs_stop_at_the_live_block_count() {
+        for (name, src) in [
+            ("plain twin", VS_AMBIENT),
+            ("wash", VS_AMBIENT_DITHERED),
+            ("art wash", VS_ART_WASH),
+        ] {
+            let raw = shader_code(src);
+            assert!(!raw.contains("#define PLX_SCRIM_EDGE"), "{name}: no edge scrim");
+            assert!(!raw.contains("#define PLX_SCRIM_BLOCKS"), "{name}: no block scrim");
+            let pp = preprocessed_shader_code(src);
+            assert!(!pp.contains("PLX_SCRIM_EDGE"), "{name}: no PLX_SCRIM_EDGE");
+            assert!(!pp.contains("PLX_SCRIM_BLOCKS"), "{name}: no PLX_SCRIM_BLOCKS");
+            assert!(
+                !pp.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == "u_sc"),
+                "{name}: no u_sc"
+            );
+        }
+        for (name, src) in [
+            ("wash edge", VS_AMBIENT_EDGE),
+            ("art wash edge", VS_ART_WASH_EDGE),
+            ("layer edge", VS_SCRIM_LAYER_EDGE),
+        ] {
+            let raw = shader_code(src);
+            assert!(raw.contains("#define PLX_SCRIM_EDGE\n"), "{name}: built with PLX_SCRIM_EDGE");
+            let pp = preprocessed_shader_code(src);
+            assert!(
+                pp.contains(&format!("uniform vec4 u_sc[{}];", scrim::EDGE_VEC4S)),
+                "{name}: declares u_sc[{}]",
+                scrim::EDGE_VEC4S
+            );
+            assert!(!pp.contains("shade_block"), "{name}: no shade_block");
+            assert!(!pp.contains("u_scn"), "{name}: no u_scn");
+        }
+        for (name, src) in [
+            ("wash blocks", VS_AMBIENT_BLOCKS),
+            ("art wash blocks", VS_ART_WASH_BLOCKS),
+            ("layer", VS_SCRIM_LAYER),
+        ] {
+            let raw = shader_code(src);
+            assert!(raw.contains("#define PLX_SCRIM_BLOCKS\n"), "{name}: built with PLX_SCRIM_BLOCKS");
+            let pp = preprocessed_shader_code(src);
+            assert!(
+                pp.contains(&format!("uniform vec4 u_sc[{}];", scrim::VEC4S)),
+                "{name}: declares u_sc[{}]",
+                scrim::VEC4S
+            );
+            assert!(pp.contains("uniform float u_scn;"), "{name}: declares u_scn");
+            assert!(!pp.contains("for ("), "{name}: no dynamic loop");
+            for i in 0..scrim::MAX_BLOCKS {
+                let needle = format!("shade_block(u_sc[{}], u_sc[{}], px)", 2 * i, 2 * i + 1);
+                assert!(pp.contains(&needle), "{name}: unrolls block {i} ({needle})");
+            }
+        }
     }
 
     /// **The card composite's box test is an exact subset of its SDF early-out.** `fs_img.frag`
@@ -8787,25 +11279,25 @@ mod tests {
     /// shader.
     #[test]
     fn a_square_unfocused_rect_is_flat_or_ramp_and_anything_else_is_the_sdf_fill() {
-        assert_eq!(rect_fill(0.0, 0.0, true), RectFill::Flat, "one colour: the scrim");
-        assert_eq!(rect_fill(0.0, 0.0, false), RectFill::Ramp, "two colours: the hero's ramp band");
+        assert_eq!(rect_fill(0.0, 0.0, true, false), RectFill::Flat, "one colour: the scrim");
+        assert_eq!(rect_fill(0.0, 0.0, false, false), RectFill::Ramp, "two colours: the hero's ramp band");
         for one_colour in [true, false] {
-            assert_eq!(rect_fill(14.0, 0.0, one_colour), RectFill::Sdf, "rounded");
-            assert_eq!(rect_fill(0.0, 1.0, one_colour), RectFill::Sdf, "focused");
-            assert_eq!(rect_fill(14.0, 1.0, one_colour), RectFill::Sdf, "rounded and focused");
-            assert_eq!(rect_fill(0.5, 0.0, one_colour), RectFill::Sdf, "radius 0.5 is the first rounded");
-            assert_eq!(rect_fill(0.001, 0.001, one_colour), RectFill::Sdf, "focus 0.001 is the first focused");
-            assert_eq!(rect_fill(f32::NAN, 0.0, one_colour), RectFill::Sdf, "NaN radius");
-            assert_eq!(rect_fill(0.0, f32::NAN, one_colour), RectFill::Sdf, "NaN focus");
+            assert_eq!(rect_fill(14.0, 0.0, one_colour, false), RectFill::Sdf, "rounded");
+            assert_eq!(rect_fill(0.0, 1.0, one_colour, false), RectFill::Sdf, "focused");
+            assert_eq!(rect_fill(14.0, 1.0, one_colour, false), RectFill::Sdf, "rounded and focused");
+            assert_eq!(rect_fill(0.5, 0.0, one_colour, false), RectFill::Sdf, "radius 0.5 is the first rounded");
+            assert_eq!(rect_fill(0.001, 0.001, one_colour, false), RectFill::Sdf, "focus 0.001 is the first focused");
+            assert_eq!(rect_fill(f32::NAN, 0.0, one_colour, false), RectFill::Sdf, "NaN radius");
+            assert_eq!(rect_fill(0.0, f32::NAN, one_colour, false), RectFill::Sdf, "NaN focus");
         }
-        assert_eq!(rect_fill(0.499, 0.0, false), RectFill::Ramp, "just under the radius threshold");
-        assert_eq!(rect_fill(0.0, 0.000_999, false), RectFill::Ramp, "just under the focus threshold");
-        assert_eq!(rect_fill(0.0, 0.000_999, true), RectFill::Flat);
+        assert_eq!(rect_fill(0.499, 0.0, false, false), RectFill::Ramp, "just under the radius threshold");
+        assert_eq!(rect_fill(0.0, 0.000_999, false, false), RectFill::Ramp, "just under the focus threshold");
+        assert_eq!(rect_fill(0.0, 0.000_999, true, false), RectFill::Flat);
         // The same pair test feeds it, so the common call (one array passed twice) is a scrim.
         let a = [0.0f32, 0.0, 0.0, 0.5];
         let b = [0.0f32, 0.0, 0.0, 0.0];
-        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), a.as_ptr())), RectFill::Flat);
-        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), b.as_ptr())), RectFill::Ramp);
+        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), a.as_ptr()), false), RectFill::Flat);
+        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), b.as_ptr()), false), RectFill::Ramp);
     }
 
     /// **The ramp program is `fs_src.frag`'s flat path and nothing else.** The picture only stays
@@ -8815,8 +11307,8 @@ mod tests {
     /// overdraw ledger BEFORE choosing a program, and fall back to the fill program rather than
     /// draw nothing when the ramp program did not compile or link. Each arm of the routing must call
     /// ITS program (a swap would still contain both calls), and the ramp program must be built from
-    /// `VS_SRC` + `FS_RAMP` through `link_optional_program`: `link_program` exits the process on a
-    /// compile rejection, so the fallback above would never be reached for it.
+    /// `VS_SRC` + `FS_RAMP` through `link_optional_program`: `link_program` makes a compile rejection a
+    /// boot fault, so the fallback above would never be reached for it.
     #[test]
     fn the_ramp_program_is_the_fill_programs_flat_path_in_a_smaller_shader() {
         let ramp = shader_code(FS_RAMP);
@@ -8843,12 +11335,12 @@ mod tests {
             &rest[..rest.find("\n}\n").expect("the end of the function")]
         };
         let ramp_draw = body("unsafe fn draw_ramp(");
-        assert!(ramp_draw.contains("glUniform4f(RP_RECT, x, y, w, h);"), "exactly the rect's bounds");
-        assert!(ramp_draw.contains("if RPROG == 0 {") && ramp_draw.contains("use_prog(PROG);"), "the fallback");
+        assert!(ramp_draw.contains("set_rect(RP_RECT, x, y, w, h);"), "exactly the rect's bounds");
+        assert!(ramp_draw.contains("if RPROG == 0 || rect_masked() {") && ramp_draw.contains("rect_program()"), "the fallback");
         let rect_draw = body("pub fn draw_rect(");
         let (gated, routed) = (
             rect_draw.find("gate(Class::Rect, x, y, w, h)").expect("the ledger gate"),
-            rect_draw.find("rect_fill(radius, focus, same_colour(top, bot))").expect("the routing"),
+            rect_draw.find("rect_fill(radius, focus, same_colour(top, bot), rect_masked())").expect("the routing"),
         );
         assert!(gated < routed, "the draw is booked in the ledger before a program is chosen");
         // Each arm is cut out of the routing `match` (up to the next arm) and must call its own
@@ -9008,7 +11500,7 @@ mod tests {
         for d in draws {
             let at = src.find(d).expect(d);
             let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
-            assert!(body.contains("glUniform1f(LOC_RGB_CAP,"), "{d} must set the cap");
+            assert!(body.contains("glUniform1f(u.rgb_cap,"), "{d} must set the cap");
         }
     }
 
@@ -9100,6 +11592,11 @@ mod tests {
         let mut stack: Vec<Frame> = Vec::new();
         for line in src.lines() {
             let t = line.trim();
+            // This helper models `#ifdef`/`#ifndef`/`#else`/`#endif` and nothing else: a directive it
+            // does not know would be read as shader text and a variant no compiler builds would be
+            // pinned (an `#elif` once was). Refuse it here, so the pins below can only read what builds.
+            assert!(!t.starts_with("#elif") && !t.starts_with("#if ") && !t.starts_with("#undef"),
+                "`{t}`: preprocess() does not model this directive; write it as #ifdef/#else");
             // A real GLSL preprocessor leaves comments alone too, but a header comment mentioning
             // `u_focus` in PROSE (as this very file's own module doc does, outside any `#ifdef`)
             // is not the thing this test exists to catch — strip full-line `//` comments first, the
@@ -9171,6 +11668,71 @@ mod tests {
         for gone in ["wide", "wide2", " vp ", "dShadowBox", "glareTop", "qs", "straightS"] {
             assert!(!fs.contains(gone), "plain fs_img.frag must not carry focus identifier `{gone}`");
         }
+    }
+
+    /// **`fs_img.frag` is embedded without its full-line comments, and with nothing else lost.** The
+    /// five programs built from it carry the file minus the lines that are only a `//` comment (the
+    /// armv7 binary budget counts every copy), which the driver would have ignored; a trailing
+    /// comment, a blank line, indentation and every directive are as in the file, and each source
+    /// is one NUL-terminated string behind its own `#define`s.
+    #[test]
+    fn the_image_shader_variants_drop_only_their_comment_only_lines() {
+        let file = include_str!("shaders/fs_img.frag");
+        let lean = |prefix: &str| {
+            let body: String = file.split_inclusive('\n').filter(|l| !l.trim_start().starts_with("//")).collect();
+            format!("{prefix}{body}")
+        };
+        for (variant, prefix) in [
+            (FS_IMG, ""),
+            (FS_DISSOLVE, "#define PLX_DISSOLVE\n"),
+            (FS_STILL, "#define PLX_STILL_GROUND\n"),
+            (FS_FOCUS, "#define PLX_FOCUS\n"),
+            (FS_INSET, "#define PLX_FOCUS\n#define PLX_INSET\n"),
+        ] {
+            assert_eq!(variant.to_str().unwrap(), lean(prefix), "{prefix:?}");
+        }
+        assert!(FS_IMG.to_bytes().len() + 10_000 < file.len(), "the ~13 KB of prose is not carried");
+        assert!(FS_IMG.to_str().unwrap().contains("uniform sampler2D u_tex;"), "the code is");
+    }
+
+    /// **The inset program is the focus program plus ONE picture mix, and nothing leaks out of it.**
+    /// `PLX_INSET` is the only difference between [`FS_INSET`] and [`FS_FOCUS`]: the picture sampler,
+    /// its box uniform and the mix of it over the backdrop - and the focus program, the unfocused one
+    /// and the still carry none of that. The variants are read through [`preprocess`] (what the driver
+    /// compiles) with the macros each program prepends, so a branch no compiler builds cannot be pinned.
+    #[test]
+    fn the_inset_program_is_the_focus_program_plus_the_picture_mix() {
+        let src = FS_IMG.to_str().unwrap();
+        let inset = preprocess(src, &["PLX_FOCUS", "PLX_INSET"]);
+        let focus = preprocess(src, &["PLX_FOCUS"]);
+        let plain = preprocess(src, &[]);
+        let still = preprocess(src, &["PLX_STILL_GROUND"]);
+        for line in [
+            "uniform sampler2D u_next; // the picture, laid whole inside the card",
+            "highp vec2 ip = (vec2(v_p.x, v_p.y + u_focus.z) - u_inset.xy) * u_inset.zw + 0.5;",
+            "vec4 pic = texture2D(u_next, ip);",
+            "tex = mix(tex, pic.rgb*u_tint.rgb, pic.a);",
+        ] {
+            assert!(inset.contains(line), "the inset program lost `{line}`:\n{inset}");
+        }
+        // The backdrop is inked exactly as a covered card is, and the picture mix follows it.
+        let ink = inset.find("vec3 tex = c.rgb*u_tint.rgb;").expect("the card's ink");
+        assert!(inset.find("texture2D(u_next, ip)").unwrap() > ink, "the picture goes over the backdrop's ink");
+        assert!(!inset.contains("u_dim"), "one ink for the whole card: the copy carries its own brightness");
+        // The focus lighting is still there: the inset program IS the focus program.
+        for line in ["bool wide = u_focus.x > 0.0 && (u_card.z - straight) < 12.0;", "float glareTop = 0.0;"] {
+            assert!(inset.contains(line) && focus.contains(line), "`{line}` lights the focused card in both");
+        }
+        // Without PLX_INSET nothing of the picture is there, in any program that does not compose one.
+        for (name, hay) in [("focus", &focus), ("plain", &plain), ("still", &still)] {
+            for needle in ["u_inset", "ip.x", "pic.", "u_next"] {
+                assert!(!hay.contains(needle), "the {name} program must not carry `{needle}`");
+            }
+        }
+        // And the file has no directive the helper (or a reader) could mistake: the only branches are
+        // `#ifdef`/`#ifndef`/`#else`/`#endif`.
+        assert!(!src.lines().any(|l| l.trim_start().starts_with("#elif")), "fs_img.frag must not use #elif");
+        assert!(inset.lines().all(|l| !l.trim_start().starts_with('#')), "a directive leaked into the inset variant");
     }
 
     /// **The three ways a fragment leaves `fs_img.frag` as plain texture x tint are one expression.**
@@ -9358,7 +11920,7 @@ mod tests {
         let (gate, whole, interior) = (
             draw.find("gate(class, qx, qy, qw, qh)").expect("the ledger's gate"),
             draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
-            draw.find("plain_texture_program(plain, image.is_some(), 0.0)").expect("the interior piece's choice"),
+            draw.find("interior_plain_program(plain_unmasked, image.is_some())").expect("the interior piece's choice"),
         );
         let plan = draw.find("card_plan(&boxes").expect("the piece plan");
         assert!(gate < whole && whole < plan && plan < interior, "gate {gate}, whole {whole}, plan {plan}, interior {interior}");
@@ -9400,7 +11962,7 @@ mod tests {
             "link_optional_program(VS_IMG.as_ptr(), FS_TEX.as_ptr())",
             "glUniform2f(loc(c\"u_tscreen\"), SCR_W, SCR_H);",
             "glUniform1i(loc(c\"u_tex\"), 0);",
-            "(program, PlainUniforms { rect: loc(c\"u_trect\"), tint: loc(c\"u_tint\"), uvrect: loc(c\"u_uvrect\") })",
+            "(program, PlainUniforms { rect: loc(c\"u_trect\"), tint: loc(c\"u_tint\"), uvrect: loc(c\"u_uvrect\"), rc: -1, rr: -1 })",
         ] {
             assert!(link.contains(needle), "`{needle}` is gone from the plain program's link block:\n{link}");
         }
@@ -9695,7 +12257,7 @@ mod tests {
     /// The tap geometry, against an independent statement of it: a texel is `dims / region` per
     /// authored px, counted from the region's origin, and from its bottom edge when the image is
     /// stored bottom-up. Both parities, at the two widths the bar takes (679 px at Home's narrower
-    /// tab sets, 1544 px at the widest).
+    /// tab sets, 1404 px at the widest, `widgets::TAB_VIEW_MAX` plus the track's inset).
     #[test]
     fn the_taps_land_in_the_band_image_at_its_own_scale() {
         for (x, w) in [(620.5f32, 679.0f32), (188.0, 1544.0)] {
@@ -9808,7 +12370,7 @@ mod tests {
 
     #[test]
     fn the_dither_policy_refuses_small_fields() {
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         let broad = 700.0;
         assert_eq!(
             dither_for_field(40.0, broad),
@@ -10320,6 +12882,52 @@ mod tests {
         );
     }
 
+    /// **The premultiplied draw is the straight draw's picture, to one code value.** A CPU model of the
+    /// two GL blends (`SRC_ALPHA, ONE_MINUS_SRC_ALPHA` of a straight texel, `ONE, ONE_MINUS_SRC_ALPHA` of
+    /// a premultiplied one through [`premultiplied_tint`]) over every premultiplied pixel the libass
+    /// facade can publish (a channel `p` at alpha `a`, `p <= a`), against the straight texel the facade
+    /// USED to publish (its conversion, frozen here: `(p * 255 + a / 2) / a`). The two disagree by the
+    /// rounding of that conversion alone: under half a code value before the framebuffer's own rounding,
+    /// and so at most one code value after it. The premultiplied side is the exact one.
+    #[test]
+    fn a_premultiplied_draw_leaves_the_framebuffer_a_straight_draw_would() {
+        fn old_straight(p: u32, a: u32) -> f32 {
+            if a == 0 { 0.0 } else { ((p * 255 + a / 2) / a).min(255) as f32 / 255.0 }
+        }
+        let code = |v: f32| (v * 255.0 + 0.5).floor();
+        let tints = [[1.0; 4], [0.85, 0.85, 0.85, 1.0], [0.55, 0.55, 0.55, 1.0], [1.0, 1.0, 1.0, 0.5], [0.7, 0.4, 0.2, 0.3]];
+        let (mut worst, mut worst_code) = (0.0_f32, 0.0_f32);
+        for a in 0..=255u32 {
+            for p in 0..=a {
+                for tint in tints {
+                    let pre = premultiplied_tint(tint);
+                    for dst in [0.0, 40.0 / 255.0, 0.5, 1.0] {
+                        // straight: colour * tint, blended by texel alpha * tint alpha
+                        let alpha = a as f32 / 255.0 * tint[3];
+                        let old = old_straight(p, a) * tint[0] * alpha + dst * (1.0 - alpha);
+                        // premultiplied: texel * premultiplied tint, added; same alpha
+                        let new = p as f32 / 255.0 * pre[0] + dst * (1.0 - a as f32 / 255.0 * pre[3]);
+                        worst = worst.max((old - new).abs() * 255.0);
+                        worst_code = worst_code.max((code(old) - code(new)).abs());
+                    }
+                }
+            }
+        }
+        assert!(worst <= 0.5 + 1e-3, "the two draws differ by {worst} codes before rounding");
+        assert!(worst_code <= 1.0, "and by {worst_code} codes after it");
+    }
+
+    /// The tint of a premultiplied draw: colour scaled by the fade as well, alpha as it is (a fade that
+    /// scaled only the colour would leave the picture opaque over what it fades into).
+    #[test]
+    fn a_premultiplied_tint_scales_the_colour_by_its_alpha() {
+        assert_eq!(premultiplied_tint([1.0; 4]), [1.0; 4], "white and opaque is the texel as it is");
+        assert_eq!(premultiplied_tint([0.85, 0.85, 0.85, 1.0]), [0.85, 0.85, 0.85, 1.0], "an ink rung scales colour only");
+        assert_eq!(premultiplied_tint([1.0, 1.0, 1.0, 0.5]), [0.5, 0.5, 0.5, 0.5], "a fade scales both");
+        assert_eq!(premultiplied_tint([0.8, 0.5, 0.25, 0.5]), [0.4, 0.25, 0.125, 0.5]);
+        assert_eq!(premultiplied_tint([1.0, 0.5, 0.2, 0.0]), [0.0, 0.0, 0.0, 0.0], "a fully faded draw adds nothing");
+    }
+
     /// **`glClearColor` has one caller: [`set_clear_color`].** A flat ground is a clear in a colour of
     /// its own and puts back the colour the context held, which it knows only if every set went
     /// through the record. A second call anywhere in this file (the app's own, in another crate,
@@ -10425,6 +13033,528 @@ mod tests {
         let tap: PxBox = [0, 0, 480, 270];
         assert_eq!(ground_clear([0, 0, 480, 270], tap, None, false), Some(ClearBox::Within(tap)));
         assert_eq!(ground_clear([0, 0, 480, 270], tap, Some(tap), false), Some(ClearBox::Open), "under its live box");
+    }
+
+    // ---- THE ROUNDED CLIP (`RClip`, `shaders/rclip.glsl`) ------------------------------------------
+
+    fn rclip_box(x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) -> RClip {
+        RClip { x0, y0, x1, y1, radius }
+    }
+
+    /// The folded form the shader takes: centre, half extent minus radius, and the radius held to
+    /// the half extents (a capsule at most), which is `text::bind_ink`'s clamp. A zero radius is a
+    /// plain box: the fold's `zw` is then the whole half extent.
+    #[test]
+    fn the_rounded_clip_folds_to_centre_half_extent_less_radius_and_a_clamped_radius() {
+        let (k, r) = rclip_fold(rclip_box(100.0, 200.0, 300.0, 260.0, 22.0));
+        assert_eq!((k, r), ([200.0, 230.0, 78.0, 8.0], 22.0));
+        let (k, r) = rclip_fold(rclip_box(100.0, 200.0, 300.0, 260.0, 500.0));
+        assert_eq!((k, r), ([200.0, 230.0, 70.0, 0.0], 30.0), "a radius past the half height is the capsule");
+        let (k, r) = rclip_fold(rclip_box(100.0, 200.0, 300.0, 260.0, 0.0));
+        assert_eq!((k, r), ([200.0, 230.0, 100.0, 30.0], 0.0));
+        let (k, r) = rclip_fold(rclip_box(100.0, 200.0, 300.0, 260.0, -4.0));
+        assert_eq!((k, r), ([200.0, 230.0, 100.0, 30.0], 0.0), "a negative radius is none");
+        let (k, r) = rclip_fold(rclip_box(300.0, 260.0, 100.0, 200.0, 9.0));
+        assert_eq!((k[2], k[3], r), (0.0, 0.0, 0.0), "an inverted box has no extent to round");
+    }
+
+    /// The CPU mirror of the mask: 1 well inside, 0.5 exactly on the edge (a straight one and the
+    /// arc), 0 from half a pixel outside, and the same half-pixel ramp `fs_text_ink.frag`'s
+    /// `shape_cover` has, which is what keeps the rows' edge on the glass's own (`fs_glass.frag`'s
+    /// `cov` is 0.5 on the edge too).
+    #[test]
+    fn the_rounded_clip_covers_one_inside_half_on_the_edge_and_nothing_past_half_a_pixel() {
+        let c = rclip_box(0.0, 0.0, 200.0, 100.0, 20.0);
+        let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() < 1e-4, "{what}: {a} != {b}");
+        near(rclip_cover([100.0, 50.0], c), 1.0, "the centre");
+        near(rclip_cover([200.0, 50.0], c), 0.5, "on the right edge");
+        near(rclip_cover([100.0, 0.0], c), 0.5, "on the top edge");
+        near(rclip_cover([199.5, 50.0], c), 1.0, "half a pixel in");
+        near(rclip_cover([200.5, 50.0], c), 0.0, "half a pixel out");
+        near(rclip_cover([230.0, 50.0], c), 0.0, "far out");
+        // the arc: the point at distance `r` from the corner's circle centre, along the diagonal
+        let k = 20.0 - 20.0 / 2.0_f32.sqrt();
+        near(rclip_cover([k, k], c), 0.5, "on the top-left arc");
+        near(rclip_cover([200.0 - k, 100.0 - k], c), 0.5, "on the bottom-right arc");
+        // the square corner a rectangular scissor would have kept is OUTSIDE the arc
+        near(rclip_cover([1.0, 1.0], c), 0.0, "the corner a scissor keeps");
+        // a capsule: the end is a half circle
+        let cap = rclip_box(0.0, 0.0, 100.0, 40.0, 1.0e6);
+        near(rclip_cover([50.0, 20.0], cap), 1.0, "capsule centre");
+        near(rclip_cover([0.0, 20.0], cap), 0.5, "capsule tip");
+        near(rclip_cover([2.0, 2.0], cap), 0.0, "capsule corner");
+    }
+
+    /// **One SDF, three spellings.** The glass-edge coverage in the prelude, in the ink program's
+    /// `shape_cover`, and the CPU mirror all read the same `length(max(q, 0)) + min(max(q.x, q.y), 0)
+    /// - r` box distance and the same half-pixel `clamp(0.5 - d, 0, 1)`; the two shaders are pinned as
+    /// text (the mirror by [`the_rounded_clip_covers_one_inside_half_on_the_edge_and_nothing_past_half_a_pixel`]),
+    /// so editing one without the other fails here. The prelude takes its coordinate from the
+    /// authored-px varying: no `gl_FragCoord` (cost rule 4, `dither.glsl`) and no derivative (nothing in
+    /// this renderer links `OES_standard_derivatives`).
+    #[test]
+    fn the_rounded_clip_sdf_is_one_expression_in_the_prelude_and_the_ink_shape() {
+        let code_of = |s: &str| s.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let prelude = code_of(include_str!("shaders/rclip.glsl"));
+        let ink = code_of(include_str!("shaders/fs_text_ink.frag"));
+        for line in [
+            "min(max(q.x, q.y), 0.0)",
+            "length(max(q, 0.0))",
+            "return clamp(0.5 - d, 0.0, 1.0);",
+        ] {
+            assert!(prelude.contains(line), "rclip.glsl lost `{line}`");
+            assert!(ink.contains(line), "fs_text_ink.frag's shape_cover lost `{line}`");
+        }
+        for line in [
+            "varying highp vec2 v_px;",
+            "uniform highp vec4 u_rc;",
+            "uniform highp float u_rr;",
+            "rclip_cover(v_px)",
+        ] {
+            assert!(prelude.contains(line), "rclip.glsl lost `{line}`");
+        }
+        for banned in ["gl_FragCoord", "dFdx", "dFdy", "fwidth", "discard"] {
+            assert!(!prelude.contains(banned), "the prelude must not use {banned}");
+        }
+        assert!(
+            ink.contains("uniform highp vec4 u_mc;") && ink.contains("uniform highp vec2 u_mq;")
+                && ink.contains("if (u_mq.y != 0.0) a *= shape_cover(u_mc, u_mq.x);"),
+            "the ink program's third slot is the rounded clip, in A's and B's form"
+        );
+    }
+
+    /// **The plain programs are byte-identical to what shipped.** The masked variants are the same
+    /// files behind `#define PLX_RCLIP`; preprocessed WITHOUT it, nothing of the mask is left in any
+    /// of the four sources (no varying, no uniform, no helper), which is what makes "zero cost off the
+    /// rounded clip" a property of the source and not of a measurement.
+    #[test]
+    fn the_plain_rect_and_texture_programs_carry_nothing_of_the_rounded_clip() {
+        for (name, src) in [
+            ("fs_src.frag", FS_SRC),
+            ("fs_tex.frag", FS_TEX),
+            ("vs_src.vert", VS_SRC),
+            ("vs_img.vert", VS_IMG),
+        ] {
+            let plain = preprocess(src.to_str().unwrap(), &[]);
+            for needle in ["v_px", "u_rc", "u_rr", "rclip"] {
+                assert!(!plain.contains(needle), "{name} (plain) names `{needle}`:\n{plain}");
+            }
+            assert!(!shader_code(src).contains("rclip.glsl"), "{name}: the prelude is a prefix of the variant only");
+        }
+        for (name, src) in [("fs_src.frag", FS_SRC_RC), ("fs_tex.frag", FS_TEX_RC)] {
+            let code = shader_code(src);
+            assert!(code.starts_with("#define PLX_RCLIP"), "{name}: the masked variant defines the macro first");
+            assert!(code.contains("float rclip_cover(") && code.contains("uniform highp vec4 u_rc;"), "{name}: the prelude");
+        }
+        for (name, src) in [("vs_src.vert", VS_SRC_RC), ("vs_img.vert", VS_IMG_RC)] {
+            assert!(shader_code(src).starts_with("#define PLX_RCLIP"), "{name}: the masked vertex variant");
+        }
+    }
+
+    /// Every fragment write of a masked variant goes through `rclip_out` (coverage into the ALPHA,
+    /// the colour straight, never a read-back of `gl_FragColor`), and the plain line survives in the
+    /// `#else` so the raw-text pins on it hold. The vertex variants hand the fragment the authored px
+    /// they already computed.
+    #[test]
+    fn the_masked_variants_write_every_fragment_through_rclip_out_and_hand_over_the_authored_px() {
+        for (name, file, writes) in [
+            ("fs_src.frag", include_str!("shaders/fs_src.frag"), 3),
+            ("fs_tex.frag", include_str!("shaders/fs_tex.frag"), 1),
+        ] {
+            let masked = preprocess(file, &["PLX_RCLIP"]);
+            let plain = preprocess(file, &[]);
+            assert_eq!(masked.matches("gl_FragColor =").count(), writes, "{name}: writes");
+            assert_eq!(masked.matches("gl_FragColor = rclip_out(").count(), writes, "{name}: every write is masked");
+            assert_eq!(plain.matches("gl_FragColor =").count(), writes, "{name}: the plain writes");
+            assert!(!plain.contains("rclip_out"), "{name}: the plain program has no mask");
+            assert!(!masked.contains("gl_FragColor.a") && !masked.contains("= gl_FragColor"), "{name}: no read-back of gl_FragColor");
+        }
+        for (name, file) in [("vs_src.vert", include_str!("shaders/vs_src.vert")), ("vs_img.vert", include_str!("shaders/vs_img.vert"))] {
+            let masked = preprocess(file, &["PLX_RCLIP"]);
+            assert!(masked.contains("varying highp vec2 v_px;") && masked.contains("v_px = px;"), "{name}: authored px");
+            assert!(!preprocess(file, &[]).contains("v_px"), "{name}: the plain vertex shader has no varying for it");
+        }
+    }
+
+    /// The wiring no host test can drive, pinned in the source. Both masked programs are OPTIONAL
+    /// links at boot (a driver that refuses one leaves the plain program and a log line, never an
+    /// exit, and linking at boot avoids a compile hitch the first time a menu opens), the live
+    /// record has ONE writer that counts the generation, and the two guards that switch the target
+    /// out from under a page clear it, so a rounded clip never masks an FBO pass.
+    #[test]
+    fn the_rounded_clip_has_one_writer_optional_programs_and_is_cleared_by_the_target_guards() {
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        let code = |needle: &str| {
+            prod.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count()
+        };
+        let body = |head: &str| {
+            let from = prod.find(head).unwrap_or_else(|| panic!("`{head}` is gone"));
+            let rest = &prod[from..];
+            &rest[..rest.find("\n}\n").expect("the end of the function")]
+        };
+        assert!(
+            prod.contains("RECT_RC = link_optional_program(VS_SRC_RC.as_ptr(), FS_SRC_RC.as_ptr())"),
+            "the masked rect program is vs_src.vert + fs_src.frag behind PLX_RCLIP, an optional link"
+        );
+        assert!(
+            prod.contains("PLAIN_IMAGE_RC = link_optional_program(VS_IMG_RC.as_ptr(), FS_TEX_RC.as_ptr())"),
+            "the masked plain texture program is vs_img.vert + fs_tex.frag behind PLX_RCLIP, an optional link"
+        );
+        assert_eq!(code("LIVE_RCLIP = "), 1, "a second writer of the live rounded clip");
+        assert_eq!(code("RCLIP_GEN = "), 1, "a second writer of the generation");
+        let set = body("pub fn rclip_set(");
+        assert!(set.contains("LIVE_RCLIP = ") && set.contains("RCLIP_GEN = "), "the one writer counts the generation");
+        assert!(set.contains("!="), "the generation moves only on a real change");
+        assert!(!body("pub fn clip_set(").contains("rclip") && !body("pub fn clip_clear(").contains("rclip"),
+            "the scissor pair stays scissor-only: a nested rect scope must not drop the rounding");
+        let region = body("impl Drop for RegionTarget {");
+        assert!(region.contains("rclip_set(self.rclip)"), "a region fill puts the clip back");
+        assert!(body("pub fn render_region(").contains("rclip_set(None)") || prod.contains("rclip: rclip()"), "and starts with none");
+        assert!(body("impl Drop for DirectPass {").contains("rclip_set(None)"), "the direct pass leaves with none");
+    }
+
+    /// **The plain glass program carries nothing of the frost; the frost program's composite has no
+    /// body dim and no cap.** The frost variant is `#ifdef PLX_FROST` in `fs_glass.frag`: its body is the
+    /// BAKED texel (`fs_frost_bake.frag`), so `srcRGB` ends `return c;` with no `dimRGB` call and the cap's
+    /// uniform and code are gone from the composite altogether (measured: 0.38M cycles executing, 0.31M
+    /// more paid even switched off, and 0.27M for the body's dim fetch). Preprocessed WITHOUT the macro
+    /// no word of the frost is left (so a compiler that rejects the variant can only cost the menus
+    /// their frost, `GLASS_FROST` being an optional link); WITH it the text is the plain text with that
+    /// one return swapped, and `dimRGB` itself stays for the sharp source (rim band, clear face).
+    #[test]
+    fn the_plain_glass_program_carries_no_frost_and_the_variant_composite_has_no_cap_and_no_body_dim() {
+        let file = include_str!("shaders/fs_glass.frag");
+        let plain = preprocess(file, &[]);
+        for needle in ["frost", "PLX_FROST", "u_frost_cap"] {
+            assert!(!plain.contains(needle), "the plain glass program names `{needle}`");
+        }
+        assert!(plain.contains("  return dimRGB(c, uv, g);\n"), "the plain srcRGB ends as it always did");
+        let frost = preprocess(file, &["PLX_FROST"]);
+        for needle in ["u_frost_cap", "frost_cap", "max(c.r, max(c.g, c.b))", "o / (o + "] {
+            assert!(!frost.contains(needle), "the frost composite carries no cap code: `{needle}`");
+        }
+        let body_fetch = |src: &str| {
+            let from = src.find("vec3 srcRGB(").expect("srcRGB");
+            src[from..from + src[from..].find("highp float sdBox").expect("the end of srcRGB")].to_string()
+        };
+        assert!(!body_fetch(&frost).contains("dimRGB("), "the frost body takes no dim: it is baked");
+        assert!(body_fetch(&plain).contains("dimRGB("), "the plain body still does");
+        assert!(frost.contains("dimRGB(sharp, v_cuv"), "the sharp source keeps its dim (the rim band and the clear face)");
+        assert_eq!(
+            frost,
+            plain.replace("  return dimRGB(c, uv, g);\n", "  return c;\n"),
+            "the frost program is the plain one with the body's return bare, nothing else"
+        );
+        let (plain_src, frost_src) = (FS_GLASS.to_str().unwrap(), FS_GLASS_FROST.to_str().unwrap());
+        assert!(!plain_src.contains("#define PLX_FROST"), "the plain program never defines the macro");
+        assert_eq!(
+            frost_src.strip_prefix("#define PLX_FROST\n"),
+            Some(plain_src),
+            "the variant is the plain source behind the one define, in front of the dither prelude"
+        );
+    }
+
+    /// **The bake program has what the composite lost, in the pinned order.** `fs_frost_bake.frag`
+    /// applies the dim (flat ink or the field texel at the screen point, `fs_glass.frag`'s `dimRGB`
+    /// modes 0 and 1) and THEN the cap, with the former composite's cap statements verbatim, and writes an
+    /// opaque body. Capping before the dim would let the ink raise the body past the ceiling the ink
+    /// floors were derived from (`ui::popover_glass`'s tertiary-ink test grades the order).
+    #[test]
+    fn the_bake_program_dims_then_caps_with_the_statements_the_composite_dropped() {
+        let bake = shader_code(FS_FROST_BAKE);
+        let dim = bake.find("c = mix(c, ink, a);").expect("the bake dims the body");
+        let cap = bake.find("if (u_frost_cap.y > 0.0) {").expect("the bake caps the body");
+        assert!(dim < cap, "dim, THEN cap");
+        assert!(bake.contains("texture2D(u_dim_tex, v_cuv * u_dim_uv.xy + u_dim_uv.zw)"), "the field at the screen point");
+        for line in [
+            "float m = max(c.r, max(c.g, c.b));",
+            "float o = max(m - u_frost_cap.x, 0.0);",
+            "float y = min(m, u_frost_cap.x) + u_frost_cap.y * (o / (o + u_frost_cap.y));",
+            "c *= y / max(m, 0.0001);",
+        ] {
+            assert!(bake.contains(line), "the cap is the composite's own: `{line}`");
+        }
+        assert!(bake.contains("gl_FragColor = vec4(c, 1.0);"), "an opaque body");
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        assert!(
+            prod.contains("link_optional_program(VS_IMG.as_ptr(), FS_FROST_BAKE.as_ptr())"),
+            "the bake is an optional link on the blur chain's vertex half"
+        );
+        assert!(
+            prod.contains("glUniform4f(b.uvrect, 0.0, 1.0, 1.0, -1.0)"),
+            "the pass's flip is undone by its UV window: the body is stored the way the frost is (FROST_BOTTOM_UP)"
+        );
+        assert!(prod.contains("let bake = FrostBake::link()?;"), "no bake, no frost variant: menus keep the field ground");
+        assert!(prod.contains("profile::phase(\"glass.bake\""), "the bake has its own profiler phase");
+    }
+
+    /// CPU model of one grey channel through `fs_frost_bake.frag`: the dim (`mix(c, ink, a)`) and then
+    /// the cap (`GlassFrost::cap`).
+    fn bake_model(f: &GlassFrost, c: f32, ink: f32, a: f32) -> f32 {
+        f.cap(c + (ink - c) * a)
+    }
+
+    /// **The baked body, magnified as the composite samples it, against today's per-pixel body.**
+    /// Today (before the bake) the glass bilinear-sampled the 8-bit frost at each fragment, dimmed
+    /// that by the field's ink AT THE FRAGMENT, and capped the result. The bake dims and caps each 1/8
+    /// texel once at the texel's centre, stores it in 8 bits, and the composite bilinear-samples that.
+    /// Over one row of 240 texels (the canvas at 1/8) against a 60-cell field that is linear between
+    /// cell centres (the 60x32 field, GL_LINEAR), the two differ by, at most:
+    ///   * storage: 0.5/255, one 8-bit rounding of the stored texel, which bilinear cannot grow;
+    ///   * the dim: it is AFFINE in the frost value and in the ink, so the interpolation of baked
+    ///     texels reproduces it exactly except across a cell-centre kink of the field, where sampling
+    ///     at texel centres and interpolating misses by at most `|slope change| * h / 4` (`h` = 8 px),
+    ///     scaled by the dim's alpha;
+    ///   * the cap: concave (`y'' = -2d^2/(o+d)^3`, so `|y''| <= 2/d` for headroom `d`), hence the
+    ///     blend of capped texels is NEVER above the cap of the blend (Jensen) and below it by at most
+    ///     `h_v^2 / 8 * 2/d = h_v^2/(4d)`, `h_v` the largest step between neighbouring dimmed texels.
+    /// A white or black frost is flat: its bound is the storage term alone.
+    #[test]
+    fn the_baked_body_magnified_is_the_per_pixel_body_within_storage_kink_and_concavity() {
+        let ceiling = 0.333_f32;
+        let f = GlassFrost { tex: 1, rect: [0.0; 4], knee: 0.9 * ceiling, ceiling, rev: 0 };
+        let d = ceiling - 0.9 * ceiling;
+        let store = 0.5 / 255.0;
+        // The field's ink at a pixel: linear between cell centres (32 px cells), clamped at the ends.
+        let cells: Vec<f32> = (0..60).map(|i| 0.55 + 0.25 * (i as f32 * 0.37).sin()).collect();
+        let ink = |x: f32| {
+            let t = (x / 32.0 - 0.5).clamp(0.0, 58.999);
+            let (i, u) = (t.floor() as usize, t.fract());
+            cells[i] + (cells[i + 1] - cells[i]) * u
+        };
+        let kink = (1..59).map(|i| (cells[i + 1] - 2.0 * cells[i] + cells[i - 1]).abs() / 32.0).fold(0.0_f32, f32::max) * 8.0 / 4.0;
+        let a = 0.30_f32;
+        let rows: [(&str, Vec<f32>); 4] = [
+            ("gradient", (0..240).map(|i| (i as f32 / 239.0 * 255.0).round() / 255.0).collect()),
+            ("white", vec![1.0; 240]),
+            ("black", vec![0.0; 240]),
+            ("steep", (0..240).map(|i| if i < 120 { 0.9 } else { 0.5 }).collect()),
+        ];
+        for (name, frost) in rows {
+            let baked: Vec<f32> = (0..240)
+                .map(|i| (bake_model(&f, frost[i], ink((i as f32 + 0.5) * 8.0), a) * 255.0).round() / 255.0)
+                .collect();
+            let dimmed: Vec<f32> = (0..240).map(|i| frost[i] + (ink((i as f32 + 0.5) * 8.0) - frost[i]) * a).collect();
+            let step = (0..239).map(|i| (dimmed[i + 1] - dimmed[i]).abs()).fold(0.0_f32, f32::max);
+            let (dim_gap, cap_gap) = (a * kink, step * step / (4.0 * d));
+            let lerp = |row: &[f32], x: f32| {
+                let t = (x / 8.0 - 0.5).clamp(0.0, 238.999);
+                let (i, u) = (t.floor() as usize, t.fract());
+                row[i] + (row[i + 1] - row[i]) * u
+            };
+            for x in 0..1920 {
+                let x = x as f32 + 0.5;
+                let today = f.cap(lerp(&frost, x) + (ink(x) - lerp(&frost, x)) * a);
+                let now = lerp(&baked, x);
+                assert!(
+                    now - today <= store + dim_gap + 1e-5,
+                    "{name} @{x}: the baked body is never brighter than today's beyond storage and the kink: {now} vs {today}"
+                );
+                assert!(
+                    today - now <= store + dim_gap + cap_gap + 1e-5,
+                    "{name} @{x}: and is below it by at most storage + kink + concavity ({}): {now} vs {today}",
+                    store + dim_gap + cap_gap
+                );
+                // A blend of capped texels cannot pass the ceiling (storage may round up by half a code).
+                assert!(now <= ceiling + store + 1e-6, "{name} @{x}: {now} passes the ceiling {ceiling}");
+            }
+            if name == "white" || name == "black" {
+                assert!(dim_gap + cap_gap <= 0.003, "{name}: a flat frost's bound is the kink alone, {}", dim_gap + cap_gap);
+            }
+        }
+        // Concavity itself: any two capped values blend under the cap of their blend, and under the ceiling.
+        for (u, v) in [(0.0_f32, 1.0), (0.2, 0.9), (0.3, 0.31), (0.6, 1.0)] {
+            for t in [0.1_f32, 0.5, 0.9] {
+                let blend = f.cap(u) * (1.0 - t) + f.cap(v) * t;
+                assert!(blend <= f.cap(u * (1.0 - t) + v * t) + 1e-6, "capped texels blend under the cap of the blend");
+                assert!(blend < ceiling, "{blend} passes the ceiling");
+            }
+        }
+    }
+
+    /// The frost program's wiring, which no host test can drive. It is an OPTIONAL link at boot (a
+    /// driver that refuses it logs `glass frost prog unavailable` and leaves every glass on the plain
+    /// program: never an exit, never a lost program), it owns its own uniform locations
+    /// (`GlassUniforms::of`, not the plain program's), only a draw that has a frost asks for it, the
+    /// live glass never does, and with it missing no frost is built, so menus keep the field ground
+    /// and the heavier face.
+    #[test]
+    fn the_glass_frost_program_is_an_optional_link_only_a_frosted_draw_takes() {
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        let body = |head: &str| {
+            let from = prod.find(head).unwrap_or_else(|| panic!("`{head}` is gone"));
+            let rest = &prod[from..];
+            &rest[..rest.find("\n}\n").expect("the end of the function")]
+        };
+        assert!(
+            prod.contains("GLASS_FROST = link_optional_program(VS_IMG_DITHERED.as_ptr(), FS_GLASS_FROST.as_ptr())"),
+            "the frost glass is fs_glass.frag behind PLX_FROST on the glass's own vertex shader, an optional link"
+        );
+        assert!(prod.contains("log(\"glass frost prog unavailable"), "a refusal logs one line");
+        assert!(prod.contains("let u = GlassUniforms::of(program);"), "the variant looks its own locations up");
+        assert!(
+            body("pub fn draw_glass_frozen(").contains("let want_frost = frost.tex != 0 && frost.rect[2] > 0.0 && frost.rect[3] > 0.0;"),
+            "a frozen glass asks for the variant only when it has a frost"
+        );
+        assert!(body("pub fn draw_blur_backdrop(").contains("glass_program(false)"), "the live glass never does");
+        assert!(!body("pub fn draw_glass_frozen(").contains("use_prog(GPROG)"), "the frozen glass binds through glass_program");
+        assert!(prod.contains("!self.off && !self.fbo_off && !self.frost_off && glass_frost_linked()"), "no variant, no frost owed");
+        assert!(prod.contains("|| !blur_lazy_init() || !glass_frost_linked()"), "and none built");
+        assert!(!prod.contains("static mut GL_"), "the glass's locations are GlassUniforms, not a static per uniform");
+    }
+
+    #[test]
+    fn the_settled_frost_glass_carries_no_morph_deep_wash_clear_or_spec() {
+        let code = shader_code(FS_GLASS_SETTLED);
+        for forbidden in [
+            "u_boff",
+            "u_mrg",
+            "u_mrg_rk",
+            "u_mrg_tint",
+            "u_deep",
+            "u_wash_on",
+            "u_clear",
+            "u_spec",
+            "pow(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "fs_glass_settled.frag must omit `{forbidden}` to avoid Midgard register spilling"
+            );
+        }
+        assert!(code.contains("plx_dither("), "settled frost keeps the shared output dither");
+    }
+
+    #[test]
+    fn the_focus_interior_program_matches_the_focus_shaders_gloss_exit() {
+        let gloss = shader_code(FS_TEX_GLOSS);
+        let focus = preprocess(FS_IMG.to_str().unwrap(), &["PLX_FOCUS"]);
+        const GLOSS_EXPR: &str =
+            "tex = mix(tex, vec3(1.0), clamp(1.0 - v_gloss / 0.34, 0.0, 1.0) * 0.14 * u_focus.x);";
+        assert!(focus.contains(GLOSS_EXPR), "fs_img.frag PLX_FOCUS gloss expression moved");
+        assert!(gloss.contains(GLOSS_EXPR), "fs_tex_gloss.frag must match PLX_FOCUS's gloss expression");
+        for forbidden in ["u_card", "u_rimw", "u_rimcol", "u_shinv", "u_shcol", "sdBox", "length("] {
+            assert!(
+                !gloss.contains(forbidden),
+                "fs_tex_gloss.frag must not carry `{forbidden}`"
+            );
+        }
+    }
+
+    /// Under a live rounded clip a flat or ramp rect is the rect program's SDF fill (its flat fast
+    /// path is the same expression), because the dedicated `fs_flat` / `fs_ramp` stay branch-free
+    /// and unmasked; every other rect keeps its program, and nothing changes while no clip is live.
+    #[test]
+    fn a_live_rounded_clip_routes_flat_and_ramp_rects_to_the_masked_sdf_program() {
+        let a = [0.2f32, 0.3, 0.4, 0.5];
+        let b = [0.0f32, 0.0, 0.0, 0.0];
+        for (radius, focus) in [(0.0, 0.0), (0.4, 0.0), (0.0, 0.0005)] {
+            for one in [true, false] {
+                assert_eq!(rect_fill(radius, focus, one, true), RectFill::Sdf, "radius {radius}, one colour {one}");
+            }
+        }
+        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), a.as_ptr()), false), RectFill::Flat);
+        assert_eq!(rect_fill(0.0, 0.0, same_colour(a.as_ptr(), b.as_ptr()), false), RectFill::Ramp);
+        assert_eq!(rect_fill(12.0, 0.0, true, false), RectFill::Sdf);
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        let body = |head: &str| {
+            let from = prod.find(head).unwrap_or_else(|| panic!("`{head}` is gone"));
+            let rest = &prod[from..];
+            &rest[..rest.find("\n}\n").expect("the end of the function")]
+        };
+        // the two dedicated programs' direct callers (`draw_rrect`'s flat arm) route under a clip too
+        assert!(body("unsafe fn draw_flat(").contains("rect_masked()"), "draw_flat under a clip");
+        assert!(body("unsafe fn draw_ramp(").contains("rect_masked()"), "draw_ramp under a clip");
+        assert!(body("pub fn draw_rect(").contains("rect_masked()"), "draw_rect's routing reads the clip");
+        // every draw of the rect program binds it through `rect_program()`, so the masked variant's
+        // own uniform locations are the ones written: no `use_prog(PROG)` is left in a draw
+        for head in ["unsafe fn draw_flat(", "unsafe fn draw_ramp(", "pub fn draw_rect(", "pub fn draw_rect_shaped(", "pub fn draw_rrect(", "pub fn draw_rrect_sheened("] {
+            let b = body(head);
+            assert!(b.contains("rect_program()"), "{head} binds the rect program through rect_program()");
+            assert!(!b.contains("use_prog(PROG)"), "{head} still binds the plain rect program directly");
+            assert!(!b.contains("LOC_"), "{head} writes the plain program's locations");
+        }
+    }
+
+    /// Under a live rounded clip the plain texture draw takes the masked program; without one (or
+    /// with a masked program that did not link) it keeps the program it had. It is picked once per
+    /// draw, before the whole-draw and interior-piece choices, which then refuse it for an overridden
+    /// or rounded draw as before.
+    #[test]
+    fn the_plain_texture_program_pick_follows_the_rounded_clip() {
+        assert_eq!(plain_program_for_clip(Some(7u32), Some(9), true), Some(9));
+        assert_eq!(plain_program_for_clip(Some(7u32), Some(9), false), Some(7));
+        assert_eq!(plain_program_for_clip(Some(7u32), None, true), Some(7), "unlinked: the plain one, bounded by its scissor");
+        assert_eq!(plain_program_for_clip(None::<u32>, Some(9), true), Some(9));
+        assert_eq!(plain_program_for_clip(None::<u32>, Some(9), false), None);
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        let from = prod.find("fn draw_tex_core_in(").expect("draw_tex_core_in");
+        let draw = &prod[from..from + prod[from..].find("\n}\n").unwrap()];
+        let (pick, whole) = (
+            draw.find("plain_program_for_clip(").expect("the clip's pick"),
+            draw.find("plain_texture_program(plain, image.is_some(), radius)").expect("the whole-draw choice"),
+        );
+        assert!(pick < whole, "the clip picks the program the draw's own rule then admits or refuses");
+    }
+
+    /// **A card is wholly masked or wholly bounded by its scissor.** A split card's ring pieces stay on
+    /// the draw's image program, which carries no rounded-clip slot, so its interior piece must not
+    /// take the clip's MASKED plain program either: the card's middle would be cut by the lens's round
+    /// edge while its ring is cut by the scissor's rectangle, two answers for one card. The interior
+    /// piece's choice therefore reads the UNMASKED plain program, never the clip-picked one
+    /// ([`plain_program_for_clip`] doc: "a rounded card under a clip still keeps the image program").
+    #[test]
+    fn a_split_cards_interior_never_takes_the_rounded_clips_masked_program() {
+        // the pure choice: under a live rounded clip with its masked program linked, a rounded card's
+        // whole draw is refused the plain program (it stays on the image program) and its interior
+        // piece takes the UNMASKED one, never the clip's variant
+        let (unmasked, masked) = (Some(7u32), Some(9u32));
+        let under_clip = plain_program_for_clip(unmasked, masked, true);
+        assert_eq!(under_clip, masked, "premise: the clip picks the masked variant for a square draw");
+        assert_eq!(plain_texture_program(under_clip, false, 12.0), None, "a rounded card is not the plain program");
+        assert_eq!(interior_plain_program(unmasked, false), Some(7), "its interior is the unmasked plain program");
+        assert_eq!(interior_plain_program(unmasked, true), None, "an overridden card's interior keeps its own program");
+        assert_eq!(interior_plain_program(None::<u32>, false), None, "an unlinked program leaves the image program");
+        let src = include_str!("gfx.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").expect("the unit tests")];
+        let from = prod.find("fn draw_tex_core_in(").expect("draw_tex_core_in");
+        let draw = &prod[from..from + prod[from..].find("\n}\n").unwrap()];
+        let branch = draw.find("if piece.interior {").expect("the interior branch of the piece loop");
+        let interior = &draw[branch..branch + draw[branch..].find("glScissor").expect("the piece's scissor")];
+        assert!(
+            interior.contains("interior_plain_program(plain_unmasked, image.is_some())"),
+            "the interior piece takes the unmasked plain program, not the clip's variant: {interior}"
+        );
+        assert!(draw.contains("let plain_unmasked = std::ptr::addr_of!(PLAIN_IMAGE).read();"),
+            "the unmasked program is read from its own static, before the clip picks a variant");
+    }
+
+    /// Text: the ink program carries the rounded clip's slot, so `draw_text` widens its gate to a
+    /// live rounded clip, while `draw_mask_inked` keeps `ink_clip()` alone (a radius-0 colour
+    /// picture is not a mask; under the rounded clip an icon takes the masked texture program, and
+    /// inside `paint_inked` it takes the ink program, which carries the slot too). `bind_ink` uploads
+    /// the slot from the one live record, or zeros.
+    #[test]
+    fn text_wears_the_rounded_clip_through_the_ink_program_and_a_mask_only_under_an_ink_clip() {
+        let src = include_str!("text.rs");
+        let prod = &src[..src.find("\n#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+        let body = |head: &str| {
+            let from = prod.find(head).unwrap_or_else(|| panic!("`{head}` is gone"));
+            let rest = &prod[from..];
+            &rest[..rest.find("\n}\n").expect("the end of the function")]
+        };
+        let draw = body("pub fn draw_text(");
+        assert!(draw.contains("rclip().is_some()"), "draw_text's gate reads the rounded clip");
+        assert!(draw.contains("InkClip::default"), "with only the rounded clip live the ink clip is empty");
+        let mask = body("pub fn draw_mask_inked(");
+        assert!(!mask.contains("rclip"), "draw_mask_inked's gate stays on the ink clip alone");
+        let bind = body("unsafe fn bind_ink(");
+        assert!(bind.contains("rclip()") && bind.contains("TLI_C") && bind.contains("TLI_Q"), "the slot is uploaded from the live record");
     }
 }
 
@@ -11183,7 +14313,7 @@ mod card_split_tests {
         let (booked, refused, drawn) = (
             draw[whole..].find("note_card_path(path").expect("booked"),
             draw[whole..].find("card_whole_refused(path, masked_part)").expect("refused through the real mask"),
-            draw.find("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)").expect("drawn"),
+            draw.find("glDrawArrays(GL_TRIANGLE_STRIP, 0, 4,").expect("drawn"),
         );
         assert!(booked < refused && whole + refused < drawn, "booked {booked}, refused {refused}, drawn {drawn}");
         let split = draw.find("CardCut::Pieces(rect) =>").expect("the split arm");
@@ -11337,5 +14467,147 @@ mod card_split_tests {
             );
             assert!(of_quad > 0.60 && of_card > 0.70, "{name}: {of_quad} {of_card}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frost_tests {
+    use super::*;
+
+    /// The region is the panel grown by the reach, aligned OUT to whole 1/8 texels and clamped to the canvas.
+    #[test]
+    fn the_frost_region_is_the_panel_plus_its_reach_aligned_to_eighths() {
+        let r = frost_region([630.0, 270.0, 660.0, 540.0]);
+        assert_eq!(r, [504, 144, 912, 792], "{r:?}");
+        let r = frost_region([13.0, 7.0, 101.0, 55.0]);
+        assert_eq!((r[0], r[1]), (0, 0), "clamped at the canvas origin: {r:?}");
+        for r in [r, frost_region([1800.0, 1000.0, 120.0, 80.0]), frost_region([0.0, 0.0, SCR_W, SCR_H])] {
+            assert!(r.iter().all(|v| v % 8 == 0), "whole 1/8 texels: {r:?}");
+            assert!(r[0] + r[2] <= SCR_W as c_int && r[1] + r[3] <= SCR_H as c_int, "inside the canvas: {r:?}");
+        }
+    }
+
+    /// **The knee is the identity below it, bends with a continuous slope above it, and the ceiling is
+    /// HARD** (nothing reaches it, a full white body lands just under). The knee sits at 0.9 of the
+    /// ceiling (`ui::theme::FROST_BODY_KNEE_AT`), so a body at 0.85 of it comes through unchanged and
+    /// only the last tenth bends. The slope is 1 on both sides of the knee: a curve that steepens
+    /// above it (a normalisation that made white land ON the ceiling did) is a kink, not a knee.
+    #[test]
+    fn the_frost_cap_is_a_soft_knee_under_a_hard_ceiling() {
+        let ceiling = 0.333;
+        let f = GlassFrost { tex: 1, rect: [0.0, 0.0, 8.0, 8.0], knee: 0.9 * ceiling, ceiling, rev: 0 };
+        for i in 0..=100 {
+            let m = f.knee * i as f32 / 100.0;
+            assert!((f.cap(m) - m).abs() <= 1e-6, "untouched below the knee at {m}: {}", f.cap(m));
+        }
+        assert!((f.cap(0.85 * ceiling) - 0.85 * ceiling).abs() <= 1.0 / 255.0, "0.85 of the ceiling passes through");
+        let e = 1e-4;
+        let slope = (f.cap(f.knee + e) - f.cap(f.knee)) / e;
+        assert!((0.98..=1.005).contains(&slope), "the slope is continuous at the knee (1 below it): {slope}");
+        let white = f.cap(1.0);
+        assert!(white < ceiling && white > ceiling - 1.0 / 255.0, "white lands just under the ceiling: {white}");
+        let mut last = 0.0;
+        for i in 0..=100 {
+            let y = f.cap(i as f32 / 100.0);
+            assert!(y >= last && y < ceiling, "monotone and under the ceiling at {i}: {y}");
+            last = y;
+        }
+        assert_eq!(GlassFrost::NONE.cap(0.9), 0.9, "no frost, no cap");
+    }
+
+    /// The retained frost is stored the way the passes leave it: four flips from the bottom-up snapshot.
+    #[test]
+    fn the_frost_is_stored_bottom_up_after_four_flips() {
+        assert!(FROST_BOTTOM_UP);
+        assert_eq!(FROST_TAPS.iter().map(|d| d * d + 0.25).sum::<f32>(), 9.0, "sigma 3 texels = 24 px at 1/8");
+    }
+}
+
+/// What a driver's refusal costs a required program, graded without a GL context: the decision is
+/// [`link_required`] / [`degrade_on_link_failure`], which take the driver as a parameter.
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A driver that rejects what it is told to and records the steps it was asked for.
+    struct Refusing {
+        reject_compile_of: Option<c_uint>,
+        refuse_link: bool,
+        steps: RefCell<Vec<&'static str>>,
+    }
+
+    impl Refusing {
+        fn new(reject_compile_of: Option<c_uint>, refuse_link: bool) -> Self {
+            Self { reject_compile_of, refuse_link, steps: RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl ProgramDriver for Refusing {
+        fn compile(&self, ty: c_uint, _src: *const c_char) -> Option<c_uint> {
+            self.steps.borrow_mut().push(if ty == GL_VERTEX_SHADER { "compile vs" } else { "compile fs" });
+            (self.reject_compile_of != Some(ty)).then_some(ty)
+        }
+        fn link(&self, _vs: c_uint, _fs: c_uint) -> Option<c_uint> {
+            self.steps.borrow_mut().push("link");
+            (!self.refuse_link).then_some(7)
+        }
+    }
+
+    #[test]
+    fn an_injected_compile_rejection_is_a_fault_for_either_shader() {
+        let vertex = Refusing::new(Some(GL_VERTEX_SHADER), false);
+        assert_eq!(link_required(&vertex, std::ptr::null(), std::ptr::null()), Err(GfxFault::Compile));
+        assert_eq!(*vertex.steps.borrow(), ["compile vs"], "the first rejection ends it, as the exit did");
+        let fragment = Refusing::new(Some(GL_FRAGMENT_SHADER), false);
+        assert_eq!(link_required(&fragment, std::ptr::null(), std::ptr::null()), Err(GfxFault::Compile));
+        assert_eq!(*fragment.steps.borrow(), ["compile vs", "compile fs"], "and nothing is linked after it");
+    }
+
+    #[test]
+    fn an_injected_link_refusal_is_a_link_fault() {
+        let driver = Refusing::new(None, true);
+        assert_eq!(link_required(&driver, std::ptr::null(), std::ptr::null()), Err(GfxFault::Link));
+        assert_eq!(*driver.steps.borrow(), ["compile vs", "compile fs", "link"]);
+    }
+
+    #[test]
+    fn a_program_the_driver_accepts_comes_back() {
+        let driver = Refusing::new(None, false);
+        assert_eq!(link_required(&driver, std::ptr::null(), std::ptr::null()), Ok(7));
+    }
+
+    /// The split the exits had: a link failure costs the base program the boot and every other
+    /// required program only itself; a compile rejection costs the boot whichever program it was.
+    #[test]
+    fn a_link_fault_degrades_a_program_and_a_compile_fault_never_does() {
+        assert_eq!(degrade_on_link_failure(Ok(5), "kept"), Ok(5));
+        assert_eq!(degrade_on_link_failure(Err(GfxFault::Link), "a fault test's degraded program"), Ok(0),
+            "no program: the draw that needs it does nothing or falls back");
+        assert_eq!(degrade_on_link_failure(Err(GfxFault::Compile), "unused"), Err(GfxFault::Compile));
+    }
+
+    #[test]
+    fn a_fault_names_what_failed() {
+        assert_eq!(GfxFault::Compile.to_string(), "a required shader failed to compile");
+        assert_eq!(GfxFault::Link.to_string(), "a required shader program failed to link");
+    }
+
+    /// `blur_lazy_init` runs from the frame, which cannot return a fault: it links only optional
+    /// programs, so a driver's rejection degrades it exactly as its link failure did. Reads the
+    /// source for the reason the neighbouring tests do (no host test has a GL context).
+    #[test]
+    fn the_frames_lazy_link_is_optional_so_the_loop_never_owes_a_fault() {
+        let source = include_str!("gfx.rs");
+        let body = source
+            .split_once(concat!("\nfn blur_lazy_", "init() -> bool {"))
+            .expect("blur_lazy_init")
+            .1
+            .split_once("\n}\n")
+            .expect("the end of blur_lazy_init")
+            .0;
+        assert!(!body.contains(concat!("link_", "program(")), "a required program linked from the frame");
+        assert_eq!(body.matches(concat!("link_optional_", "program(")).count(), 4,
+            "the blur, the glass, the frost and the settled-frost programs are all optional");
     }
 }

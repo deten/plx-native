@@ -33,6 +33,7 @@ use plx_machine::machine::{
 };
 use plx_plex::plex::ServerId;
 use plx_ui::frame::Budget;
+use plx_ui::a11y::{A11y, A11yPath, Role};
 use plx_ui::icons::Icon;
 use plx_ui::screen::{
     Activate, At, AxisMask, Dir, DrawFrame, EdgeRule, ElemKind, Focusable, GroupKind, GroupSpec,
@@ -176,10 +177,10 @@ fn library_rows(directory: DirectoryView<'_>) -> Vec<(ServerId, i64, SecKind, St
 /// Settings.
 pub fn own_entry_words() -> [&'static str; 4] {
     [
-        plx_platform::i18n::msg::shield_nav_watchlist(),
-        plx_platform::i18n::msg::shield_nav_search(),
-        plx_platform::i18n::msg::browse_chrome_home(),
-        plx_platform::i18n::msg::settings_account_settings(),
+        plx_os::i18n::msg::shield_nav_watchlist(),
+        plx_os::i18n::msg::shield_nav_search(),
+        plx_os::i18n::msg::browse_chrome_home(),
+        plx_os::i18n::msg::settings_account_settings(),
     ]
 }
 
@@ -251,7 +252,7 @@ impl ShieldNavScreen {
                 Row::Watchlist => (WATCHLIST, watchlist.to_string()),
                 Row::Search => (SEARCH, search.to_string()),
                 Row::Home => (HOME, home.to_string()),
-                Row::Header => (HEADER, plx_platform::i18n::msg::shield_nav_libraries().to_string()),
+                Row::Header => (HEADER, plx_os::i18n::msg::shield_nav_libraries().to_string()),
                 Row::Settings => (SETTINGS, settings.to_string()),
                 Row::Library { sid, key, .. } => {
                     // a library's name is the server's, so it may elide; the app's words never do
@@ -430,6 +431,33 @@ impl<H: DirectoryLike> Focusable<H> for ShieldNavScreen {
     fn seat(&self, _: GroupId, _: Placed, _: &Cx<'_, H>) -> FocusKey<u32> {
         FocusKey { entry: self.entry, elem: self.keys[self.current_index()] }
     }
+    /// The panel is the Shield layout's navigation, so a row answers the strip's own name for its
+    /// destination in the `nav` namespace (`nav.home`, `nav.search`, `nav.watchlist`, `nav.profile`),
+    /// Settings `nav.settings` and a library `nav.library.<n>`, its place among the panel's libraries.
+    fn a11y(&self, elem: &u32, _: &Cx<'_, H>) -> Option<A11y<'_>> {
+        let i = self.index_of(*elem)?;
+        let path = A11yPath::new();
+        let path = match &self.rows[i] {
+            Row::Account => path.name("profile"),
+            Row::Watchlist => path.name("watchlist"),
+            Row::Search => path.name("search"),
+            Row::Home => path.name("home"),
+            Row::Settings => path.name("settings"),
+            Row::Library { .. } => path.name("library")
+                .index(self.rows[..i].iter().filter(|row| matches!(row, Row::Library { .. })).count()),
+            Row::Header => return None,
+        };
+        let label = self.labels.get(i).map(|label| label.to_string_lossy());
+        Some(match label {
+            Some(label) => A11y::new(path, Role::Row).with_label(label),
+            None => A11y::new(path, Role::Row),
+        })
+    }
+    fn a11y_elems(&self, g: GroupId, _: &Cx<'_, H>, out: &mut Vec<u32>) {
+        if g == GroupId(0) {
+            out.extend(self.keys.iter().enumerate().filter(|(i, _)| self.rows[*i].line().focusable()).map(|(_, key)| *key));
+        }
+    }
 }
 
 impl<H: DirectoryLike> Screen<H> for ShieldNavScreen {
@@ -438,6 +466,10 @@ impl<H: DirectoryLike> Screen<H> for ShieldNavScreen {
     }
     fn name(&self) -> &'static str {
         crate::registry::word::SHIELD_NAV
+    }
+    /// The strip's namespace: in the Shield layout the panel stands where the strip would.
+    fn a11y_ns(&self) -> &'static str {
+        "nav"
     }
     fn state(&self) -> &dyn LogicalState {
         self
@@ -516,4 +548,4 @@ impl LogicalState for ShieldNavScreen {
 
 #[cfg(test)]
 #[path = "shield_nav_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,12 +1,12 @@
 # Help translate PlxNative
 
-PlxNative's interface is available in English, Spanish, French, Italian, European Portuguese, German, Hungarian, Russian, Polish, Dutch and Belarusian
-(official Cyrillic orthography). Help improve a translation or contribute another language through a pull request
-at https://github.com/GLinnik21/plx-native.
+PlxNative's interface is available in English, Spanish, French, Italian, European Portuguese, German, Hungarian, Russian, Polish, Dutch,
+Belarusian (official Cyrillic orthography), Catalan, Croatian, Albanian and Simplified Chinese. Help improve a translation or contribute another language through a pull request
+at https://github.com/plyn-tv/plyn.
 
 ## Translate a message
 
-Catalogs live in `locales/en`, `locales/es`, `locales/fr`, `locales/it`, `locales/pt`, `locales/de`, `locales/hu`, `locales/ru`, `locales/pl`, `locales/nl` and `locales/be`, split by UI area. English is the
+Catalogs live in `locales/en`, `locales/es`, `locales/fr`, `locales/it`, `locales/pt`, `locales/de`, `locales/hu`, `locales/ru`, `locales/pl`, `locales/nl`, `locales/be`, `locales/ca`, `locales/hr`, `locales/sq` and `locales/zh`, split by UI area. English is the
 source: each scoped, stable key has a `value`, translator `description`, and optional typed
 `args`. The other languages contain the same keys, except the English-only ones (described
 below), with translated string or plural values.
@@ -50,15 +50,15 @@ lists under `"optional"`: the app hands every language all of them, and a langua
 message with the ones its grammar wants (the Library rail's decade is "2020s" in English and
 "2020–29" in French, which reads the `{end}` the English leaves out). Each language needs exactly the categories its
 `plurals` entry in `locales/languages.json` declares, no more: Belarusian, Russian and Polish `one`, `few`, `many`, and
-`other`; Spanish, French, Italian and Portuguese `one`, `many`, and `other`; English, German, Hungarian and Dutch `one` and `other`.
+`other`; Spanish, Catalan, French, Italian and Portuguese `one`, `many`, and `other`; English, German, Hungarian, Dutch and Albanian `one` and `other`; Croatian `one`, `few`, and `other`; Chinese `other` only.
 
-Use readable, natural wording. Belarusian switch labels use `Укл.` and `Выкл.`, Russian `Вкл.` and `Выкл.`. Preserve the meaning of consent and privacy disclosures exactly.
+Use readable, natural wording. Belarusian switch labels use `Укл.` and `Выкл.`, Russian `Вкл.` and `Выкл.`. For Belarusian (`locales/be/`), match established catalogue terms first and verify new or uncertain words against `https://verbum.by/` and `https://www.skarnik.by/` rather than guessing. Preserve the meaning of consent and privacy disclosures exactly.
 Third-party license texts stay verbatim. Screenshots of the affected screen help reviewers assess
 context and wrapping; do not include tokens, private server addresses or personal media data.
 
 ## Check and submit
 
-Run `make check` (or, while iterating, `make test-crate C=plx_platform T=catalog`) to validate catalogs and run the host checks. Let it finish before starting
+Run `make check` (or, while iterating, `make test-crate C=plx_os T=catalog`) to validate catalogs and run the host checks. Let it finish before starting
 another build in the same checkout: its structure-gate tests temporarily modify source files. Every build rejects duplicate,
 missing or unknown keys, invalid placeholders, incomplete plural forms, or a translation of an English-only message. The generated
 accessors also make unknown message keys and wrong argument types compilation errors. Source
@@ -72,9 +72,12 @@ the Library's Sort & Filter menu, and the
 collection page's meta line and season marks. When one of these tests fails, shorten
 the wording; do not abbreviate it past readability.
 
-Review the affected screens with the desktop simulator. `PLXNATIVE_LOCALE=es`, `fr`, `it`, `pt`, `de`, `hu`, `ru`, `pl`, `nl`, `be` or `en`
+Review the affected screens with the desktop simulator. `PLXNATIVE_LOCALE=es`, `fr`, `it`, `pt`, `de`, `hu`, `ru`, `pl`, `nl`, `be`, `ca`, `hr`, `sq`, `zh` or `en`
 selects a language for a simulator launch; `PLXNATIVE_FORMAT_LOCALE=de-DE` exercises separate
-regional formatting. `PLXNATIVE_LOCALE=qps-ploc` expands and accents text to reveal cramped
+regional formatting. Set `PLXNATIVE_CLOCK` to `12`, `24` or `locale` to exercise the player HUD clock.
+Time-of-day formatting uses ICU hour-minute patterns and day periods for the format locale. The
+formatter requires only time data and reuses the existing decimal data. It adds no calendar or
+time-zone tables. `PLXNATIVE_LOCALE=qps-ploc` expands and accents text to reveal cramped
 layouts; English-only diagnostics text is not expanded. These environment overrides do not operate in the shipping TV build.
 
 Open a pull request describing which language and screens changed, and how you checked the
@@ -97,23 +100,27 @@ a sentence. Note any wording they changed and why.
 
 A UI language is `locales/<tag>/` plus its entry in `locales/languages.json`.
 Month-and-day captions also need the language's abbreviated and full format-month names in
-`LocaleContext::month_day` (`rust-modules/platform/src/i18n/mod.rs`), with tests for both widths.
+`LocaleContext::month_day` (`rust-modules/os/src/i18n/mod.rs`), with tests for both widths.
 Use the grammatical form that follows a day number (for Polish, `12 marca`, not `12 marzec`; for Russian, `12 марта`, not `12 март`).
 
 1. Add the catalog directory, named by the bare language tag (`it`, not `it-IT`), translating all
    source keys. A translation is a bare string or a plural map; `value`, `description` and `args`
    belong only in `locales/en`.
 2. Add one line to `locales/languages.json`: `tag`, `native_name` (the name in that language, shown
-   in Settings), `region` (`<tag>-XX`, the formatting locale), `script` (`Latn` or `Cyrl`),
+   in Settings), `region` (`<tag>-XX`, the formatting locale), `script` (`Latn`, `Cyrl` or `Hans`),
    `plurals` (the language's CLDR cardinal categories), optionally `excluded_regions` (region codes
    of this language that keep the English fallback because no catalog serves them: Portuguese
    excludes `BR`, so a pt-BR television shows English while pt, pt-PT and pt-AO show Portuguese;
-   the build rejects anything but two upper-case letters) and `row` (an unused number from 1 to 999,
+   Simplified Chinese excludes `TW`, `HK` and `MO`, whose written form is Traditional, so those
+   televisions show English rather than Simplified text; the build rejects anything but two
+   upper-case letters) and `row` (an unused number from 1 to 999,
    in list order; a shipped language never changes its row or tag). A test compares `plurals` with
-   ICU's own data, and another checks that ICU has the language's number and plural data.
-3. Add launcher metadata, `pkg/resources/<tag>/appinfo.json`, and verify every character in both
-   bundled font faces (the build tests do).
-4. Run `make test-crate C=plx_platform T=catalog`. A directory with no registry entry, an entry with
+   ICU's own data, and another checks that ICU has the language's number and plural data
+   (Chinese legitimately inherits CLDR's root `und` record for both: its separators are the
+   root's and its only cardinal category is `other`).
+3. Add launcher metadata, `pkg/resources/<tag>/appinfo.json`, and verify every character in the
+   bundled text faces, including the CJK fallback (the build tests do).
+4. Run `make test-crate C=plx_os T=catalog`. A directory with no registry entry, an entry with
    no directory, a missing or extra key, a missing or never-selected plural form and a wrapped
    translation are build errors that name the file and key, all listed at once.
 
@@ -130,15 +137,19 @@ or Hebrew UI language needs a mirrored layout before it can be offered.
 ## Runtime behavior
 
 Settings → Language defaults to the television's UI language. Explicit English, Spanish, French, Italian,
-Portuguese, German, Hungarian, Russian, Polish, Dutch and Belarusian choices apply the next time the app starts. The running UI and Plex request language
+Portuguese, German, Hungarian, Russian, Polish, Dutch, Belarusian, Catalan, Croatian, Albanian and
+Simplified Chinese choices apply the next time the app starts.
+The running UI and Plex request language
 remain unchanged until then; playback is not interrupted. The contribution action displays this
 guide's URL and QR code for opening on another device.
 
 At boot, the native Settings Service supplies `localeInfo.locales.UI`, `locales.FMT` and `clock`.
 UI resolution is saved override, TV UI language, process locale, then English. Unsupported UI
 languages use English. Missing formatting settings use the resolved UI language's regional
-default. Numeric Gregorian dates and numbers use the formatting locale; playback clocks remain
-durations. Locale data and catalogs are bundled, so translating the UI requires no network.
+default. Numeric Gregorian dates and numbers use the formatting locale. The elapsed and remaining
+playback clocks show durations. The player HUD can also show the estimated local finish time using
+the TV’s clock preference and format locale. Locale data and catalogs are bundled, so translating
+the UI requires no network.
 
 Plex requests carry the resolved UI language in `X-Plex-Language`. Servers may still return their
 own stored language. This preference does not change media audio/subtitle selection or library

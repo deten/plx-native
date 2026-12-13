@@ -54,7 +54,7 @@ impl Facts {
         } else {
             (m.rk.clone(), m.title.clone(), String::new())
         };
-        let (date, length) = crate::hero_layout::listing_facts(m);
+        let (date, length) = crate::hero_layout::time_facts(i64::from(m.year), &m.aired, m.kind == 3, m.dur_ns / 1_000_000, m.resume_ms);
         let genre = m.genre.clone().filter(|g| !g.is_empty());
         let facts: Vec<String> = match m.kind {
             3 => [Some(plx_ui::fmt::episode_address(i64::from(m.season_index), i64::from(m.ep_index))),
@@ -163,7 +163,7 @@ impl Header {
         }
         self.ground.update(dt);
         // decorative: the header's dissolve must not hold the page-freeze snapshot
-        plx_machine::idle::decorative(|| self.fade.step(1.0, K_FADE, dt));
+        plx_machine::motion::report::decorative(|| self.fade.step(1.0, K_FADE, dt));
         changed
     }
 
@@ -199,7 +199,7 @@ impl Header {
         if plx_ui::tex::logo_warm(next.sid.raw(), &logo_rk) == Warm::Claimed {
             return;
         }
-        plx_ui::tex::warm_on(next.sid.raw(), &next.art, 1280, 720, false);
+        plx_ui::tex::warm_on(next.sid.raw(), &next.art, 1280, 720, false, None);
     }
 
     /// The ground: the tinted wash and the subject's backdrop.
@@ -303,7 +303,7 @@ mod tests {
         let mut ms = 0u32;
         let mut frame = |h: &mut Header, focused: &Arc<PmsMovie>| {
             ms += 16;
-            plx_machine::idle::scoped_motion(|| h.step(Some(focused), tick(ms)))
+            plx_machine::motion::report::scoped_motion(|| h.step(Some(focused), tick(ms)))
         };
         for _ in 0..600 { frame(&mut h, &a); }
         assert_eq!(frame(&mut h, &a), (false, false), "a settled header asks for nothing");

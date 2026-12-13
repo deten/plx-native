@@ -6,7 +6,7 @@ description: >
   land or squash a PR, "wait for CI and merge", "is it green yet", "watch the checks", "merge when
   green", "re-base / restack the stacked PR after the one below it squashed", or when a command is
   refused with "BLOCKED: a pull request merged by hand". A raw `gh pr merge` is refused by the
-  outbound-guard hook in Claude sessions, and a merge chained after a watcher once merged a red PR
+  outbound-guard hook in Claude and Antigravity sessions, and a merge chained after a watcher once merged a red PR
   (#387); `tools/pr-land.py` is the way through. It decides nothing about WHETHER a PR may merge:
   that is still the owner's authorization.
 ---
@@ -27,6 +27,7 @@ never a reason to merge one you were not.
     tools/pr-land.py wait  N --sha S [--timeout 45m]
     tools/pr-land.py merge N --sha S --subject "Title (#N)" (--body-file F | --body-from-pr) [--timeout 45m]
     tools/pr-land.py restack --worktree W --upper BRANCH --lower PR [--dry-run] [--push]
+    tools/pr-land.py reviewed N --sha S --blockers B --majors M --minors K
 
 `S` is the full head SHA you pushed and want landed. `gate N` without `--sha` prints the head to use.
 A gate is evidence about that exact commit, so a SHA you did not push or review is not green.
@@ -34,6 +35,21 @@ A gate is evidence about that exact commit, so a SHA you did not push or review 
 `wait` is the same verdict polled until `--timeout`; `merge` is `wait`, then the merge, then the verify.
 The PR must be open, not a draft, based on `main` or `release/v*`, with every required check passing and
 `mergeStateStatus` CLEAN. `--help` on each subcommand and the module docstring have the rest.
+
+## The review record
+
+A review is about one commit, like a check. After `pr-reviewer` has read `base...S`, record it:
+`tools/pr-land.py reviewed N --sha S --blockers B --majors M --minors K` writes a commit status named
+`pr-reviewer` on `S` (exit 5 if the PR's head is no longer `S`), so a push leaves the new head with no
+record. `gate`, `wait` and `merge` read it. A recorded BLOCKER is red like a failed check: fix it and
+review the new head, or re-record it once the owner has judged the finding false. A head with no record
+is judged by `PLX_REVIEW_GATE`: `observe` (the default) stays green and says in the verdict line what
+`enforce` would refuse; `enforce` refuses it (exit 3); `off` says nothing. Never record a review that
+did not run on that commit.
+
+Review once (`ONE round`): minor findings become follow-ups rather than a second review pass.
+For PRs that address existing issues, verify `gh pr view N --json closingIssuesReferences` is
+non-empty before merging.
 
 ## Exit codes
 
@@ -51,8 +67,12 @@ The PR must be open, not a draft, based on `main` or `release/v*`, with every re
 `wait` and `merge` can poll for 45 minutes. Run them with Bash `run_in_background` and let the exit
 notification bring you back; do not poll the output, do not `sleep`, and do not hold other work on it.
 Never chain `gh pr merge` after a watcher (`gh pr checks --watch && gh pr merge`), and never read
-`gh run list` as success: it has said "completed success" while checks were still running. The only
-evidence is the script's own exit code 0.
+`gh run list` as success: it has said "completed success" while checks were still running. Poll
+`gh pr checks <n> --json state` until no check is pending; treat brief `UNKNOWN` `mergeStateStatus`
+(~10 s after an earlier PR merges) as unsettled, judge stacked pushes by the latest run per
+workflow at the head SHA (`gh run list --commit <sha>`), and if a macOS job is `CANCELLED` after
+~15 min with an empty `runner_name` and no steps (hosted runner starvation), run
+`gh run rerun <run> --failed` and re-run `pr-land`. The only evidence is the script's own exit code 0.
 
 ## The squash message
 

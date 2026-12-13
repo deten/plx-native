@@ -192,7 +192,7 @@ impl EncodeContract {
 /// claims — `transcoder`'s tests pin that a ceiling is INERT on a remux, and `route`'s gates 2
 /// and 4 pin that a remux is only ever reached for a source under it.
 pub struct TranscodeSpec<'a> {
-    pub rating_key: &'a str,
+    pub source: TranscodeSource<'a>,
     /// The played version's position in `Media[]` (`mediaIndex`), resolved from its id
     /// (`Metadata::media_version`); 0 is the default version.
     pub media_index: usize,
@@ -211,7 +211,7 @@ pub struct TranscodeSpec<'a> {
     /// the value the plan chose its tracks from, never from the process-wide `devcaps::caps()`.
     /// Deliberately not part of [`EncodeContract`], which stays a request-shape value a seek or a
     /// track pick can rebuild; the attempt's value rides beside it.
-    pub caps: &'a plx_platform::devcaps::Caps,
+    pub caps: &'a plx_os::devcaps::Caps,
     /// Source audio stream id to select (0 = server default).
     pub audio_stream_id: i64,
     /// Subtitle stream id to BURN (0 = none). Burn is Plex's decision for our profile —
@@ -223,6 +223,14 @@ pub struct TranscodeSpec<'a> {
     pub client_subtitles: bool,
     /// Restart at this exact content boundary, or omit `offset` for a fresh start.
     pub offset: TranscodeOffset,
+}
+
+/// The source the shared universal-transcoder query names. A live source is the validated
+/// `/livetv/sessions/{uuid}` key returned by the tune, never an airing's library rating key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranscodeSource<'a> {
+    Library(&'a str),
+    Live(&'a str),
 }
 
 /// A bound a playback must come in under, in the units PMS's own params use: `maxVideoBitrate` is
@@ -319,6 +327,11 @@ pub struct SubtitleSearch {
 /// `*_stream_id` 0 = omit. PMS exposes timeline playback and encoder ownership independently,
 /// but active HLS playback reports the current encoder's coupled wire identity so they remain
 /// correlated.
+///
+/// `continuing` is `continuing=1` on the wire, sent only when true: a `Stopped` that says the
+/// playback goes on under another session id. Plex's own TV client sends it before it restarts a
+/// stream for a quality change, and it is what takes the retired id's row off the server's
+/// dashboard at once instead of minutes later (issue #1236).
 pub struct TimelineReport<'a> {
     pub rating_key: &'a str,
     pub state: TimelineState,
@@ -329,6 +342,19 @@ pub struct TimelineReport<'a> {
     pub play_queue_item_id: &'a str,
     pub audio_stream_id: i64,
     pub subtitle_stream_id: i64,
+    pub continuing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerStop {
+    pub code: i64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelineAnswer {
+    pub taken: bool,
+    pub stop: Option<ServerStop>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

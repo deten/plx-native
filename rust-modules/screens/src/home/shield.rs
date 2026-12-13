@@ -26,19 +26,20 @@
 //! Shield, and the latch and the header stay out of the page's logical state, so a Standard digest
 //! and its replay fixtures do not move.
 
-use plx_ui::caption_policy::{CaptionPolicy, DetailsKind};
+use plx_ui::caption_policy::{CaptionPolicy, DetailParts};
 use plx_ui::shield_rows as geo;
 
 use super::*;
 
 /// The caption policy every row wears in the Shield layout: no title and no details line, so no
 /// band opens under the focused row.
-const NO_CAPTIONS: CaptionPolicy = CaptionPolicy { title: false, details: DetailsKind::None };
+const NO_CAPTIONS: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 
 impl HomeScreen {
-    /// The row style this page's shelves wear in its latched layout.
-    pub(super) fn row_style(&self) -> RowStyle {
-        if self.shield { geo::POSTER } else { RowStyle::HOME }
+    /// The style a shelf of `identity` wears in the page's latched layout: the Shield poster row's,
+    /// else the row kind's own.
+    pub(super) fn shelf_style(&self, identity: &HomeHubIdentity) -> RowStyle {
+        if self.shield { geo::POSTER } else { *super::style_of(identity) }
     }
 
     /// **Latch the live layout for this event.** A change while the page is mounted re-dresses it in
@@ -53,10 +54,11 @@ impl HomeScreen {
             return;
         }
         self.shield = shield;
-        let style = self.row_style();
         let focus = self.focused_grid(cx.focus.current);
+        let styles: Vec<RowStyle> = self.rows.iter().map(|r| self.shelf_style(&r.identity)).collect();
         for (row, shelf) in self.grid.shelves.iter_mut().enumerate() {
             let n = self.rows.get(row).map_or(0, |r| r.elems.len());
+            let style = styles.get(row).copied().unwrap_or(if shield { geo::POSTER } else { RowStyle::HOME });
             shelf.restyle(style, n);
             if let Some((_, col)) = focus.filter(|(r, _)| shield && *r == row) {
                 shelf.restore_scroll(ui_cards::fixed_left_scroll(col, n, &style), n);
@@ -73,7 +75,7 @@ impl HomeScreen {
             let on_grid = self.focused_loc(cx.focus.current).is_some_and(Located::on_grid);
             self.snap_target = f32::from(on_grid && rows > 0);
             self.grid.scroll_target = match self.rest_row(cx.focus.current) {
-                Some(row) if row < rows => rest_scroll(row, rows, self.band_open_at(rows.checked_sub(1))),
+                Some(row) if row < rows => self.rest_scroll_of(row),
                 _ => 0.0,
             };
         }

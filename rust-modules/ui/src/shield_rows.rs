@@ -85,6 +85,9 @@ pub const POSTER: RowStyle = RowStyle {
     label_drop: None,
     scroll: RowScroll::FixedLeft,
     treatment: Treatment::Ring,
+    heading_rise: 0.0,
+    under_tile: 0.0,
+    fit: crate::art_fit::ArtFit::Cover,
 };
 
 /// Where the cards of a row `offset` rows from the focused one sit (`offset` is fractional while the

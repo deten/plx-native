@@ -153,6 +153,20 @@ fn values_are_regular_weight_white_and_labels_are_65_percent() {
     assert!(runs.iter().all(|r| !r.bold && r.size == theme::size::BODY), "one size, one weight");
 }
 
+/// A names-only draw ([`PageHeader::draw_names`], a preview of the header) paints the left group
+/// and none of the right cluster, from the same layout the whole row uses.
+#[test]
+fn a_names_only_draw_leaves_the_right_cluster_out() {
+    let _g = plx_base::testlock::serial();
+    let h = header("Title");
+    let l = h.layout(1920.0, &Fixed);
+    let all = crate::draw_census::capture_runs(|| h.draw(Painter::recording(), &l, &TabStrip::new(), 1.0, None));
+    let names = crate::draw_census::capture_runs(|| h.draw_names(Painter::recording(), &l, &TabStrip::new(), 1.0));
+    assert!(all.iter().any(|r| r.text == "Collections") && all.iter().any(|r| r.text == "Title"), "the whole row has its controls");
+    assert!(names.iter().all(|r| r.text != "Collections" && r.text != "Title"), "the names-only draw has none of them");
+    assert!(!names.is_empty() && names.len() < all.len(), "and still draws the left group");
+}
+
 #[test]
 fn the_filtered_readout_is_half_white_and_one_gap_left_of_collections() {
     let _g = plx_base::testlock::serial();
@@ -171,7 +185,7 @@ fn the_filtered_readout_is_half_white_and_one_gap_left_of_collections() {
 }
 
 /// The layout stands names one `GAP` apart, the gap the Library's `pack_names` budgets with
-/// (`library::header::pack_names`, the rule the product packs by).
+/// (`page_header::pack_names`, the rule the product packs by).
 #[test]
 fn names_stand_one_gap_apart() {
     use plx_base::fontcov::advances::ShippedMeasure;
@@ -190,7 +204,7 @@ const DT: f32 = 1.0 / 60.0;
 /// The rounded rects one recording draw of the row paints, in paint order. The selection plate is
 /// exactly [`HEIGHT`] tall (it never scales); the focus capsule wears the pop, so it is taller.
 fn rrects(page: &PageHeader, layout: &HeaderLayout, capsules: &TabStrip, pop: &CtlPop<1>, lifted: Option<usize>) -> Vec<Rect> {
-    crate::draw_census::capture(|| page.draw(Painter::recording(), layout, capsules, pop.scale_with(0, 0.0), lifted))
+    crate::draw_census::capture(|| page.draw(Painter::recording(), layout, capsules, pop.scale_with(0, plx_machine::machine::PressRead::<()>::default()), lifted))
         .into_iter().filter(|(tag, _)| *tag == 2).map(|(_, rect)| rect).collect()
 }
 
@@ -278,7 +292,7 @@ fn a_lifted_control_leaves_no_label_on_the_page() {
     let layout = page.layout(1920.0, &Fixed);
     let (capsules, pop) = settled(&layout, 0, 3);
     let words = |lifted: Option<usize>| crate::draw_census::capture_text(|| {
-        page.draw(Painter::recording(), &layout, &capsules, pop.scale_with(0, 0.0), lifted)
+        page.draw(Painter::recording(), &layout, &capsules, pop.scale_with(0, plx_machine::machine::PressRead::<()>::default()), lifted)
     }).into_iter().map(|(text, _)| text).collect::<Vec<_>>();
     let kept = words(None);
     assert!(kept.iter().any(|t| t == "Collections"), "{kept:?}");
@@ -319,7 +333,7 @@ fn the_opener_is_painted_as_the_focused_control() {
     let layout = page.layout(1920.0, &Fixed);
     let (_, pop) = settled(&layout, 0, 3);
     let plate = layout.items[3].plate;
-    let scale = pop.scale_with(0, 0.0);
+    let scale = pop.scale_with(0, plx_machine::machine::PressRead::<()>::default());
     let rects = crate::draw_census::capture(|| page.draw_opener(Painter::recording(), &layout, 3, scale))
         .into_iter().filter(|(tag, _)| *tag == 2).map(|(_, r)| r).collect::<Vec<_>>();
     let want = focus_pill(plate);
@@ -460,10 +474,10 @@ fn the_rows_motion_wakes_the_gate_but_never_holds_a_page_freeze() {
     let mut layout_moved = false;
     let mut page_moved = false;
     for _ in 0..90 {
-        plx_machine::idle::frame_begin(DT);
+        plx_machine::motion::report::frame_begin(DT);
         PageHeader::step(&layout, 0, 1, &mut capsules, &mut pop, DT);
-        layout_moved |= plx_machine::idle::page_layout_moving();
-        page_moved |= plx_machine::idle::page_moving();
+        layout_moved |= plx_machine::motion::report::page_layout_moving();
+        page_moved |= plx_machine::motion::report::page_moving();
         frames += 1;
     }
     assert_eq!(frames, 90);
@@ -536,7 +550,7 @@ fn the_sort_control_is_a_value_only_stop_that_ends_at_the_text_edge() {
     let sort = HeaderItem::sort_control("Sort & Filter".to_owned(), "Date added");
     assert_eq!(sort, HeaderItem {
         label: "Sort & Filter".into(), value: Some("Date added".into()), glyph: Some(Icon::Sort), value_only: true,
-        fold_glyph: true, fold_quiet: true, focusable: true, ..Default::default()
+        fold_glyph: true, fold_quiet: true, focusable: true, a11y: Some("sort"), ..Default::default()
     });
     assert!(sort.value_slot.is_none() && !sort.place && !sort.readout && !sort.title && !sort.divider);
     let page = PageHeader::new(PageHeaderSpec { right: vec![sort], ..Default::default() }, &[], &Fixed);
@@ -1616,10 +1630,10 @@ fn the_slide_wakes_the_gate_while_it_runs_and_goes_quiet_at_rest() {
     swap.begin(&old, &new);
     let (mut frames, mut moving, mut layout_moved) = (0, 0, false);
     while swap.is_active() && frames < 600 {
-        plx_machine::idle::frame_begin(DT);
+        plx_machine::motion::report::frame_begin(DT);
         swap.step(DT);
-        layout_moved |= plx_machine::idle::page_layout_moving();
-        if plx_machine::idle::page_moving() {
+        layout_moved |= plx_machine::motion::report::page_layout_moving();
+        if plx_machine::motion::report::page_moving() {
             moving += 1;
             assert!(frames == moving - 1, "frame {frames}: the slide stopped asking for frames before it landed");
         }
@@ -1628,8 +1642,177 @@ fn the_slide_wakes_the_gate_while_it_runs_and_goes_quiet_at_rest() {
     assert!(!swap.is_active() && moving > 5, "the slide ran ({moving} frames asked for, {frames} stepped) and landed");
     assert!(!layout_moved, "it is decoration: it never holds a page freeze");
     for frame in 0..120 {
-        plx_machine::idle::frame_begin(DT);
+        plx_machine::motion::report::frame_begin(DT);
         swap.step(DT);
-        assert!(!plx_machine::idle::page_moving() && !swap.is_active(), "frame {frame} after landing: a settled swap asks for nothing");
+        assert!(!plx_machine::motion::report::page_moving() && !swap.is_active(), "frame {frame} after landing: a settled swap asks for nothing");
     }
+}
+
+/// **A header row names its stops** (the a11y ids, `<page>.header.<...>`): an item that declares a
+/// name is that name (`header.sort`, whatever a read-out does to the positions), an unnamed one is
+/// its position in its family (`header.left.<n>`, `header.right.<n>`), the "+N" is `header.more`
+/// and a crumb's root `header.crumb`. A read-out, a divider and a crumb's page name are no stops, so
+/// no ids. `a11y_find` inverts `a11y`, `a11y_elems` lists the stops in focus order, and a name has
+/// one spelling.
+#[test]
+fn a_header_row_names_its_stops_and_finds_them_by_id() {
+    use crate::a11y::{A11yPath, Role};
+    let id = |s: &str| A11yPath::parse_relative(s).unwrap();
+    let stops_of = |layout: &HeaderLayout| -> Vec<(u32, usize)> {
+        layout.items.iter().enumerate().filter(|(_, r)| r.focusable).enumerate().map(|(n, (i, _))| (100 + n as u32, i)).collect()
+    };
+    let facts = |row: &HeaderRow, slot: Slot| {
+        let index = row.layout.items.iter().position(|r| r.slot == slot).unwrap();
+        let elem = row.stops.iter().find(|(_, i)| *i == index).map(|(e, _)| *e).unwrap();
+        row.a11y(elem).map(|a| (a.path, a.role, a.label.map(|l| l.into_owned())))
+    };
+
+    let right = vec![
+        HeaderItem { focusable: false, readout: true, ..item("24 of 27", None) },
+        HeaderItem { a11y: Some("collections"), ..item("Collections", Some("12")) },
+        HeaderItem::sort_control("Sort & Filter", "Title"),
+    ];
+    let spec = PageHeaderSpec { left: vec![item("Films", None), item("Shows", None)], overflow: 2, right: right.clone(), ..Default::default() };
+    let page = PageHeader::new(spec, &right, &Fixed);
+    let layout = page.layout(1920.0, &Fixed);
+    let stops = stops_of(&layout);
+    let row = row_of(page, layout, &stops);
+    assert_eq!(facts(&row, Slot::Left(1)), Some((id("header.left.1"), Role::Tab, Some("Shows".to_owned()))));
+    assert_eq!(facts(&row, Slot::Overflow), Some((id("header.more"), Role::Button, None)));
+    assert_eq!(facts(&row, Slot::Right(1)), Some((id("header.collections"), Role::Button, Some("Collections".to_owned()))));
+    assert_eq!(facts(&row, Slot::Right(2)), Some((id("header.sort"), Role::Button, Some("Sort & Filter".to_owned()))));
+    assert!(row.a11y(999).is_none(), "a key that is no stop of the row");
+
+    let mut elems = Vec::new();
+    row.a11y_elems(&mut elems);
+    assert_eq!(elems, stops.iter().map(|(e, _)| *e).collect::<Vec<_>>(), "the stops, in focus order");
+    let mut paths = Vec::new();
+    for e in &elems {
+        let path = row.a11y(*e).expect("every stop projects").path;
+        assert_eq!(row.a11y_find(&path), Some(*e), "{path}");
+        paths.push(path);
+    }
+    let distinct: std::collections::HashSet<_> = paths.iter().cloned().collect();
+    assert_eq!(distinct.len(), paths.len(), "unique in the row: {paths:?}");
+    for not_a_stop in ["header.right.0", "header.right.1", "header.right.2", "header.left.5", "header.crumb", "sort", "header"] {
+        let path = A11yPath::parse_relative(not_a_stop).unwrap();
+        assert_eq!(row.a11y_find(&path), None, "{not_a_stop}: the read-out has no stop, a named control has one spelling");
+    }
+    assert_eq!(row.a11y_find(&A11yPath::parse_id("library.header.sort").unwrap()), None, "the page strips its namespace");
+
+    // a breadcrumb: the root is the one stop on the left, the page name is a title
+    let sort = HeaderItem::sort_control("Sort & Filter", "Title");
+    let spec = PageHeaderSpec { crumb: Some(Crumb::new("Films", "Collections")), right: vec![sort.clone()], ..Default::default() };
+    let page = PageHeader::new(spec, std::slice::from_ref(&sort), &Fixed);
+    let layout = page.layout(1920.0, &Fixed);
+    let stops = stops_of(&layout);
+    let row = row_of(page, layout, &stops);
+    assert_eq!(facts(&row, Slot::CrumbRoot), Some((id("header.crumb"), Role::Button, Some("Films".to_owned()))));
+    assert_eq!(facts(&row, Slot::Right(0)).map(|f| f.0), Some(id("header.sort")));
+    assert_eq!(row.stops.len(), 2, "the page name is no stop");
+}
+
+// ---- a row of names: the hoisted builders and `names_row` ----
+
+#[test]
+fn the_names_builders_are_the_headers_own() {
+    let pill = super::item("Movies");
+    assert!(pill.focusable && pill.label == "Movies" && !pill.value_only);
+    let more = super::more_item();
+    assert!(more.glyph == Some(Icon::More) && more.value_only && more.a11y == Some("libraries"), "{more:?}");
+}
+
+/// Lay `titles` out as a names row with `current` plated: a title is the whole label, the pill's handle its index.
+fn names(titles: &[&str], current: usize, more: super::MoreOpener) -> super::NamesRow<usize> {
+    let ids: Vec<usize> = (0..titles.len()).collect();
+    let visit_slot = titles.len() > 2;
+    super::names_row(
+        super::NamesIn { pills: &ids, current: Some(&current), visit_slot, more, right: Vec::new(), widest: &[] },
+        &plx_base::fontcov::advances::ShippedMeasure, |at, _| titles[*at].to_owned(),
+    )
+}
+
+#[test]
+fn names_that_fit_show_in_order_and_the_library_header_keeps_its_more_opener() {
+    let row = names(&["Movies", "TV Shows", "Kids"], 1, super::MoreOpener::Always);
+    assert!(!row.overflowed());
+    assert_eq!(row.slots, [super::NameSlot::Pill(0), super::NameSlot::Pill(1), super::NameSlot::Pill(2), super::NameSlot::More]);
+    let plated: Vec<_> = row.page.spec().left.iter().filter(|it| it.selected_plate).map(|it| it.label.as_str()).collect();
+    assert_eq!(plated, ["TV Shows"]);
+}
+
+#[test]
+fn a_picture_of_the_header_draws_no_more_when_nothing_folded() {
+    let row = names(&["Movies", "TV Shows", "Kids"], 1, super::MoreOpener::WhenFolded);
+    assert!(!row.overflowed());
+    assert_eq!(row.slots, [super::NameSlot::Pill(0), super::NameSlot::Pill(1), super::NameSlot::Pill(2)], "names fit: no ⋯");
+    assert_eq!(row.page.spec().left.len(), row.slots.len(), "one slot per item drawn");
+    assert!(row.page.spec().left.iter().all(|it| it.glyph.is_none()), "no ⋯ item on the row");
+    // the room the ⋯ would take is still reserved: the picture folds where the header folds
+    let long: Vec<String> = (0..4).map(|i| format!("A rather long library name number {i}")).collect();
+    let titles: Vec<&str> = long.iter().map(String::as_str).collect();
+    let (shown, header) = (names(&titles, 0, super::MoreOpener::WhenFolded), names(&titles, 0, super::MoreOpener::Always));
+    let pills = |row: &super::NamesRow<usize>| row.slots.iter().filter(|s| matches!(s, super::NameSlot::Pill(_))).count();
+    assert_eq!((pills(&shown), shown.folded.clone()), (pills(&header), header.folded.clone()));
+    assert!(shown.overflowed() && shown.slots.contains(&super::NameSlot::More), "something folded: the ⋯ is drawn");
+}
+
+#[test]
+fn a_current_name_pushed_to_the_visitor_slot_with_nothing_folded_draws_no_more() {
+    // three names fit with the visitor's slot reserved only as two shortcuts and the visitor: the
+    // third (current) stands after them, nothing is hidden, so there is nothing behind a ⋯
+    let long: Vec<String> = (0..3).map(|i| format!("The family movie library {i} here")).collect();
+    let titles: Vec<&str> = long.iter().map(String::as_str).collect();
+    let row = names(&titles, 2, super::MoreOpener::WhenFolded);
+    assert_eq!(row.slots.last(), Some(&super::NameSlot::Pill(2)), "the current name is the visitor");
+    assert!(row.folded.is_empty() && !row.slots.contains(&super::NameSlot::More), "{:?}", row.slots);
+    assert_eq!(row.page.spec().left.len(), row.slots.len());
+}
+
+#[test]
+fn names_that_do_not_fit_go_behind_the_more_item_and_report_it() {
+    let long: Vec<String> = (0..12).map(|i| format!("A rather long library name number {i}")).collect();
+    let titles: Vec<&str> = long.iter().map(String::as_str).collect();
+    for more in [super::MoreOpener::Always, super::MoreOpener::WhenFolded] {
+        let row = names(&titles, 0, more);
+        assert!(row.overflowed(), "twelve long names cannot all show");
+        let shown = row.slots.iter().filter(|s| matches!(s, super::NameSlot::Pill(_))).count();
+        assert!(shown < 12 && shown + row.folded.len() == 12, "every name is shown or folded: {shown} + {}", row.folded.len());
+        assert!(row.slots.contains(&super::NameSlot::More));
+        // a current name that did not fit is the visitor, plated, after the more item
+        let visiting = names(&titles, 11, more);
+        assert_eq!(visiting.slots.last(), Some(&super::NameSlot::Pill(11)));
+        assert!(!visiting.folded.contains(&11));
+        // and the cap holds whatever the room
+        let short: Vec<String> = (0..12).map(|i| format!("L{i}")).collect();
+        let titles: Vec<&str> = short.iter().map(String::as_str).collect();
+        let capped = names(&titles, 0, more);
+        assert_eq!(capped.slots.iter().filter(|s| matches!(s, super::NameSlot::Pill(_))).count(), super::MAX_NAMES);
+        assert!(capped.overflowed(), "the cap folds the rest behind the more item");
+    }
+}
+
+#[test]
+fn a_visitor_that_is_not_among_the_pills_is_plated_after_them() {
+    let ids = [0usize, 1];
+    let row = super::names_row(
+        super::NamesIn { pills: &ids, current: Some(&7), visit_slot: true, more: super::MoreOpener::Always, right: Vec::new(), widest: &[] },
+        &plx_base::fontcov::advances::ShippedMeasure, |at, _| format!("Library {at}"),
+    );
+    assert_eq!(row.slots, [super::NameSlot::Pill(0), super::NameSlot::Pill(1), super::NameSlot::More, super::NameSlot::Pill(7)]);
+    assert!(row.folded.is_empty());
+    assert_eq!(row.page.spec().left.iter().filter(|it| it.selected_plate).map(|it| it.label.as_str()).collect::<Vec<_>>(), ["Library 7"]);
+}
+
+#[test]
+fn an_owner_credit_is_atomic_and_the_join_is_one_place() {
+    let m = plx_base::fontcov::advances::ShippedMeasure;
+    assert_eq!(super::joined_name("LDN Films", ""), "LDN Films");
+    let full = super::joined_name("LDN Films", "by a friend");
+    assert_eq!(full, "LDN Films by a friend");
+    let width = |s: &str| m.width_str(s, crate::theme::size::BODY, false);
+    assert_eq!(super::fit_name("LDN Films", "by a friend", width(&full), &m), full);
+    assert_eq!(super::fit_name("LDN Films", "by a friend", width("LDN Films b…"), &m), "LDN Films");
+    let short = super::fit_name("LDN Films", "by a friend", width("LDN Fi…"), &m);
+    assert!(short.ends_with('…') && "LDN Films".starts_with(short.trim_end_matches('…')));
 }

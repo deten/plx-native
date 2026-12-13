@@ -6,8 +6,6 @@
   "settings.layout.copy": "Стандартная — уласная кампаноўка праграмы. Shield паўтарае праграму Plex на Android TV, з бакавой панэллю для навігацыі.",
   "shield.nav.search": "Пошук",
   "shield.nav.libraries": "Бібліятэкі",
-  "shield.clock.am": "{hour24}:{minute}",
-  "shield.clock.pm": "{hour24}:{minute}",
   "shield.nav.watchlist": "Спіс для прагляду",
   "shield.library.browse": "Агляд",
   "shield.library.categories": "Катэгорыі"

@@ -35,16 +35,31 @@ pub enum Level {
 pub enum SrcTarget {
     /// browse (Browse level) or favourite (OnHome level) this section
     Library(usize),
+    /// toggle Live TV on Home and in the top bar (OnHome level only)
+    LiveTv,
     Recheck,
+}
+
+/// Live TV's state for [`form_with_live_tv`] at [`Level::OnHome`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveTvToggle {
+    pub pinned: bool,
+    pub channels: usize,
+    /// Index into `groups` of the sole server providing the channels, or `None` when the lineup
+    /// spans multiple servers (or no group matches). When `Some(gi)`, the toggle sits inside that
+    /// server's section; when `None`, it sits in its own headed section rather than headerless
+    /// beneath another server.
+    pub source: Option<usize>,
 }
 
 /// The hand-assigned focus key of each row: a library's key is its directory section index (the
 /// section, not the row's position in a group-ordered list, so a server's libraries landing later
-/// moves no other row's key); the roster refresh sits far above any section index.
+/// moves no other row's key); Live TV and the roster refresh sit far above any section index.
 impl FormId for SrcTarget {
     fn key(&self) -> RowKey {
         RowKey(match self {
             SrcTarget::Library(section) => *section as u32,
+            SrcTarget::LiveTv => 0x0100_0001,
             SrcTarget::Recheck => 0x0100_0000,
         })
     }
@@ -90,9 +105,9 @@ fn state_word(s: SourceState) -> Option<&'static str> {
 /// a router for something no router was ever part of. The remedy is in this same panel, one row
 /// down: *Check for shared libraries* is the `/api/v2/resources` refetch that reissues the per-(user,
 /// server) `accessToken`, which is why this run does not have to carry an instruction as well.
-fn unauthorized() -> &'static str { plx_platform::i18n::msg::widgets_source_unauthorized() }
+fn unauthorized() -> &'static str { plx_os::i18n::msg::widgets_source_unauthorized() }
 /// Did not answer at all — refused, timed out, or unresolvable.
-fn unreachable() -> &'static str { plx_platform::i18n::msg::widgets_source_unreachable() }
+fn unreachable() -> &'static str { plx_os::i18n::msg::widgets_source_unreachable() }
 /// Answered, verified as the right machine, but only over a transport this build may not put a
 /// credential on without the person's consent (issue #95, PLX-NATIVE-10). A different kind of fault from [`unreachable`] again — the server IS
 /// there, it is the connection to it that has to change (HTTPS), not the server itself.
@@ -100,7 +115,7 @@ fn unreachable() -> &'static str { plx_platform::i18n::msg::widgets_source_unrea
 /// Deliberately NOT the consent flow's "without encryption" wording: this row names a state no
 /// question can change (the server was ineligible, or not yet offered); an eligible server is
 /// asked through `screens::plaintext_question`, and a granted one reads as connected.
-fn insecure_only() -> &'static str { plx_platform::i18n::msg::widgets_source_insecure() }
+fn insecure_only() -> &'static str { plx_os::i18n::msg::widgets_source_insecure() }
 
 /// The word a WORKING group's connection tier is said in — `None` when there is nothing worth
 /// saying.
@@ -118,8 +133,8 @@ fn insecure_only() -> &'static str { plx_platform::i18n::msg::widgets_source_ins
 fn tier_word(t: Location) -> Option<&'static str> {
     match t {
         Location::Local => None,
-        Location::Remote => Some(plx_platform::i18n::msg::widgets_source_remote()),
-        Location::Relay => Some(plx_platform::i18n::msg::widgets_source_relay()),
+        Location::Remote => Some(plx_os::i18n::msg::widgets_source_remote()),
+        Location::Relay => Some(plx_os::i18n::msg::widgets_source_relay()),
     }
 }
 
@@ -218,13 +233,33 @@ pub fn form(
     rows: &[plx_data::browse::SrcRow],
     tail: Tail,
 ) -> SrcForm {
+    form_with_live_tv(level, groups, rows, None, tail)
+}
+
+fn live_tv_row(lt: LiveTvToggle) -> Row {
+    Row::new(plx_os::i18n::msg::browse_home_live_tv())
+        .toggle(lt.pinned)
+        .detail(plx_os::i18n::msg::browse_livetv_channel_count(lt.channels as i64))
+}
+
+/// [`form`] with an optional Live TV toggle row at [`Level::OnHome`].
+pub fn form_with_live_tv(
+    level: Level,
+    groups: &[plx_data::browse::SrcGroup],
+    rows: &[plx_data::browse::SrcRow],
+    live_tv: Option<LiveTvToggle>,
+    tail: Tail,
+) -> SrcForm {
     let mut out: Vec<FormSection<SrcTarget, SrcTarget, Infallible>> = Vec::new();
+    let mut live_tv_placed = false;
     for (gi, g) in groups.iter().enumerate() {
         let mine = rows.iter().filter(|r| r.src == gi);
+        let attach_live_tv = level == Level::OnHome && live_tv.is_some_and(|lt| lt.source == Some(gi));
         // a server whose libraries we have never learned contributes no group at all — a header
         // over nothing reads as broken, and D's answer for a source that cannot be reached on a
-        // FIRST run is absence
-        if mine.clone().next().is_none() {
+        // FIRST run is absence (a server whose only visible offering on Home is Live TV still
+        // contributes its Live TV row).
+        if mine.clone().next().is_none() && !attach_live_tv {
             continue;
         }
         // the header is the MACHINE, its accessory the PERSON — the one place in the app a machine
@@ -239,7 +274,7 @@ pub fn form(
         let shared_pick = level == Level::Browse && !g.handle.is_empty();
         let head = if shared_pick {
             let (words, _) = accessory_parts(g);
-            let sec = Section::new(plx_platform::i18n::msg::widgets_source_shared_with_you());
+            let sec = Section::new(plx_os::i18n::msg::widgets_source_shared_with_you());
             (if words.is_empty() { sec } else { sec.accessory(words) }).dim(!usable(g))
         } else {
             header_accessory(Section::new(g.name.clone()).server_header(), g).dim(!usable(g))
@@ -263,7 +298,7 @@ pub fn form(
                         // is the library that works.
                         .value_dim(r.last_pinned)
                         .detail(if r.last_pinned {
-                            plx_platform::i18n::msg::widgets_source_needs_library().to_string()
+                            plx_os::i18n::msg::widgets_source_needs_library().to_string()
                         } else {
                             r.count_line.clone()
                         });
@@ -273,7 +308,21 @@ pub fn form(
             let target = SrcTarget::Library(r.section);
             sec = sec.item(target, kind, target, row);
         }
+        if attach_live_tv {
+            if let Some(lt) = live_tv {
+                sec = sec.item(SrcTarget::LiveTv, RowKind::Toggle, SrcTarget::LiveTv, live_tv_row(lt));
+                live_tv_placed = true;
+            }
+        }
         out.push(sec);
+    }
+    if level == Level::OnHome && !live_tv_placed {
+        if let Some(lt) = live_tv {
+            out.push(
+                FormSection::new(plx_os::i18n::msg::browse_home_live_tv())
+                    .item(SrcTarget::LiveTv, RowKind::Toggle, SrcTarget::LiveTv, live_tv_row(lt)),
+            );
+        }
     }
     // …and the one row that is not a library, last, under a separator. It rides BOTH levels, which
     // is what keeps their row counts — and therefore the panel's height — identical.
@@ -285,7 +334,7 @@ pub fn form(
                 SrcTarget::Recheck,
                 RowKind::Button,
                 SrcTarget::Recheck,
-                Row::new(plx_platform::i18n::msg::widgets_source_new_shares()),
+                Row::new(plx_os::i18n::msg::widgets_source_new_shares()),
             ));
         }
     }
@@ -309,7 +358,7 @@ pub fn compact_picker(groups: &[SrcGroup], rows: &[plx_data::browse::SrcRow], ta
     if tail == Tail::Recheck {
         if !rows.is_empty() { section = section.separator(); }
         section = section.item(SrcTarget::Recheck, RowKind::Button, SrcTarget::Recheck,
-            Row::new(plx_platform::i18n::msg::widgets_source_new_shares()));
+            Row::new(plx_os::i18n::msg::widgets_source_new_shares()));
     }
     Form::new().section(section)
 }
@@ -461,12 +510,13 @@ mod tests {
     /// table width (`RouteLayout::screen().sectioned_table()`, `screens::onboard`).
     #[test]
     fn every_app_owned_run_fits_its_column_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         use plx_ui::route_screen::RouteLayout;
         use plx_ui::table::TableView;
-        let widths = [
-            ("library panel", plx_ui::table::MENU_MAX_W),
-            ("favourites editor", RouteLayout::screen().sectioned_table().w),
+        // the library panel is a menu table; the favourites editor is a route page's table
+        let widths: [(&str, f32, fn() -> TableView); 2] = [
+            ("library panel", plx_ui::table::MENU_MAX_W, TableView::new),
+            ("favourites editor", RouteLayout::screen().sectioned_table().w, TableView::page),
         ];
         let groups = vec![
             SrcGroup { name: "a-very-long-shared-server-machine-name".into(), handle: "a-long-plex-tv-handle-string".into(),
@@ -486,13 +536,27 @@ mod tests {
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             let tag = language.tag();
-            for (surface, w) in widths {
+            for (surface, w, table_for) in widths {
                 for (level_name, level, tail) in [("browse", Level::Browse, Tail::Recheck), ("on_home", Level::OnHome, Tail::None)] {
                     let (secs, _) = sections(level, &groups, &rows, tail);
-                    let mut table = TableView::new();
-                    table.compact = false;
+                    let mut table = table_for();
                     table.set_sections(secs, 0, false);
                     out.extend(table.app_fit_failures(w, &format!("{tag} {surface} {level_name}")));
+                }
+                for (lt_name, source) in [("on_home_livetv_attached", Some(1)), ("on_home_livetv_standalone", None)] {
+                    let mut built = FormTable::<SrcTarget, SrcTarget, Infallible>::new(plx_ui::table_screen::BAND_BASE);
+                    built.table = table_for();
+                    built.set(
+                        form_with_live_tv(
+                            Level::OnHome,
+                            &groups,
+                            &rows,
+                            Some(LiveTvToggle { pinned: true, channels: 28, source }),
+                            Tail::None,
+                        ),
+                        None,
+                    );
+                    out.extend(built.table.app_fit_failures(w, &format!("{tag} {surface} {lt_name}")));
                 }
             }
         }
@@ -524,7 +588,7 @@ mod tests {
     /// the app's state words, with and without a handle, must still fit it in every language.
     #[test]
     fn the_state_words_fit_beside_a_long_machine_name_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         use plx_ui::table::TableView;
         let name = "a-very-long-shared-server-machine-name-that-keeps-going";
         let mut out = Vec::new();
@@ -536,7 +600,6 @@ mod tests {
                         let mut g = group(state, tier, handle);
                         g.name = name.into();
                         let mut table = TableView::new();
-                        table.compact = false;
                         table.set_sections(one_group_sections(g), 0, false);
                         out.extend(table.app_fit_failures(plx_ui::table::MENU_MAX_W, &format!("{} {state:?} {handle:?}", language.tag())));
                     }

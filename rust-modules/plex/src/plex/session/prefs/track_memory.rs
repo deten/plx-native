@@ -8,7 +8,8 @@
 //! The list is `Preferences::track_memory`, a [`ProfileList`] per profile held through the memory
 //! door (`ProfileMemory::upsert_with`), keyed by `(machine_id, show_rk)`, at most [`CAP`] entries a
 //! profile, oldest first. It is **account-bound**: the record carries the account stamp
-//! (`grant::account_key`), a record stamped for any other account reads as nothing, a write without
+//! (`grant::account_key` while the roster names no owner, otherwise the owner stamp
+//! [`crate::plex::session::account_stamp`]), a record stamped for any other account reads as nothing, a write without
 //! a stamp is refused, and a write prunes every record that is not its own. It lives in the public
 //! half of the DB8 document, so it is also **bounded in bytes** — see [`BUDGET_BYTES`] and the
 //! bounds below. Those bounds are what make "64 entries for one profile" and "the whole household
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 
 /// The most entries one profile keeps (the oldest are dropped first).
 pub const CAP: usize = 64;
-/// The household budget for the whole list, in logical bytes (platform's counting rule). 64
+/// The household budget for the whole list, in logical bytes (the os layer's counting rule). 64
 /// worst-case entries for one profile fit in it (`one_profile_keeps_64_worst_case_entries` builds
 /// them from the bounds below), so one viewer always keeps the full [`CAP`]; several heavy viewers
 /// share what is left.
@@ -163,7 +164,7 @@ impl TryFrom<TrackMemoryEntryWire> for TrackMemoryEntry {
 }
 
 /// Cut `s` to at most `max` bytes at a character boundary.
-fn truncate_at_boundary(s: &mut String, max: usize) {
+pub(super) fn truncate_at_boundary(s: &mut String, max: usize) {
     if s.len() > max {
         let mut end = max;
         while !s.is_char_boundary(end) {

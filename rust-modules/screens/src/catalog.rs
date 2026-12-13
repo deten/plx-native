@@ -9,7 +9,9 @@
 //! the screen is drawn and tested without a store.
 //!
 //! **What it draws.** The art ground (the discover art through a reachable server's photo proxy,
-//! else the neutral app ground), the title (a text title: a discover item has no clearLogo), the
+//! else the neutral app ground) under the hero shade (`plx_ui::hero_shade`: a soft block behind the
+//! title, one behind the copy under it and one behind the pill, from the rects the page draws, so the
+//! art stays bare everywhere else), the title (a text title: a discover item has no clearLogo), the
 //! meta line (kind, up to two genres, year), the status line with its icon (clock / circle-slash / server-slash /
 //! none), the *Coming 12 March* line, the line-clamped summary and the primary pill, *Add to
 //! Watchlist* with the outline bookmark / *On Watchlist* with the filled one. The hero's rung
@@ -44,7 +46,9 @@ use plx_machine::machine::{
 };
 use plx_machine::present::Provenance;
 use plx_plex::plex::ServerId;
+use plx_ui::a11y::{A11y, A11yPath, Role as A11yRole};
 use plx_ui::hero_logo::{HeroLogo, LogoRung};
+use plx_ui::hero_shade::{HeroShade, Role};
 use plx_ui::hstack::{Align, HStack, Item};
 use plx_ui::icons::Icon;
 use plx_ui::label::{HAlign, Label, VAlign};
@@ -189,8 +193,8 @@ pub fn pill_face(m: Membership) -> PillFace {
 
 fn pill_label(m: Membership) -> &'static std::ffi::CStr {
     match m {
-        Membership::On => plx_platform::i18n::msg::watchlist_action_on_list_c(),
-        Membership::Off | Membership::Unknown => plx_platform::i18n::msg::watchlist_action_add_c(),
+        Membership::On => plx_os::i18n::msg::watchlist_action_on_list_c(),
+        Membership::Off | Membership::Unknown => plx_os::i18n::msg::watchlist_action_add_c(),
     }
 }
 
@@ -207,7 +211,7 @@ pub fn coming_line(status: Status, release: Option<&str>) -> Option<String> {
     if status != Status::ComingSoon {
         return None;
     }
-    plx_ui::fmt::coming_on(release?, plx_platform::i18n::MonthWidth::Long)
+    plx_ui::fmt::coming_on(release?, plx_os::i18n::MonthWidth::Long)
 }
 
 /// The status line's icon. A dated coming-soon title says it in the larger *Coming ...* line
@@ -226,8 +230,8 @@ pub fn status_icon(status: Status, release: Option<&str>) -> Option<Icon> {
 /// no separate not-found string (docs/watchlist.md, "A record the service does not know").
 pub fn verdict_text(load: &Load) -> Option<&'static str> {
     match load {
-        Load::NotFound => Some(plx_platform::i18n::msg::watchlist_state_on_no_server()),
-        Load::Unreachable => Some(plx_platform::i18n::msg::watchlist_empty_unreachable()),
+        Load::NotFound => Some(plx_os::i18n::msg::watchlist_state_on_no_server()),
+        Load::Unreachable => Some(plx_os::i18n::msg::watchlist_empty_unreachable()),
         Load::Loaded { .. } | Load::Loading => None,
     }
 }
@@ -235,17 +239,17 @@ pub fn verdict_text(load: &Load) -> Option<&'static str> {
 /// The status line's words, present exactly when [`status_icon`] is.
 pub fn status_text(status: Status, release: Option<&str>) -> Option<&'static str> {
     match (status_icon(status, release)?, status) {
-        (Icon::Clock, _) => Some(plx_platform::i18n::msg::watchlist_state_coming_soon()),
-        (_, Status::ServerOffline) => Some(plx_platform::i18n::msg::watchlist_state_server_offline()),
-        _ => Some(plx_platform::i18n::msg::watchlist_state_on_no_server()),
+        (Icon::Clock, _) => Some(plx_os::i18n::msg::watchlist_state_coming_soon()),
+        (_, Status::ServerOffline) => Some(plx_os::i18n::msg::watchlist_state_server_offline()),
+        _ => Some(plx_os::i18n::msg::watchlist_state_on_no_server()),
     }
 }
 
 /// The meta line's runs: kind, up to two genres, year.
 pub fn meta_parts(kind: Kind, genres: &[String], year: Option<i32>) -> Vec<String> {
     let mut parts = vec![match kind {
-        Kind::Movie => plx_platform::i18n::msg::browse_kind_movie().to_string(),
-        Kind::Show => plx_platform::i18n::msg::browse_kind_tv_show().to_string(),
+        Kind::Movie => plx_os::i18n::msg::browse_kind_movie().to_string(),
+        Kind::Show => plx_os::i18n::msg::browse_kind_tv_show().to_string(),
     }];
     parts.extend(genres.iter().filter(|g| !g.is_empty()).take(2).cloned());
     parts.extend(year.filter(|&y| y > 0).map(|y| y.to_string()));
@@ -254,6 +258,19 @@ pub fn meta_parts(kind: Kind, genres: &[String], year: Option<i32>) -> Vec<Strin
 
 /// The status icon's box: the status line's own rung, as the board's 26 px glyph.
 const STATUS_ICON_D: f32 = theme::size::LABEL as f32;
+
+/// The hero shade's strength on this page. Home and Detail scale their shade by the hero's own fade
+/// (it leaves as the page scrolls or the hero is paged away); the catalog page is one still screen with
+/// no hero fade, so its shade stands at full strength.
+const SHADE_STRENGTH: f32 = 1.0;
+
+/// The title's band: the hero logo rung's own height, standing on [`detail_layout::TITLE_BOTTOM`] in the
+/// hero column. [`CatalogScreen::draw_record`] draws the title in it and [`CatalogScreen::hero_shade`]
+/// asks the same logo what it painted there.
+fn title_band() -> Rect {
+    let band_h = plx_ui::hero_logo::band_h(LogoRung::Hero);
+    Rect::new(plx_ui::consts::MARGIN_X, detail_layout::TITLE_BOTTOM - band_h, detail_layout::HERO_TEXT_W, band_h)
+}
 
 /// The rows of the hero, top to bottom, each placed a named rung under the last one's measured
 /// bottom (`detail_layout::hero_chain`'s grammar): `SM` inside the identity group, `MD` into the
@@ -315,19 +332,17 @@ impl CatalogScreen {
     /// The app hands the page its store snapshot: on the first frames, and again whenever the
     /// record, the membership or a server match moved. Only what is drawn from it changes; a
     /// match landing while the page is open re-derives the status line and nothing else.
-    pub fn input(&mut self, vm: CatalogViewModel) {
-        if self.vm != vm {
-            self.vm = vm;
-            plx_machine::idle::invalidate();
-        }
+    pub fn input(&mut self, vm: CatalogViewModel) -> bool {
+        if self.vm == vm { return false; }
+        self.vm = vm;
+        true // the runner applies the changed snapshot to its owned Present
     }
 
     /// The reachable server that proxies the art (`None`: neutral ground).
-    pub fn set_art_server(&mut self, server: Option<ServerId>) {
-        if self.art_server != server {
-            self.art_server = server;
-            plx_machine::idle::invalidate();
-        }
+    pub fn set_art_server(&mut self, server: Option<ServerId>) -> bool {
+        if self.art_server == server { return false; }
+        self.art_server = server;
+        true // resource attribution belongs to the runner, not this retained snapshot
     }
 
     pub fn view_model(&self) -> &CatalogViewModel {
@@ -340,6 +355,11 @@ impl CatalogScreen {
 
     fn loaded(&self) -> bool {
         matches!(self.vm.load, Load::Loaded { .. })
+    }
+
+    /// The record's hex id as lowercase text: the pill's `A11y::subject` (read-side only).
+    fn hex_text(&self) -> String {
+        self.hex.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     /// The rows' placement, for a loaded record.
@@ -386,7 +406,63 @@ impl CatalogScreen {
                 }
             }
         }
-        plx_ui::widgets::hero_scrim(p, 1.0, false);
+    }
+
+    /// **The hero shade of THIS frame** ([`plx_ui::hero_shade`]), built from what
+    /// [`draw_record`](Self::draw_record) paints: a block behind the title (what the logo painted, the
+    /// typed title here), one behind the copy under it (the Coming line, or the meta line, down to the
+    /// summary's last line, as wide as the widest of those lines is: [`Self::copy_ink`]) and one behind
+    /// the pill. `None` for a page with no record, which draws no copy on the art. The caller takes it
+    /// at [`SHADE_STRENGTH`].
+    fn hero_shade(&self, measure: &dyn Measure) -> Option<HeroShade> {
+        let Load::Loaded { title, .. } = &self.vm.load else { return None };
+        let stack = self.stack(measure)?;
+        let title = HeroLogo::new(0, "", title, LogoRung::Hero).painted(title_band(), measure);
+        // An empty summary is a zero-high row standing where the last row ends, so the copy's foot is
+        // the summary's own foot whichever rows are present.
+        let top = stack.coming.unwrap_or(stack.meta);
+        let column = Rect::new(plx_ui::consts::MARGIN_X, top, detail_layout::HERO_TEXT_W, stack.summary + stack.summary_h - top);
+        let shade = HeroShade::new()
+            .add(title, Role::Copy, 1.0)
+            .add_ink(column, self.copy_ink(&stack, measure), Role::Copy, 1.0);
+        Some(match self.pill_rect(measure) {
+            Some(pill) => shade.add(pill, Role::Controls, 1.0),
+            None => shade,
+        })
+    }
+
+    /// **The `(left, right)` extent of each line [`draw_record`](Self::draw_record) draws under the
+    /// title**: the Coming line, the meta line, the status row (icon, gap, label) and the summary's
+    /// wrapped lines, each as the text measures, not the hero column they were laid into. The shade's
+    /// copy block is as wide as the widest of them.
+    fn copy_ink(&self, stack: &Stack, measure: &dyn Measure) -> Vec<(f32, f32)> {
+        let Load::Loaded { year, kind, genres, release_date, status, summary, .. } = &self.vm.load else {
+            return Vec::new();
+        };
+        let x = plx_ui::consts::MARGIN_X;
+        let release = release_date.as_deref();
+        let mut ink = Vec::with_capacity(4);
+        if let (Some(_), Some(line)) = (stack.coming, coming_line(*status, release)) {
+            ink.push((x, x + measure.width_str(&line, theme::size::HEADLINE, true)));
+        }
+        let parts = meta_parts(*kind, genres, *year);
+        let meta = plx_ui::widgets::DottedRun::new(theme::size::BODY, theme::TEXT_SECONDARY, theme::space::SM);
+        ink.push((x, x + meta.width(measure, &parts)));
+        if let (Some(_), Some(_), Some(text)) = (stack.status, status_icon(*status, release), status_text(*status, release)) {
+            ink.push((x, x + STATUS_ICON_D + theme::space::SM + measure.width_str(text, theme::size::LABEL, false)));
+        }
+        if !summary.is_empty() {
+            let frame = Rect::new(x, stack.summary, detail_layout::HERO_TEXT_W, 0.0);
+            ink.push(plx_ui::hero_synopsis(summary, "").with_measure(measure).ink_span(frame));
+        }
+        ink
+    }
+
+    /// The shade over the art, as a layer of its own: this page has no ground pass to carry it in.
+    fn draw_shade(&self, p: Painter, measure: &dyn Measure) {
+        if let Some(shade) = self.hero_shade(measure) {
+            plx_ui::widgets::scrim_layer(p, shade.scrim(SHADE_STRENGTH));
+        }
     }
 
     fn draw_record<H: ContentLike>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
@@ -398,12 +474,7 @@ impl CatalogScreen {
         let x = plx_ui::consts::MARGIN_X;
         let release = release_date.as_deref();
 
-        let band_h = plx_ui::hero_logo::band_h(LogoRung::Hero);
-        HeroLogo::new(0, "", title, LogoRung::Hero).draw(
-            p,
-            Rect::new(x, detail_layout::TITLE_BOTTOM - band_h, detail_layout::HERO_TEXT_W, band_h),
-            measure,
-        );
+        HeroLogo::new(0, "", title, LogoRung::Hero).draw(p, title_band(), measure);
 
         if let (Some(y), Some(line)) = (stack.coming, coming_line(*status, release)) {
             if let Ok(line) = CString::new(line) {
@@ -456,7 +527,7 @@ impl CatalogScreen {
             .icon(face.icon)
             .focused(focused)
             .ground(ControlGround::Keyed)
-            .scale(self.pop.scale(0))
+            .scale(self.pop.scale_with(0, f.press))
             .draw(&Env::inert(), p);
         f.stop(
             p,
@@ -581,6 +652,24 @@ impl<H: ContentLike> Focusable<H> for CatalogScreen {
     fn seat(&self, _: GroupId, _: Placed, _: &Cx<'_, H>) -> FocusKey<u32> {
         self.key()
     }
+    /// `catalog.primary`: the one pill (Add to / On Watchlist), present only for a loaded record
+    /// (its group's `len`). The subject is the record's hex id, so a press can name the title it
+    /// means (`CatalogScreen::hex_text`).
+    fn a11y(&self, key: &u32, _: &Cx<'_, H>) -> Option<A11y<'_>> {
+        if *key != PILL_ELEM || !self.loaded() {
+            return None;
+        }
+        let a = A11y::new(A11yPath::new().name("primary"), A11yRole::Button).with_subject(self.hex_text());
+        Some(match pill_label(self.vm.membership).to_str() {
+            Ok(label) => a.with_label(label),
+            Err(_) => a,
+        })
+    }
+    fn a11y_elems(&self, g: GroupId, _: &Cx<'_, H>, out: &mut Vec<u32>) {
+        if g == GROUP && self.loaded() {
+            out.push(PILL_ELEM);
+        }
+    }
 }
 
 impl<H: ContentLike> Screen<H> for CatalogScreen {
@@ -598,7 +687,10 @@ impl<H: ContentLike> Screen<H> for CatalogScreen {
         let p = f.painter.alpha(f.page_alpha);
         self.draw_ground(p);
         match &self.vm.load {
-            Load::Loaded { .. } => self.draw_record(f, p),
+            Load::Loaded { .. } => {
+                self.draw_shade(p, f.measure);
+                self.draw_record(f, p);
+            }
             Load::Loading => {}
             load => {
                 if let Some(text) = verdict_text(load) {
@@ -626,4 +718,4 @@ impl<H: ContentLike> Screen<H> for CatalogScreen {
 
 #[cfg(test)]
 #[path = "catalog_tests.rs"]
-mod tests;
+pub(crate) mod tests;

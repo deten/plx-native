@@ -320,5 +320,5 @@ fn the_standard_page_is_unchanged() {
     let focus = key(&s, 0, 1);
     let placed = Focusable::<TestHost>::place(&s, &focus.elem, &cx(view, Some(focus)), At::SpringTarget).unwrap();
     assert_eq!(placed.rest_rect.w, CARD_W * RowStyle::HOME.focus_scale);
-    assert!((placed.rect.cx() - (card_x(1, 0.0) + CARD_W * 0.5)).abs() < 0.01);
+    assert!((placed.rect.cx() - (card_x(&RowStyle::HOME, 1, 0.0) + CARD_W * 0.5)).abs() < 0.01);
 }

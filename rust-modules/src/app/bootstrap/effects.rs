@@ -19,6 +19,9 @@ fn content(arg: &plx_screens::registry::ContentArg) -> Value {
 fn argument(arg: &plx_screens::registry::AppArg) -> Result<Value, &'static str> {
     match arg {
         plx_screens::registry::AppArg::Home => Ok(json!("home")),
+        plx_screens::registry::AppArg::Library => Ok(json!("library")),
+        plx_screens::registry::AppArg::LibraryCollections { section } => Ok(json!({"library_collections":section})),
+        plx_screens::registry::AppArg::LibraryRecommended { section } => Ok(json!({"library_recommended":section})),
         plx_screens::registry::AppArg::Content(arg) => Ok(content(arg)),
         _ => Err("unsupported controlled navigation argument"),
     }
@@ -30,7 +33,7 @@ fn home_command(command: &plx_screens::registry::HomeCmd) -> Value {
         HomeCmd::Hero => json!("hero"),
         HomeCmd::FocusStrip(tab) => json!({"focus_strip":match tab {
             HomeTab::Home => "home", HomeTab::Movies => "movies", HomeTab::Shows => "shows", HomeTab::Search => "search",
-            HomeTab::Watchlist => "watchlist" }}),
+            HomeTab::Watchlist => "watchlist", HomeTab::LiveTv => "livetv" }}),
         HomeCmd::Flip(delta) => json!({"flip":delta}),
         HomeCmd::SelectHero(index) => json!({"select_hero":index}),
         HomeCmd::PinHero(index) => json!({"pin_hero":index}),
@@ -119,6 +122,11 @@ pub(crate) fn input(event: &plx_machine::machine::InputEvent<u32>) -> Result<Val
         InputKind::Pan { dx, x, y } => json!({"pan_bits":[dx.to_bits(),x.to_bits(),y.to_bits()]}),
         InputKind::PointerHidden => json!({"pointer_hidden":true}),
         InputKind::SystemKeyboard(up) => json!({"keyboard":up}),
+        // An accessibility-id focus/press (`focus:<id>`, `press:<id>[@<subject>]`): the id and the
+        // optional subject are the FIFO token's own text, recorded once here (never re-derived
+        // from the synthesized FocusMoved/Key deliveries, which replay re-expands).
+        InputKind::ById { id, press, expect } => json!({"by_id":{"id":&**id,
+            "press":press.map(|tap| json!([tap.sym,tap.wcode])),"expect":expect.as_deref()}}),
         InputKind::Text(_) => return Err("unsupported Home text input"),
     };
     Ok(json!({"kind":"owned", "ms":event.at.ms,"dt_us":event.at.dt_us,
@@ -130,6 +138,7 @@ pub(crate) fn decode_input(value: &Value) -> Result<plx_machine::machine::InputE
     let number = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid input integer");
     if value["kind"] != "owned" { return Err("unsupported controlled input"); }
     let body = &value["body"];
+    if body.get("by_id").is_some() { return decode_by_id(value); }
     let key = match body["key"].as_str() {
         Some("Up") => Key::Up, Some("Down") => Key::Down, Some("Left") => Key::Left,
         Some("Right") => Key::Right, Some("Ok") => Key::Ok, Some("Back") => Key::Back,
@@ -162,6 +171,38 @@ pub(crate) fn decode_input(value: &Value) -> Result<plx_machine::machine::InputE
     Ok(event)
 }
 
+/// One recorded `focus:`/`press:` input. The id must parse as a full accessibility id, the press
+/// codes are the OK key's two integers and a subject rides only on a press; the canonical
+/// re-encoding must equal the row byte for byte, like every other input.
+fn decode_by_id(value: &Value) -> Result<plx_machine::machine::InputEvent<u32>, &'static str> {
+    use plx_machine::machine::{InputEvent, InputKind, OkTap, Source, Tick};
+    let number = |value: &Value| value.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or("invalid input integer");
+    let source = match value["source"].as_str() {
+        Some("Sdl") => Source::Sdl, Some("RemoteFifo") => Source::RemoteFifo,
+        Some("Script") => Source::Script, Some("Replay") => Source::Replay,
+        _ => return Err("invalid input source"),
+    };
+    let body = &value["body"]["by_id"];
+    let id = body["id"].as_str()
+        .filter(|id| plx_ui::a11y::A11yPath::parse_id(id).is_ok()).ok_or("invalid by-id")?;
+    let press = match &body["press"] {
+        Value::Null => None,
+        Value::Array(pair) if pair.len() == 2 => Some(OkTap { sym: number(&pair[0])?, wcode: number(&pair[1])? }),
+        _ => return Err("invalid by-id press"),
+    };
+    let expect = match &body["expect"] {
+        Value::Null => None,
+        Value::String(subject) if press.is_some() && plx_ui::dispatch::by_id_subject_ok(subject) => Some(subject.as_str().into()),
+        _ => return Err("invalid by-id subject"),
+    };
+    let event = InputEvent { at: Tick { ms: number(&value["ms"])?, dt_us: number(&value["dt_us"])? }, source,
+        kind: InputKind::ById { id: id.into(), press, expect } };
+    let mut canonical = value.clone();
+    if let Some(object) = canonical.as_object_mut() { object.remove("f"); object.remove("t"); }
+    if input(&event)? != canonical { return Err("noncanonical by-id input"); }
+    Ok(event)
+}
+
 fn wire(value: &impl serde::Serialize) -> Result<Value, &'static str> {
     serde_json::to_value(value).map_err(|_| "invalid effect encoding")
 }
@@ -182,13 +223,19 @@ fn content_request(request: &plx_screens::registry::ContentReq) -> Result<Value,
         ContentReq::PreviewTransport(play) => json!({"preview_transport":play}),
         ContentReq::PreviewSeek(position) => json!({"preview_seek":position}),
         ContentReq::ItemMenu => json!("itemmenu"),
+        ContentReq::SelectVersion { sid, rk, media } => json!({"select_version":{"sid":sid.raw(),"rk":rk,"media":media.0}}),
+        ContentReq::CommitPreplayPick { tracks, sel, .. } => json!({"commit_preplay_pick":{
+            "sid":tracks.sid.raw(),"rk":tracks.rk,"audio":sel.audio_sid,"subtitle":sel.subtitle_sid}}),
         ContentReq::Panel(panel) => json!({"panel":match panel {
             ContentPanel::AltSources { anchor } => json!({"alt_sources":anchor}),
-            ContentPanel::Versions { anchor } => json!({"versions":anchor}),
+            ContentPanel::Versions { anchor, .. } => json!({"versions":anchor}),
+            ContentPanel::PreplayTracks { anchor, .. } => json!({"preplay_tracks":anchor}),
             ContentPanel::Tracks { page } => json!({"tracks":page}),
             ContentPanel::About => json!("about"),
             ContentPanel::Bio => json!("bio"),
             ContentPanel::CollectionAbout => json!("collection_about"),
+            ContentPanel::ChannelEntry { first } => json!({"channel_entry":first}),
+            ContentPanel::LiveTvFilter { chosen, anchor, .. } => json!({"livetv_filter":{"chosen":chosen.code(),"anchor":anchor}}),
         }}),
         // Full playback still needs its own controlled bootstrap and resource/result contract.
         ContentReq::Play { .. } => return Err("unsupported controlled playback effect"),
@@ -199,14 +246,47 @@ pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
     Ok(match effect {
         AppFx::Session(command) => json!({"session":wire(command)?}),
         AppFx::SessionEffect(effect) => json!({"session_effect":wire(effect)?}),
-        AppFx::PlaybackTrace(plx_platform::playback_trace::Command::Status) => json!({"playback_trace":"status"}),
+        AppFx::PlaybackTrace(plx_os::playback_trace::Command::Status) => json!({"playback_trace":"status"}),
+        AppFx::PacketProbe(plx_os::tv::packet_probe::Command::Status) => json!({"packet_probe":"status"}),
         AppFx::Preferences(_) => return Err("unsupported controlled preferences effect"),
+        // Yielding is not authorization: these heads must refuse before any MainThread,
+        // recorder, catalog write or native player resource is borrowed by the runner.
+        AppFx::Loop(_) | AppFx::Player(_) | AppFx::Catalog(_) => return Err("unsupported Home application effect"),
         AppFx::Store(id, command) => json!({"store":id.ord().0,"command":store(command)?}),
         AppFx::StoreWork(work) => json!({"work":work_value(work)?}),
         AppFx::Content(req) => json!({"content":content_request(req)?}),
         AppFx::Home(plx_screens::registry::HomeReq::FoldToHero) => json!({"home":"fold"}),
         _ => return Err("unsupported Home application effect"),
     })
+}
+
+/// Validate the already-partitioned head without widening it back to `AppFx`.
+pub(crate) fn external(effect: &plx_screens::registry::ExternalAppFx) -> Result<Value, &'static str> {
+    use plx_screens::registry::ExternalAppFx;
+    match effect {
+        ExternalAppFx::SessionEffect(effect) => Ok(json!({"session_effect":wire(effect)?})),
+        ExternalAppFx::Content(req) => Ok(json!({"content":content_request(req)?})),
+        ExternalAppFx::Home(plx_screens::registry::HomeReq::FoldToHero) => Ok(json!({"home":"fold"})),
+        ExternalAppFx::Preferences(_) => Err("unsupported controlled preferences effect"),
+        ExternalAppFx::MediaDelete(_) => Err("unsupported controlled media deletion"),
+        ExternalAppFx::WatchParty(_) => Err("unsupported controlled Watch Party request"),
+        ExternalAppFx::Loop(_) | ExternalAppFx::Player(_) | ExternalAppFx::Catalog(_)
+        | ExternalAppFx::Home(_) | ExternalAppFx::Library(_) | ExternalAppFx::Search(_)
+        | ExternalAppFx::Watchlist(_) | ExternalAppFx::ItemMenu(_) => Err("unsupported Home application effect"),
+    }
+}
+
+pub(crate) fn inline(effect: &plx_screens::registry::InlineAppFx) -> Result<Value, &'static str> {
+    use plx_screens::registry::InlineAppFx;
+    match effect {
+        InlineAppFx::Session(command) => Ok(json!({"session":wire(command)?})),
+        InlineAppFx::PlaybackTrace(plx_os::playback_trace::Command::Status) => Ok(json!({"playback_trace":"status"})),
+        InlineAppFx::PacketProbe(plx_os::tv::packet_probe::Command::Status) => Ok(json!({"packet_probe":"status"})),
+        InlineAppFx::Store(id, command) => Ok(json!({"store":id.ord().0,"command":store(command)?})),
+        InlineAppFx::StoreWork(work) => Ok(json!({"work":work_value(work)?})),
+        InlineAppFx::PlaybackTrace(_) | InlineAppFx::PacketProbe(_) | InlineAppFx::Consent(_) | InlineAppFx::Huds(_) =>
+            Err("unsupported Home application effect"),
+    }
 }
 
 fn work_value(work: &plx_data::stores::StoreWork) -> Result<Value, &'static str> {
@@ -227,7 +307,7 @@ fn store(command: &plx_data::stores::StoreCmd) -> Result<Value, &'static str> {
             json!({"hubs":{"page":[sid.raw(),id,key,before]}}),
         StoreCmd::Hubs(HubsCmd::CancelPage { sid, id, key }) =>
             json!({"hubs":{"cancel_page":[sid.raw(),id,key]}}),
-        StoreCmd::Hubs(HubsCmd::Hold { lo, hi }) => json!({"hubs":{"hold":[lo,hi]}}),
+        StoreCmd::Hubs(HubsCmd::Hold { lo, hi }) => json!({"hubs":{"hold":[lo.index(),hi.index()]}}),
         StoreCmd::Hubs(HubsCmd::Retry) => json!({"hubs":"retry"}),
         StoreCmd::Hubs(HubsCmd::RefetchSourceQuiet { sid }) => json!({"hubs":{"refetch_source_quiet":sid.raw()}}),
         StoreCmd::Browse(BrowseCmd::Reset) => json!({"browse":"reset"}),
@@ -276,13 +356,45 @@ pub(crate) fn message(message: &AppMsg) -> Result<Value, &'static str> {
             SessionEvent::Pump => json!("pump"),
             _ => return Err("unsupported Home Session delivery"),
         },
-        AppMsg::PlaybackTrace(plx_platform::playback_trace::Status::Off) => json!({"playback_trace":"off"}),
+        AppMsg::PlaybackTrace(plx_os::playback_trace::Status::Off) => json!({"playback_trace":"off"}),
+        AppMsg::PacketProbe(plx_os::tv::packet_probe::Status::Unavailable) => json!({"packet_probe":"unavailable"}),
         AppMsg::Store(command) => store(command)?,
+        AppMsg::PersonCommand { command, .. } => store(&plx_data::stores::StoreCmd::Person(command.clone()))?,
         AppMsg::StoreWork(work) => work_value(work)?,
         AppMsg::HubsResult(result) => plx_data::pms::record::encode(result),
         AppMsg::Home(command) => json!({"home_command":home_command(command)}),
+        // Pure addressed owner inputs are observable; this does not authorize native
+        // playback commands, compiled resources, or a controlled playback bootstrap.
+        AppMsg::PlayerPinHud { now, duration_ms, tab } =>
+            json!({"player_pin_hud":{"now":now,"duration_ms":duration_ms,"tab":tab}}),
+        AppMsg::PlayerPresented { watch, paired } => json!({"player_presented":{"codec":1,"paired":paired,
+            "watch":watch.map(|id| json!({"scope":id.scope,"entry":id.entry,"playback":id.playback,"marker":id.marker}))}}),
+        AppMsg::PlayerTransportReset { for_reload } => json!({"player_transport_reset":for_reload}),
+        AppMsg::PlayerExtendHud { now, duration_ms } =>
+            json!({"player_extend_hud":{"now":now,"duration_ms":duration_ms}}),
         _ => return Err("unsupported Home message"),
     })
+}
+
+/// The retained Person sender duplicates the effect envelope, not the legacy delivery payload.
+/// Validate that equality before using the historical wire spelling; never erase forged provenance.
+/// Closed pure-owner observation alphabet. This never authorizes the persistence writer.
+pub(crate) fn validate_hold_hint(value: &Value) -> Result<(), &'static str> {
+    if value.as_object().is_none_or(|object| object.len() != 1)
+        || !matches!(value["hold_hint"].as_str(), Some("learned" | "read_card" | "read_pill")) {
+        return Err("invalid controlled hold-hint observation");
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_from(from: plx_machine::machine::MachineId,
+    effect: &Fx<super::super::bridge::AppHost>) -> Result<Value, &'static str> {
+    if let Fx::Deliver(to, Delivery::Machine(AppMsg::PersonCommand { from: sender, .. })) = effect {
+        if *sender != from || *to != plx_machine::machine::MachineId::Store(plx_data::stores::StoreId::Person.ord()) {
+            return Err("mismatched controlled Person sender or destination");
+        }
+    }
+    encode(effect)
 }
 
 pub(crate) fn encode(effect: &Fx<super::super::bridge::AppHost>) -> Result<Value, &'static str> {
@@ -299,6 +411,8 @@ pub(crate) fn encode(effect: &Fx<super::super::bridge::AppHost>) -> Result<Value
                 NavOp::Present(a) => json!({"present":argument(a)?}),
                 NavOp::Replace(a) => json!({"replace":argument(a)?}),
                 NavOp::SelectTab(a) => json!({"select_tab":argument(a)?}),
+                NavOp::SelectTabWithChild { tab, child } =>
+                    json!({"select_tab_with_child":[argument(tab)?, argument(child)?]}),
                 NavOp::Pop => json!({"pop":true}),
                 NavOp::PopTo(id) => json!({"pop_to":id.0}),
                 NavOp::PopToArg(a) => json!({"pop_to_arg":argument(a)?}),
@@ -311,6 +425,11 @@ pub(crate) fn encode(effect: &Fx<super::super::bridge::AppHost>) -> Result<Value
         Fx::Remember { group, elem } => json!({"group":group.0,"elem":elem}),
         Fx::Press(arm) => json!({"press":{"key":focus(arm.key),"from":match arm.from {
             plx_machine::machine::PressFrom::Key => "key", plx_machine::machine::PressFrom::Pointer => "pointer" },"holdable":arm.holdable}}),
+        Fx::HoldHint(event) => json!({"hold_hint":match event {
+            plx_machine::machine::HoldHintEvent::Learned => "learned",
+            plx_machine::machine::HoldHintEvent::ReadCard => "read_card",
+            plx_machine::machine::HoldHintEvent::ReadPill => "read_pill",
+        }}),
         Fx::Log(line) => json!({"log":line.0}),
         Fx::Deliver(to, delivery) => {
             let body = match delivery {
@@ -355,7 +474,10 @@ pub(crate) fn encode(effect: &Fx<super::super::bridge::AppHost>) -> Result<Value
                         ScreenEvent::FocusMoved { from, to, by } => json!({"from":from.map(focus),
                             "to":focus(*to),"by":match by { plx_ui::screen::By::Dir => "dir",
                                 plx_ui::screen::By::Pointer => "pointer", plx_ui::screen::By::Restore => "restore",
-                                plx_ui::screen::By::Reconcile => "reconcile" }}),
+                                plx_ui::screen::By::Reconcile => "reconcile", plx_ui::screen::By::Script => "script" }}),
+                        ScreenEvent::Presented(receipt) => json!({"paint_frame":receipt.frame(),
+                            "entry":receipt.entry().0,"instance":receipt.instance().0,
+                            "message":message(receipt.message())?}),
                         ScreenEvent::App(msg) => message(msg)?,
                         ScreenEvent::Async(req, msg) => json!({"req":req.0,"message":message(msg)?}),
                     };
@@ -374,13 +496,97 @@ mod tests {
     use plx_machine::machine::{Fx, NavOp};
 
     #[test]
+    fn controlled_person_delivery_retains_the_recorded_open_close_and_reset_payloads() {
+        use plx_data::stores::{StoreCmd, person::PersonCmd};
+        use plx_machine::machine::{Delivery, MachineId};
+        use plx_screens::registry::AppMsg;
+        use serde_json::json;
+        let from = MachineId::Instance(plx_machine::machine::InstanceId(3));
+        let to = MachineId::Store(plx_data::stores::StoreId::Person.ord());
+        for (command, body) in [
+            (PersonCmd::Open { sid: plx_plex::plex::ServerId::from_raw(0), key: "19".into(),
+                guid: "sf06c144a".into(), name: "s025b413f".into(),
+                thumb: "/library/metadata/people/19/thumb/1".into() },
+                json!({"person":{"open":[0,"19","sf06c144a","s025b413f","/library/metadata/people/19/thumb/1"]}})),
+            (PersonCmd::Close, json!({"person":"close"})),
+            (PersonCmd::Reset, json!({"person":"reset"})),
+        ] {
+            let legacy = Fx::Deliver(to, Delivery::Machine(AppMsg::Store(StoreCmd::Person(command.clone()))));
+            let addressed = Fx::Deliver(to, Delivery::Machine(AppMsg::PersonCommand { from, command: command.clone() }));
+            let misrouted = Fx::Deliver(MachineId::Session, Delivery::Machine(AppMsg::PersonCommand { from, command }));
+            assert_eq!(super::encode_from(from, &misrouted),
+                Err("mismatched controlled Person sender or destination"));
+            let expected = json!({"to":"store:4","delivery":body});
+            assert_eq!(serde_json::to_vec(&encode(&legacy).unwrap()).unwrap(),
+                serde_json::to_vec(&super::encode_from(from, &addressed).unwrap()).unwrap());
+            assert_eq!(encode(&legacy), Ok(expected.clone()));
+            assert_eq!(super::encode_from(from, &addressed), Ok(expected));
+            assert_eq!(super::encode_from(MachineId::Nav, &addressed),
+                Err("mismatched controlled Person sender or destination"));
+        }
+    }
+
+    #[test]
     fn controlled_diagnostics_only_records_the_deterministic_off_query() {
-        use plx_platform::playback_trace::{Command, Status};
+        use plx_os::playback_trace::{Command, Status};
         use plx_screens::registry::{AppFx, AppMsg};
         assert_eq!(super::app(&AppFx::PlaybackTrace(Command::Status)), Ok(serde_json::json!({"playback_trace":"status"})));
         assert_eq!(super::message(&AppMsg::PlaybackTrace(Status::Off)), Ok(serde_json::json!({"playback_trace":"off"})));
         assert!(super::app(&AppFx::PlaybackTrace(Command::Start)).is_err());
         assert!(super::message(&AppMsg::PlaybackTrace(Status::Recording)).is_err());
+    }
+
+    /// **A replay records only the packet probe's status query and its `Unavailable` answer**: a Start would run the
+    /// live player, so it is refused, as is any answer a live probe gave.
+    #[test]
+    fn controlled_diagnostics_records_only_the_packet_probes_unavailable_query() {
+        use plx_os::tv::packet_probe::{Command, Status};
+        use plx_screens::registry::{AppFx, AppMsg, InlineAppFx};
+        assert_eq!(super::app(&AppFx::PacketProbe(Command::Status)), Ok(serde_json::json!({"packet_probe":"status"})));
+        assert_eq!(super::inline(&InlineAppFx::PacketProbe(Command::Status)), Ok(serde_json::json!({"packet_probe":"status"})));
+        assert_eq!(super::message(&AppMsg::PacketProbe(Status::Unavailable)), Ok(serde_json::json!({"packet_probe":"unavailable"})));
+        assert!(super::app(&AppFx::PacketProbe(Command::Start)).is_err());
+        assert!(super::inline(&InlineAppFx::PacketProbe(Command::Start)).is_err());
+        assert!(super::message(&AppMsg::PacketProbe(Status::Done { pass: 1, fail: 0 })).is_err());
+    }
+
+    /// **A by-id input is recorded once and decodes only in its canonical spelling**: the id must
+    /// be a full accessibility id, the press pair the OK key's two integers, and a subject rides
+    /// only on a press. A row that is not exactly what the encoder writes is refused, so a recording
+    /// cannot carry a by-id input the dispatcher would resolve differently from the way it was tapped.
+    #[test]
+    fn a_by_id_input_records_once_and_decodes_only_canonically() {
+        use plx_machine::machine::{InputEvent, InputKind, OkTap, Source, Tick};
+        use serde_json::json;
+        let at = Tick { ms: 40, dt_us: 16_000 };
+        let ok = OkTap { sym: 0x0d, wcode: 0 };
+        let event = |source, press: Option<OkTap>, expect: Option<&str>| InputEvent { at, source,
+            kind: InputKind::ById { id: "home.row.2".into(), press, expect: expect.map(Into::into) } };
+        let row = |event: &InputEvent<u32>| {
+            let mut row = super::input(event).unwrap();
+            row["f"] = json!(3);
+            row["t"] = json!("in");
+            row
+        };
+        for event in [event(Source::RemoteFifo, None, None), event(Source::RemoteFifo, Some(ok), None),
+            event(Source::Script, Some(ok), Some("rk77"))] {
+            let decoded = super::decode_input(&row(&event)).expect("the encoder's own row decodes");
+            assert_eq!(super::input(&decoded), super::input(&event));
+        }
+        let good = row(&event(Source::RemoteFifo, Some(ok), Some("rk77")));
+        for (field, bad) in [("id", json!("Home.row.2")), ("id", json!("home")), ("id", json!(7)),
+            ("press", json!([13])), ("press", json!([13, 0, 0])), ("press", json!("ok")),
+            ("press", json!(null)), ("expect", json!("a b")), ("expect", json!(""))] {
+            let mut bad_row = good.clone();
+            bad_row["body"]["by_id"][field] = bad;
+            assert!(super::decode_input(&bad_row).is_err(), "{field}");
+        }
+        let mut extra = good.clone();
+        extra["body"]["by_id"]["extra"] = json!(1);
+        assert!(super::decode_input(&extra).is_err(), "an unknown field is not canonical");
+        let mut source = good;
+        source["source"] = json!("Other");
+        assert!(super::decode_input(&source).is_err());
     }
 
     #[test]
@@ -400,6 +606,8 @@ mod tests {
             (ContentReq::PreviewSeek(i64::MAX), json!({"preview_seek":i64::MAX})),
             (ContentReq::PreviewSeek(i64::MIN), json!({"preview_seek":i64::MIN})),
             (ContentReq::ItemMenu, json!("itemmenu")),
+            (ContentReq::SelectVersion { sid, rk: "1001".into(), media: plx_plex::plex::MediaId(3086) },
+                json!({"select_version":{"sid":7,"rk":"1001","media":3086}})),
             (ContentReq::Panel(ContentPanel::AltSources { anchor: [0, 1, u32::MAX, 0x80000000] }),
                 json!({"panel":{"alt_sources":[0,1,u32::MAX,0x80000000_u32]}})),
             (ContentReq::Panel(ContentPanel::Tracks { page: -1 }), json!({"panel":{"tracks":-1}})),
@@ -474,5 +682,25 @@ mod tests {
         let tab = encode(&Fx::Nav(NavOp::SelectTab(AppArg::Home))).unwrap();
         assert_eq!(root, serde_json::json!({"root": "home"}));
         assert_ne!(root, tab);
+    }
+
+    #[test]
+    fn player_owner_observations_keep_payload_truth_without_authorizing_native_playback() {
+        use super::message;
+        use plx_screens::registry::{AppFx, AppMsg};
+        use serde_json::json;
+        let pin = |now, duration_ms, tab| message(&AppMsg::PlayerPinHud { now, duration_ms, tab }).unwrap();
+        let expected = pin(10, 500, Some(1));
+        assert_eq!(expected, json!({"player_pin_hud":{"now":10,"duration_ms":500,"tab":1}}));
+        for changed in [pin(11, 500, Some(1)), pin(10, 501, Some(1)), pin(10, 500, None)] {
+            assert_ne!(expected, changed);
+        }
+        assert_ne!(message(&AppMsg::PlayerTransportReset { for_reload: true }).unwrap(),
+            message(&AppMsg::PlayerTransportReset { for_reload: false }).unwrap());
+        assert_ne!(message(&AppMsg::PlayerExtendHud { now: 10, duration_ms: 500 }).unwrap(), expected);
+        assert!(encode(&Fx::App(AppFx::Player(plx_screens::registry::PlayerReq::ExtendHud(500)))).is_err(),
+            "observing a message never authorizes a native application command");
+        assert!(message(&AppMsg::PlayerCompiled(plx_appkit::player_hud::loaded::classic_for_test())).is_err(),
+            "compiled resources still require a separate replay contract");
     }
 }

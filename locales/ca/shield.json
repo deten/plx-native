@@ -1,0 +1,12 @@
+{
+  "settings.layout.title": "Disposició",
+  "settings.layout.detail": "Com s'organitzen les pàgines.",
+  "settings.layout.standard": "Estàndard",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Estàndard és la disposició pròpia de l'aplicació. Shield segueix l'aplicació Plex d'Android TV, amb un tauler lateral per navegar.",
+  "shield.nav.search": "Cerca",
+  "shield.nav.libraries": "Biblioteques",
+  "shield.nav.watchlist": "Per veure",
+  "shield.library.browse": "Explora",
+  "shield.library.categories": "Categories"
+}

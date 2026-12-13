@@ -6,8 +6,6 @@
   "settings.layout.copy": "Standard ist das eigene Layout der App. Shield folgt der Plex-App auf Android TV, mit einer Seitenleiste zur Navigation.",
   "shield.nav.search": "Suche",
   "shield.nav.libraries": "Mediatheken",
-  "shield.clock.am": "{hour24}:{minute}",
-  "shield.clock.pm": "{hour24}:{minute}",
   "shield.nav.watchlist": "Merkliste",
   "shield.library.browse": "Durchsuchen",
   "shield.library.categories": "Kategorien"

@@ -40,6 +40,9 @@ impl Host for HostFixture {
     type Init = Arg;
     type Memory = PageMemory;
 }
+impl crate::registry::ScreenInputsLike for HostFixture {
+    fn screen_inputs<'a>(_: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { crate::registry::caption_fixture() }
+}
 impl SearchLike for HostFixture {
     fn search<'a>(cx: &Cx<'a, Self>) -> SearchView<'a> { cx.views }
 }
@@ -64,6 +67,7 @@ struct Fixture {
     store: plx_data::stores::search::SearchStore,
     search: plx_data::stores::search::SearchSnapshot,
     measure: FixtureMeasure,
+    hold_hint: std::cell::Cell<plx_machine::machine::HoldHintRead>,
 }
 
 impl Fixture {
@@ -71,7 +75,7 @@ impl Fixture {
     fn new() -> Self {
         let store = plx_data::stores::search::SearchStore::default();
         let search = store.snapshot();
-        Self { store, search, measure: FixtureMeasure }
+        Self { store, search, measure: FixtureMeasure, hold_hint: Default::default() }
     }
     fn query(&mut self, q: &str) -> &mut Self {
         self.store.run(SearchCmd::SetQuery(q.into()));
@@ -88,7 +92,7 @@ impl Fixture {
     fn cx(&self, focus: Option<FocusKey<u32>>) -> Cx<'_, HostFixture> {
         Cx { views: self.search.view(), tick: Tick::default(), measure: &self.measure,
             focus: FocusRead { current: focus, ..Default::default() },
-            press: PressRead::default(), owner: OWNER }
+            press: PressRead::default(), owner: OWNER, modal: Default::default(), page_image: Default::default(), hold_hint: self.hold_hint.get() }
     }
     /// A mounted screen, its content fade already run out so a settled-motion assertion is about
     /// the springs rather than about the page arriving.
@@ -109,12 +113,21 @@ fn deliver(screen: &mut SearchScreen, fixture: &Fixture, focus: Option<FocusKey<
     let cx = fixture.cx(focus);
     let mut out = Vec::new();
     let mut present = Present::new();
-    present.take(0); // a fresh gate's own always-dirty first frame is not this event's damage
+    // Simulate the initial swap: admission alone must not retire its damage.
+    assert!(present.take(0));
+    present.acknowledge(0);
     let handled = {
         let mut fx = Effects::new(&mut out, MachineId::Instance(INSTANCE), &mut present);
         Machine::<HostFixture>::step(screen, &event, &cx, &mut fx)
     };
-    (handled, out, present.take(1))
+    let mut read = fixture.hold_hint.get();
+    for effect in &out {
+        if let Fx::HoldHint(event) = &effect.fx { read.apply(*event); }
+    }
+    fixture.hold_hint.set(read);
+    let asked = present.take(1);
+    if asked { present.acknowledge(1); }
+    (handled, out, asked)
 }
 
 /// One frame: the tick every screen owes, graded on whether it asked the gate for a present.
@@ -425,6 +438,63 @@ fn the_recents_cursor_stops_on_the_clear_control() {
     assert!(screen.recents.is_empty(), "the list goes now, not when the disk answers");
     assert!(<SearchScreen as Focusable<HostFixture>>::place(&screen, &CLEAR,
         &fixture.cx(None), At::Drawn).is_none(), "…and Clear is no longer a stop at all");
+    drop(session);
+}
+
+/// **A failed search has a way out of the failure.** The read-out used to be a statement with no
+/// control: the sources retry on their own backoff, but an empty roster never answers, and the
+/// person had nothing to press. Now *Try again* is a focusable region of its own (its own group,
+/// linked under the field, so ▼ reaches it), the pointer lands on the pill that is drawn, and
+/// pressing it asks the store to run the same query again (`SetQuery` of an unchanged string is a
+/// no-op, hence `SearchCmd::Retry`) and hands focus back to the field, which the pill leaves with
+/// the read-out it belonged to.
+#[test]
+fn a_failed_search_offers_try_again_that_asks_the_store_to_run_the_query_again() {
+    let _serial = plx_base::testlock::serial();
+    let session = plx_plex::plex::session::TempSession::new("owned-search-retry");
+    watching(&session, "owned-search-retry-who", &[]);
+    let mut fixture = Fixture::new();
+
+    // A query that has not failed draws no control: ▼ has nothing to reach.
+    fixture.query("wallace");
+    let mut screen = fixture.screen();
+    let mut engine = seated(&screen, &fixture);
+    assert_eq!(fixture.store.state(), plx_data::search::State::Searching);
+    assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(FIELD)));
+    assert!(stop_of(&screen, &fixture, None, RETRY).is_none(), "no failure, no Try again");
+
+    // Every source has had its say and none answered.
+    fixture.store.pump(1.0);
+    fixture.capture();
+    assert_eq!(fixture.store.state(), plx_data::search::State::Failed, "an empty roster can never answer");
+    let mut screen = fixture.screen();
+    let mut engine = seated(&screen, &fixture);
+    let landed = step_dir(&mut screen, &fixture, &mut engine, Dir::Down);
+    assert_eq!(landed, Some(screen.key(RETRY)), "▼ from the field reaches Try again");
+    assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(RETRY)),
+        "…and it is the last stop of the page");
+    assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Up), Some(screen.key(FIELD)));
+
+    // The pointer lands on the pill the draw paints: one geometry for both.
+    let stop = stop_of(&screen, &fixture, None, RETRY).expect("a failure draws its control");
+    assert_eq!(stop.rect, render::fault_retry_rect(false, 0.0, &fixture.measure));
+    assert_eq!(hit(&screen, &fixture, &[RETRY], stop.rect.cx(), stop.rect.cy()), Some(RETRY));
+
+    // Pressing it is one store command and a seat back on the field.
+    let retry_key = screen.key(RETRY);
+    let (_, out, _) = deliver(&mut screen, &fixture, Some(retry_key), ScreenEvent::Activate(RETRY));
+    let asked = out.iter().filter(|effect| matches!(&effect.fx, Fx::App(AppFx::Store(StoreId::Search,
+        StoreCmd::Search(SearchCmd::Retry))))).count();
+    assert_eq!(asked, 1, "one press, one Retry");
+    assert!(out.iter().any(|effect| matches!(&effect.fx, Fx::Deliver(_, Delivery::Screen(
+        ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(key) }))) if key.elem == FIELD)));
+
+    // The store answers it with the working state, and the control goes with the failure.
+    fixture.store.run(SearchCmd::Retry);
+    fixture.capture();
+    assert_eq!(fixture.store.state(), plx_data::search::State::Searching);
+    let screen = fixture.screen();
+    assert!(stop_of(&screen, &fixture, None, RETRY).is_none(), "Try again is not a stop while it searches");
     drop(session);
 }
 
@@ -1033,7 +1103,7 @@ fn scroll_row(screen: &mut SearchScreen, fixture: &Fixture, row: usize, x: f32) 
 
 /// The pop of `elem` on result row `row`, as the row's shelf would draw it now.
 fn pop_of(screen: &SearchScreen, fixture: &Fixture, focus: Option<FocusKey<u32>>, row: usize, elem: u32) -> Option<f32> {
-    let src = screen.row_cards(fixture.search.view(), row)?;
+    let src = screen.row_cards(fixture.search.view(), row, crate::registry::captions::policy())?;
     shelf_of(screen, row).scale_of::<HostFixture, _>(&fixture.cx(focus), &src, &elem)
 }
 
@@ -1328,8 +1398,7 @@ mod characterization {
 #[test]
 fn the_hold_hint_does_not_stand_on_a_collection_hit() {
     let _serial = plx_base::testlock::serial();
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+
     let mut fixture = Fixture::new();
     let hits = (0..5).map(|i| Item::Collection(plx_data::search::CollectionHit {
         item: plx_data::pms::PmsMovie { rk: format!("c-{i}"), title: format!("Collection {i}"),
@@ -1344,7 +1413,7 @@ fn the_hold_hint_does_not_stand_on_a_collection_hit() {
         deliver(&mut screen, &fixture, card, ScreenEvent::Tick(tick(at)));
     }
     assert!(!screen.stack.hint_visible(), "a hold on a collection hit opens its page, not a menu");
-    assert!(!plx_ui::hold_hint::shown_this_run(), "and nothing is spent");
+    assert!(!fixture.hold_hint.get().card, "and nothing is spent");
 }
 
 /// The hold hint (`ui::hold_hint`) on a result card: it stands after the dwell on a settled card,
@@ -1352,8 +1421,7 @@ fn the_hold_hint_does_not_stand_on_a_collection_hit() {
 #[test]
 fn the_hold_hint_stands_on_a_resting_result_card_once_per_install() {
     let _serial = plx_base::testlock::serial();
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+
     let mut fixture = Fixture::new();
     fixture.query("hint").shelves(vec![shelf(Kind::Movie, "m", 8)]);
     let mut screen = fixture.screen();
@@ -1370,10 +1438,10 @@ fn the_hold_hint_stands_on_a_resting_result_card_once_per_install() {
     assert!(!screen.stack.hint_visible(), "not before the dwell");
     // negatives first: a stand spends the run's latch and would make them vacuous
     rest(&mut screen, Some(FocusKey { entry: EntryId(900), elem: 0 }), 4.0);
-    assert!(!screen.stack.hint_visible() && !plx_ui::hold_hint::shown_this_run(), "never while a menu owns focus");
+    assert!(!screen.stack.hint_visible() && !fixture.hold_hint.get().card, "never while a menu owns focus");
     let field = Some(screen.key(FIELD));
     rest(&mut screen, field, 4.0);
-    assert!(!screen.stack.hint_visible() && !plx_ui::hold_hint::shown_this_run(), "never on the field");
+    assert!(!screen.stack.hint_visible() && !fixture.hold_hint.get().card, "never on the field");
     rest(&mut screen, card, 3.6);
     assert!(screen.stack.hint_visible(), "after the dwell, on a settled card");
     rest(&mut screen, Some(FocusKey { entry: EntryId(900), elem: 0 }), 1.0);
@@ -1589,7 +1657,7 @@ fn no_landing_on_a_search_row_ever_moves_the_card_under_the_focus() {
 #[test]
 fn a_slid_row_names_its_cards_by_listing_position() {
     let window = plx_data::search::Window { start: 12, before: true, after: true };
-    let slid = cards::RowCards { kind: Kind::Movie, elems: &[], items: &[], sources: &[], window, epoch: 1 };
+    let slid = cards::RowCards { policy: crate::registry::captions::policy(), kind: Kind::Movie, elems: &[], items: &[], sources: &[], window, epoch: 1 };
     assert_eq!(plx_ui::cards::CardSource::<HostFixture>::global(&slid, 11), 23);
     let opening = cards::RowCards { window: Default::default(), ..slid };
     assert_eq!(plx_ui::cards::CardSource::<HostFixture>::global(&opening, 11), 11);
@@ -1604,7 +1672,7 @@ fn a_poster_result_is_worded_by_the_under_posters_builder() {
     use crate::registry::captions::TEST_UNDER_POSTERS;
     use plx_data::pms::PmsMovie;
     use plx_data::search::scope::ScopeSource;
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails as Details};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder as Details};
     let lines = |l: &plx_ui::cards::TileLabel| {
         let text = |c: &Option<std::ffi::CString>| c.as_ref().map(|c| c.to_string_lossy().into_owned());
         [text(&l.title), text(&l.caption)]
@@ -1615,12 +1683,12 @@ fn a_poster_result_is_worded_by_the_under_posters_builder() {
     }];
     let label_of = |kind, item: Item, sources: &[ScopeSource]| {
         let items = [item];
-        let cards = cards::RowCards { kind, elems: &[7], items: &items, sources, window: Default::default(), epoch: 0 };
+        let cards = cards::RowCards { policy: crate::registry::captions::policy(), kind, elems: &[7], items: &items, sources, window: Default::default(), epoch: 0 };
         plx_ui::cards::CardSource::<HostFixture>::label(&cards, 0)
     };
     let heat = || Item::Media(PmsMovie { title: "Heat".into(), year: 1995, genre: Some("Crime".into()), ..Default::default() });
-    let at = |title, details, sources: &[ScopeSource]| {
-        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details, sort_value: false })));
+    let at = |title: bool, details: Details, sources: &[ScopeSource]| {
+        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: details.movie_parts(), show_details: details.show_parts(), sort_value: false })));
         let label = lines(&label_of(Kind::Movie, heat(), sources));
         TEST_UNDER_POSTERS.with(|cell| cell.set(None));
         label
@@ -1632,7 +1700,7 @@ fn a_poster_result_is_worded_by_the_under_posters_builder() {
     assert_eq!(at(true, Details::None, &friend), [Some("Heat".into()), None], "Nothing credits no line");
     assert_eq!(at(false, Details::None, &friend), [None, None]);
 
-    TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title: true, details: Details::Genre, sort_value: false })));
+    TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title: true, details: Details::Genre.movie_parts(), show_details: Details::Genre.show_parts(), sort_value: false })));
     let still = Item::Media(PmsMovie { kind: 3, title: "A Grand Day Out".into(), aired: "1989-11-04".into(), ..Default::default() });
     let episode = lines(&label_of(Kind::Episode, still, &friend));
     TEST_UNDER_POSTERS.with(|cell| cell.set(None));
@@ -1672,4 +1740,28 @@ fn the_edge_glide_moves_the_results_by_poster_rows_and_a_wheel_notch_by_a_table_
     deliver(&mut screen, &fixture, engine.current(OWNER), wheel(-1.0));
     assert!((screen.stack.target() - glided - plx_ui::table::ROW_H).abs() < 0.01,
         "a wheel notch moves one table row: {} -> {}", glided, screen.stack.target());
+}
+
+/// **Search, covered, notices that Settings changed what its poster rows draw under the posters**
+/// (`step`'s head): a page returning from under a cover raises no damage of its own, and typed page
+/// damage is what retakes a frozen host's snapshot.
+#[test]
+fn search_damages_the_page_when_the_under_posters_setting_moved_under_a_cover() {
+    use crate::registry::captions::{PolicyPin, FIXTURE_TITLE_ON};
+    use plx_plex::plex::session::UnderPosters;
+    let _guard = plx_base::testlock::serial();
+    let fixture = Fixture::new();
+    let mut screen = fixture.screen();
+    let mut uncover_under = |setting: UnderPosters| {
+        let _pin = PolicyPin::set(setting);
+        let cx = fixture.cx(None);
+        let mut out = Vec::new();
+        let mut present = Present::new();
+        Machine::<HostFixture>::step(&mut screen, &ScreenEvent::Uncover, &cx,
+            &mut Effects::new(&mut out, MachineId::Instance(INSTANCE), &mut present));
+        present.page_damaged()
+    };
+    assert!(!uncover_under(UnderPosters::DEFAULT), "control: an unchanged setting damages nothing");
+    assert!(uncover_under(FIXTURE_TITLE_ON), "the Title switch moved the caption policy");
+    assert!(!uncover_under(FIXTURE_TITLE_ON), "...once");
 }

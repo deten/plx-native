@@ -38,6 +38,52 @@
     },
     "description": "Time remaining under an hour, in the one duration form (core.duration_minutes) plus 'left': 8m left. Continue Watching captions."
   },
+  "core.footer_tag": {
+    "value": "S{season} E{episode} ·",
+    "args": {
+      "season": "i64",
+      "episode": "i64"
+    },
+    "description": "The episode tag that leads a still's footer line, with its trailing middle dot: 'S2 E4 ·'. The time-left text follows it after one space (so 'S2 E4 · 38m left'). Where a language's footer is too long the tag is dropped, never the time unit. DRAFT per language until a native reviewer has read it."
+  },
+  "core.footer_left_minutes": {
+    "value": "{minutes}m left",
+    "args": {
+      "minutes": "i64"
+    },
+    "description": "Time remaining under an hour in a still's one-line footer, in the shortest form the language has: '38m left'. Not capitalised in languages that follow a lower-case tag, since it usually follows 'S2 E4 ·'. DRAFT per language until a native reviewer has read it."
+  },
+  "core.footer_left_hours": {
+    "value": "{hours}h {minutes}m left",
+    "args": {
+      "hours": "i64",
+      "minutes": "i64"
+    },
+    "description": "Time remaining of an hour or more in a still's one-line footer, shortest form: '1h 12m left'. See core.footer_left_minutes. DRAFT per language until a native reviewer has read it."
+  },
+  "core.airing_started": {
+    "value": "Started {minutes} min ago",
+    "args": {
+      "minutes": "i64"
+    },
+    "description": "How long ago a live programme started, in whole minutes, while it is within its first ten minutes: 'Started 4 min ago'. Live TV tile captions and the player banner's time line. DRAFT per language until a native reviewer has read it."
+  },
+  "core.airing_range": {
+    "value": "{start}–{end}",
+    "args": {
+      "start": "str",
+      "end": "str"
+    },
+    "description": "The clock times a live programme runs between, each already in the television's clock style: '21:00–22:00'."
+  },
+  "core.airing_pair": {
+    "value": "{first} · {second}",
+    "args": {
+      "first": "str",
+      "second": "str"
+    },
+    "description": "Two parts of a live programme's time line joined by a middle dot: '21:00–22:00 · 22m left', 'Started 4 min ago · 1h 18m left'. A language may reorder the parts."
+  },
   "core.seconds": {
     "value": "{seconds} s",
     "args": {
@@ -102,6 +148,14 @@
     "value": "delivery",
     "description": "Field name in the consent preview's list of possible playback-error values: how the video was delivered."
   },
+  "core.preview_domain_backend": {
+    "value": "playback backend",
+    "description": "Field name in the consent preview: the physical executor of the terminal playback attempt, or unknown when no current attempt was proven."
+  },
+  "core.preview_domain_terminal_stage": {
+    "value": "terminal failure stage",
+    "description": "Field name in the consent preview: the stage of the current terminal failure, or unknown when no stage was proven."
+  },
   "core.preview_domain_refusal_codes": {
     "value": "server decision codes, general and transcode (refused-plan reports only)",
     "description": "Field name in the consent preview's list of possible playback-error values: the numeric verdict codes the media server gave when it refused to play or convert an item. Only reports about a refusal carry it."
@@ -117,6 +171,10 @@
   "core.preview_domain_source_audio": {
     "value": "source audio codec (refused-plan reports only)",
     "description": "Field name in the consent preview's list of possible playback-error values: the audio format class of the file the server refused. Only reports about a refusal carry it."
+  },
+  "core.preview_domain_preview_refusal": {
+    "value": "reason an automatic trailer was refused (refused-trailer reports only)",
+    "description": "Field name in the consent preview's list of possible playback-error values: which condition refused the trailer that plays behind a detail page before it opened (the title has no media file, a direct play was not on offer, or Auto quality did not keep the original). Only reports about a refused trailer carry it."
   },
   "core.preview_domain_quality": {
     "value": "quality",

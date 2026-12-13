@@ -226,7 +226,7 @@ impl Ground {
         }
         let resident = resolve(self.art.as_ref()).0 != 0;
         // decorative atmosphere: none of it may hold the page-freeze snapshot (`idle::decorative`)
-        plx_machine::idle::decorative(|| {
+        plx_machine::motion::report::decorative(|| {
             self.wash.step(self.target, AmbientWash::K, dt);
             if resident {
                 self.art_a.step(1.0, AmbientWash::K, dt);
@@ -270,7 +270,7 @@ impl Ground {
             uv: ART.cover_uv(cur.1, cur.2, crate::Crop::Centre),
             tint: theme::with_a(theme::TINT_WHITE, a),
         });
-        self.wash.draw_ground(p, Rect::FULL, art, None);
+        self.wash.draw_ground(p, Rect::FULL, art, None, None);
         let prev = resolve(self.prev.as_ref());
         let pa = if prev.0 != 0 { self.prev_a.pos } else { 0.0 };
         if pa > 0.01 {
@@ -387,13 +387,13 @@ mod tests {
         let mut g = Ground::new();
         g.subject(Some([[0.6, 0.1, 0.1]; 4]), None);
         for _ in 0..600 { g.update(1.0 / 60.0); }
-        let (_, moving) = plx_machine::idle::scoped_motion(|| g.update(1.0 / 60.0));
+        let (_, moving) = plx_machine::motion::report::scoped_motion(|| g.update(1.0 / 60.0));
         assert!(!moving, "a settled ground asks for nothing");
         g.subject(Some([[0.1, 0.1, 0.6]; 4]), None);
-        let (_, moving) = plx_machine::idle::scoped_motion(|| g.update(1.0 / 60.0));
+        let (_, moving) = plx_machine::motion::report::scoped_motion(|| g.update(1.0 / 60.0));
         assert!(moving, "a new subject's colours dissolve in");
         for _ in 0..900 { g.update(1.0 / 60.0); }
-        let (_, moving) = plx_machine::idle::scoped_motion(|| g.update(1.0 / 60.0));
+        let (_, moving) = plx_machine::motion::report::scoped_motion(|| g.update(1.0 / 60.0));
         assert!(!moving, "and the ground goes quiet once it lands");
     }
 }

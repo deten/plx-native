@@ -32,12 +32,30 @@ impl ScreenArg for TestArg {
 
 pub(super) struct TestHost;
 
+impl crate::registry::ScreenInputsLike for TestHost {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs {
+        if NO_DRIVER.with(|flag| flag.get()) { crate::registry::no_driver_fixture() } else { cx.views }
+    }
+}
+
+thread_local! {
+    /// TEST ONLY: the host publishes a platform that composed no playback driver.
+    static NO_DRIVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl crate::registry::PlayerLike for TestHost {
+    fn session<'a>(_cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession {
+        plx_media::route::idle_session_for_test()
+    }
+    fn transport_paused(_cx: &Cx<'_, Self>) -> bool { false }
+}
+
 impl Host for TestHost {
     type Arg = TestArg;
     type Fx = AppFx;
     type Msg = AppMsg;
     type Elem = u32;
-    type Views<'a> = ();
+    type Views<'a> = &'a crate::registry::ScreenInputs;
     // `super::super::` (detail -> screens -> family) rather than the absolute spelling: `family`
     // is the Settings family's shared vocabulary, not a sibling screen — see `screens::family`'s
     // own module doc, and `screens::legal`/`screens::settings`'s identical `super::family::` use.
@@ -76,10 +94,11 @@ impl crate::registry::MetadataLike for TestHost {
 
 fn cx<'a>(measure: &'a dyn plx_machine::machine::Measure, elem: Option<u32>) -> Cx<'a, TestHost> {
     Cx {
-        views: (),
+        views: crate::registry::caption_fixture(),
         tick: Default::default(),
         measure,
         press: PressRead::default(),
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
         focus: plx_machine::machine::FocusRead {
             current: elem.map(|elem| FocusKey {
                 entry: EntryId(7),
@@ -103,6 +122,32 @@ pub(super) fn drawn_stops(screen: &mut DetailScreen, context: &Cx<'_, TestHost>)
     f.into_stops()
 }
 
+#[test]
+#[cfg(feature = "devtriggers")]
+fn adjacent_cold_controlled_detail_never_initializes_native_preview_latch() {
+    const CHILD: &str = "PLX_COLD_CONTROLLED_PREVIEW_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env_clear().envs(std::env::vars_os().filter(|(key, _)| !key.to_string_lossy().starts_with("GIT_")))
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "cold child failed: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    let guard = install(detail(ServerId::UNSET, "cold-controlled"));
+    plx_base::devtrig::with_private_triggers(|| {
+        plx_base::devtrig::write_test_file("nopreview", "");
+        let mut screen = bare(&guard, ServerId::UNSET, "cold-controlled");
+        let scope = plx_base::step::StepScope::enter();
+        assert!(std::panic::catch_unwind(plx_media::player::preview::enabled).is_err(), "fresh process must start with an uninitialized latch");
+        step(&mut screen, &ScreenEvent::Tick(plx_machine::machine::Tick { ms: 16, dt_us: 16_667 }), None);
+        assert!(std::panic::catch_unwind(plx_media::player::preview::enabled).is_err(), "controlled Detail must not prime the native latch");
+        drop(scope);
+    });
+    clear();
+}
+
 fn bare(_guard: &plx_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailScreen {
     bare_held(sid, rk)
 }
@@ -111,6 +156,8 @@ fn bare(_guard: &plx_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailS
 /// card-conformance matrix runs every harness inside `run_all`'s guard, `cards_harness`).
 pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
     let mut screen = DetailScreen {
+        caption_policy: crate::registry::captions::policy(),
+        delete_allowed: false,
         entry: EntryId(7),
         sid,
         rk: rk.into(),
@@ -134,6 +181,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         refresh: DetailRefreshPhase::None,
         refresh_gen: 0,
         restore_intent: None,
+        provisional: false,
         teardown_cleared: false,
         withdrawn: false,
         scroll: Spring::at(0.0),
@@ -215,22 +263,59 @@ fn install(d: Detail) -> plx_base::testlock::Serial {
     guard
 }
 
+/// **A detail page, covered, notices that Settings changed what its poster shelves draw under the
+/// posters** (`step`'s head): a page returning from under a cover raises no damage of its own, and
+/// typed page damage is what retakes a frozen host's snapshot.
+#[test]
+fn the_detail_damages_the_page_when_the_under_posters_setting_moved_under_a_cover() {
+    use crate::registry::captions::{PolicyPin, FIXTURE_TITLE_ON};
+    use plx_plex::plex::session::UnderPosters;
+    let _guard = install(Detail { sid: ServerId::UNSET, rk: "page".into(), ..Default::default() });
+    let mut screen = bare_held(ServerId::UNSET, "page");
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let mut uncover_under = |setting: UnderPosters| {
+        let _pin = PolicyPin::set(setting);
+        screen.sync_keys(test_store().view());
+        let mut effects = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut sink = Effects::new(&mut effects,
+                plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)), &mut present);
+            Machine::<TestHost>::step(&mut screen, &ScreenEvent::Uncover, &cx(&measure, None), &mut sink);
+        }
+        present.page_damaged()
+    };
+    assert!(!uncover_under(UnderPosters::DEFAULT), "control: an unchanged setting damages nothing");
+    assert!(uncover_under(FIXTURE_TITLE_ON), "the Title switch moved the caption policy");
+    assert!(!uncover_under(FIXTURE_TITLE_ON), "...once");
+    clear();
+}
+
 fn clear() {
     plx_data::metadata::set_current_for_test(test_store().state_mut(), None);
     // The *Also available* store outlives a page, so a test that seeded it hands the next one an
     // empty one — the addressed store cannot MIS-answer, but it can answer for an item a later
     // test happens to reuse the pair of.
-    test_store().run(plx_data::stores::metadata::MetadataCmd::AltInstall {
+    test_store().run_with_keys(plx_data::stores::metadata::MetadataCmd::AltInstall {
         sid: plx_plex::plex::ServerId::UNSET,
         rk: String::new(),
         copies: Vec::new(),
-    });
+    }, &plx_data::pms::registry_keys_for_test());
 }
 
 fn step(
     screen: &mut DetailScreen,
     event: &ScreenEvent<TestHost>,
     focus: Option<u32>,
+) -> (Handled, Vec<plx_machine::machine::Stamped<TestHost>>) {
+    step_with_inputs(screen, event, focus, crate::registry::caption_fixture())
+}
+
+fn step_with_inputs(
+    screen: &mut DetailScreen,
+    event: &ScreenEvent<TestHost>,
+    focus: Option<u32>,
+    inputs: &crate::registry::ScreenInputs,
 ) -> (Handled, Vec<plx_machine::machine::Stamped<TestHost>>) {
     screen.sync_keys(test_store().view());
     let focus = focus.and_then(|key| screen.engine_key(key).or(Some(key)));
@@ -248,7 +333,8 @@ fn step(
         _ => event,
     };
     let measure = plx_ui::fixture::FixtureMeasure;
-    let context = cx(&measure, focus);
+    let mut context = cx(&measure, focus);
+    context.views = inputs;
     let mut effects = Vec::new();
     let mut present = plx_machine::present::Present::new();
     let handled = {
@@ -364,9 +450,9 @@ fn a_reconcile_owes_the_re_read_but_moves_neither_focus_nor_scroll() {
         let generation = plx_data::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
         {
             let (state, adapter) = test_store().split_for_test();
-            plx_data::metadata::land_detail_for_test(state, adapter, sid, "show", generation, Some(detail(sid, "show")));
+            plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, state, adapter, sid, "show", generation, Some(detail(sid, "show")));
         }
-        test_store().pump_detail();
+        test_store().pump_detail(&plx_plex::plex::ClientKeys::default(), false);
         let _ = step(&mut screen, &ScreenEvent::Tick(plx_machine::machine::Tick { ms: 16, dt_us: 16_667 }), Some(focus));
         assert_eq!(episode_key(&screen, 1, episodes::Row::Still), Some(focus), "the episode keeps its key ({phase:?})");
         assert_eq!(held(&screen), focus, "the landing leaves the focus where it was ({phase:?})");
@@ -396,9 +482,9 @@ fn a_reconcile_landing_holds_the_focus_on_an_episode_past_the_first_page() {
     let generation = plx_data::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
     {
         let (state, adapter) = test_store().split_for_test();
-        plx_data::metadata::land_detail_for_test(state, adapter, sid, "show", generation, Some(long_season(total, &[0])));
+        plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, state, adapter, sid, "show", generation, Some(long_season(total, &[0])));
     }
-    test_store().pump_detail();
+    test_store().pump_detail(&plx_plex::plex::ClientKeys::default(), false);
     screen.sync_keys(test_store().view());
     assert_eq!(episode_key(&screen, 70, episodes::Row::Still), Some(focus), "episode 70 keeps the key it had");
     assert_eq!(held(&screen), focus, "the landing left the focus on episode 70, not on the hero");
@@ -418,7 +504,7 @@ fn detail_enter_preserves_the_refresh_truth_table_without_focus_restoration() {
                     let generation = plx_data::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
                     if !loading {
                         let (__s, __a) = test_store().split_for_test();
-                        plx_data::metadata::land_detail_for_test(__s, __a, sid, "show", generation, None);
+                        plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, __s, __a, sid, "show", generation, None);
                     }
                     loading.then_some(generation)
                 });
@@ -452,13 +538,13 @@ fn detail_enter_preserves_the_refresh_truth_table_without_focus_restoration() {
                 // otherwise this matrix exhausts the production reservation budget itself.
                 if let Some(generation) = pending {
                     let (__s, __a) = test_store().split_for_test();
-                    plx_data::metadata::land_detail_for_test(__s, __a, sid, "show", generation, None);
+                    plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, __s, __a, sid, "show", generation, None);
                 }
                 if requests > 0 {
                     let (__s, __a) = test_store().split_for_test();
-                    plx_data::metadata::land_detail_for_test(__s, __a, sid, "show", generation + requests, None);
+                    plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, __s, __a, sid, "show", generation + requests, None);
                 }
-                test_store().pump_detail();
+                test_store().pump_detail(&plx_plex::plex::ClientKeys::default(), false);
             }
         }
     }
@@ -490,7 +576,7 @@ fn enter_restored_promotion_survives_a_stale_terminal_before_admission_t2() {
     let generation = plx_data::metadata::begin_detail_for_test(test_store().adapter_ref(), ServerId::UNSET, "show");
     {
         let (__s, __a) = test_store().split_for_test();
-        plx_data::metadata::land_detail_for_test(__s, __a, ServerId::UNSET, "show", generation, None);
+        plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, __s, __a, ServerId::UNSET, "show", generation, None);
     }
     assert_eq!(test_store().view().detail_request_status(ServerId::UNSET, "show"), Some(false));
 
@@ -573,7 +659,7 @@ fn cancelled_focus_restoration_still_terminates_reconciliation_on_success_or_fai
         assert!(screen.restore_intent.is_none());
         assert_eq!(screen.refresh, DetailRefreshPhase::Requested);
         let (__s, __a) = test_store().split_for_test();
-        assert_eq!(plx_data::metadata::land_detail_for_test(__s, __a, sid, "show", generation,
+        assert_eq!(plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, __s, __a, sid, "show", generation,
             success.then(|| detail(sid, "show"))), success);
         step(&mut screen, &ScreenEvent::StoreChanged(StoreId::Metadata.ord(), generation), None);
         assert_eq!(screen.refresh, DetailRefreshPhase::None);
@@ -1075,8 +1161,8 @@ fn a_restore_memory_keeps_the_scroll_of_a_live_body_while_the_re_read_is_owed() 
 /// The same return, but the store holds one detail at a time and closing a film opened from the
 /// cast member's list emptied it: the body comes back with no detail, keeps its scroll while the
 /// re-read is owed, and the re-read then FAILS. Nothing moves the scroll after that (`reveal_focus`
-/// returns early without a detail) and the hero, the only thing drawn without one, is faded out past
-/// `HERO_FADE`, so the page must go back to the top where the hero is.
+/// returns early without a detail), and the page is now the failed read-out with nothing below it,
+/// so the page must go back to the top.
 #[test]
 fn a_return_whose_re_read_fails_puts_the_page_back_at_the_top() {
     let guard = plx_base::testlock::serial();
@@ -1098,12 +1184,13 @@ fn a_return_whose_re_read_fails_puts_the_page_back_at_the_top() {
     let generation = plx_data::metadata::begin_detail_for_test(test_store().adapter_ref(), sid, "show");
     {
         let (state, adapter) = test_store().split_for_test();
-        assert!(!plx_data::metadata::land_detail_for_test(state, adapter, sid, "show", generation, None));
+        assert!(plx_data::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, state, adapter, sid, "show", generation, None), "the failed re-read is a change");
     }
     assert!(screen.detail(test_store().view()).is_none());
+    assert!(screen.failed(test_store().view()), "the page with no item reads Failed, and draws the failed read-out");
     pump_restore(&mut screen);
     assert!(screen.restore_intent.is_none() && !screen.return_pending, "the return gave up");
-    assert_eq!(screen.scroll_target, 0.0, "a page with no detail shows only the hero, so it goes back to it");
+    assert_eq!(screen.scroll_target, 0.0, "a page with no detail has no body to scroll, so it goes back to the top");
     test_store().run(MetadataCmd::Clear);
     clear();
 }
@@ -1332,11 +1419,14 @@ fn hero_focus_follows_its_control_when_the_set_grows_under_it() {
 }
 
 #[test]
-fn hero_focus_survives_a_control_appearing_in_the_middle_of_the_row() {
-    let before = hero::HeroSet { more: false,
+fn hero_focus_stays_in_place_when_also_available_lands() {
+    let before = hero::HeroSet {
+        delete: false,
+        play_trailer: false,
         watchlist: true,
         go_show: false,
         version: false,
+        tracks: false,
         restart: true,
         trailer: false,
         alt: false,
@@ -1353,13 +1443,13 @@ fn hero_focus_survives_a_control_appearing_in_the_middle_of_the_row() {
     let after_index = hero::watch_index(after).unwrap();
     assert_eq!(
         after_index,
-        before_index + 1,
-        "Alt was inserted before the tail"
+        before_index,
+        "the trailing Alt pill leaves the watched control in place"
     );
     assert_eq!(
         hero::ctl_at(before, before_index).unwrap().elem(),
         hero::ctl_at(after, after_index).unwrap().elem(),
-        "the engine key follows the watch control rather than its shifted position"
+        "the engine keeps the same watched control key"
     );
 }
 
@@ -1502,19 +1592,22 @@ fn a_landed_view_state_refresh_puts_the_browsed_season_back_and_never_steers_ano
 #[test]
 fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let y = 812.0;
-    let set = hero::HeroSet { more: false,
+    let set = hero::HeroSet {
+        delete: false,
+        play_trailer: false,
         watchlist: true,
         go_show: false,
         version: false,
+        tracks: false,
         restart: true,
         trailer: false,
         alt: false,
         mark: PosterMark::InProgress,
     };
     let index = hero::watch_index(set).unwrap();
-    assert_eq!(hero::ctl_at(set, index - 1), Some(hero::HeroCtl::Restart));
+    assert_eq!(hero::ctl_at(set, index - 1), Some(hero::HeroCtl::Watchlist));
     for unfurl in [0.2, 0.6, 1.0] {
-        let disc = hero::disc_caps_at(set, 230.0, 0.0, [0.0, 0.0, unfurl, 0.0, 0.0], [201.0, 0.0, 267.0, 0.0, 0.0]);
+        let disc = hero::disc_caps_at(set, 230.0, 0.0, [0.0, 0.0, unfurl, 0.0, 0.0, 0.0], [201.0, 0.0, 267.0, 0.0, 0.0, 0.0]);
         let widths = hero::HeroWidths {
             pill: 230.0,
             alt: 0.0,
@@ -1563,7 +1656,7 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                     // The *Also available* control's gate is the STORE, addressed by the page's own
                     // pair — seeded here the way a landed cross-source resolve seeds it, never by
                     // opening the panel.
-                    test_store().run(plx_data::stores::metadata::MetadataCmd::AltInstall {
+                    test_store().run_with_keys(plx_data::stores::metadata::MetadataCmd::AltInstall {
                         sid,
                         rk: "hero-hit".into(),
                         copies: if alt {
@@ -1574,24 +1667,31 @@ fn hero_action_row_hit_matches_the_drawn_controls_at_every_set_size() {
                         } else {
                             Vec::new()
                         },
-                    });
+                    }, &plx_data::pms::registry_keys_for_test());
                     let mut screen = bare(&_guard, sid, "hero-hit");
                     let set = screen.hero_set(test_store().view());
                     assert_eq!(
-                        (set.restart, set.alt, set.trailer),
-                        (restart, alt, false),
-                        "the preview path replaced the Trailer disc"
+                        (set.restart, set.alt, set.trailer, set.play_trailer),
+                        (restart, alt, false, trailer),
+                        "the preview path replaced the Trailer disc; playable trailers live in …"
                     );
                     let (controls, n) = hero::hero_ctls(set);
-                    assert_eq!(n, 3 + usize::from(restart) + usize::from(alt));
+                    assert_eq!(
+                        n,
+                        if trailer {
+                            4 + usize::from(alt)
+                        } else {
+                            3 + usize::from(restart) + usize::from(alt)
+                        }
+                    );
                     sizes.insert(n);
                     for unfurl in [
-                        [0.0, 0.0, 0.0, 0.0, 0.0],
-                        [0.0, 0.0, 1.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0, 0.0, 0.0],
-                        [0.3, 0.0, 0.7, 0.0, 0.0],
-                        [1.0, 0.0, 0.0, 0.0, 0.0],
-                        [0.0, 1.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                        [0.3, 0.0, 0.7, 0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                        [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
                     ] {
                         screen.disc_unfurl = unfurl.map(Spring::at);
                         for scroll in [0.0, 48.0] {
@@ -1702,7 +1802,7 @@ fn preview_chrome_drives_the_below_hero_sections_to_zero_in_full_trailer_mode_an
     let mut now = 0u32;
     for _ in 0..300 {
         now += 16;
-        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, &mut sink, test_store().view());
+        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, None, false, &mut sink, test_store().view());
     }
     assert!(
         screen.preview_chrome < 0.01,
@@ -1715,7 +1815,7 @@ fn preview_chrome_drives_the_below_hero_sections_to_zero_in_full_trailer_mode_an
     screen.preview_promoted = false;
     for _ in 0..300 {
         now += 16;
-        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, &mut sink, test_store().view());
+        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, None, false, &mut sink, test_store().view());
     }
     assert!(
         screen.preview_chrome > 0.99,
@@ -1760,7 +1860,7 @@ fn background_autoplay_recedes_identity_and_ratings_but_holds_the_facts_row_and_
     let mut now = 0u32;
     for _ in 0..300 {
         now += 16;
-        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, &mut sink, test_store().view());
+        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, None, false, &mut sink, test_store().view());
     }
     assert!(
         screen.preview_prose < 0.01,
@@ -1782,7 +1882,7 @@ fn background_autoplay_recedes_identity_and_ratings_but_holds_the_facts_row_and_
     assert!(screen.full_trailer());
     for _ in 0..300 {
         now += 16;
-        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, &mut sink, test_store().view());
+        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, None, false, &mut sink, test_store().view());
     }
     assert!(
         screen.preview_chrome < 0.01,
@@ -1842,7 +1942,7 @@ fn preview_tick_does_not_read_the_session_file_every_frame() {
     let mut now = 0u32;
     for _ in 0..30 {
         now += 16;
-        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, &mut sink, test_store().view());
+        screen.preview_tick::<TestHost>(now, 0.016, hero_focus, None, false, &mut sink, test_store().view());
     }
     let reads = plx_plex::plex::session::reads_for_test();
     assert_eq!(
@@ -1888,7 +1988,7 @@ fn an_episode_page_leads_with_the_episodes_own_still() {
         ..Default::default()
     });
     let screen = bare(&_guard, sid, "episode");
-    assert_eq!(screen.art_identity(screen.detail(test_store().view())).2, "episode-still");
+    assert_eq!(screen.art_identity(screen.detail(test_store().view())).1, "episode-still");
     clear();
 }
 
@@ -1905,7 +2005,7 @@ fn a_shows_hero_still_outranks_every_other_art() {
     });
     let _guard = install(d);
     let screen = bare(&_guard, sid, "show");
-    assert_eq!(screen.art_identity(screen.detail(test_store().view())).2, "next-still");
+    assert_eq!(screen.art_identity(screen.detail(test_store().view())).1, "next-still");
     clear();
 }
 
@@ -2129,11 +2229,11 @@ fn back_and_down_both_collapse_full_trailer_mode_and_are_a_no_op_otherwise() {
 }
 
 /// **The input arm's own claim: full-trailer mode answers a key it owns on EVERY edge, before any
-/// other arm, but a `Reveal`-mapped key only ACTS on the DOWN edge.** UP is the probe:
-/// `trailer::trailer_key` maps it to `Reveal`, which has no effect this test can mistake for
+/// other arm, but a `ToggleHud`-mapped key only ACTS on the DOWN edge.** UP is the probe:
+/// `trailer::trailer_key` maps it to `ToggleHud`, which has no effect this test can mistake for
 /// ordinary UP navigation, so a `revealed()` flip after the DOWN edge (and none after the UP edge)
 /// can only have come from this arm running — and running before whatever ordinary UP handling
-/// exists further down. (LEFT/RIGHT now map to `Scrub`, which — unlike `Reveal` — DOES act on
+/// exists further down. (LEFT/RIGHT now map to `Scrub`, which — unlike `ToggleHud` — DOES act on
 /// every edge; that contract is graded separately, by the scrub-specific tests below.)
 #[test]
 fn full_trailer_mode_swallows_every_edge_of_an_owned_key_but_acts_only_on_the_down_edge() {
@@ -2161,7 +2261,7 @@ fn full_trailer_mode_swallows_every_edge_of_an_owned_key_but_acts_only_on_the_do
     assert_eq!(handled, Handled::Yes, "the down edge must be swallowed too");
     assert!(
         screen.trailer_ctl.revealed(),
-        "the down edge must act (Reveal) — proof this ran before ordinary UP handling"
+        "the down edge must act (ToggleHud) — proof this ran before ordinary UP handling"
     );
 
     plx_media::player::preview::reset_for_test();
@@ -2178,7 +2278,7 @@ fn trailer_act(
     screen: &mut DetailScreen,
     act: trailer::TrailerKey,
 ) -> Vec<plx_machine::machine::Stamped<TestHost>> {
-    trailer_act_edge(screen, act, Edge::Down, 0)
+    trailer_act_edge_with_pause(screen, act, Edge::Down, 0, false)
 }
 
 /// The edge-aware twin, for `Scrub`'s own tests below — every other variant here only ever acts
@@ -2189,6 +2289,16 @@ fn trailer_act_edge(
     edge: Edge,
     now: u32,
 ) -> Vec<plx_machine::machine::Stamped<TestHost>> {
+    trailer_act_edge_with_pause(screen, act, edge, now, false)
+}
+
+fn trailer_act_edge_with_pause(
+    screen: &mut DetailScreen,
+    act: trailer::TrailerKey,
+    edge: Edge,
+    now: u32,
+    preview_paused: bool,
+) -> Vec<plx_machine::machine::Stamped<TestHost>> {
     let mut effects = Vec::new();
     let mut present = plx_machine::present::Present::new();
     let mut sink = Effects::new(
@@ -2196,7 +2306,7 @@ fn trailer_act_edge(
         plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)),
         &mut present,
     );
-    screen.trailer_act::<TestHost>(act, edge, now, &mut sink);
+    screen.trailer_act::<TestHost>(act, edge, now, Some(0), Some(DurationFixture::DUR), preview_paused, plx_plex::plex::session::SkipInterval::Seconds10, &mut sink);
     drop(sink);
     effects
 }
@@ -2250,35 +2360,10 @@ fn ok_toggles_the_trailers_pause_and_play_pause_pick_a_direction() {
     clear();
 }
 
-/// `trailer_act`'s `Scrub` arm reads `player::duration_ns()`/`playpos_ns()` on `Down`
-/// (`Transport::scrub_fresh`'s own doc: passed in rather than read inside `trailer.rs`, but
-/// `trailer_act` is exactly the one caller that does the reading). Those are the crate-wide
-/// `SHARED` atomics — held together with the `testlock::serial()` guard `install` already hands
-/// back (construct the fixture AFTER it, never beside a second `serial()`: that lock is a plain
-/// mutex and taking it twice on one thread hangs the suite rather than failing it), same as
-/// `screens::player::mod`'s own scrub `Fixture`. `duration_ns` must be positive or
-/// `scrub_fresh` is a deliberate no-op (nothing to scrub within).
-struct DurationFixture(i64, i64);
-impl DurationFixture {
-    const DUR: i64 = 100_000_000_000;
-    fn new() -> Self {
-        use std::sync::atomic::Ordering::Relaxed;
-        let was = DurationFixture(
-            plx_media::player::SHARED.duration_ns.load(Relaxed),
-            plx_media::player::SHARED.playpos_ns.load(Relaxed),
-        );
-        plx_media::player::SHARED.duration_ns.store(Self::DUR, Relaxed);
-        plx_media::player::SHARED.playpos_ns.store(0, Relaxed);
-        was
-    }
-}
-impl Drop for DurationFixture {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        plx_media::player::SHARED.duration_ns.store(self.0, Relaxed);
-        plx_media::player::SHARED.playpos_ns.store(self.1, Relaxed);
-    }
-}
+/// Input-time clock facts are supplied directly to the trailer gesture, without writing the
+/// physical feed mailbox. A positive duration admits the gesture.
+struct DurationFixture;
+impl DurationFixture { const DUR: i64 = 100_000_000_000; }
 
 /// **`TrailerKey::Scrub` is dispatched on every edge, not just `Down`** — `Down` hops the fixed
 /// step, `Up` (with no repeat in between, i.e. a tap) arms the debounce rather than committing at
@@ -2291,7 +2376,6 @@ impl Drop for DurationFixture {
 fn left_right_scrub_hops_on_down_and_asks_for_no_transport_request() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
-    let _dur = DurationFixture::new();
     let mut screen = bare(&_guard, sid, "show");
     screen.preview_promoted = true;
 
@@ -2315,7 +2399,6 @@ fn left_right_scrub_hops_on_down_and_asks_for_no_transport_request() {
 fn a_held_left_right_scrub_commits_a_preview_seek_on_key_up() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
-    let _dur = DurationFixture::new();
     let mut screen = bare(&_guard, sid, "show");
     screen.preview_promoted = true;
 
@@ -2336,17 +2419,55 @@ fn a_held_left_right_scrub_commits_a_preview_seek_on_key_up() {
     clear();
 }
 
-/// A direction key the mode keeps only REVEALS: it asks for no transport at all, which is the
-/// whole of the "no seek on a preview session" rule at this layer.
+/// Revealing the controls requests no playback operation.
 #[test]
 fn a_revealing_key_asks_for_no_transport() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
     let mut screen = bare(&_guard, sid, "show");
     screen.preview_promoted = true;
-    let effects = trailer_act(&mut screen, trailer::TrailerKey::Reveal);
+    let effects = trailer_act(&mut screen, trailer::TrailerKey::ToggleHud);
     assert!(transport_reqs(&effects).is_empty());
     assert!(screen.trailer_ctl.revealed());
+    clear();
+}
+
+#[test]
+fn up_toggles_the_full_trailer_hud_without_changing_playback() {
+    let sid = ServerId::UNSET;
+    let _guard = install(detail(sid, "show"));
+    let mut screen = bare(&_guard, sid, "show");
+    screen.preview_promoted = true;
+    let mut now = 0;
+    for paused in [false, true] {
+        screen.trailer_ctl.reveal();
+        for _ in 0..60 {
+            now += 16;
+            screen.trailer_ctl.update(now, 0.016, true, paused, false);
+        }
+        assert!(screen.trailer_ctl.alpha > 0.9);
+        let effects = trailer_act_edge_with_pause(
+            &mut screen, trailer::TrailerKey::ToggleHud, Edge::Down, now, paused,
+        );
+        assert!(transport_reqs(&effects).is_empty());
+        assert!(!screen.trailer_ctl.revealed(), "Up hides a visible HUD, also while paused");
+        let mut motion = false;
+        for _ in 0..100 {
+            now += 16;
+            motion = screen.trailer_ctl.update(now, 0.016, true, paused, false);
+        }
+        assert!(screen.trailer_ctl.alpha < 0.01, "the hidden HUD stays hidden while paused");
+        assert!(!motion, "hidden controls do not keep requesting frames");
+        trailer_act_edge_with_pause(
+            &mut screen, trailer::TrailerKey::ToggleHud, Edge::Up, now, paused,
+        );
+        assert!(!screen.trailer_ctl.revealed(), "release does not reveal it again");
+        trailer_act_edge_with_pause(
+            &mut screen, trailer::TrailerKey::ToggleHud, Edge::Down, now, paused,
+        );
+        assert!(screen.trailer_ctl.revealed(), "the next Up reveals it");
+        assert!(screen.preview_promoted);
+    }
     clear();
 }
 
@@ -2368,12 +2489,9 @@ fn the_collapse_key_leaves_the_mode_and_dismisses_the_transport() {
     clear();
 }
 
-/// The collapse's OTHER branch: `preview::paused()` true means the transport was left paused when
-/// the mode closed, so `collapse_full_trailer` asks for a resume on the way out. The empty case
-/// above (nothing paused, nothing to resume) is the only one the pure `trailer_act` path can reach
-/// on its own; `preview::paused()` reads the live singleton and `player::TX`, so this one drives
-/// both — the same `force_playing_for_test`/`reset_for_test` seam as the input-arm test above, plus
-/// `TX.commit_paused`/`TX.reset`, the same production seam `player::mod`'s own tests use.
+/// The collapse's OTHER branch: the host's addressed transport readout says the trailer was
+/// left paused, so `collapse_full_trailer` asks for a resume on the way out. Supply that fact
+/// directly to the same key effect path rather than sampling a physical Feed transport.
 #[test]
 fn the_collapse_key_resumes_the_transport_when_it_was_left_paused() {
     let sid = ServerId::UNSET;
@@ -2381,11 +2499,7 @@ fn the_collapse_key_resumes_the_transport_when_it_was_left_paused() {
     let mut screen = bare(&_guard, sid, "show");
     screen.preview_promoted = true;
     screen.trailer_ctl.reveal();
-    plx_media::player::preview::force_playing_for_test();
-    plx_media::player::TX.commit_paused(true);
-    assert!(plx_media::player::preview::paused(), "the fixture must actually be paused");
-
-    let effects = trailer_act(&mut screen, trailer::TrailerKey::Collapse);
+    let effects = trailer_act_edge_with_pause(&mut screen, trailer::TrailerKey::Collapse, Edge::Down, 0, true);
 
     assert!(!screen.preview_promoted, "the mode must be over");
     assert!(!screen.trailer_ctl.revealed(), "the controls go with it");
@@ -2395,8 +2509,6 @@ fn the_collapse_key_resumes_the_transport_when_it_was_left_paused() {
         "leaving the mode while paused must ask to resume"
     );
 
-    plx_media::player::TX.reset();
-    plx_media::player::preview::reset_for_test();
     clear();
 }
 
@@ -2746,6 +2858,7 @@ fn a_movie_trailer_disc_plays_the_extra_from_the_start() {
         plx_data::metadata::NowPlaying {
             is_episode: true,
             is_real_episode: true,
+            is_movie: false,
             title: "Show".into(),
             ep_title: "Pilot".into(),
             season: 1,
@@ -2838,7 +2951,7 @@ fn a_show_trailer_disc_plays_the_extra_not_the_on_deck_episode() {
             assert_ne!(part.as_str(), "/library/parts/trailer");
             assert_ne!(context.as_str(), plx_data::metadata::TRAILER_CONTEXT);
         }
-        (PlayIntent::Movie { .. }, _) => {}
+        (PlayIntent::Movie { .. } | PlayIntent::Live { .. }, _) => {}
     }
     clear();
 }
@@ -2876,6 +2989,7 @@ fn a_trailer_disc_requires_both_rk_and_part() {
         plx_data::metadata::NowPlaying {
             is_episode: true,
             is_real_episode: true,
+            is_movie: false,
             title: "Show".into(),
             ep_title: "Pilot".into(),
             season: 1,
@@ -2944,8 +3058,50 @@ fn extras_landing_does_not_grow_a_trailer_disc_or_move_play_identity() {
     }));
     let after = screen.hero_set(test_store().view());
     assert!(!after.trailer, "the preview path replaced the Trailer disc");
+    assert!(after.play_trailer, "playable trailers open under …");
     assert_eq!(hero::index_of(after, hero::HeroCtl::Play), Some(0));
     assert_eq!(hero::HeroCtl::Play.elem(), play_elem);
+    clear();
+}
+
+#[test]
+fn hero_overflow_offers_play_trailer_and_launches_trailer_context() {
+    let sid = ServerId::UNSET;
+    let item = Detail {
+        sid,
+        rk: "movie".into(),
+        kind: "movie".into(),
+        extras: vec![trailer_extra()],
+        ..Default::default()
+    };
+    let _guard = install(item);
+    let mut screen = bare(&_guard, sid, "movie");
+    let more_focus = Some(FocusKey { entry: screen.entry, elem: hero::ELEM_MORE });
+    let (rk, kind) = screen
+        .hero_overflow(more_focus, test_store().view(), plx_machine::machine::InstanceId(1))
+        .expect("playable trailer opens …");
+    assert_eq!(rk, "movie");
+    let crate::registry::ItemMenuKind::HeroOverflow { rows, .. } = kind else {
+        panic!("expected HeroOverflow");
+    };
+    assert!(rows.contains(&hero::HeroCtl::Trailer), "Play Trailer row present: {rows:?}");
+
+    let anchor = [600.0f32, 760.0, 64.0, 64.0].map(f32::to_bits);
+    let (_, effects) = step(
+        &mut screen,
+        &ScreenEvent::App(crate::registry::AppMsg::HeroCtl {
+            ctl: hero::HeroCtl::Trailer,
+            anchor,
+        }),
+        Some(hero::ELEM_MORE),
+    );
+    match play_item(&effects) {
+        Some((PlayIntent::Item { part, context, .. }, 0)) => {
+            assert_eq!(part, "/library/parts/trailer");
+            assert_eq!(context, plx_data::metadata::TRAILER_CONTEXT);
+        }
+        other => panic!("expected TRAILER_CONTEXT PlayIntent, got {other:?}"),
+    }
     clear();
 }
 
@@ -3275,7 +3431,7 @@ fn extras_sit_after_cast_and_crew_and_do_not_move_the_compact_title() {
     spot.section = 6;
     spot.col = 1;
     screen.restore(&spot, test_store().view());
-    let key = screen.restore_focus(test_store().view()).expect("extras column restores");
+    let key = screen.restore_focus(&cx(&plx_ui::fixture::FixtureMeasure, None)).expect("extras column restores");
     assert!(matches!(screen.locate(key, test_store().view()), Some(Located::Extras(1))));
 
     let movie = Detail {
@@ -3552,7 +3708,7 @@ const LEGACY_TEST_MAP: &[(&str, &str)] = &[
         "screens/detail/mod.rs",
     ),
     (
-        "hero_focus_survives_a_control_appearing_in_the_middle_of_the_row",
+        "hero_focus_stays_in_place_when_also_available_lands",
         "screens/detail/mod.rs",
     ),
     (
@@ -4242,8 +4398,7 @@ fn record_stops_places_nothing_outside_the_visible_walk() {
 fn the_hold_hint_stands_on_a_resting_related_card_once_per_install() {
     let sid = ServerId::UNSET;
     let _guard = install(collection_movie(sid));
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+    let hint = std::cell::Cell::new(plx_machine::machine::HoldHintRead::default());
     let mut screen = bare(&_guard, sid, "m1");
     screen.sync_keys(test_store().view());
     let card = screen.engine_key(related::elem(1).unwrap()).unwrap();
@@ -4254,12 +4409,19 @@ fn the_hold_hint_stands_on_a_resting_related_card_once_per_install() {
             ms += 17;
             let mut context = cx(&measure, None);
             context.focus.current = focus;
+            context.hold_hint = hint.get();
             context.tick = plx_machine::machine::Tick { ms, dt_us: 16_667 };
             let mut effects = Vec::new();
             let mut present = plx_machine::present::Present::new();
             let mut sink = Effects::new(&mut effects,
                 plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)), &mut present);
             Machine::<TestHost>::step(screen, &ScreenEvent::Tick(context.tick), &context, &mut sink);
+            drop(sink);
+            let mut read = hint.get();
+            for effect in effects {
+                if let plx_machine::machine::Fx::HoldHint(event) = effect.fx { read.apply(event); }
+            }
+            hint.set(read);
         }
     };
     let on = |elem| Some(FocusKey { entry: EntryId(7), elem });
@@ -4267,9 +4429,9 @@ fn the_hold_hint_stands_on_a_resting_related_card_once_per_install() {
     assert!(!screen.hold_hint.visible(), "not before the dwell");
     // negatives first: a stand spends the run's latch and would make them vacuous
     rest(&mut screen, Some(FocusKey { entry: EntryId(900), elem: 0 }), 4.0);
-    assert!(!screen.hold_hint.visible() && !plx_ui::hold_hint::shown_this_run(), "never while a menu owns focus");
+    assert!(!screen.hold_hint.visible() && !hint.get().card, "never while a menu owns focus");
     rest(&mut screen, on(hero::ELEM_PLAY), 4.0);
-    assert!(!screen.hold_hint.visible() && !plx_ui::hold_hint::shown_this_run(), "never on a hero control");
+    assert!(!screen.hold_hint.visible() && !hint.get().card, "never on a hero control");
     rest(&mut screen, on(card), 3.6);
     assert!(screen.hold_hint.visible(), "after the dwell, on a settled Related card");
     rest(&mut screen, Some(FocusKey { entry: EntryId(900), elem: 0 }), 1.0);
@@ -4286,8 +4448,7 @@ fn the_hold_hint_stands_on_a_resting_related_card_once_per_install() {
 fn the_hold_hint_stands_on_a_resting_season_pill_after_its_shorter_dwell() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+    let hint = std::cell::Cell::new(plx_machine::machine::HoldHintRead::default());
     let mut screen = bare(&_guard, sid, "show");
     screen.sync_keys(test_store().view());
     let measure = plx_ui::fixture::FixtureMeasure;
@@ -4297,12 +4458,19 @@ fn the_hold_hint_stands_on_a_resting_season_pill_after_its_shorter_dwell() {
             ms += 17;
             let mut context = cx(&measure, None);
             context.focus.current = focus;
+            context.hold_hint = hint.get();
             context.tick = plx_machine::machine::Tick { ms, dt_us: 16_667 };
             let mut effects = Vec::new();
             let mut present = plx_machine::present::Present::new();
             let mut sink = Effects::new(&mut effects,
                 plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)), &mut present);
             Machine::<TestHost>::step(screen, &ScreenEvent::Tick(context.tick), &context, &mut sink);
+            drop(sink);
+            let mut read = hint.get();
+            for effect in effects {
+                if let plx_machine::machine::Fx::HoldHint(event) = effect.fx { read.apply(event); }
+            }
+            hint.set(read);
         }
     };
     let tab = screen.engine_key(season::elem(0).unwrap()).unwrap();
@@ -4310,12 +4478,12 @@ fn the_hold_hint_stands_on_a_resting_season_pill_after_its_shorter_dwell() {
     rest(&mut screen, pill, 0.3);
     assert!(!screen.hold_hint.visible(), "not before the pill dwell");
     rest(&mut screen, Some(FocusKey { entry: EntryId(900), elem: 0 }), 3.0);
-    assert!(!screen.hold_hint.visible() && !plx_ui::hold_hint::shown_this_run(), "never while a menu owns focus");
+    assert!(!screen.hold_hint.visible() && !hint.get().card, "never while a menu owns focus");
     rest(&mut screen, pill, 1.4);
     assert!(screen.hold_hint.visible(), "1.4 s on the pill is past its dwell and the tab capsule's arrival, short of the card's");
     rest(&mut screen, pill, 2.0);
-    assert!(plx_ui::hold_hint::shown(plx_ui::hold_hint::Surface::SeasonPill), "a read showing taught the pill");
-    assert!(!plx_ui::hold_hint::shown(plx_ui::hold_hint::Surface::Card), "and left the card hint unspent");
+    assert!(hint.get().pill, "a read showing taught the pill");
+    assert!(!hint.get().card, "and left the card hint unspent");
     clear();
 }
 
@@ -4327,8 +4495,7 @@ fn the_hold_hint_stands_on_a_resting_season_pill_after_its_shorter_dwell() {
 fn the_pill_dwell_counts_from_focus_landing_not_from_the_motion_ending() {
     let sid = ServerId::UNSET;
     let _guard = install(detail(sid, "show"));
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+    let mut hint = plx_machine::machine::HoldHintRead::default();
     let mut screen = bare(&_guard, sid, "show");
     screen.sync_keys(test_store().view());
     let measure = plx_ui::fixture::FixtureMeasure;
@@ -4343,12 +4510,17 @@ fn the_pill_dwell_counts_from_focus_landing_not_from_the_motion_ending() {
         ms += 17;
         let mut context = cx(&measure, None);
         context.focus.current = pill;
+        context.hold_hint = hint;
         context.tick = plx_machine::machine::Tick { ms, dt_us: 16_667 };
         let mut effects = Vec::new();
         let mut present = plx_machine::present::Present::new();
         let mut sink = Effects::new(&mut effects,
             plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)), &mut present);
         Machine::<TestHost>::step(&mut screen, &ScreenEvent::Tick(context.tick), &context, &mut sink);
+        drop(sink);
+        for effect in effects {
+            if let plx_machine::machine::Fx::HoldHint(event) = effect.fx { hint.apply(event); }
+        }
         if frame == 20 {
             assert!(!screen.hold_hint.visible(), "not before the pill dwell (0.34 s in)");
         }
@@ -4367,8 +4539,7 @@ fn the_hold_hint_waits_for_a_season_whose_hold_opens_a_menu() {
     let mut unresolved = detail(sid, "show");
     unresolved.seasons[0].rk.clear();
     let _guard = install(unresolved);
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+    let hint = std::cell::Cell::new(plx_machine::machine::HoldHintRead::default());
     let mut screen = bare(&_guard, sid, "show");
     screen.sync_keys(test_store().view());
     let measure = plx_ui::fixture::FixtureMeasure;
@@ -4378,19 +4549,26 @@ fn the_hold_hint_waits_for_a_season_whose_hold_opens_a_menu() {
             ms += 17;
             let mut context = cx(&measure, None);
             context.focus.current = focus;
+            context.hold_hint = hint.get();
             context.tick = plx_machine::machine::Tick { ms, dt_us: 16_667 };
             let mut effects = Vec::new();
             let mut present = plx_machine::present::Present::new();
             let mut sink = Effects::new(&mut effects,
                 plx_machine::machine::MachineId::Instance(plx_machine::machine::InstanceId(1)), &mut present);
             Machine::<TestHost>::step(screen, &ScreenEvent::Tick(context.tick), &context, &mut sink);
+            drop(sink);
+            let mut read = hint.get();
+            for effect in effects {
+                if let plx_machine::machine::Fx::HoldHint(event) = effect.fx { read.apply(event); }
+            }
+            hint.set(read);
         }
     };
     let tab = screen.engine_key(season::elem(0).unwrap()).unwrap();
     let pill = Some(FocusKey { entry: EntryId(7), elem: tab });
     rest(&mut screen, pill, 4.0);
     assert!(!screen.hold_hint.visible(), "a season with no rk has no menu to hold for");
-    assert!(!plx_ui::hold_hint::shown(plx_ui::hold_hint::Surface::SeasonPill), "so reading nothing taught nothing");
+    assert!(!hint.get().pill, "so reading nothing taught nothing");
     plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(detail(sid, "show")));
     screen.sync_keys(test_store().view());
     let tab = screen.engine_key(season::elem(0).unwrap()).unwrap();
@@ -4638,10 +4816,10 @@ fn a_restore_onto_episode_700_waits_for_its_page_and_then_seats_it() {
         seek: Default::default(),
     });
     screen.sync_keys(test_store().view());
-    assert_eq!(screen.restore_focus(test_store().view()), None, "episode 700's page has not landed");
+    assert_eq!(screen.restore_focus(&cx(&plx_ui::fixture::FixtureMeasure, None)), None, "episode 700's page has not landed");
     land_page(1000, 11);
     screen.sync_keys(test_store().view());
-    assert_eq!(screen.restore_focus(test_store().view()), episode_key(&screen, 700, episodes::Row::Still));
+    assert_eq!(screen.restore_focus(&cx(&plx_ui::fixture::FixtureMeasure, None)), episode_key(&screen, 700, episodes::Row::Still));
     clear();
 }
 
@@ -5071,7 +5249,7 @@ fn a_non_plex_guid_has_no_bookmark_disc() {
     let set = screen.hero_set(test_store().view());
     assert!(!set.watchlist);
     assert!(!hero::hero_ctls(set).0[..hero::hero_ctls(set).1].contains(&hero::HeroCtl::Watchlist));
-    assert!(!hero::visible_ctls(set, false).0[..hero::visible_ctls(set, false).1].contains(&hero::HeroCtl::Watchlist));
+    assert!(!hero::visible_ctls(set, hero::Stops::trailer(false)).0[..hero::visible_ctls(set, hero::Stops::trailer(false)).1].contains(&hero::HeroCtl::Watchlist));
     assert_eq!(hero::index_of(set, hero::HeroCtl::Watchlist), None);
     let (_, fx) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_WATCHLIST), Some(hero::ELEM_WATCHLIST));
     assert!(item_menu_acts(&fx).is_empty());
@@ -5246,6 +5424,7 @@ fn identity_detail(parts_empty: bool) -> Detail {
     use plx_data::metadata::Stream;
     let mut d = Detail {
         kind: if parts_empty { "episode".into() } else { "movie".into() },
+        part: "/library/parts/1/1/video.mkv".into(),
         video_resolution: "1080".into(),
         subs: vec![Stream { sdh: true, ..Default::default() }],
         ..Default::default()
@@ -5266,20 +5445,40 @@ fn the_identity_line_paints_sm_after_the_run_and_xs_between_chips() {
     let screen = bare_held(ServerId::UNSET, "rk");
     let d = identity_detail(false);
     let m = &plx_base::fontcov::advances::ShippedMeasure;
-    let runs = plx_ui::draw_census::capture_runs(|| screen.draw_identity_line(plx_ui::Painter::recording(), &d, 300.0, m));
-    let kind = plx_platform::i18n::msg::browse_kind_movie();
+    let runs = plx_ui::draw_census::capture_runs(|| screen.identity_row(plx_ui::Painter::recording(), &d, 300.0, m));
+    let kind = plx_os::i18n::msg::browse_kind_movie();
     let kind_run = runs.iter().find(|r| r.text == kind).expect("the kind label is painted");
     // The recording painter has no loaded font. Geometry comes from the same injected measure
     // as the run, rather than the painter's uninitialized-font width estimate.
     let run_right = kind_run.at.x + plx_machine::machine::Measure::width_str(m, kind, theme::hero::IDENTITY_SIZE, false);
     let res = keyline_left(painted_x(&runs, "1080p").expect("resolution chip"), "1080p", m);
-    let cc_label = plx_platform::i18n::msg::widgets_badge_cc();
-    let sdh_label = plx_platform::i18n::msg::widgets_badge_sdh();
+    let cc_label = plx_os::i18n::msg::widgets_badge_cc();
+    let sdh_label = plx_os::i18n::msg::widgets_badge_sdh();
     let cc = keyline_left(painted_x(&runs, cc_label).expect("CC chip"), cc_label, m);
     let sdh = keyline_left(painted_x(&runs, sdh_label).expect("SDH chip"), sdh_label, m);
     assert!((res.0 - run_right - theme::space::SM).abs() < 0.5, "SM after the dotted run: {} vs {run_right}", res.0);
     assert!((cc.0 - res.1 - theme::space::XS).abs() < 0.5, "XS between the badge and the first chip");
     assert!((sdh.0 - cc.1 - theme::space::XS).abs() < 0.5, "XS between the chips");
+}
+
+/// **The dynamic range stands right after the resolution**: "Dolby Vision" for a file that carries
+/// it, "HDR" for any other HDR video, nothing for SDR.
+#[test]
+fn the_identity_line_names_the_dynamic_range_after_the_resolution() {
+    let _guard = plx_base::testlock::serial();
+    let screen = bare_held(ServerId::UNSET, "rk");
+    let m = &plx_base::fontcov::advances::ShippedMeasure;
+    let row = |d: &Detail| plx_ui::draw_census::capture_runs(|| screen.identity_row(plx_ui::Painter::recording(), d, 300.0, m));
+    let mut d = identity_detail(false);
+    assert!(painted_x(&row(&d), "HDR").is_none() && painted_x(&row(&d), "Dolby Vision").is_none(), "SDR names no range");
+    d.hdr = true;
+    let runs = row(&d);
+    let x = |label: &str| painted_x(&runs, label).unwrap_or_else(|| panic!("the {label} chip"));
+    assert!(x("1080p") < x("HDR") && x("HDR") < x(plx_os::i18n::msg::widgets_badge_cc()), "between the resolution and the accessibility chips");
+    d.dovi.present = true;
+    let runs = row(&d);
+    assert!(painted_x(&runs, "HDR").is_some() && painted_x(&runs, "Dolby Vision").is_none(),
+        "the chip names what this set presents: no Dolby Vision probe, so a Dolby Vision file reads HDR (route::played_video's tests cover a supported set)");
 }
 
 /// **An empty dotted run owes no gap**: the first chip stands on the margin itself.
@@ -5289,9 +5488,37 @@ fn an_empty_identity_run_leaves_no_gap_before_the_first_chip() {
     let screen = bare_held(ServerId::UNSET, "rk");
     let d = identity_detail(true);
     let m = &plx_base::fontcov::advances::ShippedMeasure;
-    let runs = plx_ui::draw_census::capture_runs(|| screen.draw_identity_line(plx_ui::Painter::recording(), &d, 300.0, m));
+    let runs = plx_ui::draw_census::capture_runs(|| screen.identity_row(plx_ui::Painter::recording(), &d, 300.0, m));
     let res = keyline_left(painted_x(&runs, "1080p").expect("resolution chip"), "1080p", m);
     assert!((res.0 - plx_ui::consts::MARGIN_X).abs() < 0.5, "no run, no gap: chip at {}", res.0);
+}
+
+#[test]
+fn the_resolution_badge_names_the_version_play_starts() {
+    let _guard = plx_base::testlock::serial();
+    let screen = bare_held(ServerId::UNSET, "rk");
+    let version = |id: i64, resolution: &str, width: i64, height: i64, vcodec: &str| plx_data::pms::MediaVersion {
+        id: plx_plex::plex::MediaId(id),
+        resolution: resolution.into(),
+        width,
+        height,
+        vcodec: vcodec.into(),
+        ..Default::default()
+    };
+    let d = Detail {
+        kind: "movie".into(),
+        part: "/library/parts/1/1/uhd.mkv".into(),
+        vcodec: "vp9".into(),
+        video_resolution: "4k".into(),
+        width: 3840,
+        height: 2160,
+        versions: vec![version(1, "4k", 3840, 2160, "vp9"), version(2, "1080", 1920, 1080, "h264")],
+        ..Default::default()
+    };
+    let m = &plx_base::fontcov::advances::ShippedMeasure;
+    let runs = plx_ui::draw_census::capture_runs(|| screen.identity_row(plx_ui::Painter::recording(), &d, 300.0, m));
+    assert!(painted_x(&runs, "1080p").is_some(), "the badge names the version Play starts: {runs:?}");
+    assert!(painted_x(&runs, "4K").is_none(), "not the first version: {runs:?}");
 }
 
 /// **The held episode still is drawn ONCE while its hold menu is up.** The page pass (a frame
@@ -5314,18 +5541,20 @@ fn the_held_episode_still_is_left_out_of_the_page_pass_and_drawn_once_by_the_lif
     }
     const DIP: f32 = 0.918;
     let mut context = cx(&measure, Some(key.elem));
-    context.press = PressRead { scale: DIP, is_long: true, held_ms: Some(400), owner: Some(key) };
+    context.press = PressRead { scale: DIP, is_long: true, held_ms: Some(400), owner: Some(key), ..Default::default() };
 
     let mut census = |lifted: Option<FocusKey<u32>>, lift: bool| {
-        plx_ui::popover::set_lift_owns(false);
+        // The census observes local evidence without publishing input policy.
         plx_ui::draw_census::capture(|| {
             let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
             f.lifted = lifted;
+            f.lift_owner = Some(plx_machine::machine::InstanceId(7));
             if lift {
                 screen.redraw_focused::<TestHost>(&mut f, Some(key));
             } else {
                 plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut screen, &mut f));
             }
+            assert_eq!(f.lift_receipt().map(|r| r.key), lifted, "only the page omission yields evidence");
         })
     };
     // The first cell, as a census reads it: its still is the one tag-21 art quad over the strip, its
@@ -5339,7 +5568,7 @@ fn the_held_episode_still_is_left_out_of_the_page_pass_and_drawn_once_by_the_lif
 
     // the menu is up: the page pass leaves the whole cell out and says so...
     let page_lifted = census(Some(key), false);
-    assert!(plx_ui::popover::lift_owns(), "the page pass said the lift owns the cell");
+    // The local receipt was asserted within the page pass above.
     assert_eq!((stills(&page_lifted).len(), plates(&page_lifted).len()), (0, 0), "the page pass drew {page_lifted:?}");
     // ...and the lift (a frame with no `lifted`) is its only copy: one still, one plate.
     let lift = census(None, true);
@@ -5374,14 +5603,13 @@ fn the_hold_hint_over_an_episode_still_waits_while_the_season_loads() {
     let mut show = detail(sid, "show");
     show.episodes = (1..=3).map(|i| episode(&format!("e{i}"), i)).collect();
     let _guard = install(show);
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+
     let mut screen = bare(&_guard, sid, "show");
     screen.sync_keys(test_store().view());
     let measure = plx_ui::fixture::FixtureMeasure;
     let elem = episode_key(&screen, 0, episodes::Row::Still).unwrap();
     let mut context = cx(&measure, Some(elem));
-    context.press = PressRead { scale: 1.0, is_long: false, held_ms: Some(200), owner: None };
+    context.press = PressRead { scale: 1.0, is_long: false, held_ms: Some(200), owner: None, ..Default::default() };
     let located = Some(Located::Episode(0, episodes::Row::Still));
     let hinted = |screen: &DetailScreen| screen.hint_input(&context, located).focus.is_some();
 
@@ -5542,7 +5770,8 @@ fn versioned(kind: &str, versions: usize) -> Detail {
         rk: "leaf".into(),
         kind: kind.into(),
         title: "Leaf".into(),
-        part: "/library/parts/leaf".into(),
+        // a numeric part id, as a real PMS key has: the picker and the pick refuse a part that names no file
+        part: "/library/parts/1/leaf.mkv".into(),
         resume_ms: 600_000,
         dur_ms: 6_000_000,
         versions: plx_appkit::version_list::sample().into_iter().take(versions).collect(),
@@ -5550,37 +5779,43 @@ fn versioned(kind: &str, versions: usize) -> Detail {
     }
 }
 
-/// A version the panel reports plays THAT version of the page's item, resuming as Play does, on a
-/// movie page and an episode page alike.
+/// The version for a SELECT-reporting `effects`, if the page asked the app to remember one.
+fn selected_version(effects: &[plx_machine::machine::Stamped<TestHost>]) -> Option<(ServerId, String, plx_plex::plex::MediaId)> {
+    effects.iter().find_map(|effect| match &effect.fx {
+        Fx::App(AppFx::Content(ContentReq::SelectVersion { sid, rk, media })) => Some((*sid, rk.clone(), *media)),
+        _ => None,
+    })
+}
+
+/// A version the panel reports is SELECTED for the page's item and plays nothing, on a movie page
+/// and an episode page alike; Play then asks for the page's item as before (the app settles which
+/// file: `route::settle_version`).
 #[test]
-fn a_picked_version_plays_it_resuming_like_play() {
+fn a_picked_version_is_selected_and_plays_nothing() {
     for kind in ["movie", "episode"] {
         let _guard = install(versioned(kind, 2));
         let mut screen = bare(&_guard, ServerId::UNSET, "leaf");
         let pick = plx_appkit::version_list::sample()[1].id;
-        let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::PlayVersion(pick)), None);
-        let (play, resume_ns) = play_item(&effects).expect("a pick plays");
-        match play {
-            PlayIntent::Item { rk, version, .. } => {
-                assert_eq!(rk, "leaf", "{kind}");
-                assert_eq!(*version, Some(pick), "{kind}");
-            }
-            PlayIntent::Movie { .. } => panic!("{kind}: the loaded item, not a hub row"),
-        }
-        assert_eq!(resume_ns, plx_data::metadata::resume_ns(600_000, 6_000_000), "{kind} resumes");
+        let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::SelectVersion(pick)), None);
+        assert!(play_item(&effects).is_none(), "{kind}: a pick plays nothing");
+        let (_, rk, media) = selected_version(&effects).expect("a pick is reported to the app");
+        assert_eq!((rk.as_str(), media), ("leaf", pick), "{kind}: the page's item, that version");
+        // A version the item does not have is not reported.
+        let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::SelectVersion(plx_plex::plex::MediaId(99))), None);
+        assert!(selected_version(&effects).is_none(), "{kind}: a version the item lacks selects nothing");
         let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAY), Some(hero::ELEM_PLAY));
         assert!(
-            matches!(play_item(&effects), Some((PlayIntent::Item { version: None, .. }, _))),
-            "{kind}: the Play pill still plays the default version"
+            matches!(play_item(&effects), Some((PlayIntent::Item { rk, version: None, .. }, _)) if rk == "leaf"),
+            "{kind}: the Play pill asks for the item and leaves the choice to the app"
         );
         clear();
     }
 }
 
 /// On a show page the disc offers the versions of the episode the hero's Play plays (the on-deck
-/// one once the show is started), and a pick plays THAT episode in that version.
+/// one once the show is started), and a pick is selected for THAT episode, never for the show.
 #[test]
-fn a_show_page_offers_and_plays_its_hero_episodes_versions() {
+fn a_show_page_offers_and_selects_its_hero_episodes_versions() {
     let two = || plx_appkit::version_list::sample().into_iter().take(2).collect::<Vec<_>>();
     let on_deck = plx_data::metadata::Episode { resume_ms: 30_000, versions: two(), ..episode("e2", 2) };
     let mut d = detail(ServerId::UNSET, "show");
@@ -5590,14 +5825,10 @@ fn a_show_page_offers_and_plays_its_hero_episodes_versions() {
     let mut screen = bare(&_guard, ServerId::UNSET, "show");
     assert!(screen.hero_set(test_store().view()).version, "the on-deck episode has two versions");
     let pick = plx_appkit::version_list::sample()[1].id;
-    let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::PlayVersion(pick)), None);
-    match play_item(&effects).map(|(play, _)| play) {
-        Some(PlayIntent::Item { rk, version, .. }) => {
-            assert_eq!(rk, "e2", "the hero's episode");
-            assert_eq!(*version, Some(pick));
-        }
-        _ => panic!("a pick plays the hero's episode"),
-    }
+    let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::SelectVersion(pick)), None);
+    assert!(play_item(&effects).is_none(), "a pick plays nothing");
+    let (_, rk, media) = selected_version(&effects).expect("a pick is reported");
+    assert_eq!((rk.as_str(), media), ("e2", pick), "the hero's episode, not the show");
     clear();
     drop(_guard);
 
@@ -5606,6 +5837,118 @@ fn a_show_page_offers_and_plays_its_hero_episodes_versions() {
     let screen = bare(&_guard, ServerId::UNSET, "show");
     assert!(!screen.hero_set(test_store().view()).version);
     clear();
+}
+
+fn stream(id: i64, selected: bool) -> plx_data::metadata::Stream {
+    plx_data::metadata::Stream { id, selected, ..Default::default() }
+}
+
+/// The Audio & Subtitles disc exists where the loaded page has tracks to show (a movie, an
+/// episode's own page, a started show's on-deck episode) and not where it has none, and OK sends the
+/// panel request anchored on the disc, as the Select Version disc does.
+#[test]
+fn the_audio_and_subtitles_disc_follows_the_pages_tracks_and_opens_the_picker() {
+    let with_tracks = || Detail { audio: vec![stream(1, true), stream(2, false)], subs: vec![stream(3, false)], ..versioned("movie", 1) };
+    let _guard = install(with_tracks());
+    let mut screen = bare(&_guard, ServerId::UNSET, "leaf");
+    let set = screen.hero_set(test_store().view());
+    assert!(set.tracks);
+    let (row, n) = hero::hero_ctls(set);
+    assert!(row[..n].contains(&hero::HeroCtl::AudioSubtitles), "three actions are all round buttons");
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_AUDIO_SUBTITLES), Some(hero::ELEM_AUDIO_SUBTITLES));
+    assert!(
+        effects.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::PreplayTracks { .. }))))),
+        "OK on the disc opens the picker"
+    );
+    clear();
+    drop(_guard);
+
+    let _guard = install(Detail { audio: Vec::new(), ..with_tracks() });
+    let screen = bare(&_guard, ServerId::UNSET, "leaf");
+    assert!(!screen.hero_set(test_store().view()).tracks, "no streams, no disc");
+    clear();
+    drop(_guard);
+
+    // A show page with an on-deck episode offers THAT episode's tracks (the page's backfilled streams).
+    let on_deck = plx_data::metadata::Episode { resume_ms: 30_000, part: "/library/parts/2/e2.mkv".into(), ..episode("e2", 2) };
+    let mut d = detail(ServerId::UNSET, "show");
+    d.episodes = vec![episode("e1", 1), on_deck.clone()].into();
+    d.on_deck = Some(on_deck);
+    d.audio = vec![stream(1, true)];
+    d.episode_streams = plx_data::metadata::EpisodeStreams::Loaded("e2".into());
+    let _guard = install(d);
+    let screen = bare(&_guard, ServerId::UNSET, "show");
+    assert!(screen.hero_set(test_store().view()).tracks, "a started show offers its on-deck episode's tracks");
+    clear();
+}
+
+/// **The picker follows the file Play starts** (`taken_version`, the Select Version check mark's rule),
+/// not only the viewer's explicit choice: a two-version item whose first file the set cannot decode
+/// plays the second with no choice made, and the disc shows and the panel's rows and PUT part are
+/// that file's.
+#[test]
+fn the_picker_follows_the_file_play_starts_when_no_version_was_chosen() {
+    use plx_data::metadata::VersionPart;
+    let version = |id: i64, resolution: &str, width: i64, height: i64, vcodec: &str| plx_data::pms::MediaVersion {
+        id: plx_plex::plex::MediaId(id),
+        resolution: resolution.into(),
+        width,
+        height,
+        vcodec: vcodec.into(),
+        ..Default::default()
+    };
+    let d = Detail {
+        kind: "movie".into(),
+        part: "/library/parts/1/1/uhd.mkv".into(),
+        vcodec: "vp9".into(),
+        video_resolution: "4k".into(),
+        versions: vec![version(1, "4k", 3840, 2160, "vp9"), version(2, "1080", 1920, 1080, "h264")],
+        version_parts: vec![VersionPart {
+            id: plx_plex::plex::MediaId(2),
+            part: "/library/parts/2/1/hd.mkv".into(),
+            audio: vec![stream(7, true)],
+            subs: Vec::new(),
+        }],
+        audio: vec![stream(1, true)],
+        ..versioned("movie", 0)
+    };
+    assert_eq!(taken_version(&d), Some(plx_plex::plex::MediaId(2)), "control: Play starts the second file");
+    let _guard = install(d);
+    let screen = bare(&_guard, ServerId::UNSET, "leaf");
+    assert!(screen.hero_set(test_store().view()).tracks);
+    let arg = crate::registry::PreplayArg {
+        host: plx_machine::machine::InstanceId(1),
+        sid: ServerId::UNSET,
+        rk: "leaf".into(),
+        anchor: [0; 4],
+        opener: None,
+        source: crate::registry::PreplaySource::Page,
+    };
+    let tracks = crate::registry::preplay_tracks_of(test_store().view(), &arg);
+    assert_eq!(tracks.part, "/library/parts/2/1/hd.mkv", "the PUT addresses the file Play starts");
+    assert_eq!(tracks.audio.iter().map(|s| s.id).collect::<Vec<_>>(), [7]);
+    clear();
+}
+
+/// **A control the page no longer has is not performed**: the … menu was built from the page as it
+/// stood, and a row handed back after a read took the control away (no tracks now) opens nothing, while
+/// the same row on a page that still has it opens the picker on the menu's anchor.
+#[test]
+fn a_hero_control_handed_back_after_it_left_the_page_does_nothing() {
+    let anchor = [10.0f32, 20.0, 64.0, 64.0].map(f32::to_bits);
+    let handed_back = |d: Detail| {
+        let _guard = install(d);
+        let mut screen = bare(&_guard, ServerId::UNSET, "leaf");
+        let (_, effects) = step(&mut screen, &ScreenEvent::App(AppMsg::HeroCtl { ctl: hero::HeroCtl::AudioSubtitles, anchor }), None);
+        clear();
+        effects.iter().any(|e| matches!(
+            &e.fx,
+            Fx::App(AppFx::Content(ContentReq::Panel(ContentPanel::PreplayTracks { anchor: got, .. }))) if *got == anchor
+        ))
+    };
+    let with_tracks = Detail { audio: vec![stream(1, true), stream(2, false)], subs: vec![stream(3, false)], ..versioned("movie", 1) };
+    assert!(handed_back(with_tracks.clone()), "control: the page still has the disc");
+    assert!(!handed_back(Detail { audio: Vec::new(), ..with_tracks }), "the page has no tracks now: nothing opens");
 }
 
 #[test]
@@ -5626,6 +5969,171 @@ fn pdf_proposal_on_deck_watched_action_targets_one_episode() {
     assert!(matches!(target.1, plx_data::viewstate::Scope::Leaf));
     clear();
     plx_plex::plex::reset_servers_for_test();
+}
+
+/// The hero row's elements as `(id, subject)`, in the row's order.
+fn hero_subjects(screen: &DetailScreen) -> Vec<(String, Option<String>)> {
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let mut keys = Vec::new();
+    Focusable::<TestHost>::a11y_elems(screen, hero::HERO_GROUP, &context, &mut keys);
+    keys.iter()
+        .map(|key| {
+            let a = Focusable::<TestHost>::a11y(screen, key, &context).expect("a hero control projects");
+            (a.path.to_string(), a.subject.map(|rk| rk.into_owned()))
+        })
+        .collect()
+}
+
+fn named<'a>(row: &'a [(String, Option<String>)], id: &str) -> Option<&'a str> {
+    row.iter().find(|(path, _)| path == id).and_then(|(_, subject)| subject.as_deref())
+}
+
+/// **Every hero control that plays a title or writes to one names the title it acts on**, so the harness
+/// can make a press say which title it means. On a show that has been STARTED that is the on-deck
+/// episode, not the page's key: Play and Restart play it, the watched toggle writes it, and only the
+/// bookmark acts on the page's own item. The controls that open a menu or a panel carry none. With two
+/// versions the show has four actions, so Restart and Version are rows of …, not hero controls.
+#[test]
+fn a_started_shows_hero_controls_name_the_on_deck_episode_they_act_on() {
+    let two = || plx_appkit::version_list::sample().into_iter().take(2).collect::<Vec<_>>();
+    let on_deck = plx_data::metadata::Episode { resume_ms: 30_000, versions: two(), ..episode("e2", 2) };
+    let mut d = detail(ServerId::UNSET, "show");
+    d.guid = "plex://show/5d77680135a8fc45188ba331".into();
+    d.episodes = vec![episode("e1", 1), on_deck.clone()].into();
+    d.on_deck = Some(on_deck);
+    let _guard = install(d);
+    let screen = bare(&_guard, ServerId::UNSET, "show");
+    let row = hero_subjects(&screen);
+    let owned = |id: &str, rk: Option<&str>| (id.to_string(), rk.map(str::to_string));
+    assert_eq!(
+        row,
+        vec![
+            owned("hero.play", Some("e2")),
+            owned("hero.watchlist", Some("show")),
+            owned("hero.mark_watched", Some("e2")),
+            // Play from Start and Play Version are four actions in, so they live under … (VER-8)
+            owned("hero.more", None),
+        ]
+    );
+    clear();
+}
+
+/// A show nobody has started: Play plays the season's first episode, and the toggle writes the WHOLE show
+/// (the page's own key), because no episode is the hero's subject yet.
+#[test]
+fn an_unstarted_shows_play_names_its_first_episode_and_its_toggle_the_show() {
+    let mut d = detail(ServerId::UNSET, "show");
+    d.guid = "plex://show/5d77680135a8fc45188ba331".into();
+    let _guard = install(d);
+    let screen = bare(&_guard, ServerId::UNSET, "show");
+    let row = hero_subjects(&screen);
+    assert_eq!(named(&row, "hero.play"), Some("e1"));
+    assert_eq!(named(&row, "hero.mark_watched"), Some("show"));
+    assert_eq!(named(&row, "hero.watchlist"), Some("show"));
+    clear();
+}
+
+/// A movie page, and an episode's page (the Go to Show disc is there and only navigates).
+#[test]
+fn a_movie_and_an_episode_page_name_their_own_item_and_go_to_show_names_none() {
+    let _guard = install(Detail {
+        sid: ServerId::UNSET,
+        rk: "movie".into(),
+        kind: "movie".into(),
+        guid: "plex://movie/5d77680135a8fc45188ba331".into(),
+        resume_ms: 30_000,
+        dur_ms: 600_000,
+        ..Default::default()
+    });
+    let screen = bare(&_guard, ServerId::UNSET, "movie");
+    let row = hero_subjects(&screen);
+    for id in ["hero.play", "hero.watchlist", "hero.restart", "hero.mark_watched"] {
+        assert_eq!(named(&row, id), Some("movie"), "{id}");
+    }
+    clear();
+    drop(_guard);
+
+    let _guard = install(episode_naming_its_show());
+    let screen = bare(&_guard, ServerId::UNSET, "ep");
+    let row = hero_subjects(&screen);
+    assert_eq!(named(&row, "hero.play"), Some("ep"));
+    assert_eq!(named(&row, "hero.mark_watched"), Some("ep"));
+    assert!(row.contains(&("hero.go_to_show".to_string(), None)), "Go to Show only navigates: {row:?}");
+    clear();
+}
+
+/// The subject is the key the press ACTS on, read off the effect it pushes: the on-deck episode's for Play
+/// and for the watched toggle, and the loaded card's for a movie page that holds one.
+#[test]
+fn a_hero_controls_subject_is_the_rating_key_its_activation_acts_on() {
+    let _guard = plx_base::testlock::serial();
+    plx_plex::plex::reset_servers_for_test();
+    let sid = plx_plex::plex::register_for_test("hero-subject", "127.0.0.1", 1, "t", "c");
+    let on_deck = plx_data::metadata::Episode { rk: "next-episode".into(), resume_ms: 60_000, dur_ms: 120_000, ..episode("next-episode", 3) };
+    let mut d = Detail { sid, rk: "show".into(), is_show: true, kind: "show".into(), ..Default::default() };
+    d.episodes = vec![episode("first", 1), on_deck.clone()].into();
+    d.on_deck = Some(on_deck);
+    plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(d));
+    let mut screen = bare(&_guard, sid, "show");
+    let subject = |screen: &DetailScreen, id: &str| named(&hero_subjects(screen), id).map(str::to_string);
+
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAY), Some(hero::ELEM_PLAY));
+    let played = match play_item(&effects) {
+        Some((PlayIntent::Item { rk, .. }, _)) => rk.clone(),
+        Some((PlayIntent::Movie { item, .. }, _)) => item.rk.clone(),
+        Some((PlayIntent::Live { .. }, _)) => panic!("Detail cannot tune a channel"),
+        None => panic!("Play pushes a play request"),
+    };
+    assert_eq!(subject(&screen, "hero.play").as_deref(), Some(played.as_str()));
+    assert_eq!(played, "next-episode");
+
+    let (_, effects) = step(&mut screen, &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)), Some(hero::ELEM_MARK_WATCHED));
+    let marked = effects.iter().find_map(|effect| match &effect.fx {
+        Fx::App(AppFx::Store(StoreId::ViewState, StoreCmd::ViewState(ViewStateCmd::Request { rk, .. }))) => Some(rk.clone()),
+        _ => None,
+    }).expect("one watched request");
+    assert_eq!(subject(&screen, "hero.mark_watched").as_deref(), Some(marked.as_str()));
+    clear();
+    plx_plex::plex::reset_servers_for_test();
+    drop(_guard);
+
+    // a movie page that holds the card it was opened from plays THAT card's key
+    let _guard = install(Detail { sid: ServerId::UNSET, rk: "movie".into(), kind: "movie".into(), ..Default::default() });
+    let mut screen = bare(&_guard, ServerId::UNSET, "movie");
+    screen.selected = Some(plx_data::pms::PmsMovie { rk: "card".into(), ..Default::default() });
+    let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAY), Some(hero::ELEM_PLAY));
+    let played = match play_item(&effects) {
+        Some((PlayIntent::Movie { item, .. }, _)) => item.rk.clone(),
+        Some((PlayIntent::Item { rk, .. }, _)) => rk.clone(),
+        Some((PlayIntent::Live { .. }, _)) => panic!("Detail cannot tune a channel"),
+        None => panic!("Play pushes a play request"),
+    };
+    assert_eq!(played, "card");
+    assert_eq!(subject(&screen, "hero.play").as_deref(), Some("card"));
+    clear();
+}
+
+/// Every control is placed: the ones that play or write have a subject, the ones that only navigate or open
+/// a menu or a panel have none (the trailer disc is not shown today, so only this table reaches it).
+#[test]
+fn the_hero_controls_that_play_or_write_have_a_subject_and_the_rest_have_none() {
+    let d = detail(ServerId::UNSET, "show");
+    for (ctl, acts) in [
+        (hero::HeroCtl::Play, true),
+        (hero::HeroCtl::Restart, true),
+        (hero::HeroCtl::Trailer, true),
+        (hero::HeroCtl::MarkWatched, true),
+        (hero::HeroCtl::MarkUnwatched, true),
+        (hero::HeroCtl::Watchlist, true),
+        (hero::HeroCtl::GoToShow, false),
+        (hero::HeroCtl::Alt, false),
+        (hero::HeroCtl::Version, false),
+        (hero::HeroCtl::AudioSubtitles, false),
+        (hero::HeroCtl::More, false),
+    ] {
+        assert_eq!(hero_control_subject(ctl, &d, None).is_some(), acts, "{}", ctl.a11y_name());
+    }
 }
 
 // ---- the Go to Show disc on an episode's page ------------------------------------------------
@@ -5653,9 +6161,10 @@ fn an_episode_gets_a_go_to_show_disc_that_presses_the_item_menus_navigation() {
     let mut screen = bare(&_guard, ServerId::UNSET, "ep");
     let set = screen.hero_set(test_store().view());
     assert!(set.go_show);
-    assert!(!set.more, "More belongs to a show’s on-deck hero, not this episode page");
+    assert_eq!(hero::overflow_ctls(set).1, 0, "an episode page with this few actions has no …");
+    assert!(!set.delete, "this profile has no deletion permission");
     assert!(!set.watchlist, "no plex guid: the bookmark disc is not in this row");
-    assert_eq!(hero::index_of(set, hero::HeroCtl::GoToShow), Some(1));
+    assert_eq!(hero::index_of(set, hero::HeroCtl::GoToShow), Some(2));
     let (_, fx) = step(
         &mut screen,
         &ScreenEvent::Activate(hero::ELEM_GO_TO_SHOW),
@@ -5684,4 +6193,205 @@ fn only_an_episode_page_gets_a_go_to_show_disc() {
         assert_eq!(screen.hero_set(test_store().view()).go_show, want);
         clear();
     }
+}
+
+
+/// **The page's accessibility ids:** a show page with every section on it conforms (every element of
+/// every group projects, ids are unique, each id finds its element), the hero's controls are
+/// `hero.<word>`, the seasons `season.<i>`, an episode's two elements `episodes.still|text.<i>`, each
+/// shelf's cards `<shelf>.card.<i>` (the one far down the row, off screen, included) with the
+/// ratingKey as their subject, and the heading and the About stops answer their names.
+#[test]
+fn the_page_answers_its_ids_and_conforms() {
+    assert!(!detail_conforms().is_empty());
+}
+
+/// A show page with every section on it, run through the id conformance with the id asserts above
+/// (`ContentArg::Detail`; the coverage table calls this, and so does the test above). It lives in
+/// this test module, not in `cards_harness`, because the localization gate reads every non-test
+/// file: the fixture's `Season {i}` / `Saga` titles are not product text.
+pub(crate) fn detail_conforms() -> plx_ui::a11y::Namespaces {
+    use plx_ui::a11y::conform;
+    let mut namespaces = Vec::new();
+    use plx_ui::a11y::{A11yPath, Role};
+    let _guard = plx_base::testlock::serial();
+    let _policy = crate::registry::captions::PolicyPin::default_setting();
+    let sid = ServerId::UNSET;
+    let movies = |prefix: &str, n: usize| -> Vec<plx_data::pms::PmsMovie> {
+        (0..n).map(|i| plx_data::pms::PmsMovie { sid, rk: format!("{prefix}{i}"), title: format!("{prefix} {i}"), ..Default::default() }).collect()
+    };
+    let d = Detail {
+        sid,
+        rk: "page".into(),
+        is_show: true,
+        kind: "show".into(),
+        seasons: (1..=3)
+            .map(|i| plx_data::metadata::Season { rk: format!("s{i}"), index: i, title: format!("Season {i}"), leaf_count: 2, viewed_leaf_count: 0 })
+            .collect(),
+        episodes: (1..=3)
+            .map(|i| plx_data::metadata::Episode { rk: format!("e{i}"), index: i, season: 1, title: format!("Episode {i}"), dur_ms: 60_000, ..Default::default() })
+            .collect::<Vec<_>>()
+            .into(),
+        related: movies("r", 40),
+        extras: (0..3).map(|i| Extra { rk: format!("x{i}"), title: format!("Extra {i}"), ..Default::default() }).collect(),
+        cast: (0..4)
+            .map(|i| plx_data::metadata::Cast { tag: format!("Actor {i}"), id: 10 + i, role: String::new(), thumb: String::new(), tag_key: String::new() })
+            .collect(),
+        collection: Some(plx_data::metadata::CollectionShelf { title: "Saga".into(), section: 1, tag: 1, members: movies("c", 5), count: 5 }),
+        ..Default::default()
+    };
+    plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(d));
+    let mut screen = bare_held(sid, "page");
+    // the season tabs have a place once their strip is measured, which a landing does in the app
+    // (`season_metrics.update`): the held screen has had none
+    screen.season_metrics.update(test_store().view().current().expect("the page's detail is mounted"), &plx_ui::fixture::FixtureMeasure);
+    static MEASURE: plx_ui::fixture::FixtureMeasure = plx_ui::fixture::FixtureMeasure;
+    let cx = Cx {
+        views: crate::registry::caption_fixture(),
+        tick: plx_machine::machine::Tick { ms: 0, dt_us: 16_667 },
+        measure: &MEASURE,
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
+        press: PressRead { scale: 1.0, owner: None, ..Default::default() },
+        focus: plx_machine::machine::FocusRead { current: None, ..Default::default() },
+        owner: plx_machine::machine::InputOwner::Entry(EntryId(7)),
+    };
+    namespaces.push(conform::<TestHost, _>(&screen, &cx));
+
+    let rel = |text: &str| A11yPath::parse_relative(text).expect("a well-formed id");
+    let find = |text: &str| Focusable::<TestHost>::a11y_find(&screen, &rel(text), &cx);
+    let project = |elem: u32| Focusable::<TestHost>::a11y(&screen, &elem, &cx).expect("an element of the page projects");
+
+    assert_eq!(find("hero.play"), Some(hero::ELEM_PLAY));
+    assert_eq!(project(hero::ELEM_PLAY).role, Role::Button);
+    assert_eq!(project(hero::ELEM_PLAY).subject.as_deref(), Some("e1"), "Play plays the first episode of a show not yet started");
+    assert_eq!(find("hero.nope"), None);
+    for (i, rk) in ["s1", "s2", "s3"].into_iter().enumerate() {
+        let elem = find(&format!("season.{i}")).expect("a season tab");
+        assert_eq!(Some(elem), screen.engine_key(season::elem(i).unwrap()));
+        let a = project(elem);
+        assert_eq!((a.role, a.subject.as_deref()), (Role::Tab, Some(rk)));
+    }
+    assert_eq!(find("season.3"), None, "one past the last season");
+    for (i, rk) in ["e1", "e2", "e3"].into_iter().enumerate() {
+        for (word, row) in [("still", episodes::Row::Still), ("text", episodes::Row::Text)] {
+            let elem = find(&format!("episodes.{word}.{i}")).expect("an episode's element");
+            assert_eq!(Some(elem), screen.engine_key(episodes::elem(i, row).unwrap()));
+            assert_eq!(project(elem).subject.as_deref(), Some(rk));
+        }
+    }
+    assert_eq!(find("episodes.still.3"), None, "one past the last episode");
+    for (shelf, last, rk, len) in [("related", 39, "r39", 40), ("collection", 4, "c4", 5), ("extras", 2, "x2", 3)] {
+        let elem = find(&format!("{shelf}.card.{last}")).unwrap_or_else(|| panic!("{shelf}'s last card"));
+        let a = project(elem);
+        assert_eq!((a.role, a.subject.as_deref(), a.loaded), (Role::Card, Some(rk), true), "{shelf}");
+        assert_eq!(find(&format!("{shelf}.card.{len}")), None, "{shelf}: one past the end");
+    }
+    let actor = project(find("cast.card.3").expect("the last headshot"));
+    assert_eq!((actor.label.as_deref(), actor.subject), (Some("Actor 3"), None), "a person is not a ratingKey");
+    let heading = project(find("collection.heading").expect("the collection's heading"));
+    assert_eq!((heading.role, heading.label.as_deref()), (Role::Button, Some("Saga")));
+    assert_eq!(find("about.card"), Some(about::CARD_ELEM));
+    assert_eq!(find("related.0"), None, "a card is `related.card.<i>`");
+    namespaces
+}
+
+#[path = "hero_shade_tests.rs"]
+mod hero_shade;
+
+/// Without the server's delete permission the row has no Delete, and so no … of its own.
+#[test]
+fn the_detail_more_disc_is_absent_without_delete_permission() {
+    let _guard = install(Detail { sid: ServerId::UNSET, rk: "movie".into(),
+        title: "Disposable movie".into(), kind: "movie".into(), ..Default::default() });
+    let screen = bare(&_guard, ServerId::UNSET, "movie");
+    let set = screen.hero_set(test_store().view());
+    assert!(!set.delete);
+    assert_eq!(hero::index_of(set, hero::HeroCtl::More), None, "a movie this bare has nothing to move under …");
+    clear();
+}
+
+/// **Delete lives under the hero's …** (#1407 on top of the hero row, #1553): with the captured
+/// server's permission the page offers it for its own item, which brings the … even when no action
+/// overflowed, and the … menu it opens ends with Delete for that item; withdrawn, both go, and a
+/// press on the stale … opens nothing.
+#[test]
+fn the_detail_more_disc_tracks_the_captured_server_delete_permission() {
+    let opener = plx_machine::machine::InstanceId(4);
+    for (kind, want) in [("movie", 0), ("show", 1), ("season", 2), ("episode", 3)] {
+        let _guard = install(Detail { sid: ServerId::UNSET, rk: "42".into(),
+            title: "Disposable item".into(), kind: kind.into(), ..Default::default() });
+        let mut screen = bare(&_guard, ServerId::UNSET, "42");
+        let key = plx_plex::plex::ClientKey { instance: 1, token: 2, grant: 3 };
+        let mut inputs = crate::registry::ScreenInputs::default();
+        inputs.deletable = std::sync::Arc::new(vec![(ServerId::from_raw(3), key)]);
+        step_with_inputs(&mut screen, &ScreenEvent::Tick(Default::default()), None, &inputs);
+        assert!(!screen.hero_set(test_store().view()).delete, "another server's permission is insufficient");
+        inputs.deletable = std::sync::Arc::new(vec![(ServerId::UNSET, key)]);
+        step_with_inputs(&mut screen, &ScreenEvent::Tick(Default::default()), None, &inputs);
+        let set = screen.hero_set(test_store().view());
+        assert!(set.delete, "{kind}");
+        assert!(hero::index_of(set, hero::HeroCtl::More).is_some(), "{kind}: Delete brings the …");
+        let focus = Some(FocusKey { entry: EntryId(7), elem: hero::ELEM_MORE });
+        let (_, menu) = screen.hero_overflow(focus, test_store().view(), opener).expect("the … opens a menu");
+        let crate::registry::ItemMenuKind::HeroOverflow { delete: Some(subject), .. } = menu else {
+            panic!("{kind}: the … menu offers Delete");
+        };
+        assert_eq!((subject.rk.as_str(), subject.kind), ("42", want), "{kind}: the page's own item");
+        inputs.deletable = Default::default();
+        let (_, fx) = step_with_inputs(&mut screen, &ScreenEvent::Activate(hero::ELEM_MORE),
+            Some(hero::ELEM_MORE), &inputs);
+        assert!(!screen.hero_set(test_store().view()).delete);
+        assert!(screen.hero_overflow(focus, test_store().view(), opener).is_none());
+        assert!(!fx.iter().any(|effect| matches!(&effect.fx, Fx::App(AppFx::Content(ContentReq::ItemMenu)))));
+        clear();
+    }
+}
+
+#[path = "no_driver_tests.rs"]
+mod no_driver;
+
+#[path = "failed_tests.rs"]
+mod failed_page;
+
+/// W6c: a platform that composes no playback driver leaves Detail's Play pill inert (it owns no focus
+/// stop either: `no_driver`'s tests). The same press with a driver composed starts the play, so the
+/// guard is the only difference.
+#[test]
+fn the_hero_play_is_inert_when_no_playback_driver_is_composed() {
+    let sid = ServerId::UNSET;
+    for (no_driver, plays) in [(false, true), (true, false)] {
+        let _guard = install(Detail {
+            sid, rk: "movie".into(), kind: "movie".into(), part: "/library/parts/1/file.mkv".into(),
+            ..Default::default()
+        });
+        NO_DRIVER.with(|flag| flag.set(no_driver));
+        let mut screen = bare(&_guard, sid, "movie");
+        let (_, effects) = step(&mut screen, &ScreenEvent::Activate(hero::ELEM_PLAY), Some(hero::ELEM_PLAY));
+        NO_DRIVER.with(|flag| flag.set(false));
+        assert_eq!(play_item(&effects).is_some(), plays, "no_driver={no_driver}");
+        clear();
+    }
+}
+
+/// W6c: the Play pill's label wears the shared button's disabled ink while no playback driver is
+/// composed, and its ordinary ink otherwise: `Button::enabled`, not a screen-local look.
+#[test]
+fn the_play_pill_reads_disabled_when_no_playback_driver_is_composed() {
+    let sid = ServerId::UNSET;
+    let play_label = plx_os::i18n::msg::browse_detail_play();
+    let mut inks = Vec::new();
+    for no_driver in [false, true] {
+        let _guard = install(Detail { sid, rk: "movie".into(), kind: "movie".into(), ..Default::default() });
+        NO_DRIVER.with(|flag| flag.set(no_driver));
+        let screen = bare(&_guard, sid, "movie");
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let runs = plx_ui::draw_census::capture_runs(|| {
+            screen.draw_buttons(plx_ui::Painter::recording(), &cx(&measure, None), 600.0, 1.0, super::ButtonPass::Page { lifted: None })
+        });
+        NO_DRIVER.with(|flag| flag.set(false));
+        inks.push(runs.iter().find(|r| r.text == play_label).map(|r| r.ink));
+        clear();
+    }
+    assert_eq!(inks[1], Some(plx_ui::theme::INK_DISABLED), "no driver: the disabled ink");
+    assert!(inks[0].is_some() && inks[0] != inks[1], "a driver composed: the ordinary ink");
 }

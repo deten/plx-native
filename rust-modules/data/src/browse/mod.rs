@@ -56,12 +56,13 @@
 //! source or section at the step (from the `ClientKeys` the caller filled) and the runner resolves
 //! it to the client at the launch, refusing a job whose client has moved on.
 //!
-//! **It grows by APPEND and never by rebuild**, which is what keeps the page mailbox sound. A page
-//! landing is blamed on a section INDEX (`PageResult.sec`), so an index that moved under an
-//! in-flight fetch would splice one library's items into another's store. The old
-//! the old synchronous discovery's early-return was the only thing preventing that; appending is the property
-//! that replaces it, and it holds for every source that lands later rather than only for the
-//! second call.
+//! **Frame-0 seeding reconciles on live landing rather than strictly appending.** Returning sessions
+//! seed Frame 0 from the profile's `CachedServerCatalog`, after which live section discovery runs
+//! [`BrowseState::reconcile_sections_with`] (`append_sections_with` is `test-support`-only). When live
+//! discovery prunes stale seeded rows, it compacts `sections`/`states`, remaps `left`/`cur`, clears
+//! stale in-flight state, re-arms surviving `SecHubs`, and bumps `self.epoch` + `self.bump_gen()`
+//! (`query_gen`) so stale in-flight `PageResult` and `DirectoryResult` landings are discarded cleanly
+//! instead of splicing into shifted indices.
 use plx_plex::plex::{ClientKeys, SectionQuery, ServerId};
 use letters::LettersKey;
 use saved_view::ViewField;
@@ -120,6 +121,41 @@ pub enum SourceState {
     InsecureOnly,
 }
 
+/// **THE default source order**, the one definition: the household's own servers first (a managed
+/// profile's family server is the household's though plex.tv sends it a handle, and a share plex.tv
+/// never named is not the household's though it carries none: #68), then servers with no owner to
+/// name before shares that have one, each group in registry slot order (`ServerId::raw`: the same quantity on both surfaces, whatever order
+/// a roster sync appended the sources in). Browse's default section order
+/// ([`BrowseState::default_section_order`]), and so the Library header, the tab fallback and Settings,
+/// read it; so does Home's roster (`pms::roster_with_scope`), so a profile's shelves and its header
+/// never disagree about which server leads.
+///
+/// `verdict` is Browse's classification of the source ([`BrowseSource::verdict`]); `None` is a source
+/// Browse has not classified (its table does not hold it yet, or no longer: the step after a reset), and
+/// it ranks behind every classified one, in slot order among its own kind. That is the ONE grade of an
+/// unclassified source, whichever surface asks: nothing else guesses a verdict from a handle.
+pub(crate) fn source_rank(verdict: Option<SourceVerdict>, sid: ServerId) -> SourceRank {
+    match verdict {
+        Some(SourceVerdict { household, has_handle }) => (false, !household, has_handle, sid.raw()),
+        None => (true, true, true, sid.raw()),
+    }
+}
+
+/// **Browse's whole verdict on one source**, the only input [`source_rank`] reads besides the slot:
+/// whether the source is the household's, and whether it has an owner to name. It is assembled in ONE
+/// place ([`BrowseSource::verdict`]) and travels as it is: the Library header ranks by it
+/// ([`BrowseState::default_section_order`]) and so does Home, which is handed it with the directory
+/// ([`DirectoryView::source_verdicts`](crate::stores::browse::DirectoryView::source_verdicts)) and
+/// adds no half of its own, so the two surfaces never disagree inside one publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SourceVerdict {
+    pub household: bool,
+    pub has_handle: bool,
+}
+
+/// [`source_rank`]'s key: unclassified, then not the household's, then has an owner to name, then the slot.
+pub(crate) type SourceRank = (bool, bool, bool, u16);
+
 /// One SOURCE the table is addressed by — a server this account has been granted. Comes from the
 /// [server registry](plx_plex::plex::server_ids), which is the granted roster: a server is registered
 /// only once plex.tv (or the `plxnative-servers` dev trigger) handed us a token for it.
@@ -129,8 +165,7 @@ pub struct BrowseSource {
     pub sid: ServerId,
     /// Exact client lifecycle behind `sid`; slot ids survive repoint and therefore are not enough
     /// to decide whether completed discovery still belongs here.
-    client_addr: usize,
-    token_gen: u32,
+    client_key: Option<plx_plex::plex::ClientKey>,
     /// The server's `machineIdentifier` — the ONLY key a Home selection can be PERSISTED under
     /// (`plex::pins`), because a roster position reshuffles and an address moves. `""` until the
     /// registry has learned it, which is a source whose pins live for this run only.
@@ -206,6 +241,12 @@ pub struct BrowseSource {
 }
 
 impl BrowseSource {
+    /// Browse's verdict on this source: the ONE place its two halves are assembled ([`SourceVerdict`]).
+    /// An empty handle is not "owned" (a share plex.tv never named has none), so `household` is the
+    /// table's own derivation, not a reading of the handle.
+    pub(crate) fn verdict(&self) -> SourceVerdict {
+        SourceVerdict { household: self.household, has_handle: !self.handle.is_empty() }
+    }
     /// Did the last dial succeed? The old `bool`, preserved as a QUESTION so that widening the
     /// field did not have to become a behaviour change at the same time.
     ///
@@ -252,16 +293,44 @@ fn source_state(outcome: Option<plx_plex::plex::probe::Outcome>) -> SourceState 
     }
 }
 
-fn source_snapshot(sid: ServerId) -> Option<(SourceState, Option<plx_plex::plex::probe::Location>)> {
-    let client = plx_plex::plex::client_for(sid)?;
-    let token_gen = client.token_gen();
-    // Probe publication follows set_link, so read the acquire-backed result before the tier. The
-    // second lookup rejects a re-point or in-place retoken between those two reads.
-    let state = source_state(plx_plex::plex::server_probe_result(sid));
-    let tier = client.link();
-    plx_plex::plex::client_for(sid)
-        .filter(|now| std::ptr::eq(*now, client) && now.token_gen() == token_gen)
-        .map(|_| (state, tier))
+fn source_snapshot(keys: &ClientKeys, sid: ServerId) -> Option<(SourceState, Option<plx_plex::plex::probe::Location>)> {
+    keys.facts(sid)?.source.map(|(probe, tier)| (source_state(probe), tier))
+}
+
+/// One host capture, taken after observing pending pin receipts. Settled is an independent fact.
+/// Incomplete inputs cannot silently obtain the omitted facts from ambient registries:
+/// ```compile_fail
+/// use plx_data::browse::BrowseRosterInput;
+/// use plx_plex::plex::{ClientKeys, session::Session};
+/// let keys = ClientKeys::default();
+/// let session = Session::default();
+/// let input = BrowseRosterInput { keys: &keys, session: &session };
+/// ```
+#[derive(Clone, Copy)]
+pub struct BrowseRosterInput<'a> {
+    pub keys: &'a ClientKeys,
+    pub session: &'a plx_plex::plex::session::Session,
+    pub visible_generation: u64,
+    /// Revocation lease captured beside the session, before the machine window.
+    pub tenure: u64,
+    pub settled: bool,
+    pub profile_key: &'a str,
+    /// Explicit seating verdict (`Seat::Unseated` refuses per-profile cache reads even when `profile_key` is empty).
+    pub seat: &'a plx_plex::plex::session::Seat,
+    pub live_tv_channels: usize,
+    pub live_tv_source: Option<ServerId>,
+}
+
+impl BrowseRosterInput<'_> {
+    fn household(&self, source: &BrowseSource) -> bool {
+        // Session::household_ids allocates. The equivalent membership test borrows the roster.
+        let known = self.session.home_users.iter().any(|user| user.id != 0);
+        let member = self.session.home_users.iter().any(|user| user.id == source.owner_id);
+        // Membership and emptiness are the only questions the owner rule asks of the roster.
+        // A stack witness keeps that single rule authoritative without collecting household_ids.
+        let witness = [if member { source.owner_id } else { 0 }];
+        household_verdict(source, if known { &witness } else { &[] })
+    }
 }
 
 /// [`BrowseSource::household`]'s one derivation: the carried grant evidence, graded against the
@@ -352,7 +421,7 @@ impl LibraryType {
     }
 
     pub fn title(self, kind: SecKind) -> &'static str {
-        self.title_in(kind, plx_platform::i18n::current())
+        self.title_in(kind, plx_os::i18n::current())
     }
 
     /// `n` of what this listing holds, in the same words every other count of it wears: "185
@@ -360,7 +429,7 @@ impl LibraryType {
     /// source of the noun beside a number, shared by the Sources list's "185 films" line and the
     /// Library header's "37 of 120 films" read-out, so a count never changes its noun by screen.
     pub fn count_label(self, kind: SecKind, n: i64) -> String {
-        use plx_platform::i18n::msg;
+        use plx_os::i18n::msg;
         match (self, kind) {
             (Self::Primary, SecKind::Movie) => msg::browse_person_films(n),
             (Self::Primary, SecKind::Show) => msg::browse_person_shows(n),
@@ -370,13 +439,13 @@ impl LibraryType {
         }
     }
 
-    fn title_in(self, kind: SecKind, locale: &plx_platform::i18n::LocaleContext) -> &'static str {
+    fn title_in(self, kind: SecKind, locale: &plx_os::i18n::LocaleContext) -> &'static str {
         match (self, kind) {
-            (Self::Primary, SecKind::Movie) => plx_platform::i18n::msg::browse_kind_movies_in(locale),
-            (Self::Primary, SecKind::Show) => plx_platform::i18n::msg::browse_kind_tv_shows_in(locale),
-            (Self::Seasons, _) => plx_platform::i18n::msg::browse_kind_seasons_in(locale),
-            (Self::Episodes, _) => plx_platform::i18n::msg::browse_kind_episodes_in(locale),
-            (Self::Collections, _) => plx_platform::i18n::msg::browse_kind_collections_in(locale),
+            (Self::Primary, SecKind::Movie) => plx_os::i18n::msg::browse_kind_movies_in(locale),
+            (Self::Primary, SecKind::Show) => plx_os::i18n::msg::browse_kind_tv_shows_in(locale),
+            (Self::Seasons, _) => plx_os::i18n::msg::browse_kind_seasons_in(locale),
+            (Self::Episodes, _) => plx_os::i18n::msg::browse_kind_episodes_in(locale),
+            (Self::Collections, _) => plx_os::i18n::msg::browse_kind_collections_in(locale),
         }
     }
 
@@ -385,11 +454,11 @@ impl LibraryType {
     /// order differ by language.
     pub fn empty_readout(self, kind: SecKind, library: &str) -> String {
         match (self, kind) {
-            (Self::Primary, SecKind::Movie) => plx_platform::i18n::msg::browse_library_no_movies(library),
-            (Self::Primary, SecKind::Show) => plx_platform::i18n::msg::browse_library_no_shows(library),
-            (Self::Seasons, _) => plx_platform::i18n::msg::browse_library_no_seasons(library),
-            (Self::Episodes, _) => plx_platform::i18n::msg::browse_library_no_episodes(library),
-            (Self::Collections, _) => plx_platform::i18n::msg::browse_library_no_collections(library),
+            (Self::Primary, SecKind::Movie) => plx_os::i18n::msg::browse_library_no_movies(library),
+            (Self::Primary, SecKind::Show) => plx_os::i18n::msg::browse_library_no_shows(library),
+            (Self::Seasons, _) => plx_os::i18n::msg::browse_library_no_seasons(library),
+            (Self::Episodes, _) => plx_os::i18n::msg::browse_library_no_episodes(library),
+            (Self::Collections, _) => plx_os::i18n::msg::browse_library_no_collections(library),
         }
     }
 
@@ -568,6 +637,7 @@ mod letters;
 pub mod listing_jobs;
 pub mod record;
 mod saved_view;
+pub mod preferences_job;
 pub mod section_hubs;
 pub mod view;
 
@@ -980,6 +1050,11 @@ pub struct BrowseState {
     /// The section-hubs read the step has out, until it lands or a later step settles its refusal.
     hubs_flight: Option<section_hubs::HubsFlight>,
     session_generation: u64,
+    current_sid: ServerId,
+    profile_key: String,
+    roster_profile_key: String,
+    session_settled: bool,
+    roster_seat_seated: bool,
     sources: Vec<BrowseSource>,
     sections: Vec<BrowseSection>,
     states: Vec<SecState>,
@@ -1018,35 +1093,118 @@ pub struct BrowseState {
     /// another's view.
     view_memory: plx_plex::plex::session::LibraryViews,
     recorded: Option<plx_plex::plex::session::HomePins>,
+    /// This profile's Library order record as the profile SEES it: [`Self::load_remembered`]'s read
+    /// through the pending-write overlay, so a write not yet saved already shows. `None` is the
+    /// server order.
+    order_record: Option<plx_plex::plex::session::LibraryOrder>,
+    /// Whether the session itself (what is on disk once a write is saved) holds a record for this
+    /// profile: the other half of [`Self::order_state`], which a Reset that is pending or failed
+    /// keeps apart from `order_record` (the overlay already shows it gone, the disk still has it).
+    order_stored: bool,
+    preference_writes: preferences_job::Preferences,
     pending_pins: Option<(String, std::sync::Arc<std::sync::Mutex<PinWrite>>)>,
+    /// The outcome of the last editor commit ([`apply_pins_from`](Self::apply_pins_from)),
+    /// published on the directory ([`super::view::DirectoryView::pin_commit`]) so the screen that
+    /// sent it can wait for its answer instead of assuming one.
+    pin_commit: PinCommit,
+    live_tv_channels: usize,
+    live_tv_source: Option<ServerId>,
+    live_tv_pinned: bool,
 }
+
+/// **What the last `ApplyPins` came to**: `seq` counts the commits this store has run (a screen
+/// remembers the value it sent its own commit after, and waits for it to move), `recorded` says
+/// whether that commit produced a record (`false`: the session it was handed had no `client_id`, or
+/// the write queue refused it, so the selection stands for this run only). Not a durability claim:
+/// the write itself lands later.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PinCommit {
+    pub seq: u32,
+    pub recorded: bool,
+}
+
+/// Which item in the profile's order a slot or row names: a library section or Live TV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderTarget {
+    Section(usize),
+    LiveTv,
+}
+
+/// Which kind of item a [`LibraryOrderRow`] describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderKind {
+    Library(SecKind),
+    LiveTv,
+}
+
+impl OrderKind {
+    pub fn library(self) -> Option<SecKind> {
+        match self {
+            Self::Library(kind) => Some(kind),
+            Self::LiveTv => None,
+        }
+    }
+}
+
+/// One item of the table, in the server's own order: the input `plex::library_order` lays an order
+/// out over. `machine_id` is empty while the registry has not learned the server's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrderSlot {
+    /// the target (section table index or Live TV)
+    pub target: OrderTarget,
+    pub machine_id: String,
+    pub key: i64,
+}
+
+/// **The targets in the order to PRESENT** `slots` (the default order) under `record`: plex's own
+/// [`effective`](plx_plex::plex::library_order::effective), so an item the record cannot name falls
+/// right after its default predecessor. The store lays its table out with this, and Settings'
+/// Library order page lays out the order a held item would leave with [`presented_targets_named`],
+/// so what the page shows during a move is what the store publishes after the drop.
+pub fn presented_targets(slots: &[OrderSlot], record: Option<&plx_plex::plex::session::LibraryOrder>) -> Vec<OrderTarget> {
+    let libs: Vec<plx_plex::plex::library_order::Lib<'_>> = slots.iter()
+        .map(|slot| plx_plex::plex::library_order::Lib { machine_id: &slot.machine_id, key: slot.key }).collect();
+    plx_plex::plex::library_order::effective(&libs, record).into_iter().map(|at| slots[at].target).collect()
+}
+
+/// [`presented_targets`] for an order named as `(machine id, section key)` pairs, first shown first.
+pub fn presented_targets_named(slots: &[OrderSlot], named: &[(String, i64)]) -> Vec<OrderTarget> {
+    use plx_plex::plex::session::{LibraryOrder, OrderedLib};
+    let record = LibraryOrder {
+        libs: named.iter().map(|(machine_id, key)| OrderedLib { machine_id: machine_id.clone(), key: *key, ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    presented_targets(slots, Some(&record))
+}
+
+/// Library-only filter over [`presented_targets`], returning just the section table indices.
+pub fn presented_sections(slots: &[OrderSlot], record: Option<&plx_plex::plex::session::LibraryOrder>) -> Vec<usize> {
+    presented_targets(slots, record).into_iter().filter_map(|target| match target {
+        OrderTarget::Section(index) => Some(index),
+        OrderTarget::LiveTv => None,
+    }).collect()
+}
+/// [`presented_sections`] for an order named as `(machine id, section key)` pairs, first shown first:
+/// where the table's libraries land were exactly these recorded (what a drop's command will make the
+/// store publish).
+pub fn presented_sections_named(slots: &[OrderSlot], named: &[(String, i64)]) -> Vec<usize> {
+    use plx_plex::plex::session::{LibraryOrder, OrderedLib};
+    let record = LibraryOrder {
+        libs: named.iter().map(|(machine_id, key)| OrderedLib { machine_id: machine_id.clone(), key: *key, ..Default::default() }).collect(),
+        ..Default::default()
+    };
+    presented_sections(slots, Some(&record))
+}
+
+pub use plx_plex::plex::library_order::OrderState;
+pub use preferences_job::WriteState;
 
 /// Shared by a cloned Browse snapshot, so consuming a receipt never makes another clone
 /// mistake a successful write for a disconnected worker. Failed writes keep the local choice.
 ///
-/// The poll and its use are split. [`observe`](Self::observe) polls the receipt once and latches
-/// it; `Bridge::browse_session` is the only production caller, and it calls it BEFORE it reads the
-/// session it hands the step. [`saved`](Self::saved) only reads the latch, so a step never pairs a
-/// receipt it polled itself with a session read before it (the receipt is sent after the worker
-/// installed the written session, so a read taken after seeing it contains the write).
-struct PinWrite {
-    ticket: plx_base::storage_worker::TypedTicket<bool>,
-    saved: Option<bool>,
-}
-impl PinWrite {
-    fn observe(&mut self) {
-        if self.saved.is_none() {
-            self.saved = match self.ticket.try_recv() {
-                Ok(saved) => Some(saved),
-                Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(false),
-            };
-        }
-    }
-    fn saved(&self) -> bool {
-        self.saved == Some(true)
-    }
-}
+/// Observation and use are split: the host observes the addressed completion BEFORE capturing
+/// the session for the next step. Logic reads only that latch, never a worker's newer completion.
+type PinWrite = preferences_job::Receipt;
 
 /// Worker-facing half of one Browse store. Every read's port holds this adapter, so a result
 /// can only land in the store that emitted the job even when another Bridge is alive.
@@ -1137,21 +1295,45 @@ impl Default for BrowseState {
             visited_user: String::new(),
             view_memory: Default::default(),
             recorded: None,
+            order_record: None,
+            order_stored: false,
             pending_pins: None,
-            session_generation: plx_plex::plex::session::visible_generation(),
+            pin_commit: PinCommit::default(),
+            live_tv_channels: 0,
+            live_tv_source: None,
+            live_tv_pinned: true,
+            preference_writes: Default::default(),
+            session_generation: 0,
+            current_sid: ServerId::UNSET,
+            profile_key: String::new(),
+            roster_profile_key: String::new(),
+            session_settled: false,
+            roster_seat_seated: false,
         }
     }
 }
 
 impl BrowseState {
-    pub fn discovery_needs_pump(&self, adapter: &BrowseAdapter) -> bool {
-        if self.session_generation != plx_plex::plex::session::visible_generation() { return true; }
+    /// Commands use the explicitly captured profile/current even if they do not walk the roster.
+    pub(crate) fn observe_roster_context(&mut self, input: &BrowseRosterInput<'_>) {
+        self.preference_writes.prepare(input.session, input.tenure);
+        if self.profile_key != input.profile_key {
+            self.profile_key.clear();
+            self.profile_key.push_str(input.profile_key);
+        }
+
+    }
+
+    pub fn discovery_needs_pump(&self, adapter: &BrowseAdapter, input: &BrowseRosterInput<'_>) -> bool {
+        let seat_seated = matches!(input.seat, plx_plex::plex::session::Seat::Seated { .. });
+        if self.session_generation != input.visible_generation || self.current_sid != input.keys.current()
+            || self.roster_profile_key != input.profile_key || self.session_settled != input.settled
+            || self.roster_seat_seated != seat_seated { return true; }
         if adapter.src_result.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return true;
         }
-        let live: Vec<ServerId> = plx_plex::plex::server_ids().collect();
-        if live.len() != self.sources.len()
-            || self.sources.iter().zip(&live).any(|(source, sid)| source.sid != *sid) {
+        if input.keys.slots().count() != self.sources.len()
+            || self.sources.iter().zip(input.keys.slots()).any(|(source, sid)| source.sid != sid) {
             return true;
         }
         // **The Plex Home roster is the one input to this gate that is not in the registry.**
@@ -1159,32 +1341,32 @@ impl BrowseState {
         // every other test below is blind to it — and it is the answer that decides whether a
         // managed profile's family server is the household's or a stranger's. Without this the
         // sync it guards was simply never reached on a roster arrival, and the source stayed
-        // misgraded until something else happened to move a fact. `peek()` is a lock and an `Arc`
-        // clone over a live cache (`plex/CLAUDE.md`), not a file read, which is what makes it
-        // affordable on a per-frame gate.
-        let household = plx_plex::plex::session::peek().household_ids();
+        // misgraded until something else happened to move a fact. Grade the supplied borrowed
+        // session directly; no household Vec or session-cache lookup is needed per frame.
+        let keys = input.keys;
         for source in &self.sources {
-            if source.household != household_verdict(source, &household) {
+            if source.household != input.household(source) {
                 return true;
             }
-            let now = plx_plex::plex::client_for(source.sid);
-            if source.client_addr != now.map_or(0, |client| client as *const _ as usize)
-                || source.token_gen != now.map_or(0, |client| client.token_gen()) {
+            if source.client_key != keys.key(source.sid) {
                 return true;
             }
-            if let Some((state, tier)) = source_snapshot(source.sid) {
+            if let Some((state, tier)) = source_snapshot(keys, source.sid) {
                 if source.state != state || source.tier != tier {
                     return true;
                 }
             }
-            if let Some(facts) = plx_plex::plex::server_facts(source.sid) {
+            if source.machine_id != keys.machine_of(source.sid).unwrap_or("") { return true; }
+            if let Some(facts) = keys.facts(source.sid).and_then(|facts| facts.described) {
                 if (source.name.is_empty() && !facts.name.is_empty())
                     || source.handle != facts.handle || source.owned != facts.owned
                     || source.home != facts.home || source.owner_id != facts.owner_id {
                     return true;
                 }
+            } else if !source.owned || source.home || source.owner_id != 0 || !source.handle.is_empty() {
+                return true;
             }
-            if source.machine_id.is_empty() || source.retry_cd > 0 {
+            if source.retry_cd > 0 {
                 return true;
             }
         }
@@ -1192,8 +1374,8 @@ impl BrowseState {
             && self.sources.iter().any(|source| !source.sections_done || !source.counts_done)
     }
 
-    pub fn pump_needs_work(&self, adapter: &BrowseAdapter) -> bool {
-        if self.discovery_needs_pump(adapter)
+    pub fn pump_needs_work(&self, adapter: &BrowseAdapter, input: &BrowseRosterInput<'_>) -> bool {
+        if self.discovery_needs_pump(adapter, input)
             || self.retry_cd > 0
             || self.cur_state().is_some_and(SecState::letters_waiting)
             || self.cur_state().is_some_and(SecState::bands_waiting)
@@ -1226,7 +1408,7 @@ impl BrowseState {
         (first..=last).any(|page| state.items.page_missing(page))
     }
 
-    fn sources(&self) -> &[BrowseSource] {
+    pub(crate) fn sources(&self) -> &[BrowseSource] {
         &self.sources
     }
     fn sections(&self) -> &[BrowseSection] {
@@ -1637,7 +1819,7 @@ impl BrowseState {
         };
         let key = section.key;
         let pinned = section.pinned;
-        let user = plx_plex::plex::session::current_profile_key();
+        let user = self.profile_key.clone();
         if self.visited_user != user { self.visited.clear(); self.visited_user = user.clone(); }
         self.visited.retain(|(candidate, _, _)| *candidate != kind);
         self.visited.push((kind, machine.clone(), key));
@@ -1647,27 +1829,8 @@ impl BrowseState {
         if !machine.is_empty() {
             self.remembered.push((kind, machine.clone(), key));
         }
-        let wire = kind.wire();
-        plx_plex::plex::session::queue_update(move |current| {
-            let mut next = current.clone();
-            let slot = match next
-                .prefs
-                .last_library
-                .iter_mut()
-                .find(|library| library.user == user)
-            {
-                Some(library) => library,
-                None => {
-                    next.prefs.last_library.push(plx_plex::plex::session::LastLibrary {
-                        user: user.clone(),
-                        libs: Vec::new(),
-                        extensions: Default::default(),
-                    });
-                    next.prefs.last_library.last_mut()?
-                }
-            };
-            slot.set(wire, &machine, key);
-            Some(next)
+        let _ = self.preference_writes.emit(&user, preferences_job::Edit::Library {
+            kind: kind.wire().to_owned(), machine, key,
         });
     }
     /// Remember section `i`'s view across restarts (GitHub #278 the sort, #441 the rest) — the
@@ -1717,21 +1880,8 @@ impl BrowseState {
         let local = saved_view::merge(self.view_memory.get(&machine, key), &machine, key,
             &snapshot, edit);
         self.view_memory.set(local);
-        let user = plx_plex::plex::session::current_profile_key();
-        plx_plex::plex::session::queue_update(move |current| {
-            let stored = current.views_for(&user).and_then(|views| views.get(&machine, key));
-            let next_view = saved_view::merge(stored, &machine, key, &snapshot, edit);
-            let unchanged = match stored {
-                Some(stored) => *stored == next_view,
-                None => next_view.is_default(),
-            };
-            if unchanged {
-                return None;
-            }
-            let mut next = current.clone();
-            next.set_view_for(&user, next_view);
-            Some(next)
-        });
+        let user = self.profile_key.clone();
+        let _ = self.preference_writes.emit(&user, preferences_job::Edit::View { machine, key, snapshot, field: edit });
     }
     /// Apply section `i`'s remembered listing type and Unwatched switch, once, as the section is
     /// created. Neither needs the server to vouch for it — the type is checked against what the
@@ -1782,32 +1932,32 @@ impl BrowseState {
         }
         Some(Restore { kind: section.kind, library_type: state.library_type, sort, genre })
     }
-    fn cur_source_idx(&self) -> Option<usize> {
+    fn cur_source_idx(&self, current: ServerId) -> Option<usize> {
         self.sections
             .get(self.cur())
             .map(|section| section.src)
             .or_else(|| {
-                let sid = plx_plex::plex::current_server();
+                let sid = current;
                 self.sources.iter().position(|source| source.sid == sid)
             })
             .filter(|&index| index < self.sources.len())
     }
-    fn retry_cur_source(&mut self) {
+    fn retry_cur_source(&mut self, current: ServerId) {
         self.retry_cd = 0;
-        if let Some(index) = self.cur_source_idx() {
+        if let Some(index) = self.cur_source_idx(current) {
             if let Some(source) = self.sources.get_mut(index) {
                 source.retry_cd = 0;
             }
         }
     }
-    fn retry_source(&mut self, epoch: u32, sid: ServerId) -> bool {
+    fn retry_source(&mut self, epoch: u32, sid: ServerId, current: ServerId) -> bool {
         if self.table_epoch() != epoch {
             return false;
         }
         let Some(index) = self.sources.iter().position(|source| source.sid == sid) else {
             return false;
         };
-        if self.cur_source_idx() == Some(index) {
+        if self.cur_source_idx(current) == Some(index) {
             self.retry_cd = 0;
         }
         self.sources[index].retry_cd = 0;
@@ -1838,7 +1988,7 @@ impl BrowseState {
             source.retry_cd = 0;
         }
         self.bump_source_facts_gen();
-        plx_machine::idle::invalidate();
+
         true
     }
     /// Ask for one of the current section's value lists, if it is owed and not already out. Nothing
@@ -1915,7 +2065,7 @@ impl BrowseState {
             | adapter.letters.take_refused(self.letters_req)
             | adapter.bands.take_refused(self.bands_req);
         if refused {
-            plx_machine::idle::invalidate();
+
         }
     }
     /// Take the date the Library's ask carries into every section's state, where a calendar family's key
@@ -2028,7 +2178,7 @@ impl BrowseState {
                     LibraryWork::Want { lo, hi, focus } => self.want(lo, hi, focus),
                     LibraryWork::Letters { today } => self.kick_rail(adapter, keys, jobs, today),
                     LibraryWork::Genres => self.kick_genres(adapter, keys, jobs),
-                    LibraryWork::Retry => self.retry_cur_source(),
+                    LibraryWork::Retry => self.retry_cur_source(keys.current()),
                     LibraryWork::Requery => {
                         self.requery_stale();
                     }
@@ -2063,7 +2213,7 @@ impl BrowseState {
         touched[index] = true;
         self.record_pins(true, &touched);
         self.bump_sections_gen();
-        plx_machine::idle::invalidate();
+
         true
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -2072,9 +2222,10 @@ impl BrowseState {
         adapter: &BrowseAdapter,
         sid: ServerId,
         epoch: u32,
+        input: &BrowseRosterInput<'_>,
     ) {
         self.reset_owned(adapter);
-        self.sync_roster_owned();
+        self.sync_roster_owned(input);
         let source = self.sources.iter_mut().find(|source| source.sid == sid)
             .expect("registered replay source");
         // The replay fixture starts from the same already-known name on both passes. The live
@@ -2118,6 +2269,157 @@ impl BrowseState {
         }
         out
     }
+    // ---- Library order: a projection over the table, never a reorder of it ---------------------
+    //
+    // Table indices are identities (`cur`, `states`, saved views, listings), so the order is NOT
+    // applied by moving rows: `section_order` answers the table indices in the order to present, and
+    // the two surfaces that follow it (the Library header via `DirectoryData::order`, Home's shelves
+    // via `BrowseScope::order`) read that. `plex::library_order` has the rules.
+
+    /// Every table index in the DEFAULT order, which is deterministic whatever order the sources'
+    /// directories landed in: sources in [`source_rank`] order (the household's own servers first,
+    /// then shares; the SAME order Home's roster takes), each source's libraries in the order its
+    /// directory listed them (the table appends a source's rows contiguously).
+    fn default_section_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.sections.len()).collect();
+        order.sort_by_key(|&index| {
+            let src = self.sections[index].src;
+            let source = self.sources.get(src);
+            // a section whose source is gone is unclassified: last, then by source index
+            (source_rank(source.map(BrowseSource::verdict), source.map_or(ServerId::UNSET, |source| source.sid)), src)
+        });
+        order
+    }
+    /// **The table in its default order, as `plex::library_order` sees it**: the one input every
+    /// presentation of a Library order is laid out from, the store's own and Settings' page (which
+    /// reads it from the publication, [`DirectoryView::library_order_slots`]).
+    fn order_slots(&self) -> Vec<OrderSlot> {
+        let mut slots: Vec<OrderSlot> = self.default_section_order().into_iter().filter_map(|index| {
+            let section = self.sections.get(index)?;
+            let machine_id = self.sources.get(section.src).map_or("", |source| source.machine_id.as_str());
+            Some(OrderSlot { target: OrderTarget::Section(index), machine_id: machine_id.to_string(), key: section.key })
+        }).collect();
+        if self.live_tv_channels > 0 {
+            slots.push(OrderSlot {
+                target: OrderTarget::LiveTv,
+                machine_id: plx_plex::plex::livetv::LIVE_TV_PIN_MACHINE.to_string(),
+                key: plx_plex::plex::livetv::LIVE_TV_PIN_KEY,
+            });
+        }
+        slots
+    }
+    fn target_order(&self) -> Vec<OrderTarget> {
+        presented_targets(&self.order_slots(), self.order_record.as_ref())
+    }
+    /// Every library table index in the order to PRESENT: the default order under this profile's record.
+    fn section_order(&self) -> Vec<usize> {
+        self.target_order().into_iter().filter_map(|target| match target {
+            OrderTarget::Section(index) => Some(index),
+            OrderTarget::LiveTv => None,
+        }).collect()
+    }
+    fn is_target_pinned(&self, target: OrderTarget) -> bool {
+        match target {
+            OrderTarget::Section(index) => self.sections.get(index).is_some_and(|section| section.pinned),
+            OrderTarget::LiveTv => self.live_tv_channels > 0 && self.live_tv_pinned,
+        }
+    }
+    /// The favourite libraries (table indices) in presentation order.
+    fn favorite_order(&self) -> Vec<usize> {
+        self.section_order().into_iter().filter(|&index| self.sections[index].pinned).collect()
+    }
+    fn favorite_target_order(&self) -> Vec<OrderTarget> {
+        self.target_order().into_iter().filter(|&target| self.is_target_pinned(target)).collect()
+    }
+    fn favorite_default_target_order(&self) -> Vec<OrderTarget> {
+        self.order_slots().into_iter().map(|slot| slot.target).filter(|&target| self.is_target_pinned(target)).collect()
+    }
+    /// The favourites in presentation order and in the server's own order, when they DIFFER: what the
+    /// record moves among the libraries (and Live TV) every surface presents. `None` is the server order. The one
+    /// comparison [`Self::order_state`] and [`Self::home_order`] both read.
+    fn favorites_moved(&self) -> Option<(Vec<OrderTarget>, Vec<OrderTarget>)> {
+        let effective = self.favorite_target_order();
+        let default = self.favorite_default_target_order();
+        (effective != default).then_some((effective, default))
+    }
+    /// **What the profile's Library order is now**: the ONE state the header, Home and Settings read.
+    /// A record is *there* when the profile sees one ([`Self::order_record`], a pending write
+    /// included) or the session holds one ([`Self::order_stored`]: a Reset not yet saved, or one that
+    /// failed, leaves the disk's record to be deleted); it is *in effect* when it moves a favourite.
+    fn order_state(&self) -> OrderState {
+        let recorded = self.order_stored || self.order_record.as_ref().is_some_and(|record| !record.libs.is_empty());
+        OrderState::of(recorded, self.favorites_moved().is_some())
+    }
+    /// How Home ranks its shelves: the server order unless the record moves a favourite, then the
+    /// favourites in presentation and in server order for Home to compare per source.
+    fn home_order(&self) -> crate::pms::HomeOrder<Vec<crate::pms::HomeOrderEntry>> {
+        let Some((effective, default)) = self.favorites_moved() else { return crate::pms::HomeOrder::Natural };
+        let named = |order: Vec<OrderTarget>| order.into_iter().filter_map(|target| match target {
+            OrderTarget::Section(index) => {
+                let section = self.sections.get(index)?;
+                Some(crate::pms::HomeOrderEntry::Library(self.sources.get(section.src)?.sid, section.key))
+            }
+            OrderTarget::LiveTv => Some(crate::pms::HomeOrderEntry::LiveTv),
+        }).collect();
+        crate::pms::HomeOrder::Moved { effective: named(effective), default: named(default) }
+    }
+    /// Where this profile's last Library order write stands (what Settings tells saved from failed by):
+    /// the overlay's own entry for it, through the overlay's own filter.
+    fn order_write(&self) -> WriteState { self.preference_writes.order_write(&self.profile_key) }
+    /// The Library order commands' one door: queue the write the way every other preference write is
+    /// queued (the overlay holds it, and its receipt, until it is saved), mirror it into the local
+    /// record at once, and republish.
+    fn commit_library_order(&mut self, edit: preferences_job::Edit, session: &plx_plex::plex::session::Session) -> bool {
+        if session.client_id.is_empty() {
+            plx_base::eventlog::log(
+                "browse: the session refused a Library order change (no identity) — nothing was recorded");
+            return false;
+        }
+        let user = self.profile_key.clone();
+        if self.preference_writes.emit(&user, edit).is_none() {
+            plx_base::eventlog::log("browse: the write queue refused a Library order change");
+            return false;
+        }
+        // `load_remembered` republishes when the record the overlay now shows is not the one it had
+        self.load_remembered(session, &user);
+        true
+    }
+    fn set_library_order_from(&mut self, libs: Vec<(String, i64)>, session: &plx_plex::plex::session::Session) -> bool {
+        if libs.is_empty() {
+            debug_assert!(false, "a Library order naming no library reached the step (Reset is the command that deletes)");
+            plx_base::eventlog::log(
+                "browse: a Library order naming no library — refused (Reset deletes the record)");
+            return false;
+        }
+        let present: Vec<(String, i64)> = self.order_slots().into_iter()
+            .map(|slot| (slot.machine_id, slot.key))
+            .collect();
+        self.commit_library_order(preferences_job::Edit::Order { libs, present }, session)
+    }
+    fn reset_library_order_from(&mut self, session: &plx_plex::plex::session::Session) -> bool {
+        self.commit_library_order(preferences_job::Edit::OrderReset, session)
+    }
+    /// The favourites in presentation order, as Settings' Library order lists them.
+    fn library_order_rows(&self) -> Vec<LibraryOrderRow> {
+        self.favorite_target_order().into_iter().filter_map(|target| match target {
+            OrderTarget::Section(index) => {
+                let section = self.sections.get(index)?;
+                let source = self.sources.get(section.src)?;
+                Some(LibraryOrderRow {
+                    target: OrderTarget::Section(index), machine_id: source.machine_id.clone(), key: section.key,
+                    title: section.title.clone(), kind: OrderKind::Library(section.kind), handle: source.handle.clone(),
+                })
+            }
+            OrderTarget::LiveTv => Some(LibraryOrderRow {
+                target: OrderTarget::LiveTv,
+                machine_id: plx_plex::plex::livetv::LIVE_TV_PIN_MACHINE.to_owned(),
+                key: plx_plex::plex::livetv::LIVE_TV_PIN_KEY,
+                title: plx_os::i18n::msg::browse_home_live_tv().to_owned(),
+                kind: OrderKind::LiveTv,
+                handle: String::new(),
+            }),
+        }).collect()
+    }
     fn favorite_sections(&self) -> Vec<(ServerId, i64, bool)> {
         self.library_pins().into_iter().filter_map(|(source, key, favorite)| {
             self.sources.get(source).map(|row| (row.sid, key, favorite))
@@ -2132,6 +2434,7 @@ impl BrowseState {
     fn tab_of_kind(&self, kind: SecKind) -> Option<usize> {
         self.tab_kinds().position(|candidate| candidate == kind)
     }
+    #[cfg(test)]
     fn tab_kind(&self, tab: usize) -> Option<SecKind> {
         self.tab_kinds().nth(tab)
     }
@@ -2147,8 +2450,10 @@ impl BrowseState {
     ///
     /// The current Library visit wins first, including a non-favorite selected through Library
     /// options. Once that visit ends, [`remembered_section`](Self::remembered_section) restores
-    /// the last-used favorite. The remaining tiebreak among the *pinned* libraries of the type
-    /// prefers the HOUSEHOLD's over an outsider's.
+    /// the last-used favorite. The remaining tiebreak among the *pinned* libraries of the type is the
+    /// profile's Library order ([`Self::favorite_order`]): its first-ordered favourite of the type, which
+    /// with no record is the default order, and that prefers the HOUSEHOLD's over an outsider's
+    /// ([`Self::default_section_order`]).
     ///
     /// The tiebreak is issue #68's mechanism, one household wider. 0.6.x's `tab_section` sorted on
     /// raw `!owned` with no `pinned` filter at all, so two equally-graded libraries tied and the
@@ -2159,6 +2464,16 @@ impl BrowseState {
     /// owned, so everything tied again and the tab could land on a stranger's shelf. Grading on
     /// the household is what makes the tiebreak able to separate them.
     fn section_of_kind(&self, kind: SecKind) -> Option<usize> {
+        self.kind_hint(kind).or_else(|| self.first_favorite_of(kind, &self.section_order()))
+    }
+    /// [`Self::section_of_kind`] over a presentation order already built (`DirectoryData::order`, which
+    /// the publication rebuilds only when the table, a source fact or the record moves): what the
+    /// per-frame capture reads, so a frame that moved none of those allocates nothing for it.
+    fn section_of_kind_in(&self, kind: SecKind, presented: &[usize]) -> Option<usize> {
+        self.kind_hint(kind).or_else(|| self.first_favorite_of(kind, presented))
+    }
+    /// The visit and the profile's memory decide a tab before any order does.
+    fn kind_hint(&self, kind: SecKind) -> Option<usize> {
         if self.tab_has_favorite(kind) {
             if let Some((_, machine, key)) = self.visited.iter().find(|(candidate, _, _)| *candidate == kind) {
                 if let Some(index) = self.sections.iter().position(|section| section.kind == kind && section.key == *key
@@ -2167,16 +2482,15 @@ impl BrowseState {
                 }
             }
         }
-        if let Some(section) = self.remembered_section(kind) {
-            return Some(section);
-        }
-        self.sections.iter().enumerate()
-            .filter(|(_, section)| section.kind == kind && section.pinned)
-            .min_by_key(|(_, section)| {
-                !self.sources.get(section.src).map(|source| source.household).unwrap_or(false)
-            })
-            .map(|(index, _)| index)
+        self.remembered_section(kind)
     }
+    /// The profile's first-ordered favourite of the type in `presented` (every table index in
+    /// presentation order): the default order already puts the household's own servers before shares,
+    /// and a Library order moves them as the profile chose.
+    fn first_favorite_of(&self, kind: SecKind, presented: &[usize]) -> Option<usize> {
+        presented.iter().copied().find(|&index| self.sections.get(index).is_some_and(|section| section.kind == kind && section.pinned))
+    }
+    #[cfg(test)]
     fn tab_section(&self, tab: usize) -> Option<usize> {
         self.section_of_kind(self.tab_kind(tab)?)
     }
@@ -2240,6 +2554,9 @@ impl BrowseState {
         };
         state.shown_bands(kind).is_some_and(|rail| rail.listed(state.sort_desc).populated() >= 2)
     }
+    pub(crate) fn pin_commit(&self) -> PinCommit {
+        self.pin_commit
+    }
     fn discovery_state(&self) -> SecFetch {
         if !self.sections.is_empty() || self.sources.iter().all(|source| source.sections_done) {
             SecFetch::Ready
@@ -2250,8 +2567,8 @@ impl BrowseState {
             SecFetch::Failed
         }
     }
-    fn cur_source_state(&self) -> SecFetch {
-        let Some(source) = self.cur_source_idx().and_then(|index| self.sources.get(index)) else {
+    fn cur_source_state(&self, current: ServerId) -> SecFetch {
+        let Some(source) = self.cur_source_idx(current).and_then(|index| self.sources.get(index)) else {
             return SecFetch::Loading;
         };
         if !source.reachable() {
@@ -2263,6 +2580,9 @@ impl BrowseState {
         }
     }
     fn load_remembered(&mut self, session: &plx_plex::plex::session::Session, user: &str) {
+        let stored = session;
+        let overlaid = self.preference_writes.overlay(session, user);
+        let session = &overlaid;
         if self.visited_user != user {
             self.visited.clear();
             self.visited_user = user.to_owned();
@@ -2273,6 +2593,20 @@ impl BrowseState {
                     .map(|kind| (kind, target.machine_id.clone(), target.key))
             }).collect()).unwrap_or_default();
         self.view_memory = session.views_for(user).cloned().unwrap_or_default();
+        // A record that arrives by reload (a profile switch, a session recovery, a pending write
+        // landing or being dropped) is a moved presentation with no command behind it: republish.
+        // Nothing guarantees `BrowseCmd::Reset` accompanies it. The revocation tenure moves in the
+        // session (`plex::session::tenure`, on sign-out or a replaced account) and the Reset sites
+        // (`activate_server_owned`, the controlled boot) run on a server change, not on that counter;
+        // a tenure move only retires the overlay's pending edits (`Preferences::overlay`), and the
+        // next reload then reads a different record, which is what this compares.
+        let order = session.order_for(user).cloned();
+        let stored = stored.order_for(user).is_some_and(|record| !record.libs.is_empty());
+        if order != self.order_record || stored != self.order_stored {
+            self.order_record = order;
+            self.order_stored = stored;
+            self.bump_sections_gen();
+        }
     }
     /// The pin rules' view of the section table.
     ///
@@ -2313,19 +2647,26 @@ impl BrowseState {
             return;
         }
         let want = self.section_kind(current).and_then(|kind| self.section_of_kind(kind))
-            .or_else(|| self.sections.iter().position(|section| section.pinned));
+            .or_else(|| self.favorite_order().first().copied());
         if let Some(index) = want {
             self.set_cur(index);
         }
     }
-    /// Poll the pending pin write's receipt, once (`PinWrite::observe`). The Bridge calls this
+    /// Poll the pending pin write's receipt, once (`PinWrite::observe`), and the overlay's (the Library
+    /// order's among them). The Bridge calls this
     /// before it reads the session it hands the step (`Bridge::browse_session`), so a write seen as
     /// saved is never paired with a session read from before it.
     pub fn observe_pin_write(&self) {
+        self.preference_writes.observe();
         if let Some((_, write)) = &self.pending_pins {
             write.lock().unwrap_or_else(|e| e.into_inner()).observe();
         }
     }
+
+    pub(crate) fn take_preference_jobs(&mut self) -> Vec<crate::stores::StoreJob> {
+        self.preference_writes.take_jobs()
+    }
+    pub(crate) fn has_preference_jobs(&self) -> bool { self.preference_writes.has_jobs() }
     /// A directory refresh must not replace the pending (or failed) local choice with the
     /// older persisted snapshot. A receipt observed before the caller read `session` takes the
     /// record from `session`, which contains the write; a receipt not yet observed answers with the
@@ -2363,6 +2704,11 @@ impl BrowseState {
                 section.pinned = on;
             }
         }
+        let live_tv_pinned = self.recorded.as_ref()
+            .and_then(|r| r.answer(plx_plex::plex::livetv::LIVE_TV_PIN_MACHINE, plx_plex::plex::livetv::LIVE_TV_PIN_KEY))
+            .unwrap_or(true);
+        moved |= self.live_tv_pinned != live_tv_pinned;
+        self.live_tv_pinned = live_tv_pinned;
         if moved {
             self.repoint_cur(!was_pinned);
         }
@@ -2376,13 +2722,13 @@ impl BrowseState {
     /// profile's RECORD (`apply_pins_from`). Both end in the same question — what does
     /// `pins::resolve` say about every row now — so they ask it the same way rather than each
     /// keeping a version of the answer. A row that moves without `bump_sections_gen` +
-    /// `plx_machine::idle::invalidate` is a table nothing republishes, which is a pill strip and a set of
+    /// a changed publication outcome is a table nothing republishes, which is a pill strip and a set of
     /// shelves still drawing the previous resolve.
     fn reconcile_pins(&mut self, record: Option<plx_plex::plex::session::HomePins>) -> bool {
         let moved = self.resolve_pins_with(record);
         if moved {
             self.bump_sections_gen();
-            plx_machine::idle::invalidate();
+
         }
         moved
     }
@@ -2413,6 +2759,7 @@ impl BrowseState {
     /// Append the sections a discovery found, then re-resolve the pins from `session` for `user`: the
     /// live landing hands the profile key and the session the Bridge read, the controlled one hands its
     /// `preferences` under the `""` key.
+    #[cfg(any(test, feature = "test-support"))]
     fn append_sections_with(&mut self, source: usize, list: Vec<(i64, String, SecKind)>,
         session: &plx_plex::plex::session::Session, user: &str) {
         let fresh: Vec<_> = list.into_iter().filter(|(key, _, _)| {
@@ -2438,14 +2785,230 @@ impl BrowseState {
             self.seed_saved_view(index);
         }
         self.bump_sections_gen();
-        plx_machine::idle::invalidate();
+
+    }
+    #[cfg(test)]
+    fn reconcile_sections_for_test(
+        &mut self,
+        source: usize,
+        list: Option<Vec<(i64, String, SecKind)>>,
+        session: &plx_plex::plex::session::Session,
+        user: &str,
+    ) {
+        let answered = list.is_some();
+        if let Some(list) = list {
+            self.reconcile_sections_with(source, list, session, user);
+        }
+        if let Some(src) = self.source_mut(source) {
+            src.sections_done = answered;
+        }
+    }
+    /// Reconcile a source's live `/library/sections` landing against any Frame-0 seeded rows:
+    /// prunes stale seeded keys no longer on PMS, updates renames or kind changes in place, appends
+    /// new keys, and avoids bumping `sections_gen` / `tabs_gen` when the table is unchanged.
+    fn reconcile_sections_with(
+        &mut self,
+        source: usize,
+        list: Vec<(i64, String, SecKind)>,
+        session: &plx_plex::plex::session::Session,
+        user: &str,
+    ) {
+        let mut mutated = false;
+        let mut pruned = false;
+        let prev_was_pinned = self.sections.get(self.cur).is_some_and(|s| s.pinned);
+        let mut cur_survived = true;
+
+        let keep: Vec<bool> = self
+            .sections
+            .iter()
+            .map(|sec| sec.src != source || list.iter().any(|(key, _, _)| *key == sec.key))
+            .collect();
+        let mut old_to_new: Vec<Option<usize>> = if keep.iter().any(|&k| !k) {
+            let mut old_to_new = Vec::with_capacity(keep.len());
+            let mut next_idx = 0usize;
+            for &k in &keep {
+                if k {
+                    old_to_new.push(Some(next_idx));
+                    next_idx += 1;
+                } else {
+                    old_to_new.push(None);
+                }
+            }
+            let mut idx = 0usize;
+            self.sections.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+            let mut idx = 0usize;
+            self.states.retain(|_| {
+                let k = keep[idx];
+                idx += 1;
+                k
+            });
+            self.left = self
+                .left
+                .iter()
+                .filter_map(|&(sec, win)| old_to_new.get(sec).copied().flatten().map(|n| (n, win)))
+                .collect();
+            let prev_cur = self.cur;
+            let mapped_cur = old_to_new.get(prev_cur).copied().flatten();
+            cur_survived = mapped_cur.is_some();
+            self.cur = mapped_cur.unwrap_or(0);
+            mutated = true;
+            pruned = true;
+            old_to_new
+        } else {
+            (0..self.sections.len()).map(Some).collect()
+        };
+
+        let mut kind_changed = Vec::new();
+        for &(key, ref title, kind) in &list {
+            if let Some(idx) = self.sections.iter().position(|sec| sec.src == source && sec.key == key) {
+                if self.sections[idx].title != *title {
+                    self.sections[idx].title.clone_from(title);
+                    mutated = true;
+                }
+                if self.sections[idx].kind != kind {
+                    self.sections[idx].kind = kind;
+                    self.states[idx] = SecState::default();
+                    kind_changed.push(idx);
+                    for slot in &mut old_to_new {
+                        if *slot == Some(idx) {
+                            *slot = None;
+                        }
+                    }
+                    mutated = true;
+                }
+            }
+        }
+        if pruned || !kind_changed.is_empty() {
+            self.epoch = self.epoch.wrapping_add(1);
+            self.bump_gen();
+            self.hubs_on_epoch_prune(&old_to_new);
+        }
+
+        let first_fresh = self.sections.len();
+        for (key, title, kind) in list {
+            if !self.sections.iter().any(|sec| sec.src == source && sec.key == key) {
+                self.sections.push(BrowseSection {
+                    src: source,
+                    key,
+                    title,
+                    kind,
+                    count: -1,
+                    pinned: false,
+                });
+                self.states.push(SecState::default());
+                mutated = true;
+            }
+        }
+
+        if !mutated {
+            return;
+        }
+        self.resolve_pins_from(session, user);
+        if pruned || self.cur() >= first_fresh || kind_changed.contains(&self.cur()) {
+            let visiting =
+                (pruned || kind_changed.contains(&self.cur())) && cur_survived && !prev_was_pinned;
+            self.repoint_cur(visiting);
+        }
+        for &index in &kind_changed {
+            self.seed_saved_view(index);
+        }
+        for index in first_fresh..self.sections.len() {
+            self.seed_saved_view(index);
+        }
+        self.bump_sections_gen();
+    }
+    /// Project settled per-server sections and definitively landed Live TV counts into the profile's
+    /// persisted catalog, preserving unlanded halves from `existing` and pruning removed servers once
+    /// every active source is identified and at least one has settled. Returns `None` if equal.
+    pub fn export_server_catalog(
+        &self,
+        live_definitive: &[(ServerId, u32)],
+        existing: &[plx_plex::plex::session::CachedServerCatalog],
+    ) -> Option<Vec<plx_plex::plex::session::CachedServerCatalog>> {
+        use plx_plex::plex::session::{CachedSection, CachedServerCatalog};
+        use std::collections::HashSet;
+
+        if !self.session_settled || self.sources.is_empty() {
+            return None;
+        }
+        let can_prune = self.sources.iter().any(|s| s.sections_done)
+            && self.sources.iter().all(|s| !s.machine_id.is_empty());
+
+        let mut ranked: Vec<usize> = (0..self.sources.len()).collect();
+        ranked.sort_by_key(|&idx| (source_rank(Some(self.sources[idx].verdict()), self.sources[idx].sid), idx));
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for idx in ranked {
+            let source = &self.sources[idx];
+            if source.machine_id.is_empty() || !seen.insert(source.machine_id.as_str()) {
+                continue;
+            }
+            let prev = existing.iter().find(|e| e.machine_id == source.machine_id);
+            let sections: Vec<CachedSection> = if source.sections_done {
+                self.sections
+                    .iter()
+                    .filter(|sec| sec.src == idx)
+                    .map(|sec| CachedSection {
+                        key: sec.key,
+                        title: sec.title.clone(),
+                        kind: sec.kind.wire().to_owned(),
+                    })
+                    .collect()
+            } else {
+                prev.map(|e| e.sections.clone()).unwrap_or_default()
+            };
+            let live_tv_channels = live_definitive
+                .iter()
+                .find(|&&(sid, _)| sid == source.sid)
+                .map(|&(_, count)| count)
+                .or_else(|| prev.and_then(|e| e.live_tv_channels));
+            if !sections.is_empty() || live_tv_channels.is_some() {
+                out.push(CachedServerCatalog {
+                    machine_id: source.machine_id.clone(),
+                    sections,
+                    live_tv_channels,
+                });
+            }
+        }
+        if !can_prune {
+            for entry in existing {
+                if !entry.machine_id.is_empty() && seen.insert(entry.machine_id.as_str()) {
+                    out.push(entry.clone());
+                }
+            }
+        }
+        let out = plx_plex::plex::session::normalize_server_catalog(out);
+        if out == existing {
+            None
+        } else {
+            Some(out)
+        }
+    }
+    /// Lightweight stamp for callers polling `export_server_catalog` at frame rate so unchanged
+    /// frames skip scanning `sources`/`sections` and allocating `Vec`s.
+    pub fn catalog_stamp(&self) -> (u32, u32, usize, usize) {
+        (
+            self.sections_gen,
+            self.src_facts_gen,
+            self.sources.len(),
+            self.sources.iter().filter(|s| s.sections_done).count(),
+        )
     }
     #[cfg(test)]
     fn record_pins(&mut self, asked: bool, touched: &[bool])
         -> Option<plx_plex::plex::session::HomePins> {
         self.observe_pin_write();
         let snapshot = plx_plex::plex::session::peek();
-        self.record_pins_from(asked, touched, &snapshot)
+        self.preference_writes.prepare(&plx_plex::plex::session::peek(), plx_plex::plex::session::tenure());
+        self.profile_key = plx_plex::plex::session::current_profile_key();
+        let result = self.record_pins_from(asked, touched, false, &snapshot);
+        test_support::run_preference_jobs(self.take_preference_jobs());
+        result
     }
     /// Write this profile's answer down. `touched` is indexed like the section table and marks
     /// the rows the VIEWER answered — as the editor reported them, never as a comparison against
@@ -2460,32 +3023,35 @@ impl BrowseState {
     /// `snapshot` is the session the Bridge read (`Bridge::browse_session`): its `client_id` gates the
     /// write and its record is the fallback for the previous answer. The test shim `record_pins` hands
     /// the registry as of now.
-    fn record_pins_from(&mut self, asked: bool, touched: &[bool], snapshot: &plx_plex::plex::session::Session)
+    fn record_pins_from(&mut self, asked: bool, touched: &[bool], live_tv_touched: bool, snapshot: &plx_plex::plex::session::Session)
         -> Option<plx_plex::plex::session::HomePins> {
-        let libraries = self.lib_refs();
-        let on: Vec<bool> = self.sections.iter().map(|section| section.pinned).collect();
-        let user = plx_plex::plex::session::current_profile_key();
+        let mut libraries = self.lib_refs();
+        let mut on: Vec<bool> = self.sections.iter().map(|section| section.pinned).collect();
+        let mut touched_all = touched.to_vec();
+        if self.live_tv_channels > 0 || live_tv_touched {
+            libraries.push(plx_plex::plex::pins::LibRef {
+                machine_id: plx_plex::plex::livetv::LIVE_TV_PIN_MACHINE,
+                key: plx_plex::plex::livetv::LIVE_TV_PIN_KEY,
+                household: true,
+                household_type: false,
+            });
+            on.push(self.live_tv_pinned);
+            touched_all.push(live_tv_touched);
+        }
+        let user = self.profile_key.clone();
         if snapshot.client_id.is_empty() { return None; }
         let previous = self.recorded.as_ref().or_else(|| snapshot.pins_for(&user));
-        let answers = plx_plex::plex::pins::answers(&libraries, &on, touched, previous);
+        let answers = plx_plex::plex::pins::answers(&libraries, &on, &touched_all, previous);
         let fresh = plx_plex::plex::pins::record(&user, asked, &libraries, &answers);
         let record = plx_plex::plex::pins::carry_forward(fresh, previous, &libraries);
         let owned: Vec<_> = libraries.iter().map(|lib|
             (lib.machine_id.to_owned(), lib.key, lib.household, lib.household_type)).collect();
-        let touched = touched.to_vec();
         let pending_user = user.clone();
-        let ticket = plx_plex::plex::session::queue_update_ticket(move |session| {
-            let libraries: Vec<_> = owned.iter().map(|(machine_id, key, household, household_type)|
-                plx_plex::plex::pins::LibRef { machine_id, key: *key, household: *household, household_type: *household_type }).collect();
-            let previous = session.pins_for(&user);
-            let answers = plx_plex::plex::pins::answers(&libraries, &on, &touched, previous);
-            let fresh = plx_plex::plex::pins::record(&user, asked, &libraries, &answers);
-            let merged = plx_plex::plex::pins::carry_forward(fresh, previous, &libraries);
-            let mut next = session.clone();
-            next.set_pins_for(&user, merged);
-            Some(next)
-        }).ok()?;
-        self.pending_pins = Some((pending_user, std::sync::Arc::new(std::sync::Mutex::new(PinWrite { ticket, saved: None }))));
+        self.preference_writes.prepare_account(snapshot);
+        let receipt = self.preference_writes.emit(&user, preferences_job::Edit::Pins {
+            libraries: owned, on, touched: touched_all, asked,
+        })?;
+        self.pending_pins = Some((pending_user, receipt));
         self.recorded = Some(record.clone());
         Some(record)
     }
@@ -2493,7 +3059,10 @@ impl BrowseState {
     fn apply_pins(&mut self, answers: &[(usize, bool)]) {
         self.observe_pin_write();
         let session = plx_plex::plex::session::peek();
-        self.apply_pins_from(answers, &session);
+        self.preference_writes.prepare(&plx_plex::plex::session::peek(), plx_plex::plex::session::tenure());
+        self.profile_key = plx_plex::plex::session::current_profile_key();
+        self.apply_pins_from(answers, None, &session);
+        test_support::run_preference_jobs(self.take_preference_jobs());
     }
     /// The editor's one commit: apply the rows it ANSWERED, and record exactly those.
     ///
@@ -2523,7 +3092,7 @@ impl BrowseState {
     /// it: [`record_pins_from`](Self::record_pins_from) answers `None` when the session it was handed
     /// has no `client_id` (or the queue refused the cycle), and the record still standing then is the
     /// one this commit meant to replace.
-    fn apply_pins_from(&mut self, answers: &[(usize, bool)], session: &plx_plex::plex::session::Session) {
+    fn apply_pins_from(&mut self, answers: &[(usize, bool)], live_tv: Option<bool>, session: &plx_plex::plex::session::Session) {
         let mut touched = vec![false; self.sections.len()];
         let mut changed = false;
         // A library the reader opened without its being a favourite (the Library's Sort & Filter
@@ -2542,12 +3111,20 @@ impl BrowseState {
                 *slot = true;
             }
         }
-        let produced = self.record_pins_from(true, &touched, session);
+        let live_tv_touched = live_tv.is_some();
+        if let Some(on) = live_tv {
+            if self.live_tv_pinned != on {
+                self.live_tv_pinned = on;
+                changed = true;
+            }
+        }
+        let produced = self.record_pins_from(true, &touched, live_tv_touched, session);
         if changed {
             self.repoint_cur(!current_had_pin);
             self.bump_sections_gen();
-            plx_machine::idle::invalidate();
+
         }
+        self.pin_commit = PinCommit { seq: self.pin_commit.seq.wrapping_add(1), recorded: produced.is_some() };
         // Reconcile the pending selection immediately. Until its receipt lands, a captured
         // older session must not undo the viewer's edits. This is not a durability claim.
         match produced {
@@ -2567,7 +3144,7 @@ impl BrowseState {
                 source.retry_cd = 0;
             }
         }
-        plx_machine::idle::invalidate();
+
     }
     fn apply_discovery(
         &mut self,
@@ -2578,7 +3155,7 @@ impl BrowseState {
         user: &str,
         adapter: &BrowseAdapter,
     ) -> crate::stores::StoreOutcome {
-        plx_machine::idle::invalidate();
+
         if epoch != self.table_epoch() {
             return Default::default();
         }
@@ -2603,8 +3180,9 @@ impl BrowseState {
                 match what {
                     SrcWhat::Sections(list) => {
                         let answered = list.is_some();
-                        self.append_sections_with(
-                            source_index, list.unwrap_or_default(), session, user);
+                        if let Some(list) = list {
+                            self.reconcile_sections_with(source_index, list, session, user);
+                        }
                         if let Some(source) = self.source_mut(source_index) {
                             source.sections_done = answered;
                             source.retry_cd = if answered { 0 } else { SRC_RETRY_CD };
@@ -2677,13 +3255,20 @@ impl BrowseState {
         self.sources = Vec::new();
         self.sections = Vec::new();
         self.states = Vec::new();
-        self.recorded = None;
+        if self.pending_pins.is_none() {
+            self.recorded = None;
+        }
+        self.order_record = None;
+        self.order_stored = false;
         self.remembered = Vec::new();
         self.view_memory = Default::default();
         self.tab_shape = u32::MAX;
         self.cur = 0;
         self.left = Vec::new();
         self.retry_cd = 0;
+        self.live_tv_channels = 0;
+        self.live_tv_source = None;
+        self.live_tv_pinned = true;
         // The read out belonged to the tables just dropped (its answer is epoch-gated and its
         // claim was cleared with the adapter's mailbox), so its record goes with them.
         self.hubs_flight = None;
@@ -2693,84 +3278,108 @@ impl BrowseState {
     fn reset_owned(&mut self, adapter: &BrowseAdapter) {
         self.reset_with(|| adapter.clear());
     }
-    pub fn sync_roster_owned(&mut self) -> RosterSync {
-        let generation = plx_plex::plex::session::visible_generation();
-        let session_changed = self.session_generation != generation;
-        self.session_generation = generation;
-        let live: Vec<ServerId> = plx_plex::plex::server_ids().collect();
-        // The Plex Home roster, read ONCE for the whole sync: `peek()` is a write-through cache
-        // over the persisted session (`plex/CLAUDE.md`), so this is a lock and an `Arc` clone
-        // rather than a file read — but it is still per sync and not per source.
-        let session = plx_plex::plex::session::peek();
-        let household = session.household_ids();
-        let retire_adapter = self.sources.iter().any(|source| !live.contains(&source.sid));
-        let mut changed = retire_adapter;
+    pub fn sync_roster_owned(&mut self, input: &BrowseRosterInput<'_>) -> RosterSync {
+        self.preference_writes.prepare(input.session, input.tenure);
+        let keys = input.keys;
+        let seat_seated = matches!(input.seat, plx_plex::plex::session::Seat::Seated { .. });
+        let session_changed = self.session_generation != input.visible_generation
+            || self.roster_profile_key != input.profile_key || self.session_settled != input.settled
+            || self.roster_seat_seated != seat_seated;
+        if self.roster_profile_key != input.profile_key {
+            self.roster_profile_key.clear();
+            self.roster_profile_key.push_str(input.profile_key);
+        }
+        self.session_generation = input.visible_generation;
+        let current_changed = self.current_sid != keys.current();
+        self.current_sid = keys.current();
+        if self.profile_key != input.profile_key {
+            self.profile_key.clear();
+            self.profile_key.push_str(input.profile_key);
+        }
+        self.session_settled = input.settled;
+        self.roster_seat_seated = seat_seated;
+        let live_tv_changed = self.live_tv_channels != input.live_tv_channels
+            || self.live_tv_source != input.live_tv_source;
+        let retire_adapter = self.sources.iter().any(|source| !keys.slots().any(|sid| sid == source.sid));
+        let mut changed = retire_adapter || current_changed || live_tv_changed;
         // Did any source change SIDE of the household line in this pass? That, and not a changed
         // `ServerFacts`, is what the pin defaults and the tab destination are derived from.
         let mut reclassified = false;
         if retire_adapter {
             self.reset_with(|| {});
         }
+        if live_tv_changed || retire_adapter {
+            self.live_tv_channels = input.live_tv_channels;
+            self.live_tv_source = input.live_tv_source;
+            if live_tv_changed && !retire_adapter {
+                self.bump_sections_gen();
+            }
+        }
         let known = self.sources.len();
-        for sid in live {
+        for sid in keys.slots() {
             match self.sources.iter().position(|source| source.sid == sid) {
                 Some(index) => {
-                    let now = plx_plex::plex::client_for(sid);
-                    let client_addr = now.map_or(0, |client| client as *const _ as usize);
-                    let token_gen = now.map_or(0, |client| client.token_gen());
+                    let client_key = keys.key(sid);
                     let mut changes = 0;
                     let source = &mut self.sources[index];
-                    if source.client_addr != client_addr || source.token_gen != token_gen {
-                        source.client_addr = client_addr;
-                        source.token_gen = token_gen;
+                    if source.client_key != client_key {
+                        source.client_key = client_key;
                         source.sections_done = false;
                         source.counts_done = false;
                         source.retry_cd = 0;
                         changes += 1;
                     }
-                    if let Some((state, tier)) = source_snapshot(sid) {
+                    if let Some((state, tier)) = source_snapshot(keys, sid) {
                         if source.state != state || source.tier != tier {
                             source.state = state;
                             source.tier = tier;
                             changes += 1;
                         }
                     }
-                    if let Some(facts) = plx_plex::plex::server_facts(sid) {
+                    if let Some(facts) = keys.facts(sid).and_then(|facts| facts.described) {
+                        // Preserve M4 policy: credit follows corrections; a machine name only fills once.
                         if source.name.is_empty() && !facts.name.is_empty() {
-                            source.name = facts.name.clone();
+                            source.name.clone_from(&facts.name);
                             changes += 1;
                         }
                         if source.handle != facts.handle || source.owned != facts.owned
                             || source.home != facts.home || source.owner_id != facts.owner_id {
-                            source.handle = facts.handle.clone();
+                            source.handle.clone_from(&facts.handle);
                             source.owned = facts.owned;
                             source.home = facts.home;
                             source.owner_id = facts.owner_id;
                             changes += 1;
                         }
+                    } else if !source.owned || source.home || source.owner_id != 0 || !source.handle.is_empty() {
+                        source.owned = true;
+                        source.home = false;
+                        source.owner_id = 0;
+                        source.handle.clear();
+                        changes += 1;
                     }
                     // Derived AFTER the evidence above lands, and unconditionally: the roster this
                     // is graded against arrives on its own schedule, so an unchanged `ServerFacts`
                     // does not mean an unchanged verdict.
-                    let household_now = household_verdict(source, &household);
+                    let household_now = input.household(source);
                     if source.household != household_now {
                         source.household = household_now;
                         reclassified = true;
                         changes += 1;
                     }
-                    let machine_id = machine_of(sid);
+                    let machine_id = keys.machine_of(sid).unwrap_or("");
                     if source.machine_id != machine_id {
-                        source.machine_id = machine_id;
+                        source.machine_id.clear();
+                        source.machine_id.push_str(machine_id);
                         changes += 1;
                     }
                     self.src_facts_gen = self.src_facts_gen.wrapping_add(changes);
                     if changes != 0 {
                         changed = true;
-                        plx_machine::idle::invalidate();
+
                     }
                 }
                 None => {
-                    let facts = plx_plex::plex::server_facts(sid);
+                    let facts = keys.facts(sid).and_then(|facts| facts.described);
                     let owned = facts.map(|facts| facts.owned).unwrap_or(true);
                     // An undescribed slot is the session's own server (`servers::describe_name`
                     // says why that is not a guess), so it carries no third-party evidence.
@@ -2779,19 +3388,15 @@ impl BrowseState {
                     let (name, handle) = facts.map(|facts| {
                         (facts.name.clone(), facts.handle.clone())
                     }).unwrap_or_default();
-                    let Some((state, tier)) = source_snapshot(sid) else { continue };
+                    let (state, tier) = source_snapshot(keys, sid).unwrap_or((SourceState::NotProbed, None));
                     self.sources.push(BrowseSource {
                         sid,
-                        client_addr: plx_plex::plex::client_for(sid)
-                            .map_or(0, |client| client as *const _ as usize),
-                        token_gen: plx_plex::plex::client_for(sid)
-                            .map_or(0, |client| client.token_gen()),
-                        machine_id: machine_of(sid),
+                        client_key: keys.key(sid),
+                        machine_id: keys.machine_of(sid).unwrap_or("").to_owned(),
                         owned, home, owner_id,
-                        household: plx_plex::plex::is_household(
-                            plx_plex::plex::GrantEvidence { owned, home, owner_id }.grant(),
-                            &household,
-                        ),
+                        household: owned
+                            || (home && !input.session.home_users.iter().any(|user| user.id != 0))
+                            || (owner_id != 0 && input.session.home_users.iter().any(|user| user.id == owner_id)),
                         name, handle, state, tier,
                         sections_done: false, counts_done: false, retry_cd: 0,
                     });
@@ -2803,7 +3408,50 @@ impl BrowseState {
         if self.sources.len() != known {
             plx_base::eventlog::log(&format!("browse: roster now {} source(s)", self.sources.len()));
         }
-        if reclassified || session_changed {
+        if input.settled {
+            let catalog = plx_plex::plex::session::stored_server_catalog(input.session, input.seat);
+            if !catalog.is_empty() {
+                let first_seeded = self.sections.len();
+                for (src_idx, source) in self.sources.iter().enumerate() {
+                    if source.sections_done
+                        || source.machine_id.is_empty()
+                        || self.sections.iter().any(|sec| sec.src == src_idx)
+                    {
+                        continue;
+                    }
+                    let Some(entry) = catalog.iter().find(|c| c.machine_id == source.machine_id) else {
+                        continue;
+                    };
+                    for sec in &entry.sections {
+                        let Some(kind) = SecKind::from_wire(&sec.kind) else { continue };
+                        if self.sections.iter().any(|s| s.src == src_idx && s.key == sec.key) {
+                            continue;
+                        }
+                        self.sections.push(BrowseSection {
+                            src: src_idx,
+                            key: sec.key,
+                            title: sec.title.clone(),
+                            kind,
+                            count: -1,
+                            pinned: false,
+                        });
+                        self.states.push(SecState::default());
+                    }
+                }
+                if self.sections.len() > first_seeded {
+                    self.resolve_pins_from(input.session, input.profile_key);
+                    if self.cur() >= first_seeded {
+                        self.repoint_cur(false);
+                    }
+                    for index in first_seeded..self.sections.len() {
+                        self.seed_saved_view(index);
+                    }
+                    self.bump_sections_gen();
+                    changed = true;
+                }
+            }
+        }
+        if reclassified || session_changed || live_tv_changed || retire_adapter {
             // **A source changed sides, so the WHOLE pin table is re-resolved** — `pins::resolve`
             // is a whole-table function on purpose (its own doc: the never-empty floor is a
             // question about the table, not about a row), and one source's reclassification moves
@@ -2818,8 +3466,8 @@ impl BrowseState {
             // without a cache of its own. It bumps only when a row actually MOVED — a
             // reclassification that moves none publishes nothing new to the section table, and
             // the source facts it did move have their own generation, bumped above.
-            if plx_plex::plex::session::peek_settled().is_some() {
-                self.reconcile_pins_from(&session, &plx_plex::plex::session::current_profile_key());
+            if input.settled {
+                self.reconcile_pins_from(input.session, input.profile_key);
             }
             changed = true;
         }
@@ -2831,8 +3479,39 @@ impl BrowseState {
             source.sections_done = false;
             source.counts_done = false;
         }
-        plx_machine::idle::invalidate();
+
     }
+    /// Keep admission separate from visible damage. Want/Genres only ask for work; Letters can
+    /// also select a different cached calendar rail when the host's date appears or disappears.
+    pub fn run_owned_outcome(
+        &mut self,
+        adapter: &Arc<BrowseAdapter>,
+        cmd: crate::stores::browse::BrowseCmd,
+        keys: &ClientKeys,
+        session: &plx_plex::plex::session::Session,
+        jobs: &mut Vec<crate::stores::StoreJob>,
+    ) -> crate::stores::browse::CommandOutcome {
+        use crate::stores::browse::{BrowseCmd, CommandOutcome, LibraryWork};
+        let request_only = matches!(&cmd, BrowseCmd::Addressed {
+            work: LibraryWork::Want { .. } | LibraryWork::Genres, ..
+        });
+        let letters = matches!(&cmd, BrowseCmd::Addressed { work: LibraryWork::Letters { .. }, .. });
+        let shown = |owner: &Self| owner.cur_state().zip(owner.section_kind(owner.cur()))
+            .and_then(|(state, kind)| state.shown_bands(kind)).cloned();
+        let before = if letters { shown(self) } else { None };
+        let accepted = self.run_owned(adapter, cmd, keys, session, jobs);
+        let changed = if letters {
+            match (before, shown(self)) {
+                (Some(before), Some(after)) => !Arc::ptr_eq(&before, &after),
+                (None, None) => false,
+                _ => true,
+            }
+        } else {
+            accepted && !request_only
+        };
+        CommandOutcome { accepted, changed }
+    }
+
     pub fn run_owned(
         &mut self,
         adapter: &Arc<BrowseAdapter>,
@@ -2841,16 +3520,17 @@ impl BrowseState {
         session: &plx_plex::plex::session::Session,
         jobs: &mut Vec<crate::stores::StoreJob>,
     ) -> bool {
+        self.preference_writes.prepare_account(session);
         use crate::stores::browse::BrowseCmd;
         match cmd {
             BrowseCmd::Discovery(result) => {
-                record::apply_to(self, adapter, &result, session,
-                    &plx_plex::plex::session::current_profile_key()).changed
+                let profile = self.profile_key.clone();
+                record::apply_to(self, adapter, &result, session, &profile).changed
             }
             BrowseCmd::Addressed { target, work } => {
                 self.addressed_with_adapter(adapter, target, work, keys, jobs)
             }
-            BrowseCmd::RetrySource { epoch, sid } => self.retry_source(epoch, sid),
+            BrowseCmd::RetrySource { epoch, sid } => self.retry_source(epoch, sid, keys.current()),
             #[cfg(any(test, feature = "test-support"))]
             BrowseCmd::SetCur(index) => {
                 self.set_cur(index);
@@ -2866,10 +3546,12 @@ impl BrowseState {
                 self.recheck_shares();
                 true
             }
-            BrowseCmd::ApplyPins(edits) => {
-                self.apply_pins_from(&edits, session);
+            BrowseCmd::ApplyPins { libs, live_tv } => {
+                self.apply_pins_from(&libs, live_tv, session);
                 true
             }
+            BrowseCmd::SetLibraryOrder(libs) => self.set_library_order_from(libs, session),
+            BrowseCmd::ResetLibraryOrder => self.reset_library_order_from(session),
             BrowseCmd::RetryDiscovery => {
                 self.retry_discovery();
                 true
@@ -2921,7 +3603,7 @@ impl BrowseState {
         if adapter.src_fetching.busy() {
             return;
         }
-        let ready = |source: &BrowseSource| source.retry_cd == 0;
+        let ready = |source: &BrowseSource| source.retry_cd == 0 && keys.key(source.sid).is_some();
         let mut pick = self.sources.iter().enumerate().find_map(|(index, source)| {
             (ready(source) && !source.sections_done).then(|| {
                 (index, source.sid, SrcJob::Sections, source.name.is_empty())
@@ -2993,8 +3675,8 @@ impl BrowseState {
             adapter.src_result.lock().unwrap_or_else(|e| e.into_inner()).take()
         });
         let Some((epoch, source, landing)) = taken else { return Default::default() };
-        self.apply_discovery(epoch, source, landing, session,
-            &plx_plex::plex::session::current_profile_key(), adapter)
+        let profile = self.profile_key.clone();
+        self.apply_discovery(epoch, source, landing, session, &profile, adapter)
     }
     /// `#[track_caller]`: the paced dump keys a landing's claim by CALL SITE, and the genre and
     /// letters mailboxes both come through here, so the wrapper must hand its caller's site on
@@ -3011,7 +3693,7 @@ impl BrowseState {
         let taken = crate::stores::take_landing_owed(gate, crate::stores::StoreId::Browse,
             || fetch.busy(), || fetch.take());
         let Some(result) = taken else { return false };
-        plx_machine::idle::invalidate();
+
         if result.epoch != self.table_epoch() {
             return false;
         }
@@ -3171,7 +3853,7 @@ impl BrowseState {
         let page = crate::stores::take_landing_owed(gate, crate::stores::StoreId::Browse,
             || adapter.page.busy(), || adapter.page.take());
         if let Some(result) = page {
-            plx_machine::idle::invalidate();
+
             if let Some(source) = self.sections.get(result.sec).map(|section| section.src) {
                 let client = result.client;
                 let token_gen = result.token_gen;
@@ -3184,7 +3866,12 @@ impl BrowseState {
                             self.retry_cd = 120;
                             if result.gen == self.query_gen() {
                                 if let Some(state) = self.state_mut(result.sec) {
-                                    if !state.relist && state.fetch != SecFetch::Failed {
+                                    // A re-list that fails leaves the rows it was replacing on screen,
+                                    // so its failure is not the section's. A FIRST read holds none: with
+                                    // a re-list owed (`listings_changed` during the read) the failure is
+                                    // still the screen's to show, or the grid spins through every retry.
+                                    let relisting_held_rows = state.relist && state.total >= 0;
+                                    if !relisting_held_rows && state.fetch != SecFetch::Failed {
                                         state.fetch = SecFetch::Failed;
                                         changed = true;
                                     }
@@ -3465,16 +4152,16 @@ fn fetch_listing_page(
     ListingPage { items, total, sorts, restored, genres, genre, resolved }
 }
 
-/// Bumped whenever the section table's SHAPE changes — a source's sections appended, or the whole
-/// table wiped by [`reset`]. Label/measurement caches keyed on the table (the tab strip's pill
-/// widths, the rail's letters) invalidate on it. Because the table only ever GROWS, a cache keyed
-/// on this is complete: no existing entry can have changed under it.
-/// The table's IDENTITY epoch — bumped by [`reset`] and by nothing else, i.e. exactly when the
-/// signed-in account changes and every index in the table stops meaning what it meant.
+/// Bumped whenever the section table's SHAPE changes — a source's sections seeded/reconciled,
+/// appended, or the whole table wiped by [`reset`]. Label/measurement caches keyed on the table
+/// (the tab strip's pill widths, the rail's letters) invalidate on it.
+/// The table's IDENTITY epoch — bumped on [`reset`] and when live reconciliation prunes stale
+/// seeded rows and shifts indices (`reconcile_sections_with`), i.e. whenever existing section
+/// indices stop referring to the same entries.
 ///
-/// Landings blamed on a section INDEX gate on this rather than on the section-shape generation: an APPEND from
-/// one source must not discard a landing in flight for another, and it cannot invalidate one
-/// either, because appending never moves an existing index.
+/// Landings blamed on a section INDEX gate on this (and `query_gen`) rather than only on
+/// section-shape generation: appending from one source must not discard a landing in flight for
+/// another, whereas a reset or prune invalidates pre-shift landings cleanly.
 /// Frames left before another page fetch may be asked for after a FAILED one (main-thread; pump
 /// decrements). Stops a fast-failing network from starting a worker per frame.
 
@@ -3548,8 +4235,27 @@ fn ensure_sections_with(
     state: &mut BrowseState,
     fetch: impl FnOnce(&plx_plex::plex::Client) -> Option<Vec<(i64, String, SecKind)>>,
 ) -> usize {
-    state.sync_roster_owned();
-    let cur_sid = plx_plex::plex::current_server();
+    state.observe_pin_write();
+    let mut keys = ClientKeys::default();
+    keys.refill_roster(
+        plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
+        plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
+        plx_plex::plex::client_for, plx_plex::plex::server_facts,
+        plx_plex::plex::server_probe_result,
+    );
+    let session = plx_plex::plex::session::peek();
+    let profile_key = plx_plex::plex::session::current_profile_key();
+    let seat = plx_plex::plex::session::current_seat();
+    let input = BrowseRosterInput { tenure: 0,
+        keys: &keys, session: &session,
+        visible_generation: plx_plex::plex::session::visible_generation(),
+        settled: plx_plex::plex::session::peek_settled().is_some(), profile_key: &profile_key,
+        seat: &seat,
+        live_tv_channels: 0,
+        live_tv_source: None,
+    };
+    state.sync_roster_owned(&input);
+    let cur_sid = keys.current();
     let Some(si) = state.sources().iter().position(|s| s.sid == cur_sid) else {
         return state.sections().len();
     };
@@ -3660,8 +4366,8 @@ impl SecKind {
     /// The same thing as a standalone label ("Films"), for a row whose count has not landed yet.
     pub fn plural(self) -> &'static str {
         match self {
-            SecKind::Movie => plx_platform::i18n::msg::browse_kind_films(),
-            SecKind::Show => plx_platform::i18n::msg::browse_kind_tv_shows_sentence(),
+            SecKind::Movie => plx_os::i18n::msg::browse_kind_films(),
+            SecKind::Show => plx_os::i18n::msg::browse_kind_tv_shows_sentence(),
         }
     }
 }
@@ -3699,7 +4405,7 @@ fn kind_offers_plays_sort(kind: SecKind) -> bool {
 /// feature exists for.
 fn with_plays_sort(mut sorts: Vec<SortEntry>, kind: SecKind) -> Vec<SortEntry> {
     if kind_offers_plays_sort(kind) && !sorts.iter().any(|sort| sort.key == PLAYS_SORT_KEY) {
-        sorts.push(plays_sort_entry(plx_platform::i18n::msg::browse_library_plays().into()));
+        sorts.push(plays_sort_entry(plx_os::i18n::msg::browse_library_plays().into()));
     }
     sorts
 }
@@ -3797,25 +4503,6 @@ pub const TAB_KINDS: [SecKind; 2] = [SecKind::Movie, SecKind::Show];
 // NEW profile's record — which is exactly why the resolve is a whole-table function rather than a
 // per-row default applied once at append.
 
-/// **The current profile's persisted answer, as last read from disk** — the half of the selection
-/// the section table cannot express.
-///
-/// The table only ever holds sources that have answered, while Home/Library/Search/Onboard
-/// enumerate the granted roster asynchronously. During that window a share can have no row here;
-/// `pms::feeds_home` must still recover its recorded answer by machine identity.
-/// Their answer is on disk keyed by machine, which is exactly the join that settles it.
-///
-/// `None` means "nothing has been read yet", never "nothing was recorded" — the same distinction
-/// [`library_pins`] and `Session::home_pins` both turn on. Written by [`resolve_pins_from`] and
-/// [`record_pins_from`], cleared by [`reset`]; never read from the file per frame.
-
-/// One source's `machineIdentifier` as the registry knows it, `""` while nobody has learned it.
-fn machine_of(sid: ServerId) -> String {
-    plx_plex::plex::client_for(sid)
-        .map(|c| c.machine_id().to_string())
-        .unwrap_or_default()
-}
-
 /// The section table as the pin rules see it, in table order.
 // ---- the Sources list's data, projected ------------------------------------------------------
 //
@@ -3850,6 +4537,21 @@ impl SrcGroup {
     pub fn reachable(&self) -> bool {
         !matches!(self.state, SourceState::Unreachable | SourceState::InsecureOnly)
     }
+}
+
+/// One favourite library (or Live TV) in Settings' Library order, in the order it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryOrderRow {
+    /// the section table index it opens, or Live TV
+    pub target: OrderTarget,
+    /// what an order command names it by, with [`Self::key`]; empty while the registry has not
+    /// learned the server's machine id, which is a row an order cannot record
+    pub machine_id: String,
+    pub key: i64,
+    pub title: String,
+    pub kind: OrderKind,
+    /// the owner's handle ("anna" for a friend's share); empty on your own server
+    pub handle: String,
 }
 
 /// One library row in the Sources list.
@@ -3918,7 +4620,20 @@ pub fn queue_discovery_for_owner_test(
     ok: bool,
 ) {
     plx_base::testlock::assert_held("discovery observation fixture");
-    let _ = state.sync_roster_owned();
+    let mut keys = ClientKeys::default();
+    keys.refill_roster(plx_plex::plex::current_server(), plx_plex::plex::server_roster_gen(),
+        plx_plex::plex::server_facts_gen(), plx_plex::plex::server_ids(),
+        plx_plex::plex::client_for, plx_plex::plex::server_facts, plx_plex::plex::server_probe_result);
+    let session = plx_plex::plex::session::peek();
+    let seat = plx_plex::plex::session::current_seat();
+    let _ = state.sync_roster_owned(&BrowseRosterInput { tenure: 0,
+        keys: &keys, session: &session, visible_generation: plx_plex::plex::session::visible_generation(),
+        settled: plx_plex::plex::session::peek_settled().is_some(),
+        profile_key: &plx_plex::plex::session::current_profile_key(),
+        seat: &seat,
+        live_tv_channels: 0,
+        live_tv_source: None,
+    });
     let si = state.sources.iter().position(|source| source.sid == client.id()).unwrap();
     let what = SrcWhat::Sections(ok.then(Vec::new));
     *adapter.src_result.lock().unwrap_or_else(|e| e.into_inner()) = Some((
@@ -4040,8 +4755,7 @@ pub fn seed_sources_for_owner_test(
             } else {
                 ServerId::from_raw(index as u16)
             },
-            client_addr: 0,
-            token_gen: 0,
+            client_key: None,
             machine_id: format!("mach-{index}"),
             owned: index == 0,
             home: false,
@@ -4076,8 +4790,7 @@ pub fn seed_pins_for_owner_test(state: &mut BrowseState, pinned: &[bool]) {
     state.reset_with(|| {});
     state.sources = vec![BrowseSource {
         sid: plx_plex::plex::current_server(),
-        client_addr: 0,
-        token_gen: 0,
+        client_key: None,
         machine_id: "mach-test".into(),
         owned: true,
         home: false,
@@ -4115,6 +4828,59 @@ pub fn set_pinned_for_owner_test(state: &mut BrowseState, index: usize, on: bool
     }
 }
 
+/// One library of a table described for [`library_order_publication`]: `(machine id, section key,
+/// title, kind, favourite)`.
+#[cfg(any(test, feature = "test-support"))]
+pub type TestLibrary<'a> = (&'a str, i64, &'a str, SecKind, bool);
+
+/// **A REAL store's publication of the Library order** over a table a test describes, for the page
+/// tests above this layer (which cannot reach the store's state): `libs` in the table's own order
+/// (each distinct machine id is one own server, in the order first seen; an empty machine id is a
+/// server whose id the registry has not learned), `record` the profile's order as `(machine id,
+/// key)` pairs, which may name libraries that are not favourites. `then` is an order the SAME store
+/// is then told to hold (`set_library_order_from`, the command a drop sends), so a test sees what
+/// the writer makes of it over the record it already had; empty for none. The rows, the server-order
+/// slots and the record state are what [`BrowseState`] publishes for them, not a fixture's guess.
+#[cfg(any(test, feature = "test-support"))]
+pub fn library_order_publication(libs: &[TestLibrary<'_>], record: &[(&str, i64)], then: &[(&str, i64)])
+    -> crate::stores::browse::DirectorySnapshot {
+    let mut session = plx_plex::plex::session::Session {
+        client_id: "order-client".into(), account_token: "order-account".into(), ..Default::default()
+    };
+    let mut state = BrowseState::default();
+    let mut machines: Vec<&str> = Vec::new();
+    for (machine, ..) in libs {
+        if !machines.contains(machine) { machines.push(machine); }
+    }
+    state.sources = machines.iter().map(|machine| a_source(machine, "", true)).collect();
+    state.preference_writes.prepare(&session, 0);
+    for (source, machine) in machines.iter().enumerate() {
+        let list: Vec<(i64, String, SecKind)> = libs.iter().filter(|lib| lib.0 == *machine)
+            .map(|(_, key, title, kind, _)| (*key, (*title).to_string(), *kind)).collect();
+        state.append_sections_with(source, list, &session, "");
+    }
+    for section in &mut state.sections {
+        let machine = state.sources[section.src].machine_id.as_str();
+        section.pinned = libs.iter().any(|lib| lib.0 == machine && lib.1 == section.key && lib.4);
+    }
+    // the record is SAVED (on the session, as a profile load finds it), so the order `then` is
+    // written over it the way a drop's command is: a pending write replaces an earlier pending one
+    // whole, and only a saved record is what the writer merges with
+    let user = state.profile_key.clone();
+    if !record.is_empty() {
+        let named: Vec<(String, i64)> = record.iter().map(|(machine, key)| ((*machine).to_string(), *key)).collect();
+        session.set_order_for(&user, &named);
+        state.load_remembered(&session, &user);
+    }
+    if !then.is_empty() {
+        let named: Vec<(String, i64)> = then.iter().map(|(machine, key)| ((*machine).to_string(), *key)).collect();
+        state.set_library_order_from(named, &session);
+    }
+    let mut snapshot = crate::stores::browse::DirectorySnapshot::default();
+    snapshot.capture_from(&mut state, &plx_plex::plex::ClientKeys::default());
+    snapshot
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn land_pin_for_owner_test(state: &mut BrowseState, pinned: bool) {
     plx_base::testlock::assert_held("an owned browse section table (land_pin_for_test)");
@@ -4137,8 +4903,7 @@ pub fn land_pin_for_owner_test(state: &mut BrowseState, pinned: bool) {
 pub fn a_source(name: &str, handle: &str, reachable: bool) -> BrowseSource {
     BrowseSource {
         sid: ServerId::UNSET,
-        client_addr: 0,
-        token_gen: 0,
+        client_key: None,
         // the machine id doubles as the fixture's identity, and OWNERSHIP follows the handle
         // here (a fixture, not the product rule — `sync_roster` takes `owned` from the roster,
         // because a share whose `sourceTitle` plex.tv did not send is still a share)
@@ -4201,8 +4966,7 @@ pub fn seed_registered_table_for_owner_test(
         let source = state.source_mut(index).unwrap();
         source.sid = sid;
         source.machine_id = client.machine_id().to_owned();
-        source.client_addr = client as *const _ as usize;
-        source.token_gen = client.token_gen();
+        source.client_key = Some(plx_plex::plex::ClientKey::of(client));
         plx_plex::plex::describe_server(sid, &source.name, &source.handle,
             plx_plex::plex::GrantEvidence {
                 owned: source.owned, home: source.home, owner_id: source.owner_id,
@@ -4243,6 +5007,26 @@ pub fn seed_letter_counts_for_owner_test(
                 .collect(),
         );
     }
+}
+
+/// Seed a cached calendar rail, optionally hidden while the host has no date.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_calendar_bands_for_owner_test(state: &mut BrowseState, counted: bands::Day, today: Option<bands::Day>) {
+    plx_base::testlock::assert_held("an owned calendar rail");
+    let current = state.cur();
+    let section = state.state_mut(current).expect("a current section");
+    section.sorts = Arc::new(vec![SortEntry {
+        key: "addedAt".into(), desc_key: String::new(), title: "Date added".into(), default_desc: true,
+    }]);
+    section.sort_idx = 0;
+    section.sort_desc = true;
+    section.today = Some(counted);
+    let key = section.bands_key(bands::BandFamily::DateAdded);
+    let ladder = bands::plan(bands::BandFamily::DateAdded, counted, counted[0]);
+    let counts: Vec<u32> = (1..=ladder.len() as u32).collect();
+    let rail = bands::BandRail::new(&ladder, &counts, 400).expect("trusted calendar bands");
+    section.land_bands(key, Some(rail));
+    section.today = today;
 }
 
 /// The current section's A-Z counts are owed again (the registered fixture table lands them done).
@@ -4479,7 +5263,7 @@ mod localized_type_tests {
 
     #[test]
     fn library_type_titles_translate_without_changing_the_pms_query_type() {
-        use plx_platform::i18n::{LocaleContext, Preference};
+        use plx_os::i18n::{LocaleContext, Preference};
         for (preference, expected) in [
             (Preference::En, ["Movies", "Collections", "TV Shows", "Seasons", "Episodes", "Collections"]),
             (Preference::Es, ["Películas", "Colecciones", "Series", "Temporadas", "Episodios", "Colecciones"]),
@@ -4507,3 +5291,10 @@ mod view_ledger_tests;
 #[cfg(test)]
 #[path = "browse_membership_tests.rs"]
 mod membership_tests;
+
+#[cfg(test)]
+mod roster_input_tests;
+
+#[cfg(test)]
+#[path = "browse_library_order_tests.rs"]
+mod library_order_tests;

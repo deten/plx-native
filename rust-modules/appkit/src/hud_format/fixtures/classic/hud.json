@@ -20,7 +20,7 @@
         ] } }
       ] },
       { "id": "bar", "when": "!sections", "chrome": "steady", "gap_before": 26, "cells": [
-        { "align": "start", "playbar": { "w": "fill", "fill": "TEXT_PRIMARY", "track": "RAIL_TRACK", "thickness": 8, "clock_size": "CAPTION" } }
+        { "align": "start", "playbar": { "w": "fill", "fill": "TEXT_PRIMARY", "track": "RAIL_TRACK", "thickness": 8, "clock_size": "CAPTION", "end_time_width": 320 } }
       ] },
       { "id": "chapters", "when": "panel.chapters", "cells": [
         { "align": "start", "strip": { "bind": "chapters", "w": "fill", "card_w": 288, "card_h": 162, "gap": 24, "radius": 10,
@@ -59,6 +59,7 @@
     ],
     "up_next": { "replaces": [ "row" ], "band": "top", "align": "end", "still": true, "caption": true,
                  "watch_credits": { "rest": "film", "focus": "accent" }, "play_next": { "rest": "film", "focus": "accent" },
-                 "countdown": "fill_sweep" }
+                 "countdown": "fill_sweep" },
+    "live": { "inset": 96, "x_inset": 96, "scrim": 520, "title_width": 1200, "progress_width": 560 }
   }
 }

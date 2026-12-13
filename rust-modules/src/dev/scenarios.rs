@@ -31,6 +31,10 @@
 //! [`rec_trigger`] / [`recplay_trigger`] below, for the same reason every other read in this crate
 //! goes through one door. The DIAG list itself stays in `dev.rs`.
 
+//! Metadata M4 is an intentional later exception to the historical PURE MOVE above: its source
+//! trigger is captured at Detail execution rather than first draw; its extracted stand-in host
+//! preserves the full TLS origin, resolve pin and connection facts during fallback registration.
+
 use crate::app::App;
 use crate::app::run::Frame;
 use plx_screens::registry::AppArg;
@@ -38,6 +42,9 @@ use plx_screens::registry::HomeCmd;
 use plx_machine::machine::{Key, Tick};
 use std::os::raw::c_int;
 
+mod metadata;
+#[allow(unused_imports)]
+pub(crate) use metadata::{metadata_alt_stand_in, metadata_source, metadata_source_scripted, with_metadata_source};
 pub(crate) mod bench;
 pub(crate) mod screenshot;
 #[cfg(feature = "devtriggers")]
@@ -138,6 +145,7 @@ pub(crate) struct Scenarios {
     /// `/tmp/plxnative-play=<rk>` between its ASYNC request and the landing it plays from:
     /// `(server, ratingKey, the frame clock at which the wait gives up)`. See [`play_arm`].
     pub(crate) play_await: Option<(plx_plex::plex::ServerId, String, u32)>,
+    pub(crate) play_resume_ns: Option<i64>,
     pub(crate) menu_tried: bool,
     pub(crate) menupick_tried: bool,
     /// dev: the row `/tmp/plxnative-menupick` still owes the track menu, as its RAW second field
@@ -276,10 +284,11 @@ pub(crate) fn arm_glassload(glass: &mut plx_ui::frame::glass::GlassPlan) {
 }
 
 /// `/tmp/plxnative-navblur` — the blurred-route-transition prototype.
-pub(crate) fn arm_navblur(glass: &mut plx_ui::frame::glass::GlassPlan) {
+pub(crate) fn arm_navblur(glass: &mut plx_ui::frame::glass::GlassPlan) -> bool {
     if let Some(v) = plx_base::devtrig::read("navblur") {
         glass.configure_navblur(&v);
     }
+    glass.blur_dissolve()
 }
 
 /// `/tmp/plxnative-overdraw` — the CPU-side per-draw-class overdraw ledger.
@@ -305,22 +314,14 @@ pub(crate) fn arm_cardsplit() {
     if plx_base::devtrig::flag("nocardsplit") {
         plx_gfx::overdraw::set_card_split(false);
     }
-    // `/tmp/plxnative-nopreviewcache` draws the Under posters preview live every frame (as before
-    // `gfx::region_paint`); `/tmp/plxnative-previewsnap` puts the cached quad on whole pixels.
+    // `/tmp/plxnative-nopreviewcache` draws every cached region live every frame (the Under posters
+    // preview and Home's parked backdrop, as before `gfx::region_paint`); `/tmp/plxnative-previewsnap`
+    // puts the cached quad on whole pixels.
     if plx_base::devtrig::flag("nopreviewcache") {
         plx_gfx::overdraw::set_region_cache(false);
     }
     if plx_base::devtrig::flag("previewsnap") {
         plx_gfx::overdraw::set_region_snap(true);
-    }
-}
-
-/// `/tmp/plxnative-heroground` — the one-pass hero ground A/B.
-pub(crate) fn arm_heroground() {
-    if plx_base::devtrig::flag("heroground") {
-        plx_ui::widgets::set_hero_ground(true);
-        #[cfg(feature = "devtriggers")]
-        plx_base::eventlog::log("hero: one-pass ground ENABLED by /tmp/plxnative-heroground");
     }
 }
 
@@ -355,9 +356,9 @@ pub(crate) fn arm_cpuprof() {
 }
 
 /// `/tmp/plxnative-noidle` — turn the whole-frame present gate off.
-pub(crate) fn arm_noidle() {
+pub(crate) fn arm_noidle(present: &mut plx_machine::present::Present) {
     if plx_base::devtrig::flag("noidle") {
-        plx_machine::idle::set_enabled(false);
+        present.set_enabled(false);
         #[cfg(feature = "devtriggers")]
         plx_base::eventlog::log("idle: present gate DISABLED by /tmp/plxnative-noidle");
     }
@@ -761,7 +762,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
     let ready = if boot.waiting_person {
         app.pages.nav.top_page().is_some_and(|entry| {
             let AppArg::Content(ContentArg::Person { sid, key, .. }) = &entry.arg else { return false };
-            app.bridge.person_view().current().is_some_and(|p| p.sid == *sid && p.key == *key
+            app.runtime.person_view().current().is_some_and(|p| p.sid == *sid && p.key == *key
                 // **The BIO sheet waits for the person, not for the CREDITS.** The filmography
                 // needs `credited`/`landed` because it is a list of them; the biography needs the
                 // person's own facts, which the header already has. Requiring the credits here
@@ -773,7 +774,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
                 && (boot.bio || (p.credited && p.landed)))
         })
     } else {
-        let meta = app.bridge.metadata_view();
+        let meta = app.runtime.metadata_view();
         let loaded = meta.current().map(|d|
             (d.sid, d.rk.as_str(), d.seasons.get(d.cur_season).map(|s| s.index)));
         boot.is_top(&app.pages)
@@ -799,7 +800,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
             .and_then(|e| e.inst.as_ref())
             .and_then(|i| i.screen.as_any())
             .and_then(|a| a.downcast_ref::<plx_screens::person::PersonScreen>())
-            .is_some_and(|page| page.bio_available(app.bridge.person_view()));
+            .is_some_and(|page| page.bio_available(app.runtime.person_view()));
         if let (Some(host), true) = (app.pages.top_page(), available) {
             bridge::open_content_panel(
                 &mut app.pages,
@@ -841,7 +842,7 @@ pub(crate) fn advance_content_boot(app: &mut App, fr: &Frame) {
             // page would refuse: availability is the PAGE's answer about the page's own item.
             if let Some(pg) = app.boot_initial.is_none().then(|| plx_base::devtrig::read("tracks")).flatten() {
                 let host = app.pages.top_page();
-                let meta = app.bridge.metadata_view();
+                let meta = app.runtime.metadata_view();
                 let available = app
                     .pages
                     .nav
@@ -947,11 +948,11 @@ mod track_memory_arm_tests {
             arm_track_memory("");
             assert_eq!(held(""), 2, "nothing is armed, so nothing is forgotten");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "keep").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "keep");
             arm_track_memory("");
             assert_eq!(held(""), 2, "an unrecognised value is ignored, not guessed at");
 
-            std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+            plx_base::devtrig::write_test_file("trackmemory", "clear");
             arm_track_memory("kid");
             assert_eq!(held(""), 2, "a profile that is not the seated one clears nothing");
 
@@ -979,7 +980,7 @@ mod track_memory_arm_tests {
 
         plx_base::devtrig::with_private_triggers(|| {
             let arm = |value: &str, user: &str| {
-                std::fs::write(plx_base::devtrig::path("trackmemory"), value).unwrap();
+                plx_base::devtrig::write_test_file("trackmemory", value);
                 arm_track_memory(user);
             };
             for refused in ["fill:0", &format!("fill:{}", cap + 1), "fill:many", "fill:-3"] {
@@ -1232,13 +1233,13 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
                 let pidx = plx_base::devtrig::read("playidx")
                     .and_then(|s| s.parse::<c_int>().ok())
                     .unwrap_or(0);
-                let snapshot = app.bridge.hubs_snapshot();
+                let snapshot = app.runtime.bridge(&mut app.bridge).hubs_snapshot();
                 let pmm = usize::try_from(pidx).ok().and_then(|i| {
                     let (hub, col) = (i / crate::app::COLS as usize, i % crate::app::COLS as usize);
                     snapshot.view().hub(hub).and_then(|h| h.items.get(col))
                 });
                 if let Some(pmm) = pmm {
-                    let requested = plx_media::route::request_play_movie(&mut app.player.session, app.bridge.metadata_mut(), crate::app::playback::start_caps(), pmm, &crate::app::playback::movie_ctx(pmm), None);
+                    let requested = plx_media::route::request_play_movie(&mut app.player.session, app.runtime.metadata_mut(), crate::app::playback::start_caps(), pmm, &crate::app::playback::movie_ctx(pmm), None);
                     if requested {
                         // ASYNC (phase 11): nothing here reads `metadata::current()` — the play
                         // plan came from the catalog row itself. The detail is wanted only so the
@@ -1246,7 +1247,7 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
                         // `install_landed_detail` calls the same `sync_now_playing` the blocking
                         // load did. So there is nothing to wait for, and no reason to spend two
                         // PMS round trips of the SDL thread on the frame that starts a playback.
-                        app.bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid: pmm.sid, rk: pmm.rk.to_string() });
+                        app.runtime.bridge(&mut app.bridge).metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid: pmm.sid, rk: pmm.rk.to_string() });
                     }
                     requested
                 } else {
@@ -1261,33 +1262,40 @@ fn autoplay_arm(app: &mut App, fr: &mut Frame) {
                     HUD_HEADLESS_MS,
                     None,
                     &mut app.pages,
-                    &mut app.bridge,
+                    &mut app.runtime.bridge(&mut app.bridge),
                 );
             }
         }
     }
 }
 
+fn direct_nav_route_ready(route: &AppArg) -> bool {
+    !matches!(route, AppArg::Player | AppArg::Login | AppArg::Profiles)
+}
+
 fn grid_library_search_heroidx_arm(app: &mut App, _fr: &mut Frame) {
-    if !app.scenarios.grid_tried && _fr.now.wrapping_sub(app.t0) > 400 {
+    if !app.scenarios.grid_tried
+        && direct_nav_route_ready(&app.route())
+        && _fr.now.wrapping_sub(app.t0) > 400
+    {
         app.scenarios.grid_tried = true;
         // `grid` alone (or `itemmenu`) seats the first card; `grid=<row>,<col>` any other.
         if let Some(v) = plx_base::devtrig::read("grid").or_else(|| plx_base::devtrig::flag("itemmenu").then(String::new)) {
             let (row, col) = screenshot::parse_cell(&v).unwrap_or((0, 0));
-            app.bridge.home_command(HomeCmd::FocusGrid { row, col });
+            app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::FocusGrid { row, col });
         }
         if let Some(s) = plx_base::devtrig::read("library") {
             let kind = match s.parse::<usize>().unwrap_or(0) {
                 1 => plx_data::stores::browse::SecKind::Show,
                 _ => plx_data::stores::browse::SecKind::Movie,
             };
-            app.bridge.enter_library(kind);
+            app.runtime.bridge(&mut app.bridge).enter_library(kind);
             // Same pill semantics as the search trigger above: boot has already rooted Home,
             // so this is `SelectTab`, not a `Root` that would discard it.
             crate::app::bridge::nav_select_tab(&mut app.pages, AppArg::Library);
         }
         if let Some(q) = plx_base::devtrig::read("search") {
-            apply_search_boot_trigger(&q, &mut app.pages, &mut app.bridge);
+            apply_search_boot_trigger(&q, &mut app.pages, &mut app.runtime.bridge(&mut app.bridge));
         }
         // `/tmp/plxnative-watchlist` — boot straight onto the Watchlist page (`SelectTab`, as the
         // Library and Search triggers above). Pair it with `plxnative-discover=<mock url>` (or a
@@ -1306,51 +1314,84 @@ fn grid_library_search_heroidx_arm(app: &mut App, _fr: &mut Frame) {
         }
         if let Some(s) = plx_base::devtrig::read("heroidx") {
             if let Ok(n) = s.parse::<c_int>() {
-                app.bridge.home_command(HomeCmd::SelectHero(n));
+                app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::SelectHero(n));
             }
         }
         // `/tmp/plxnative-heropin=<n>` — `heroidx`, then HOLD that billboard (no auto-advance):
         // the screenshot pipeline's pin, so a settled capture shows the slot its scene named.
         if let Some(s) = plx_base::devtrig::read("heropin") {
             if let Ok(n) = s.parse::<c_int>() {
-                app.bridge.home_command(HomeCmd::PinHero(n));
+                app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::PinHero(n));
             }
         }
     }
+}
+
+/// The page a `plxnative-settings=<target>` boot target names, or `None` for a target this build does not know.
+/// `tests/manifest.json`'s `settings-*` fps scenes select on the heartbeat word of the page this returns, and
+/// `surface_navigation_tests` pins each of those words.
+pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::SettingsPage> {
+    use plx_screens::family::{PickerKind, PosterKind, SettingsPage};
+    Some(match target {
+        "" | "root" => SettingsPage::Root,
+        "home" => SettingsPage::Favourites,
+        "privacy" => SettingsPage::Privacy,
+        "legal" => SettingsPage::Legal,
+        "language" => SettingsPage::Language,
+        "contribute" => SettingsPage::Contribute,
+        "playback" => SettingsPage::Playback,
+        // root → Playback → the Quality picker (`SettingsPage::boot_trail`; BACK dismisses the surface, see there).
+        "picker-quality" => SettingsPage::Picker(PickerKind::Quality),
+        "picker-next-episode" => SettingsPage::Picker(PickerKind::NextEpisode),
+        "picker-deck-press" => SettingsPage::Picker(PickerKind::DeckPress),
+        "picker-hdr-overlay" => SettingsPage::Picker(PickerKind::HdrOverlay),
+        // root → the Interface resolution picker
+        "picker-resolution" => SettingsPage::Picker(PickerKind::UiResolution),
+        "picker-layout" => SettingsPage::Picker(PickerKind::Layout),
+        "picker-detail-autoplay" => SettingsPage::Picker(PickerKind::DetailAutoplay),
+        "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
+        "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
+        "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
+        "picker-skip-interval" => SettingsPage::Picker(PickerKind::SkipInterval),
+        "picker-remote-control" => SettingsPage::Picker(PickerKind::RemoteControl),
+        // root → Playback → the Player HUD page (`SettingsPage::boot_trail`; BACK dismisses the surface, see there)
+        "player-hud" => SettingsPage::PlayerHud,
+        "audio" => SettingsPage::AudioSubtitles,
+        "diagnostics" => SettingsPage::Diagnostics,
+        // Prints `overlay=legal`, the Legal index's word (a `DocumentPage` answers `word::LEGAL`), so no fps scene
+        // selects on it.
+        "about" => SettingsPage::About,
+        "library-order" => SettingsPage::LibraryOrder,
+        "under-posters" => SettingsPage::UnderPosters,
+        // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
+        "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),
+        "under-posters-show" => SettingsPage::UnderPostersDetails(PosterKind::Show),
+        // root → Audio & Subtitles → the Subtitle style page (`SettingsPage::boot_trail`).
+        "subtitle-style" => SettingsPage::SubtitleStyle,
+        "watch-party" => SettingsPage::WatchParty,
+        "watch-party-join" => SettingsPage::WatchPartyJoin,
+        _ => return None,
+    })
 }
 
 fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.settings_tried && fr.now.wrapping_sub(app.t0) > 800 {
         if matches!(app.route(), AppArg::Home) {
             app.scenarios.settings_tried = true;
-            let page = match app.scenarios.dev.settings_boot.as_deref().map(str::trim).unwrap_or("root") {
-                "" | "root" => plx_screens::family::SettingsPage::Root,
-                "home" => plx_screens::family::SettingsPage::Favourites,
-                "privacy" => plx_screens::family::SettingsPage::Privacy,
-                "legal" => plx_screens::family::SettingsPage::Legal,
-                "language" => plx_screens::family::SettingsPage::Language,
-                "contribute" => plx_screens::family::SettingsPage::Contribute,
-                "playback" => plx_screens::family::SettingsPage::Playback,
-                // root → Playback → the Quality picker (`SettingsPage::boot_trail`; BACK dismisses the surface, see there).
-                "picker-quality" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::Quality),
-                "picker-next-episode" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::NextEpisode),
-                "picker-deck-press" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::DeckPress),
-                "picker-hdr-overlay" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::HdrOverlay),
-                // root → the Interface resolution picker
-                "picker-resolution" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::UiResolution),
-                "picker-layout" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::Layout),
-                "picker-instant-dpad-seeking" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::InstantDpadSeeking),
-                "picker-dolby-vision" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::DolbyVision),
-                "picker-skip-interval" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::SkipInterval),
-                // root → Playback → the Player HUD page (`SettingsPage::boot_trail`; BACK dismisses the surface, see there)
-                "player-hud" => plx_screens::family::SettingsPage::PlayerHud,
-                "audio" => plx_screens::family::SettingsPage::AudioSubtitles,
-                _other => {
-                    #[cfg(feature = "devtriggers")]
-                    plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {_other:?} unknown; opened root instead"));
-                    plx_screens::family::SettingsPage::Root
-                }
-            };
+            let target = app.scenarios.dev.settings_boot.as_deref().map(str::trim).unwrap_or("root");
+            let page = settings_boot_page(target).unwrap_or_else(|| {
+                #[cfg(feature = "devtriggers")]
+                plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {target:?} unknown; opened root instead"));
+                plx_screens::family::SettingsPage::Root
+            });
+            // `/tmp/plxnative-subfont=<inter|lg_display|arimo>`: the live subtitle font for
+            // this run (no write), so the subtitle style page's face preview can be captured on a dev boot,
+            // whose unseated profile cannot save a pick.
+            if let Some(font) = plx_base::devtrig::read("subfont")
+                .and_then(|v| serde_json::from_value::<plx_plex::plex::session::SubtitleFont>(serde_json::Value::String(v.trim().into())).ok())
+            {
+                plx_media::route::restore_subtitle_font(font);
+            }
             crate::app::bridge::open_settings_at(&mut app.pages, page);
         } else if fr.now.wrapping_sub(app.t0) > 12_000 {
             app.scenarios.settings_tried = true;
@@ -1359,21 +1400,24 @@ fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
     }
 }
 
-fn press_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn press_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.press_tried && fr.now.wrapping_sub(app.t0) > 1600 {
-        app.scenarios.press_tried = true;
-        if plx_base::devtrig::flag("press")
-            && ((matches!(app.route(), AppArg::Home) && app.bridge.home_grid_focused(&app.pages))
-                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages)))
-        {
-            app.inputs.push(crate::app::bridge::script_key(Key::Ok,
-                Tick { ms: fr.now, dt_us: 0 })[0].clone());
-            app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+        if !plx_base::devtrig::flag("press") {
+            app.scenarios.press_tried = true;
+        } else if direct_nav_route_ready(&app.route()) {
+            app.scenarios.press_tried = true;
+            if (matches!(app.route(), AppArg::Home) && app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))
+                || (matches!(app.route(), AppArg::Library) && crate::app::bridge::Bridge::library_card_focused(&app.pages))
+            {
+                app.inputs.push(crate::app::bridge::script_key(Key::Ok,
+                    Tick { ms: fr.now, dt_us: 0 })[0].clone());
+                app.scenarios.press_release_at = fr.now.wrapping_add(150).max(1);
+            }
         }
     }
     if app.scenarios.press_release_at != 0 && fr.now.wrapping_sub(app.scenarios.press_release_at) < 0x8000_0000 {
         app.scenarios.press_release_at = 0;
-        app.input.press.release(fr.now);
+
         app.inputs.push(crate::app::bridge::script_key(Key::Ok,
             Tick { ms: fr.now, dt_us: 0 })[1].clone());
     }
@@ -1400,7 +1444,8 @@ fn acct_arm(app: &mut App, fr: &mut Frame) {
     let Some(rest) = latched(&mut app.scenarios.acct_rest, crate::dev::scenarios::acct_armed) else {
         return;
     };
-    if screenshot::at_rest(fr.now, rest) && matches!(app.route(), AppArg::Home) && app.pages.top_page().is_some() {
+    if screenshot::at_rest(fr.now, rest, app.pages.present.last_change_ms(),
+            app.pages.present.changed() || plx_machine::motion::report::present_moving()) && matches!(app.route(), AppArg::Home) && app.pages.top_page().is_some() {
         app.scenarios.acct_tried = true;
         crate::app::bridge::open_account_menu(&mut app.pages);
     } else if fr.now.wrapping_sub(app.t0) > 12_000 {
@@ -1419,17 +1464,21 @@ fn acct_arm(app: &mut App, fr: &mut Frame) {
 ///
 /// **Done means the SURFACE is up**, not that the command was queued (phase 10). The queue is
 /// data-dependent — `deliver_home_commands` holds `ItemMenu` back until the first catalog arrives,
-/// and `request_home_menu` refuses while focus is on the strip rather than the grid — so latching
+/// and `request_home_menu` refuses until a card the menu may open on is focused (the Home page's
+/// own rule, `HomeScreen::item_menu_reachable`: a grid card, or one of the Continue Watching row,
+/// which holds focus with the page still at rest on the hero) — so latching
 /// on the enqueue could mark the scene armed for a panel that never appeared, which reads on the
 /// television as an fps scene measuring the wrong screen. The 12 s ceiling is what stops it
 /// retrying forever on a boot that never reaches a grid at all.
-fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
+pub(crate) fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.itemmenu_tried && fr.now.wrapping_sub(app.t0) > 1800 {
-        if plx_base::devtrig::flag("itemmenu") && matches!(app.route(), AppArg::Home) {
-            app.bridge.request_home_menu(&app.pages);
+        if !plx_base::devtrig::flag("itemmenu") {
+            app.scenarios.itemmenu_tried = true;
+        } else if matches!(app.route(), AppArg::Home) {
+            app.runtime.bridge(&mut app.bridge).request_home_menu(&app.pages);
             app.scenarios.itemmenu_tried = crate::app::bridge::item_menu_up(&app.pages)
                 || fr.now.wrapping_sub(app.t0) > 12_000;
-        } else {
+        } else if direct_nav_route_ready(&app.route()) {
             app.scenarios.itemmenu_tried = true;
         }
     }
@@ -1451,7 +1500,10 @@ fn itemmenu_arm(app: &mut App, fr: &mut Frame) {
 /// the same landing every other opener uses. The scene now measures the cold MOUNT of a detail
 /// page, which is what its name says and what a user experiences.
 fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if !app.scenarios.detail_tried && fr.now.wrapping_sub(app.t0) > 500 {
+    if !app.scenarios.detail_tried
+        && direct_nav_route_ready(&app.route())
+        && fr.now.wrapping_sub(app.t0) > 500
+    {
         app.scenarios.detail_tried = true;
         if let Some(rk) = plx_base::devtrig::read("detail") {
             let rk = rk.as_str();
@@ -1464,13 +1516,13 @@ fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
                         return false;
                     }
                 };
-                app.bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: rk.to_string() });
+                app.runtime.bridge(&mut app.bridge).metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: rk.to_string() });
                 #[cfg(feature = "devtriggers")]
                 plx_base::eventlog::log(&format!("plxnative-detail: rk={rk} server={} start", sid.raw()));
                 // A HARD CUT onto the page: at boot there is no outgoing screen to replace, so a
                 // dip would fade the page up out of nothing and read as a slow app rather than a
                 // navigated one. `push_detail` + `seed_node` in one call.
-                crate::app::bridge::open_detail(&mut app.pages, &mut app.bridge, sid, rk, None, None);
+                crate::app::bridge::open_detail(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), sid, rk, None, None);
                 app.scenarios.content_boot = Some(ContentBoot::new(sid, rk.to_string()));
             }
         }
@@ -1481,7 +1533,12 @@ fn detail_arm(app: &mut App, fr: &mut Frame) -> bool {
 /// `/tmp/plxnative-collection=<ratingKey>` — mount the Collection page through the same argument
 /// a kind-4 card produces. The mock/server supplies the header and children asynchronously.
 fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
-    if app.scenarios.collection_tried || fr.now.wrapping_sub(app.t0) <= 500 { return true; }
+    if app.scenarios.collection_tried
+        || !direct_nav_route_ready(&app.route())
+        || fr.now.wrapping_sub(app.t0) <= 500
+    {
+        return true;
+    }
     app.scenarios.collection_tried = true;
     let Some(rk) = plx_base::devtrig::read("collection").filter(|rk| !rk.is_empty()) else { return true };
     let sid = match crate::app::boot::direct_trigger_server() {
@@ -1494,7 +1551,7 @@ fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
     };
     crate::app::bridge::nav_push(&mut app.pages, AppArg::Content(
         plx_screens::registry::ContentArg::Collection(plx_plex::plex::collections::CollectionRef::by_rk(
-            sid, &rk, 0, plx_platform::i18n::msg::browse_collection_kind()))));
+            sid, &rk, 0, plx_os::i18n::msg::browse_collection_kind()))));
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-collection: rk={rk} server={} start", sid.raw()));
     true
@@ -1552,7 +1609,7 @@ fn play_arm(app: &mut App, fr: &mut Frame) -> bool {
                         return false;
                     }
                 };
-                app.bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: rk.to_string() });
+                app.runtime.bridge(&mut app.bridge).metadata_run(plx_data::stores::metadata::MetadataCmd::RequestDetail { sid, rk: rk.to_string() });
                 #[cfg(feature = "devtriggers")]
                 plx_base::eventlog::log(&format!("plxnative-play: rk={rk} server={} request", sid.raw()));
                 app.scenarios.play_await = Some((sid, rk.to_string(), fr.now.wrapping_add(12_000)));
@@ -1569,9 +1626,10 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     let Some((sid, rk, deadline)) = app.scenarios.play_await.clone() else { return };
     if matches!(app.route(), AppArg::Player) {
         app.scenarios.play_await = None;
+        app.scenarios.play_resume_ns = None;
         return;
     }
-    let leaf = app.bridge.metadata_view().current()
+    let leaf = app.runtime.metadata_view().current()
         .filter(|d| plx_plex::plex::same_item((d.sid, &d.rk), (sid, &rk)))
         .map(|d| {
             if !d.part.is_empty() {
@@ -1585,10 +1643,11 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     let Some((part, vc, ac, title, resume_ms, dur_ms)) = leaf else {
         // nothing published for this item yet. Give up when the request itself has settled with
         // something else in place (a failed fetch keeps the previous item), or on the ceiling.
-        let settled = app.bridge.metadata_view().detail_request_status(sid, &rk) == Some(false);
+        let settled = app.runtime.metadata_view().detail_request_status(sid, &rk) == Some(false);
         let expired = fr.now.wrapping_sub(deadline) < u32::MAX / 2;
         if settled || expired {
             app.scenarios.play_await = None;
+            app.scenarios.play_resume_ns = None;
             #[cfg(feature = "devtriggers")]
             plx_base::eventlog::log(&format!(
                 "plxnative-play: rk={rk} server={} — no detail landed ({})",
@@ -1606,8 +1665,8 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     }
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-play: rk={rk} server={} start", sid.raw()));
-    if plx_media::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None) {
-        let resume = plx_data::metadata::resume_ns(resume_ms, dur_ms);
+    if plx_media::route::request_play(&mut app.player.session, app.runtime.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None, "") {
+        let resume = app.scenarios.play_resume_ns.take().unwrap_or_else(|| plx_data::metadata::resume_ns(resume_ms, dur_ms));
         crate::app::playback::start_playback(&mut app.player.session,
             &mut app.adapters.player,
             resume,
@@ -1615,7 +1674,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
             HUD_LINGER_MS,
             None,
             &mut app.pages,
-            &mut app.bridge,
+            &mut app.runtime.bridge(&mut app.bridge),
         );
     }
 }
@@ -1623,7 +1682,8 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
 fn autoseek_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.seek_tried
         && matches!(app.route(), AppArg::Player)
-        && crate::app::playback::dur() > 0
+        && crate::app::playback::dur(&app.player.session).is_some_and(|dur| dur > 0)
+        && crate::app::playback::playpos(&app.player.session).is_some()
         && fr.now.wrapping_sub(app.t0) > 12000
     {
         app.scenarios.seek_tried = true;
@@ -1644,7 +1704,8 @@ fn autoseek_arm(app: &mut App, fr: &mut Frame) {
             if steps.is_empty() {
                 steps.push("140".to_string());
             }
-            app.scenarios.seek_script_last = plx_media::player::playpos_ns();
+            app.scenarios.seek_script_last = crate::app::playback::playpos(&app.player.session)
+                .expect("the autoseek arm required an observed position");
             app.scenarios.seek_script_at = fr.now.wrapping_sub(app.scenarios.seek_gap_ms).wrapping_add(first_delay_ms);
             app.scenarios.seek_script = steps;
         }
@@ -1664,7 +1725,8 @@ fn autoseek_arm(app: &mut App, fr: &mut Frame) {
         }.max(0);
         app.scenarios.seek_script_last = t;
         plx_base::eventlog::log(&format!("autoseek: step → {}s ({} left)", t / 1_000_000_000, app.scenarios.seek_script.len()));
-        crate::app::playback::request_seek(t);
+        crate::app::playback::request_seek(&mut app.player.session,
+            &mut app.adapters.player, t);
     }
 }
 
@@ -1672,7 +1734,7 @@ fn qualityswitch_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.quality_tried {
         const QUALITY_SWITCH_OBSERVE_MS: u32 = 12_000;
         let playing = matches!(app.route(), AppArg::Player)
-            && crate::app::playback::dur() > 0
+            && crate::app::playback::dur(&app.player.session).is_some_and(|dur| dur > 0)
             && plx_media::player::is_playing(&app.player.session);
         if !playing {
             app.scenarios.quality_playing_since = None;
@@ -1710,31 +1772,34 @@ fn autopause_arm(app: &mut App, fr: &mut Frame) {
     if let Some((pause_at, hold_ms, at_ms)) = app.scenarios.pause_script {
         // In the simulator the clock sink is also told to stop on `at` exactly, so the pause
         // (accepted a little after the gate opens) freezes that position rather than wherever
-        // scheduling had got to: the same frame and clock every run (`ffi_host.rs::stop_clock_at`).
+        // scheduling had got to: the same frame and clock every run (`HostSink::stop_clock_at`).
         // Re-armed every frame until accepted: a Load in between rebases the fed timeline, and
         // the stop is kept in movie time, so re-arming is idempotent.
-        #[cfg(feature = "hostsim")]
+        #[cfg(all(feature = "sim", feature = "play-feed"))]
         if let Some(ms) = at_ms {
-            plx_media::player::stop_sim_clock_at(Some(i64::from(ms) * 1_000_000));
+            crate::app::adapters::hostsim::stop_sim_clock_at(Some(i64::from(ms) * 1_000_000));
         }
-        let reached = at_ms.is_none_or(|ms| crate::app::playback::playpos() >= i64::from(ms) * 1_000_000);
+        let reached = at_ms.is_none_or(|ms| crate::app::playback::playpos(&app.player.session)
+            .is_some_and(|pos| pos >= i64::from(ms) * 1_000_000));
         if matches!(app.route(), AppArg::Player) && script_step_due(fr.now, pause_at, 0) && reached {
-            if crate::app::lifecycle::set_transport_paused(&mut app.adapters.player, true) {
+            if crate::app::lifecycle::set_transport_paused(&mut app.player.session,
+                &mut app.adapters.player, true) {
                 plx_base::eventlog::log(&format!(
                     "autopause: Pause accepted hold={}ms",
                     hold_ms.map_or_else(|| "forever".to_string(), |ms| ms.to_string()),
                 ));
                 app.scenarios.pause_script = None;
                 app.scenarios.pause_resume_at = hold_ms.map(|hold| fr.now.wrapping_add(hold));
-                #[cfg(feature = "hostsim")]
-                plx_media::player::stop_sim_clock_at(None);
+                #[cfg(all(feature = "sim", feature = "play-feed"))]
+                crate::app::adapters::hostsim::stop_sim_clock_at(None);
                 pin_headless_hud(app, fr.now, None);
             }
         }
     }
     if let Some(resume_at) = app.scenarios.pause_resume_at {
         if matches!(app.route(), AppArg::Player) && script_step_due(fr.now, resume_at, 0) {
-            if crate::app::lifecycle::set_transport_paused(&mut app.adapters.player, false) {
+            if crate::app::lifecycle::set_transport_paused(&mut app.player.session,
+                &mut app.adapters.player, false) {
                 plx_base::eventlog::log("autopause: Resume accepted");
                 app.scenarios.pause_resume_at = None;
             }
@@ -1747,14 +1812,14 @@ fn menu_arm(app: &mut App, fr: &mut Frame) {
         app.scenarios.menu_tried = true;
         if let Some(t) = plx_base::devtrig::read("menu") {
             crate::app::bridge::open_player_overlay(&mut app.player.session,
-                app.bridge.metadata_view(),
+                app.runtime.metadata_view(),
                 &mut app.pages,
                 plx_screens::player::overlay::OverlayKind::Tracks { tab: t.parse::<c_int>().unwrap_or(0) },
             );
             pin_headless_hud(app, fr.now, None);
         }
         if plx_base::devtrig::flag("more") {
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::More { page: None });
+            crate::app::bridge::open_player_overlay(&mut app.player.session, app.runtime.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::More { page: None });
             pin_headless_hud(app, fr.now, None);
         }
         if plx_base::devtrig::flag("info") {
@@ -1791,32 +1856,15 @@ fn menupick_arm(app: &mut App, fr: &mut Frame) {
             let mut it = s.split(',');
             let tab = it.next().and_then(|x| x.trim().parse::<c_int>().ok()).unwrap_or(0);
             let target = it.next().map(|x| x.trim().to_string()).unwrap_or_else(|| "0".to_string());
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Tracks { tab });
+            crate::app::bridge::open_player_overlay(&mut app.player.session, app.runtime.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Tracks { tab });
             app.scenarios.menupick_target = Some(target);
         }
     }
     if let Some(target) = app.scenarios.menupick_target.take() {
-        let meta = app.bridge.metadata_view();
-        match crate::app::bridge::player_overlay_mut(&mut app.pages) {
-            Some(surface) => match surface.resolve_menupick_track(&target) {
-                Some(i) => match surface.pick_sub_track(meta, i) {
-                    Some(commit) => crate::app::playback::commit_track(&mut app.player.session, commit),
-                    None => plx_base::eventlog::log(&format!("menupick: track {i} gave no commit")),
-                },
-                None => match surface.resolve_menupick_row(&target) {
-                    Some(row) => match surface.pick_track_row(meta, row) {
-                        Some(commit) => crate::app::playback::commit_track(&mut app.player.session, commit),
-                        // The menu's own on_ok treats picking the already-active row as a no-op: no
-                        // commit, no route transition line. Without this, a manifest case whose row
-                        // no longer differs from the start pick (e.g. #210's file-default rule) fails
-                        // downstream as "no route transition" with nothing pointing back at menupick.
-                        None => plx_base::eventlog::log(&format!("menupick: row {row} already active — no commit")),
-                    },
-                    None => plx_base::eventlog::log(&format!("menupick: unknown target {target:?} — no commit")),
-                },
-            },
-            None => app.scenarios.menupick_target = Some(target),
-        }
+        if crate::app::bridge::player_overlay(&app.pages).is_some() {
+            crate::app::bridge::send_player_overlay_message(&mut app.pages,
+                plx_screens::registry::AppMsg::PlayerOverlayPick(target));
+        } else { app.scenarios.menupick_target = Some(target); }
     }
 }
 
@@ -1884,15 +1932,15 @@ fn submenuosc_arm(app: &mut App, fr: &mut Frame) {
     if period == 0 || !matches!(app.route(), AppArg::Player) || fr.now.wrapping_sub(app.t0) < 7000 {
         return;
     }
-    plx_machine::idle::wake();
+    app.pages.present.note(plx_machine::present::PresentEvent::Wake);
     if fr.now.wrapping_sub(app.scenarios.submenu_osc.last) < period {
         return;
     }
     app.scenarios.submenu_osc.last = fr.now;
-    let probe = crate::app::bridge::player_overlay_mut(&mut app.pages).and_then(|s| s.tracks_probe());
+    let probe = crate::app::bridge::player_overlay(&app.pages).and_then(|s| s.tracks_probe());
     let Some((tab, depth, has_other)) = probe else {
         if !crate::app::bridge::player_overlay_up(&app.pages) {
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Tracks { tab: 1 });
+            crate::app::bridge::open_player_overlay(&mut app.player.session, app.runtime.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Tracks { tab: 1 });
             pin_headless_hud(app, fr.now, None);
             app.scenarios.submenu_osc.step = 0;
         }
@@ -1903,11 +1951,8 @@ fn submenuosc_arm(app: &mut App, fr: &mut Frame) {
     }
     let step = submenuosc_next(app.scenarios.submenu_osc.step, tab, depth, app.scenarios.submenu_osc.has_other);
     if let Some(row) = step.seat {
-        if let Some(surface) = crate::app::bridge::player_overlay_mut(&mut app.pages) {
-            if !surface.seat_track_row(row) {
-                plx_base::eventlog::log(&format!("submenuosc: no row {row:?} on tab {tab} depth {depth} — skipping the step"));
-            }
-        }
+        crate::app::bridge::send_player_overlay_message(&mut app.pages,
+            plx_screens::registry::AppMsg::PlayerOverlayTrackRow(row));
     }
     plx_base::eventlog::log(&format!("submenuosc: step {} -> {} tab={tab} depth={depth} key={:?}", app.scenarios.submenu_osc.step, step.next, step.key));
     app.scenarios.submenu_osc.step = step.next;
@@ -1931,26 +1976,22 @@ fn moreosc_arm(app: &mut App, fr: &mut Frame) {
     if period == 0 || !matches!(app.route(), AppArg::Player) || fr.now.wrapping_sub(app.t0) < 7000 {
         return;
     }
-    plx_machine::idle::wake();
+    app.pages.present.note(plx_machine::present::PresentEvent::Wake);
     if fr.now.wrapping_sub(app.scenarios.more_osc.last) < period {
         return;
     }
     app.scenarios.more_osc.last = fr.now;
-    let Some(depth) = crate::app::bridge::player_overlay_mut(&mut app.pages).and_then(|s| s.more_probe()) else {
+    let Some(depth) = crate::app::bridge::player_overlay(&app.pages).and_then(|s| s.more_probe()) else {
         if !crate::app::bridge::player_overlay_up(&app.pages) {
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::More { page: None });
+            crate::app::bridge::open_player_overlay(&mut app.player.session, app.runtime.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::More { page: None });
             pin_headless_hud(app, fr.now, None);
         }
         return;
     };
     let (seat, key) = moreosc_next(depth);
     if seat {
-        let seated = crate::app::bridge::player_overlay_mut(&mut app.pages).is_some_and(|s| s.seat_more_quality());
-        if !seated {
-            // Nothing to push: say so, rather than let the scene grade a panel that never moved.
-            plx_base::eventlog::log("moreosc: no Quality row");
-            return;
-        }
+        crate::app::bridge::send_player_overlay_message(&mut app.pages,
+            plx_screens::registry::AppMsg::PlayerOverlayQuality);
     }
     plx_base::eventlog::log(&format!("moreosc: depth={depth} key={key:?}"));
     app.inputs.extend(crate::app::bridge::script_key(key, Tick { ms: fr.now, dt_us: 0 }));
@@ -2074,7 +2115,7 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
     {
         return;
     }
-    let Some(item) = app.bridge.metadata_view().playing() else { return };
+    let Some(item) = app.runtime.metadata_view().playing() else { return };
     let idx = item
         .subs
         .iter()
@@ -2097,6 +2138,8 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
     app.scenarios.subtiming.pending = Some(SubtimingPending { sid: stream_id, armed_at: fr.now });
     crate::app::playback::commit_track(
         &mut app.player.session,
+        &mut app.adapters.player,
+        app.runtime.metadata_mut(),
         plx_appkit::track_menu::TrackCommit::Subtitle {
             render_ordinal,
             stream_id,
@@ -2112,7 +2155,7 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
 fn open_timing(app: &mut App) {
     crate::app::bridge::open_player_overlay(
         &app.player.session,
-        app.bridge.metadata_view(),
+        app.runtime.metadata_view(),
         &mut app.pages,
         plx_screens::player::overlay::OverlayKind::Timing,
     );
@@ -2204,14 +2247,15 @@ fn marker_arm(app: &mut App, _fr: &mut Frame) {
                 } else {
                     plx_data::metadata::MarkerKind::Credits
                 };
-                let meta = app.bridge.metadata_view();
+                let meta = app.runtime.metadata_view();
                 let markers = meta.playing_markers();
                 if !markers.is_empty() {
                     app.scenarios.marker_tried = true;
                     if let Some(m) = markers.iter().find(|m| m.kind == want) {
                         let t = (m.start_ms - 5_000).max(0) * 1_000_000;
                         plx_base::eventlog::log(&format!("marker trigger: seek to {}s (5s before {:?})", t / 1_000_000_000, want));
-                        crate::app::playback::request_seek(t);
+                        crate::app::playback::request_seek(&mut app.player.session,
+                            &mut app.adapters.player, t);
                     } else {
                         plx_base::eventlog::log(&format!("marker trigger: item has no {want:?} marker"));
                     }
@@ -2288,7 +2332,7 @@ pub(crate) unsafe fn each_frame(app: &mut App, fr: &mut Frame) -> bool {
     screenshot::libmenu_arm(app, fr);
     screenshot::clockstop_arm(app, fr);
     // What `autopause` still owes the settled capture (`screenshot::PauseDebt`).
-    #[cfg(feature = "hostsim")]
+    #[cfg(feature = "sim")]
     screenshot::autopause_debt(app, fr);
     if !detail_arm(app, fr) {
         return false;
@@ -2327,7 +2371,7 @@ pub(crate) fn controlled_each_frame(app: &mut App, fr: &mut Frame) -> bool {
         if let Some(input) = app.boot_initial.as_ref().and_then(|init| init.content.as_ref()) {
             let sid = plx_plex::plex::ServerId::from_raw(0);
             app.scenarios.content_boot = Some(ContentBoot::controlled(sid, input));
-            crate::app::bridge::open_detail(&mut app.pages, &mut app.bridge, sid, &input.detail, None, None);
+            crate::app::bridge::open_detail(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), sid, &input.detail, None, None);
         }
     }
     true
@@ -2345,8 +2389,8 @@ pub(crate) fn controlled_each_frame(app: &mut App, fr: &mut Frame) -> bool {
 pub(crate) fn pickuser_tick(app: &mut App) {
     if !(matches!(app.route(), AppArg::Profiles)
         && app.scenarios.pick_user.is_some()
-        && app.bridge.auth_read().0.phase == plx_session::auth::Phase::Profiles
-        && !app.bridge.auth_read().0.users.is_empty())
+        && app.runtime.auth_read().0.phase == plx_session::auth::Phase::Profiles
+        && !app.runtime.auth_read().0.users.is_empty())
     {
         return;
     }
@@ -2355,7 +2399,7 @@ pub(crate) fn pickuser_tick(app: &mut App) {
     // because this call site cannot reach that method to ask it FOR us — see the phase-9 report
     // this arm's comment used to carry for the full account of why a protected roster index
     // refuses here rather than attempting a PIN-less switch plex.tv would refuse anyway.
-    let protected = app.bridge.auth_read().0.users.get(idx).map(|u| u.protected).unwrap_or(false);
+    let protected = app.runtime.auth_read().0.users.get(idx).map(|u| u.protected).unwrap_or(false);
     if protected {
         plx_base::eventlog::log(&format!(
             "pickuser: roster index {idx} is PROTECTED — refusing rather than attempting \
@@ -2378,24 +2422,22 @@ pub(crate) fn nav_osc_tick(app: &mut App, now: u32) {
         match app.route() {
             AppArg::Home if !app.scenarios.dev.nav_osc_rk.is_empty() => {
                 let rk = app.scenarios.dev.nav_osc_rk.clone();
-                crate::app::bridge::open_detail(&mut app.pages, &mut app.bridge,
-                    plx_plex::plex::current_server(), &rk, None, None);
+                crate::app::bridge::open_detail(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), plx_plex::plex::current_server(), &rk, None, None);
             }
             AppArg::Content(_) => crate::app::bridge::nav_pop(&mut app.pages),
             AppArg::Home => {
-                if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
+                if let Some(kind) = app.runtime.bridge(&mut app.bridge).browse_directory().tab_kind(0) {
                     let tab = match kind {
                         plx_data::stores::browse::SecKind::Show => HomeTab::Shows,
                         _ => HomeTab::Movies,
                     };
-                    crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
+                    crate::app::bridge::nav_tab(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), tab, None, None);
                 }
             }
             AppArg::Library => {
-                let origin = crate::app::chrome::pill_at(
-                    app.bridge.browse_directory(), 1);
-                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge,
-                    HomeTab::Home, Some(origin), None);
+                let mut bridge = app.runtime.bridge(&mut app.bridge);
+                let origin = crate::app::chrome::pill_at(bridge.browse_directory(), bridge.livetv_available(), 1);
+                crate::app::bridge::nav_tab(&mut app.pages, &mut bridge, HomeTab::Home, Some(origin), None);
             }
             _ => {}
         }
@@ -2406,7 +2448,7 @@ pub(crate) fn nav_osc_tick(app: &mut App, now: u32) {
 pub(crate) fn hero_osc_tick(app: &mut App, now: u32) {
     if app.scenarios.dev.hero_osc && now.wrapping_sub(app.scenarios.hero_osc_last) > 700 {
         app.scenarios.hero_osc_last = now;
-        app.bridge.home_command(HomeCmd::Flip(1));
+        app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::Flip(1));
     }
 }
 
@@ -2415,9 +2457,9 @@ pub(crate) fn home_fold_osc_tick(app: &mut App, now: u32) {
     if app.scenarios.dev.home_fold_osc && now.wrapping_sub(app.scenarios.home_fold_osc_last) > 700 {
         app.scenarios.home_fold_osc_last = now;
         if app.scenarios.home_fold_down {
-            app.bridge.home_command(HomeCmd::FocusGrid { row: 0, col: 0 });
+            app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::FocusGrid { row: 0, col: 0 });
         } else {
-            app.bridge.home_command(HomeCmd::Hero);
+            app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::Hero);
         }
         app.scenarios.home_fold_down = !app.scenarios.home_fold_down;
     }
@@ -2470,7 +2512,7 @@ pub(crate) fn search_osc_tick(app: &mut App, now: u32) {
 /// `/tmp/plxnative-acctosc` — drive the profile menu's own TableView.
 pub(crate) fn account_osc_tick(app: &mut App, now: u32) {
     if app.scenarios.dev.account_osc && crate::app::bridge::account_menu_up(&app.pages) {
-        plx_machine::idle::wake();
+        app.pages.present.note(plx_machine::present::PresentEvent::Wake);
         if now.wrapping_sub(app.scenarios.account_osc_last) > 520 {
             app.scenarios.account_osc_last = now;
             // The surface's own focus engine moves the selection now, so the oscillator presses a
@@ -2487,7 +2529,11 @@ pub(crate) fn account_osc_tick(app: &mut App, now: u32) {
 
 /// `/tmp/plxnative-modalosc` (with `plxnative-settings=root`) — open/dismiss Settings every 1.5 s.
 pub(crate) fn modal_osc_tick(app: &mut App, now: u32) {
-    if app.scenarios.dev.modal_osc && app.scenarios.settings_tried && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500 {
+    if app.scenarios.dev.modal_osc
+        && app.scenarios.settings_tried
+        && direct_nav_route_ready(&app.route())
+        && now.wrapping_sub(app.scenarios.modal_osc_last) > 1500
+    {
         app.scenarios.modal_osc_last = now;
         if crate::app::bridge::settings_up(&app.pages) {
             crate::app::bridge::dismiss_surfaces(&mut app.pages);
@@ -2592,8 +2638,7 @@ fn push_bench_open(app: &mut App, target: bench::PushTarget) -> bench::PushTarge
     match target {
         bench::PushTarget::Detail => {
             let rk = app.scenarios.push_bench.as_ref().unwrap().rk.clone();
-            crate::app::bridge::open_detail(&mut app.pages, &mut app.bridge,
-                plx_plex::plex::current_server(), &rk, None, None);
+            crate::app::bridge::open_detail(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), plx_plex::plex::current_server(), &rk, None, None);
             bench::PushTarget::Detail
         }
         bench::PushTarget::Person => {
@@ -2613,12 +2658,12 @@ fn push_bench_open(app: &mut App, target: bench::PushTarget) -> bench::PushTarge
             }
         }
         bench::PushTarget::Library => {
-            if let Some(kind) = app.bridge.browse_directory().tab_kind(0) {
+            if let Some(kind) = app.runtime.bridge(&mut app.bridge).browse_directory().tab_kind(0) {
                 let tab = match kind {
                     plx_data::stores::browse::SecKind::Show => HomeTab::Shows,
                     _ => HomeTab::Movies,
                 };
-                crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, tab, None, None);
+                crate::app::bridge::nav_tab(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), tab, None, None);
             }
             bench::PushTarget::Library
         }
@@ -2633,8 +2678,9 @@ fn push_bench_close(app: &mut App, opened: bench::PushTarget) {
             crate::app::bridge::nav_pop(&mut app.pages);
         }
         bench::PushTarget::Library => {
-            let origin = crate::app::chrome::pill_at(app.bridge.browse_directory(), 1);
-            crate::app::bridge::nav_tab(&mut app.pages, &mut app.bridge, HomeTab::Home, Some(origin), None);
+            let mut bridge = app.runtime.bridge(&mut app.bridge);
+            let origin = crate::app::chrome::pill_at(bridge.browse_directory(), bridge.livetv_available(), 1);
+            crate::app::bridge::nav_tab(&mut app.pages, &mut bridge, HomeTab::Home, Some(origin), None);
         }
     }
 }
@@ -2646,7 +2692,7 @@ fn push_bench_close(app: &mut App, opened: bench::PushTarget) {
 /// open. Cheap relative to a bench cycle's own 1400 ms period, so it runs on every push-bench tick
 /// rather than only around the Detail leg.
 fn push_bench_refresh_person(app: &mut App) {
-    let Some(d) = app.bridge.metadata_view().current() else { return };
+    let Some(d) = app.runtime.metadata_view().current() else { return };
     let Some(c) = d.credit(0) else { return };
     let key = c.person_key();
     if key.is_empty() {
@@ -2661,7 +2707,7 @@ fn push_bench_refresh_person(app: &mut App) {
 /// `/tmp/plxnative-pushbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `nav_osc_tick`, the same phase boundary every route-changing dev arm runs at.
 pub(crate) fn push_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.push_bench.is_none() {
+    if app.scenarios.push_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     push_bench_refresh_person(app);
@@ -2740,7 +2786,7 @@ fn modal_bench_open(app: &mut App, target: bench::ModalTarget) {
 /// reverse leg): a Compact/Sheet/Alert surface is dismissed the same way regardless of which one
 /// is up.
 pub(crate) fn modal_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.modal_bench.is_none() {
+    if app.scenarios.modal_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     let step = {
@@ -2782,7 +2828,7 @@ pub(crate) fn modal_bench_tick(app: &mut App, now: u32) {
 /// twin of `push_bench_refresh_person`, kept separate because it writes into `deep_bench` rather
 /// than `push_bench` (both benches may be armed at once, on different triggers).
 fn deep_bench_refresh_person(app: &mut App) {
-    let Some(d) = app.bridge.metadata_view().current() else { return };
+    let Some(d) = app.runtime.metadata_view().current() else { return };
     let Some(c) = d.credit(0) else { return };
     let key = c.person_key();
     if key.is_empty() {
@@ -2807,8 +2853,7 @@ fn deep_bench_open(app: &mut App, target: bench::PushTarget) -> bench::PushTarge
     match target {
         bench::PushTarget::Detail => {
             let rk = app.scenarios.deep_bench.as_ref().unwrap().rk.clone();
-            crate::app::bridge::open_detail(&mut app.pages, &mut app.bridge,
-                plx_plex::plex::current_server(), &rk, None, None);
+            crate::app::bridge::open_detail(&mut app.pages, &mut app.runtime.bridge(&mut app.bridge), plx_plex::plex::current_server(), &rk, None, None);
             bench::PushTarget::Detail
         }
         bench::PushTarget::Person => {
@@ -2842,7 +2887,7 @@ fn deep_bench_close(app: &mut App) {
 /// `/tmp/plxnative-deepbench` — see `bench`'s module doc. Called from `land_results` beside
 /// `push_bench_tick`, the same phase boundary: this bench changes the page stack every step too.
 pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
-    if app.scenarios.deep_bench.is_none() {
+    if app.scenarios.deep_bench.is_none() || !direct_nav_route_ready(&app.route()) {
         return;
     }
     deep_bench_refresh_person(app);
@@ -2898,6 +2943,9 @@ pub(crate) fn deep_bench_tick(app: &mut App, now: u32) {
 /// and back. Called from `land_results` beside the other bench ticks. Each half of the round-trip
 /// clock is one flip, measured to its settle point.
 pub(crate) fn hero_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hero_bench.as_ref().map(|b| b.period_ms) else { return };
     let step = {
         let b = app.scenarios.hero_bench.as_mut().unwrap();
@@ -2910,7 +2958,7 @@ pub(crate) fn hero_bench_tick(app: &mut App, now: u32) {
             let dir = bench::hero_flip_dir(cycle);
             match app.scenarios.hero_bench.as_ref().unwrap().target {
                 bench::PongTarget::Hero => {
-                    app.bridge.home_command(HomeCmd::Flip(dir));
+                    app.runtime.bridge(&mut app.bridge).home_command(HomeCmd::Flip(dir));
                 }
                 bench::PongTarget::Grid => {
                     let key = if dir > 0 { Key::Right } else { Key::Left };
@@ -2936,12 +2984,12 @@ pub(crate) fn hero_bench_tick(app: &mut App, now: u32) {
 }
 
 /// The surface the press bench can press a card of right now, and whether a card is focused on it.
-fn press_host(app: &App) -> Option<(bench::PressHost, bool)> {
+fn press_host(app: &mut App) -> Option<(bench::PressHost, bool)> {
     match app.route() {
-        AppArg::Home => Some((bench::PressHost::Home, app.bridge.home_grid_focused(&app.pages))),
+        AppArg::Home => Some((bench::PressHost::Home, app.runtime.bridge(&mut app.bridge).home_grid_focused(&app.pages))),
         AppArg::Library => Some((bench::PressHost::Library, crate::app::bridge::Bridge::library_card_focused(&app.pages))),
         AppArg::Content(plx_screens::registry::ContentArg::Collection(_)) =>
-            Some((bench::PressHost::Collection, app.bridge.collection_card_focused(&app.pages))),
+            Some((bench::PressHost::Collection, app.runtime.bridge(&mut app.bridge).collection_card_focused(&app.pages))),
         _ => None,
     }
 }
@@ -2960,6 +3008,9 @@ fn press_host(app: &App) -> Option<(bench::PressHost, bool)> {
 /// Reported as `bench: kind=hold ... target=<host>` (`<host>-nomenu` when a hold did not open the
 /// menu, `<host>-nocard` when no card could be pressed; `grade_bench` fails both).
 pub(crate) fn hold_bench_tick(app: &mut App, now: u32) {
+    if !direct_nav_route_ready(&app.route()) {
+        return;
+    }
     let Some(period) = app.scenarios.hold_bench.as_ref().map(|b| b.period_ms) else { return };
     let host = press_host(app);
     let menu_up = crate::app::bridge::item_menu_up(&app.pages);
@@ -3054,7 +3105,7 @@ pub(crate) fn alert_tick(app: &mut App, now: u32, dt: f32) {
 /// `/tmp/plxnative-settingsosc` — hold Settings open under a continuous focus sweep.
 pub(crate) fn settings_osc_tick(app: &mut App, now: u32, dt: f32) {
     if app.scenarios.dev.settings_osc && crate::app::bridge::settings_up(&app.pages) {
-        plx_machine::idle::wake();
+        app.pages.present.note(plx_machine::present::PresentEvent::Wake);
         if now.wrapping_sub(app.scenarios.settings_osc_last) > 520 {
             app.scenarios.settings_osc_last = now;
             let key = if app.scenarios.settings_osc_down { Key::Down } else { Key::Up };
@@ -3068,7 +3119,7 @@ pub(crate) fn settings_osc_tick(app: &mut App, now: u32, dt: f32) {
 /// `/tmp/plxnative-consentosc` — sweep the first-run consent question's focus.
 pub(crate) fn consent_osc_tick(app: &mut App, now: u32, dt: f32) {
     if app.scenarios.dev.consent_osc && crate::app::bridge::consent_up(&app.pages) {
-        plx_machine::idle::invalidate();
+        app.note_presentation_damage(plx_machine::present::Provenance::Input);
         if now.wrapping_sub(app.scenarios.consent_osc_last) > 520 {
             app.scenarios.consent_osc_last = now;
             let key = if app.scenarios.consent_osc_down { Key::Down } else { Key::Up };
@@ -3082,7 +3133,7 @@ pub(crate) fn consent_osc_tick(app: &mut App, now: u32, dt: f32) {
 /// `/tmp/plxnative-onboardosc` — sweep the first-run sources editor's focus.
 pub(crate) fn onboard_osc_tick(app: &mut App, now: u32, dt: f32) {
     if app.scenarios.dev.onboard_osc && matches!(app.route(), AppArg::Onboard) {
-        plx_machine::idle::invalidate();
+        app.note_presentation_damage(plx_machine::present::Provenance::Input);
         if now.wrapping_sub(app.scenarios.onboard_osc_last) > 520 {
             app.scenarios.onboard_osc_last = now;
             let key = if app.scenarios.onboard_osc_right { Key::Right } else { Key::Left };
@@ -3123,7 +3174,17 @@ pub(crate) fn consent_override() -> Option<String> {
 /// names in the binary's bytes, where `ci/check-package.py` grades them.
 #[cfg(feature = "devtriggers")]
 pub(crate) fn rec_trigger() -> Result<Option<String>, &'static str> {
-    plx_ui::rec::mode_value(&plx_base::devtrig::path("rec")).map_err(|_| "invalid recorder trigger")
+    mode_trigger("rec").map_err(|_| "invalid recorder trigger")
+}
+
+/// Decode the authorized file on the same descriptor, preserving the recorder's size bound.
+#[cfg(feature = "devtriggers")]
+pub(crate) fn mode_trigger(name: &str) -> Result<Option<String>, plx_ui::rec::RecError> {
+    match plx_base::devtrig::open(name) {
+        Ok(Some(file)) => plx_ui::rec::mode_from_file(file).map(Some),
+        Ok(None) => Ok(plx_base::devtrig::preset_value(name).map(str::to_owned)),
+        Err(_) => Err(plx_ui::rec::RecError::Io("cannot open recorder trigger".into())),
+    }
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn rec_trigger() -> Result<Option<String>, &'static str> {
@@ -3133,7 +3194,7 @@ pub(crate) fn rec_trigger() -> Result<Option<String>, &'static str> {
 /// `/tmp/plxnative-recplay` — see [`rec_trigger`].
 #[cfg(feature = "devtriggers")]
 pub(crate) fn recplay_trigger() -> Result<Option<String>, &'static str> {
-    plx_ui::rec::mode_value(&plx_base::devtrig::path("recplay")).map_err(|_| "invalid replay trigger")
+    mode_trigger("recplay").map_err(|_| "invalid replay trigger")
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn recplay_trigger() -> Result<Option<String>, &'static str> {
@@ -3145,10 +3206,12 @@ pub(crate) fn recplay_trigger() -> Result<Option<String>, &'static str> {
 /// release build); `Some(Err)` when it is present but unreadable. See [`rec_trigger`].
 #[cfg(feature = "devtriggers")]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {
-    plx_base::devtrig::flag("app-init").then(|| {
-        plx_ui::rec::initial_value(&plx_base::devtrig::path("app-init"))
-            .map_err(|_| "invalid explicit initial input")
-    })
+    let initial = match plx_base::devtrig::open("app-init") {
+        Ok(Some(file)) => plx_ui::rec::initial_from_file(file),
+        Ok(None) => plx_ui::rec::initial_from_bytes(plx_base::devtrig::preset_value("app-init")?.as_bytes()),
+        Err(_) => return Some(Err("cannot open explicit initial input")),
+    };
+    Some(initial.map_err(|_| "invalid explicit initial input"))
 }
 #[cfg(not(feature = "devtriggers"))]
 pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>> {
@@ -3169,5 +3232,43 @@ pub(crate) fn arm_hud_text_metrics() {
     match crate::hud_tools::dump_metrics(&path) {
         Ok(count) => plx_base::eventlog::log(&format!("hud-text-metrics: wrote {count} samples")),
         Err(reason) => plx_base::eventlog::log(&format!("hud-text-metrics: FAILED {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod boot_trigger_guard_tests {
+    use super::{direct_nav_route_ready, AppArg};
+
+    #[test]
+    fn direct_nav_route_ready_refuses_login_profiles_and_player() {
+        assert!(!direct_nav_route_ready(&AppArg::Profiles));
+        assert!(!direct_nav_route_ready(&AppArg::Login));
+        assert!(!direct_nav_route_ready(&AppArg::Player));
+        assert!(direct_nav_route_ready(&AppArg::Home));
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn app_init_value_fails_closed_on_untrusted_trigger_and_none_when_absent() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        plx_base::devtrig::with_private_triggers(|| {
+            assert!(super::app_init_value().is_none(), "absent trigger returns None");
+
+            let path = plx_base::devtrig::path("app-init");
+            let target = plx_base::devtrig::path("app-init-target");
+            std::fs::write(&target, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "symlinked app-init must fail closed");
+
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, br#"{"ok":true}"#).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(matches!(super::app_init_value(), Some(Err(_))), "world-writable app-init must fail closed");
+
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(super::app_init_value(), Some(Ok(serde_json::json!({"ok": true}))));
+        });
     }
 }

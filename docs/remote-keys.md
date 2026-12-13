@@ -7,10 +7,10 @@ This file is what LG's App Self Checklist rows **26** (general / IR remote), **3
 **39** (LIVE), **40** (unsupported keys) and **45** (playback control keys) cite;
 `docs/lg-self-checklist.md` is the status of those rows, this is the evidence under them.
 
-Status taken 2026-08-26. **Everything below is offline work — read out of the harvested `libSDL2`
-or quoted from a dated earlier session — WITH ONE EXCEPTION: §9's colour-button row was measured on
-the dev set on 2026-08-26**, by pressing all four buttons with the log open. That exception matters
-in both directions: it is the only device-fresh table here, and it is also the row that proves the
+Status taken 2026-08-26 (amended 2026-11-30). **Everything below is offline work — read out of the harvested `libSDL2`
+or quoted from a dated earlier session — WITH TWO DEVICE-MEASURED EXCEPTIONS: §9's colour-button row (2026-08-26)
+and the Magic Remote CH▲/CH▼ rocker (2026-11-30, wcodes 480/481)**, both measured on the dev set with the log open.
+Those exceptions matter in both directions: they are the only device-fresh captures here, and they prove the
 offline method can be *wrong* rather than merely incomplete (the translation table's one answer for
 a colour key, `KEY_GREEN`→504, is a code the real remote never sends). What *was*
 done offline is read out of the television's own harvested `libSDL2`, which is stated where used.
@@ -20,7 +20,7 @@ done offline is read out of the television's own harvested `libSDL2`, which is s
 ## 1. How a press reaches the app
 
 An `SDL_KEYDOWN` / `SDL_KEYUP` from LG's SDL fork is read by raw byte offset, because the fork's
-`SDL_KeyboardEvent` is **shifted four bytes** against the headers (`app/events.rs::decode_key`, and the
+`SDL_KeyboardEvent` is **shifted four bytes** against the headers (`plx_shell_sdl::event::decode_key` in `rust-modules/shell-sdl/src/event.rs`, and the
 gotcha in `docs/agent-reference.md`):
 
 | offset | field | the app calls it |
@@ -98,7 +98,7 @@ before `SDL_Init` (§5).
 
 | Code | Field | `Key` | What it does | Provenance |
 | --- | --- | --- | --- | --- |
-| `450` | `wcode` only | `Play` | resume, or start playback off a card | evdev 207 `KEY_PLAYCD` |
+| `450` | `wcode` only | `Play` | resume, or start playback off a card; on the Player HUD settings page, on the row of a HUD installed from a development address (`tools/hud-dev`), fetch that address again | evdev 207 `KEY_PLAYCD` |
 | `72` | `wcode` only | `Pause` | pause | evdev 119 `KEY_PAUSE` |
 | `261` | either | `PlayPause` | toggles — its own variant, since `key_play`/`key_pause` are each one direction | evdev 164 `KEY_PLAYPAUSE` |
 | `451` | either | `Right { alt: true }` | fast-forward: scrubs in the player, does nothing elsewhere | evdev 208 `KEY_FASTFORWARD` |
@@ -115,19 +115,21 @@ before `SDL_Init` (§5).
 
 | Code | Field | Where | What it does |
 | --- | --- | --- | --- |
-| `75 \| 1<<30` | `sym` | `page_dir`, Library route only | page the grid up |
-| `78 \| 1<<30` | `sym` | `page_dir`, Library route only | page the grid down |
-| `300` | `wcode` | `page_dir`, Library route only | CH▲ pages up (evdev 402 `KEY_CHANNELUP`) |
-| `301` | `wcode` | `page_dir`, Library route only | CH▼ pages down (evdev 403 `KEY_CHANNELDOWN`) |
+| `75 \| 1<<30` | `sym` | `page_dir` | pages Library/Guide grids, zaps up on live TV |
+| `78 \| 1<<30` | `sym` | `page_dir` | pages Library/Guide grids, zaps down on live TV |
+| `300` | `wcode` | `page_dir` | CH▲ (evdev 402 `KEY_CHANNELUP`): pages Library/Guide grids, zaps up on live TV |
+| `301` | `wcode` | `page_dir` | CH▼ (evdev 403 `KEY_CHANNELDOWN`): pages Library/Guide grids, zaps down on live TV |
+| `480` (`0x1e0`) | `wcode` | `page_dir` | Magic Remote CH▲ (evdev 293, device-measured 2026-11-30): pages Library/Guide grids, zaps up on live TV |
+| `481` (`0x1e1`) | `wcode` | `page_dir` | Magic Remote CH▼ (evdev 294, device-measured 2026-11-30): pages Library/Guide grids, zaps down on live TV |
 | `8` | `sym` | `screens::search::SearchScreen::step`, while editing | backspace |
 | `156 \| 1<<30` | `sym` | `screens::search::SearchScreen::step`, while editing | the panel's **Clear all**. **Not producible from the evdev table** — it reaches us through the fork's own text/IME path, which is why it is measured but has no evdev provenance. |
-| `48..=57` | `sym` | `screens::profiles`, PIN keypad | type that digit into the PIN. `screens::profiles::digit_of` also reads the range out of `wcode`, where it is **not** a digit — §9. |
+| `48..=57` | `sym` | `screens::profiles`, PIN keypad | type that digit into the PIN. `consts::pin_digit` (moved from `screens::profiles::digit_of`) also reads the range out of `wcode`, where it is **not** a digit — §9. |
 
 ### Swallowed
 
 | Code | Field | `Key` | What it does |
 | --- | --- | --- | --- |
-| `484` (`0x1e4`) | `wcode` | `PointerHidden` | the Magic Remote reporting its pointer auto-hid. The ladder's arm has an empty body — the press is consumed there rather than reaching the arms below. evdev 614, an LG-private code and not a key. |
+| `484` (`0x1e4`) | `wcode` | `PointerHidden` | LG's pointer-hidden notification. It stops edge scrolling and is consumed before fresh-press bookkeeping. Evdev 614 is an LG-private code. |
 
 ### Reachable but deliberately unbound
 
@@ -179,10 +181,7 @@ and evdev 6 `KEY_5`.
 
 **So pressing `4` or `5` on a number pad paged the Library grid.** Reproduced end to end on the
 simulator before the fix — the digit `5` moved the grid focus a full page, and left every later key
-in the script acting on a different item. The real rocker, 300/301, was already bound beside them,
-so the two constants are **deleted**, not repointed: a constant that silently changes value is how a
-doc or a log predating the change comes to read as the opposite of what it says. `page_dir` now
-answers `SDLK_PAGEUP`/`SDLK_PAGEDOWN` and 300/301 and nothing else.
+in the script acting on a different item. The table at the top of `docs/remote-keys.md` bound `300`/`301` (`KEY_CHANNELUP`/`KEY_CHANNELDOWN`) alongside `SDLK_PAGEUP`/`SDLK_PAGEDOWN`, and `480`/`481` (`0x1e0`/`0x1e1`, evdev 293/294, device-measured on the Magic Remote 2026-11-30) now sit beside them in `page_dir` (`WCODE_CH_UP_REMOTE`/`WCODE_CH_DOWN_REMOTE`) rather than replacing `300`/`301`.
 
 Graded three ways: `page_dir(digit) == None` and `is_bound(digit) == true` in `ui::consts`' host
 tests, and the `k:53,34` row of `tests/keytable.json`, which is inert on all three recorded screens.
@@ -201,10 +200,10 @@ change rather than a tidy-up, and the sibling codes (`402`, `415`, `413`) come f
 `linux/input.h` does not name — so unlike `33`/`34` there is no positive evidence about them in
 either direction. **Settle all four together, with the §7 capture plus a USB keyboard, in one pass.**
 
-### 4.3 and 4.4 — `SDLK_SELECT`, and `digit_of`'s `wcode` arm
+### 4.3 and 4.4 — `SDLK_SELECT`, and `pin_digit`'s `wcode` arm
 
 The other two are written up in §9, whose first and third bullets they are: `SDLK_SELECT` is
-`SDL_SCANCODE_END`, and `screens::profiles::digit_of` reads ASCII digits out of the scancode field. Both are
+`SDL_SCANCODE_END`, and `consts::pin_digit` (the old `screens::profiles::digit_of`) reads ASCII digits out of the scancode field. Both are
 misreadings of the same field, both are recorded rather than changed, and the reasons are there.
 `is_bound` (§6) declines to inherit the second of them.
 
@@ -276,15 +275,18 @@ predicate: `classify` names a `Key`, **or** `page_dir` answers, **or** the sym i
 build's configured upload trigger (`crate::labcfg::is_trigger_key`, `false` at compile time in every
 build anyone can install; `docs/lab-diagnostics.md`). The guarded half lives in
 `app/input.rs::note_global_press`, split
-out so `make check` can grade it — `begin_fresh_press` itself calls `hide_cursor`, which acts on
-whatever pointer calls the process's SDL exports, so a host test that reached it would be grading the
-host's SDL rather than the press.
+out so `make check` can grade it — `begin_fresh_press` itself hides the pointer through the platform's
+`Shell` (`hide_pointer`), which on a television acts on whatever pointer calls the process's SDL
+exports, so a test that reached the television's shell would be grading the host's SDL rather than the
+press. The bare player samples the HUD for bound keys in ordered screen
+delivery. A second Back in the same SDL batch sees the first one's dismissal, and an intervening
+bound press spends any exit arming. The LG pointer-hidden notification only stops edge scrolling.
 
-**The digit term reads `sym` and not `wcode`, diverging from `screens::profiles::digit_of`, on purpose.**
+**The digit term reads `sym` and not `wcode`, diverging from `consts::pin_digit` (the old `screens::profiles::digit_of`), on purpose.**
 48–57 in the scancode field are `]` `\` `#` `;` `'` `` ` `` `,` `.` `/` and CapsLock (the digits'
 scancodes are 30–39, which is how 33/34 turned out to be `4` and `5` in the first place). Mirroring
-`digit_of` would have put the retired mis-reading straight back inside the gate that exists to stop
-it. The consequence is that `is_bound` is not a strict superset of `digit_of` for a wcode-only
+`pin_digit` would have put the retired mis-reading straight back inside the gate that exists to stop
+it. The same term is `action_of`'s `Action::Digit`, which `is_bound` is now defined by. The consequence is that `is_bound` is not a strict superset of `pin_digit` for a wcode-only
 punctuation press — which is harmless, because the PIN pad has neither a HUD nor an armed click.
 
 Three things stay unconditional, each for its own reason. `held.down_sym` is bookkeeping about the
@@ -308,16 +310,26 @@ gate (159–600 px measured between arrowing to a disc and pressing OK), and ove
 the player never leaves D-pad mode. A click that lands on a control after real travel is still
 that control's, so pointing at a button and clicking it keeps working.
 
+When Back dismisses the player transport, the last delivered pointer position becomes the anchor.
+If there is no position yet, the next motion sets the anchor. The HUD stays down until the sum of
+the horizontal and vertical distances from the anchor reaches four logical pixels. The motion that
+reaches the threshold raises the HUD and restores a transparent cursor installed by Back. While
+that cursor is held, its OK click takes the same paired key path. On firmware with the LG visibility
+API, webOS handles the pointer's return.
+
 **The one place it deliberately over-approximates.** The digits count as bound *everywhere*, because
 the who's-watching PIN keypad types from them, so a number press on Home or during playback still
 un-dismisses the HUD. Narrowing that means making the predicate route-aware, i.e. a second copy of
 the ladder's own order — the duplication `page_dir` exists to have ended. A number key is also,
 unlike a colour button, a key this app really does bind, so calling it bound is honest.
 
-Graded twice, because neither half implies the other: `app/input.rs`'s `unsupported_key_tests` covers the
-two global effects (invisible to any focus fingerprint), and `tools/keytable.py` covers "moves
+Graded in three places, because no one of them implies the others: `app/input.rs`'s
+`unsupported_key_tests` covers the HUD wake (invisible to any focus fingerprint); the press half is
+observed on the dispatcher's real press in `run.rs`'s `lifecycle_regression_tests` (an unbound key
+leaves a click armed and live, a direction key abandons it); and `tools/keytable.py` covers "moves
 nothing on any screen" — its `k:0,269` (HOME) and `k:53,34` (the digit 5) rows are inert on Home,
-Library and Search in `tests/keytable.json`.
+Library and Search in `tests/keytable.json`. The trap to avoid is an `armed` assertion beside
+`note_global_press`: that function holds no press, so such an assertion cannot fail.
 
 **What neither covers**: the player route. The simulator has no video path, so no fingerprint in
 that table was taken with a HUD on screen. The HUD half of this invariant has been graded as a unit
@@ -414,6 +426,12 @@ reproduce rather than a rule to obey by quitting.
   binds ONE of them in a lab build — `docs/lab-diagnostics.md` §7 — and it is configuration, not a
   constant, because this measurement is one remote on one firmware.
 
+* **The CH▲ / CH▼ rocker — MEASURED ON THE DEV SET, 2026-11-30.** Pressing the Magic Remote's
+  channel rocker produces `wcode` **480 (`0x1e0`) CH+** and **481 (`0x1e1`) CH-**, with `sym` **0**
+  (evdev 293/294 in the same LG-private block beside `482` BACK and `486–489` colour buttons), not
+  `300`/`301` (`KEY_CHANNELUP`/`KEY_CHANNELDOWN`). Bound beside `300`/`301` in `page_dir` via
+  `WCODE_CH_UP_REMOTE` / `WCODE_CH_DOWN_REMOTE`.
+
 * **`SDLK_SELECT` is misnamed: `77 | 1<<30` is `SDLK_END`.** `SDL_SCANCODE_SELECT` is 119; 77 sits
   in the `INSERT`/`HOME`/`PAGEUP`/`DELETE`/`END`/`PAGEDOWN` run at 73–78, and the television's table
   confirms it — entry 107 (`KEY_END`) is what produces 77. So `is_ok` accepts a keyboard's **End**
@@ -423,10 +441,10 @@ reproduce rather than a rule to obey by quitting.
   `SDL_SCANCODE_RETURN`, captured and bound.
 * **§4.2** — `19` is `SDL_SCANCODE_P` and is bound to PLAY. Untested on a device; needs a USB
   keyboard as well as §7.
-* **`screens::profiles`' `digit_of` reads the digit range in `wcode` too**, where 48–57 are not digits at
+* **`consts::pin_digit` (moved from `screens::profiles::digit_of`) reads the digit range in `wcode` too**, where 48–57 are not digits at
   all but `]` `\` `#` `;` `'` `` ` `` `,` `.` `/` and CapsLock — and its own test asserts
-  `digit_of(0, 55) == Some(b'7')`, where scancode 55 is a full stop. No remote has those keys, so it
-  is harmless in practice and `screens/profiles.rs` is left alone here; a USB keyboard on the PIN screen
+  `pin_digit(0, 55) == Some(b'7')`, where scancode 55 is a full stop. No remote has those keys, so it
+  is harmless in practice and the reader moved down to `consts` unchanged; a USB keyboard on the PIN screen
   would type digits from punctuation. `is_bound` deliberately does **not** mirror it (§6). The same
   capture settles both.
 * **`461` and `156` are not producible from the evdev table.** 156 is explained — the panel's *Clear

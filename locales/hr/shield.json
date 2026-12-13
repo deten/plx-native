@@ -1,0 +1,12 @@
+{
+  "settings.layout.title": "Raspored",
+  "settings.layout.detail": "Kako su stranice raspoređene.",
+  "settings.layout.standard": "Standardno",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Standardno je vlastiti raspored aplikacije. Shield prati aplikaciju Plex na Android TV-u, s bočnom pločom za navigaciju.",
+  "shield.nav.search": "Traži",
+  "shield.nav.libraries": "Biblioteke",
+  "shield.nav.watchlist": "Za gledanje",
+  "shield.library.browse": "Pregledaj",
+  "shield.library.categories": "Kategorije"
+}

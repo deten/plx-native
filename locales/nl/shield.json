@@ -6,8 +6,6 @@
   "settings.layout.copy": "Standaard is de eigen indeling van de app. Shield volgt de Plex-app op Android TV, met een zijpaneel om te navigeren.",
   "shield.nav.search": "Zoeken",
   "shield.nav.libraries": "Bibliotheken",
-  "shield.clock.am": "{hour24}:{minute}",
-  "shield.clock.pm": "{hour24}:{minute}",
   "shield.nav.watchlist": "Kijklijst",
   "shield.library.browse": "Bladeren",
   "shield.library.categories": "Categorieën"

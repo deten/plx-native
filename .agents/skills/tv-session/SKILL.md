@@ -41,8 +41,12 @@ read from the gitignored `src/config.local.h` at runtime and never printed.
 ```bash
 tools/tv-session.sh up [--flavor <f>] [--screen <name>] [--server <slot>] [--stream[=PORT]] [--remote[=PORT]] [--no-token]
 tools/tv-session.sh status [--flavor <f>]   # re-assert without disturbing the session
-tools/tv-session.sh key down down ok        # key tokens through the real handlers
+tools/tv-session.sh key down down ok        # key tokens through the real handlers (never focus:/press:/state:)
 tools/tv-session.sh click 960 540           # authored 1920x1080 coords
+tools/tv-session.sh focus watchlist.grid.card.7   # move focus to an element BY ID (no key walk)
+tools/tv-session.sh press nav.watchlist     # focus it, then an OK press
+tools/tv-session.sh press home.shelf.0.card.2 --rk <ratingKey>  # an element that acts on a title it names (card, credit, hero button, menu row, player Next...) REQUIRES the title it must be
+tools/tv-session.sh state [--out FILE]      # the app's JSON snapshot: route, owner, focused id, every element
 tools/tv-session.sh shot [out.png]          # panel capture (video plane included)
 tools/tv-session.sh log [--flavor <f>] [regex]   # the on-device event log
 tools/tv-session.sh screen off|on           # blank/restore the PANEL only (app keeps running)
@@ -60,7 +64,11 @@ arms `plxnative-plextv`, opens the reverse ssh tunnel that makes that loopback a
 set, and the mock's server arrives OWNED through the app's normal sign-in, so server-updates
 (owned-only) can be checked without a real account. `down` closes the tunnel (`.tv-plextv.pid`).
 The stored session it leaves on the install is mock-only; clear `state/` under the debug runtime
-root when done.
+root when done. Before sending any key against a mock, verify both `pms: server 0
+version=1.41.0.0000-synthetic` and explicit mock sign-in (`token: using … (test identity)` or
+`login: server installed`) in the log — a mock `plex.tv` stand-in alone does not prove PMS is
+mocked (`--guest --mock` registers its server undescribed with `owned` false, whereas
+`--mock-plextv` signs in as `login: server installed`).
 
 **Watchlist writes.** The same `--mock-plextv` boot arms `plxnative-discover`, so a Watchlist
 add/remove on the set goes to the mock, and so do a person page's biography and filmography reads
@@ -226,7 +234,7 @@ unchanged — only the directory moved**, so read each `/tmp/plxnative-…` path
 
 `plxnative-diag.log` is the storage worker's allowlisted snapshot on every flavour (0640,
 at most 16 KiB). It records build/uid/gid, fixed-label write probes, activation and helper stages;
-it contains no session data or resolved paths. Events, crash and stderr are 0640 too (they were
+it contains no session data or resolved paths. Events, crash and stderr are created at 0640 too (existing files are never widened; they were
 0600 until 2026-10-04; group read is what lets a Dev Mode user fetch them). The diagnostics
 file is exempt from trigger detection and is replaced only when diagnostic status changes.
 
@@ -236,14 +244,13 @@ They moved into the runtime root with everything else — `$(make -s print-rundi
 not a shared `/tmp/sample.h264` — and they are read through `devtrig::read_sample`, which resolves via
 `paths::in_runtime_dir` like every other dev read. A second consequence follows from the same
 missing prefix and is easy to want the other way round: `dev::any_trigger_present` matches on
-`plxnative-`, so **a sample does NOT mark the boot as automated** and does not suppress the
-who's-watching picker. Arm one on a multi-user account and you land on the picker, not on Home.
+`plxnative-`, so **a sample does NOT mark the boot as automated** (for onboarding/consent prompts).
 
 The separator is a DOT, and that is structural rather than cosmetic. The **stable** install's
 runtime root *is* `/tmp`, and it treats every entry there whose name begins `plxnative-` as an
 armed trigger. So the flavour suffix has to stay outside that prefix namespace: a root named
 `/tmp/plxnative-debug` would sit in `/tmp` reading, to the *other* install, as a permanently armed
-trigger — silently suppressing the released app's who's-watching picker, with no line in any log.
+trigger — silently marking the released app's boot as automated (suppressing onboarding prompts), with no line in any log.
 `com.beb.plxnative.debug` contains no `plxnative-`, so it cannot. The rule is the **prefix**, not
 avoiding a clash with some file that happens to exist: there is no `plxnative-debug` trigger, and
 the dot is what makes it not matter if one is ever added. (`docs/two-installs.md` §4.1 has the
@@ -283,13 +290,48 @@ a log you did not watch being produced.
 
 Every `plxnative-*` trigger in the install's runtime root is read **once at boot**, so it
 must be in place before the launch. Anything you want to do to a *running* app goes through
-the remote FIFO (`tv-session.sh key` / `click`).
+the remote FIFO (`tv-session.sh key` / `click`, or by id: `focus` / `press` / `state`). `key` sends keys
+and the like (`down`, `ok`, `ck:<x>,<y>`, `txt:...`) and refuses a `focus:`, `press:` or `state:` word, so each
+by-id action has ONE door, the verb, where the id is checked and a title's press must name the title. A word
+with whitespace in it is refused too (`key back "ok press:<card>"`): the app cuts a FIFO line at any
+whitespace, so it would be two tokens, the second a press nothing had checked.
+
+**Prefer `focus` / `press` by id over key walks.** A walk of `down down right ok` breaks when a row
+gains a card; an id (`watchlist.grid.card.7`, `detail.hero.go_to_show`; the grammar is in `tools/a11y.py`)
+names the element whatever the row holds. Ids resolve in the namespace of whoever owns input, so a
+menu answers `itemmenu.*`, not the screen under it. A press of any element that ACTS ON a title it names (it
+plays, restarts, finishes or retries it, marks it watched or unwatched, bookmarks it, acts on the title a menu was
+opened for, or opens that title's own page or menu where the title can change under the press: a card, a credit,
+the Home carousel's Info, a hero button, an item-menu row, a Play Version row, a player control that starts a
+title) needs `--rk <ratingKey>`, the ratingKey of the title the press acts on, which `state` prints as the element's
+subject (Mark watched on a started show is the on-deck episode, a player's Next the queue neighbour). Navigation is
+not the test: only a control whose target the page fixes (`detail.hero.go_to_show`, the Play Version opener, a
+panel opener such as `player.control.subtitles`, a seek, `home.hero.action`) is pressed bare. The ids are
+`SUBJECT_BEARING` in `tools/a11y.py`, the one list (`a11y_subject_bearing` in `tools/tv-session.sh` is the same
+list, and a test holds them equal), so a re-sorted row, a moved hero or a menu opened on another card cannot press a
+different title: the subject is compared where the press is delivered, and the press commits about 200 ms later, so
+Home's carousel does not turn while a press stands on a hero control (the 8 s countdown restarts from full while
+the press stands, as a focus move restarts it, so no turn is owed when the press settles and the next one comes a
+full interval later; Flip and Left/Right at the edge are refused while it stands, dropped rather than applied
+when it settles, so send them again then), which keeps the title the press was accepted
+against the title it plays (a landing that takes that title out of the hero pool inside the 200 ms is the one
+change nothing holds: the press then acts on its successor). At Home's hero/grid door
+a quick OK after a key lands on what the picture shows, not on the focused
+element: while the picture lags (about 8 frames, 130 ms at 60 fps: the dive's midpoint), a by-id press of the focused element, named or bare, is
+refused as `unloaded` (`a11y: refused press <id> unloaded`), and you press again once the screen has settled. On a
+real account the `ratingKey` you name must be one you read from the log (the boot rule: never `ok` a title you have not read). `state` is the
+structured readback: it sends a random nonce and reads `plxnative-a11y.json` until the nonce comes
+back, so a stale file never passes for the answer. Walks stay for tests whose subject is travel
+(fps walks, focus fingerprints, `hold`, timed keys). Always run `state` first because dot-paths
+(e.g., `nav.tab.6`) are non-guessable, and confirm `"route":...` in `state` before the next step.
+These need a debug (`devtriggers`) build;
+a release build answers none of them.
 
 **Some exceptions are deliberate and read LIVE**: `plxnative-failtest` (so a read-out variant
 can be swapped mid-playback), `plxnative-testpat` (the same for the synthetic ground),
 `plxnative-gohome` (which leg of the root press to force — armed AFTER the screen you want has
-settled, because arming it before the launch also makes the boot count as automated and moves which
-screen you land on), and `plxnative-signinfail` (`auth::scripted::signinfail_spec` is re-read on
+settled, because arming it before the launch also marks the boot as automated (suppressing
+onboarding prompts) and moves which screen you land on), and `plxnative-signinfail` (`auth::scripted::signinfail_spec` is re-read on
 every sign-in code request and every poll, so *Try again* keeps failing the same way until the file
 is removed).
 
@@ -304,8 +346,8 @@ stored setting. Like every trigger it marks the boot as automated.
    the event log — unlike `tests/run.py`, it does **not** clear triggers — so a by-hand
    run inherits whatever the last session armed. `tv-session.sh up` glob-clears first,
    in the runtime root of the flavour it was given.
-2. **Any non-DIAG trigger also suppresses the who's-watching picker.** The app treats the
-   presence of any `plxnative-*` file in its runtime root, outside an exemption list, as
+2. **Any trusted non-DIAG trigger marks the boot as automated (suppressing onboarding/consent prompts, though stored multi-user sessions still show the who's-watching picker unless Automatically Sign In is on).** The app treats the
+   presence of any trusted regular `plxnative-*` file in its runtime root, outside an exemption list, as
    "this is an automated boot" — which is why arming a live view does not change the boot
    you are observing. **The exempt list is `dev::DIAG` in `rust-modules/src/dev.rs`, and
    only that**; it has grown past the three `*.log` files and the four names this skill
@@ -455,6 +497,15 @@ the TV is signed in as whatever the automation chose.
   letting ssh return kills the subscriber: the old instance keeps running, so every check
   downstream passes while you are testing yesterday's build. The driver holds the session
   and then asserts the **pid changed**.
+- **`make deploy` leaves a backgrounded app running on `(deleted)`.** If the app was backgrounded,
+  `make deploy` replaces the binary on disk while the old PID stays alive on `.../plxnative (deleted)`,
+  so a manual tile launch runs the old build. Verify with `fuser $(make -s print-appdir FLAVOR=…)/plxnative`
+  and `ls -l /proc/<pid>/exe`, and kill `(deleted)` PIDs when idle.
+- **Stored-session (`--no-token`) and idle checks.** Always pass `--server <slot>` on direct item
+  boots under `--no-token`, verify install/profile settings with a zero-key boot first, and never
+  press setting-changing keys without explicit owner approval. Before driving, check `fg`:
+  `com.webos.app.livetv` is the idle fallback, while another foreground app or unexpected/unmuted
+  volume means stop and ask unless already directed.
 - **Do not run the harness and a live session at once — two installs are not two
   televisions.** `tests/run.py` glob-clears triggers and kills the app per case; a
   concurrent session produces bogus failures that look like real regressions. The flavour
@@ -494,7 +545,7 @@ the TV is signed in as whatever the automation chose.
 | `no route= heartbeat` after launch | Check the install-scoped PID with `fuser`. No PID: `crash-triage`; live PID: `profile-tv` / `tools/plxnative-sample snapshot`. |
 | Landed on the wrong screen | A stale trigger. Re-run `up` (it clears), or check `status`, which lists what is armed. |
 | Boot shows the QR sign-in screen | No token — `src/config.local.h` is missing/unreadable, or you passed `--no-token`. |
-| Picker appeared during an automated run | You armed only DIAG-exempt triggers. Add any other trigger, or use `--screen profiles` deliberately. |
+| Picker appeared during an automated run | Non-DIAG triggers do not bypass a multi-user stored session's picker; supply `plxnative-token`, enable Automatic Sign-In, arm an unprotected `plxnative-pickuser=<index>`, or pass `--screen profiles` deliberately. |
 | `<appdir> does not exist … the <f> flavour is not installed` | The one thing a deploy cannot do. `make FLAVOR=<f> install` once, then re-run `up`. |
 | `deploy did not land (md5 still differs)` | The TV likely slept mid-scp. Re-run `up`. **Check the install first** — if the flavour was never installed, `up` says so in the line above and no amount of re-running fixes it. |
 | The log names an app id you did not ask for | You are reading the other install's log. The `install:` boot line is the witness; `make -s print-eventlog FLAVOR=<f>` is the path you meant. |

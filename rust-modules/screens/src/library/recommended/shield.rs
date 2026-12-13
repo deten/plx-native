@@ -18,13 +18,13 @@
 //!   while the page is mounted re-dresses its rows in place and resets the header. None of the
 //!   dress enters the page's logical state.
 
-use plx_ui::caption_policy::{CaptionPolicy, DetailsKind};
+use plx_ui::caption_policy::{CaptionPolicy, DetailParts};
 use plx_ui::shield_rows as geo;
 
 use super::*;
 
 /// No caption band under a Shield poster row: the header describes the focus.
-const NO_CAPTIONS: CaptionPolicy = CaptionPolicy { title: false, details: DetailsKind::None };
+const NO_CAPTIONS: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 
 /// The page's Shield state: the latch, the focused-item header and the tab row. Paint and
 /// navigation state of this layout alone, kept out of the page's logical state.
@@ -85,7 +85,7 @@ impl RecommendedScreen {
         self.dress.header.reset();
         for row in &mut self.shelves {
             let n = row.elems.len();
-            row.cards.restyle(*hub_style(row.landscape), n);
+            row.cards.restyle(*row_style(row), n);
         }
         let focus = cx.focus.current.filter(|key| key.entry == self.entry);
         self.relayout(focus);
@@ -119,7 +119,7 @@ impl RecommendedScreen {
     pub(super) fn shield_head<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> std::rc::Rc<HeaderRow> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (std::ptr::from_ref(plx_platform::i18n::current()) as usize).hash(&mut h);
+        (std::ptr::from_ref(plx_os::i18n::current()) as usize).hash(&mut h);
         self.dress.tabs.get(h.finish(), || super::super::shield::head_row(cx.measure, browse(), RECOMMENDED, Vec::new()))
     }
 
@@ -209,7 +209,7 @@ impl RecommendedScreen {
                 plx_ui::widgets::Spinner::new(SCR_W * 0.5, SCR_H * 0.52, 26.0).phase(f.cx.tick.ms).draw(&env, p);
             }
             Readout::Empty => {
-                let caption = std::ffi::CString::new(plx_platform::i18n::msg::recommended_page_empty()).unwrap_or_default();
+                let caption = std::ffi::CString::new(plx_os::i18n::msg::recommended_page_empty()).unwrap_or_default();
                 let top = plx_ui::shield_browse::CONTENT_TOP;
                 let frame = Rect::new(geo::CONTENT_X, top, geo::CONTENT_RIGHT - geo::CONTENT_X, SCR_H - top - MARGIN_Y);
                 plx_ui::widgets::StatusOverlay::new(frame, &caption, plx_ui::widgets::StatusKind::Empty)

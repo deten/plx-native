@@ -1,0 +1,12 @@
+{
+  "settings.layout.title": "布局",
+  "settings.layout.detail": "页面的排列方式。",
+  "settings.layout.standard": "标准",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "标准是应用自己的布局。Shield 仿照 Android TV 上的 Plex 应用，带有用于导航的侧边面板。",
+  "shield.nav.search": "搜索",
+  "shield.nav.libraries": "媒体库",
+  "shield.nav.watchlist": "待看清单",
+  "shield.library.browse": "浏览",
+  "shield.library.categories": "分类"
+}

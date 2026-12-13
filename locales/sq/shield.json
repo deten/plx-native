@@ -1,0 +1,12 @@
+{
+  "settings.layout.title": "Paraqitja",
+  "settings.layout.detail": "Si janë rregulluar faqet.",
+  "settings.layout.standard": "Standard",
+  "settings.layout.shield": "Shield",
+  "settings.layout.copy": "Standard është paraqitja e vetë aplikacionit. Shield ndjek aplikacionin Plex në Android TV, me një panel anësor për navigim.",
+  "shield.nav.search": "Kërko",
+  "shield.nav.libraries": "Bibliotekat",
+  "shield.nav.watchlist": "Për t'u parë",
+  "shield.library.browse": "Shfleto",
+  "shield.library.categories": "Kategoritë"
+}

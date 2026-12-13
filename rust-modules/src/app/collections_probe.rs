@@ -33,19 +33,21 @@ const REFRESH_MS: u32 = 300_000;
 /// How long to wait before asking again after an answer that said nothing.
 const RETRY_MS: u32 = 20_000;
 
-/// `(server, grant epoch, section key)`. The epoch is the client's [`Client::grant_epoch`], the
-/// documented key for a cache of what a server SERVED: it moves with a new client (a re-pointed
-/// server slot) and across every revocation (a profile switch, a sign-out, a withdrawn plaintext
-/// grant), so a count or a refusal is only ever served to the identity it was asked for, a final
+/// `(server, instance gen, grant epoch, section key)`. `instance_gen` moves on every
+/// re-pointed server slot and `grant_epoch` moves across every revocation (a profile switch, a
+/// sign-out, a foreign retoken, an `InsecureOnly` re-point, a withdrawn plaintext grant), so a
+/// count or a refusal is only ever served to the endpoint and identity it was asked for, a final
 /// 401 is asked again for the next one, and a sign-out or a new client starts from nothing. A live
-/// token refreshed in place keeps it, and with it the answers.
-type Key = (u16, u32, i64);
+/// token refreshed in place keeps both, and with them the answers.
+type Key = (u16, u32, u32, i64);
 
 /// A section to warm: its server and key.
 type Target = (ServerId, i64);
 
 /// The cache key of `section` on `sid`, asked through `client`.
-fn key_of(sid: ServerId, client: &Client, section: i64) -> Key { (sid.raw(), client.grant_epoch(), section) }
+fn key_of(sid: ServerId, client: &Client, section: i64) -> Key {
+    (sid.raw(), client.instance_gen(), client.grant_epoch(), section)
+}
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -92,9 +94,7 @@ fn shown(answer: Option<CollectionsCount>) -> Option<Result<u32, Forbidden>> {
     }
 }
 
-/// Record what a finished probe learned, then ask for a frame: a resting page runs no ticks, so
-/// without the wake the header would keep the control off the row after its count landed (or keep
-/// a control the answer says to hide) until the next input.
+/// Record actual domain state only. The App observer compares visible answers and owns damage.
 fn land(key: Key, learned: CollectionsCount) {
     {
         let mut cache = lock();
@@ -105,7 +105,18 @@ fn land(key: Key, learned: CollectionsCount) {
             entry.probing = false;
         }
     }
-    plx_machine::idle::invalidate();
+
+}
+
+/// Actual visible answers, retained by the App's Plex observer. Unknown answers and scheduling
+/// metadata cannot change the header. Sort by address so insertion order is not visual damage.
+pub(super) fn visual_facts() -> Vec<((u16, u32, u32, i64), Option<u32>)> {
+    if plx_data::stores::tape::active() { return Vec::new(); }
+    let mut facts: Vec<_> = lock().iter().filter_map(|(key, entry)| {
+        shown(entry.answer).map(|answer| (*key, answer.ok()))
+    }).collect();
+    facts.sort_unstable_by_key(|(key, _)| *key);
+    facts
 }
 
 /// The cache's answer for `key`, and whether the schedule says the caller now OWNS a probe of it
@@ -139,7 +150,7 @@ fn give_up(key: Key) {
 
 /// The GET behind a claimed `key`, blocking: runs on a worker, never on the frame thread.
 fn probe(client: &Client, key: Key) {
-    let learned = std::panic::catch_unwind(|| client.collections_count(key.2))
+    let learned = std::panic::catch_unwind(|| client.collections_count(key.3))
         .unwrap_or(CollectionsCount::Unknown);
     land(key, learned);
 }
@@ -511,7 +522,7 @@ mod tests {
     /// finds the walk's probe in flight and starts no second one.
     #[test]
     fn the_section_the_header_names_is_probed_at_once_whatever_the_walk_holds() {
-        let (by_header, by_walk): (Key, Key) = ((u16::MAX, 11, -11), (u16::MAX, 12, -12));
+        let (by_header, by_walk): (Key, Key) = ((u16::MAX, 11, 11, -11), (u16::MAX, 12, 12, -12));
         let now = 1_000;
         assert!(claim(by_header, now).1, "the lookup starts the probe of a section the walk has not reached");
         assert!(!claim(by_header, now + 16).1, "and the walk, reaching it later, finds it taken");
@@ -567,11 +578,30 @@ mod tests {
 
     #[test]
     fn a_landed_answer_wakes_a_frame() {
-        let key: Key = (u16::MAX, u32::MAX, -7);
+        use plx_machine::present::{Present, Scope};
+        let _guard = plx_base::testlock::serial();
+        let key: Key = (u16::MAX, u32::MAX, u32::MAX, -7);
         lock().push((key, Entry { answer: None, at: None, settled: false, probing: true }));
-        let _ = plx_machine::idle::take_local_damage();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        bridge.observe_live_visual_inputs_for_test();
+        let mut gate = Present::new();
+        let mut unrelated = Present::new();
+        bridge.observe_plex_visual_inputs(&mut gate);
+        gate.take(0);
+        gate.acknowledge(0);
+        unrelated.take(0);
+        unrelated.acknowledge(0);
         land(key, CollectionsCount::Count(4));
-        assert!(plx_machine::idle::take_local_damage() > 0, "the landing must request a frame");
+        assert!(!gate.take(1), "worker mutation has no presentation authority");
+        gate.set_scope(Scope::Surface);
+        bridge.observe_plex_visual_inputs(&mut gate);
+        assert!(gate.page_damaged(), "header changes belong to the page beneath a surface");
+        assert!(gate.take(1), "the actual owner observes the landed answer");
+        gate.acknowledge(1);
+        bridge.observe_plex_visual_inputs(&mut gate);
+        assert!(!gate.take(2), "unchanged answers do not repaint");
+        assert!(!unrelated.take(2), "no other owned gate is woken");
         let mut cache = lock();
         let at = cache.iter().position(|(k, _)| *k == key).unwrap();
         let entry = cache.remove(at).1;

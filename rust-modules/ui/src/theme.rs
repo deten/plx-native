@@ -42,6 +42,7 @@ const COOL_150: [f32; 4] = rgb8(0xdb, 0xe0, 0xeb);
 const COOL_200: [f32; 4] = rgb8(0xcd, 0xd3, 0xdd);
 const COOL_300: [f32; 4] = rgb8(0xb8, 0xbf, 0xcc);
 const COOL_400: [f32; 4] = rgb8(0x94, 0x99, 0xa3);
+const COOL_825: [f32; 4] = rgb8(0x22, 0x27, 0x2d);
 const COOL_850: [f32; 4] = rgb8(0x1f, 0x21, 0x29);
 const COOL_900: [f32; 4] = rgb8(0x14, 0x17, 0x1c);
 
@@ -51,6 +52,12 @@ const NEUTRAL_650: [f32; 4] = rgb8(0x22, 0x22, 0x24);
 const NEUTRAL_750: [f32; 4] = rgb8(0x1b, 0x1b, 0x1d);
 const NEUTRAL_850: [f32; 4] = rgb8(0x14, 0x14, 0x16);
 const NEUTRAL_950: [f32; 4] = rgb8(0x08, 0x08, 0x0a);
+// Haze — the four corner colours of the Live TV page's ground (the handoff's What's on board:
+// `hsl(205 40% 26%)`, `hsl(228 36% 22%)`, `hsl(190 30% 14%)`, `hsl(262 32% 20%)`).
+const HAZE_TOP_LEFT: [f32; 4] = rgb8(40, 71, 93);
+const HAZE_TOP_RIGHT: [f32; 4] = rgb8(36, 44, 76);
+const HAZE_BOTTOM_LEFT: [f32; 4] = rgb8(25, 43, 46);
+const HAZE_BOTTOM_RIGHT: [f32; 4] = rgb8(47, 35, 67);
 const WHITE: [f32; 4] = rgb8(0xff, 0xff, 0xff);
 const BLACK: [f32; 4] = rgb8(0x00, 0x00, 0x00);
 
@@ -66,6 +73,10 @@ const CAPTION_70: [f32; 4] = rgb8(0xb3, 0xb3, 0xb3);
 const CAPTION_55: [f32; 4] = rgb8(0x8c, 0x8c, 0x8c);
 const CAPTION_40: [f32; 4] = rgb8(0x66, 0x66, 0x66);
 const CAPTION_28: [f32; 4] = rgb8(0x47, 0x47, 0x47);
+// One chromatic stop, for the one subtitle colour a viewer can pick (`SubtitleTone::Yellow`); its
+// code is also `SubtitleTone::text_rgb8`, which media's synthesized header cannot read from here
+// (a test in `appkit::player_hud` pins the two together).
+const CAPTION_YELLOW: [f32; 4] = rgb8(0xff, 0xe6, 0x1a);
 
 // Sand — one warm off-white, and it has exactly one job: the ambient wash's resting cast.
 const SAND_100: [f32; 4] = rgb8(0xe9, 0xe6, 0xe0);
@@ -94,6 +105,12 @@ const ATMOS_CHARCOAL: [f32; 4] = rgb8(0x18, 0x18, 0x1a);
 const ATMOS_WARM_GREY: [f32; 4] = rgb8(0x4a, 0x46, 0x40);
 const ATMOS_UMBER: [f32; 4] = rgb8(0x5e, 0x3e, 0x24);
 const ATMOS_ASH: [f32; 4] = rgb8(0x42, 0x42, 0x4a);
+// Sample frame — the four corners of the subtitle style page's generated picture: a night-dark
+// top over a stone-grey bottom, so a caption is judged over a light ground as well as a dark one.
+const SAMPLE_SLATE: [f32; 4] = rgb8(0x2e, 0x36, 0x42);
+const SAMPLE_NIGHT: [f32; 4] = rgb8(0x1c, 0x20, 0x28);
+const SAMPLE_STONE: [f32; 4] = rgb8(0x6e, 0x70, 0x6c);
+const SAMPLE_PALE_STONE: [f32; 4] = rgb8(0x9a, 0x9a, 0x92);
 
 // Semantic — amber / red / green: state and verdict, never decoration.
 const AMBER_300: [f32; 4] = rgb8(0xfa, 0xb8, 0x2e);
@@ -101,6 +118,8 @@ const AMBER_500: [f32; 4] = rgb8(0xe5, 0xa0, 0x0d);
 const AMBER_950: [f32; 4] = rgb8(0x1a, 0x12, 0x04);
 const RED_400: [f32; 4] = rgb8(0xeb, 0x52, 0x4a);
 const RED_500: [f32; 4] = rgb8(0xf5, 0x34, 0x1a);
+/// The Live badge's red, `#ff453a`: a STATE mark (the channel is live), never a failure read-out.
+const RED_LIVE: [f32; 4] = rgb8(0xff, 0x45, 0x3a);
 const GREEN_400: [f32; 4] = rgb8(0x3e, 0xc9, 0x6b);
 const GREEN_500: [f32; 4] = rgb8(0x2f, 0xae, 0x5b);
 
@@ -170,12 +189,18 @@ pub const INK_DISABLED: [f32; 4] = with_a(WHITE, 0.22);
 /// two lengths together). The caption is media chrome over the video plane rather than app text,
 /// which is why it is `WHITE` and not [`TEXT_PRIMARY`] at the top; the greys under it exist
 /// because an HDR picture maps graphics white far brighter than an SDR one does, and the only
-/// cure for a searing caption is less light. Text subtitles are inked with the rung; image
-/// subtitles (PGS/VobSub) are TINTED by it, which scales their authored colours by the same
-/// amount. The dark outline is untouched — it is what keeps the darkest rung legible over a
+/// cure for a searing caption is less light. Client-drawn text is inked with the rung; every
+/// client-rendered bitmap (a libass frame, a PGS/VobSub picture) is TINTED by it, which scales
+/// its authored colours by the same amount. The dark outline is untouched — it is what keeps the darkest rung legible over a
 /// bright scene.
-pub const SUBTITLE_INKS: [[f32; 4]; 6] =
-    [WHITE, CAPTION_85, CAPTION_70, CAPTION_55, CAPTION_40, CAPTION_28];
+///
+/// A COLOUR rung (`SubtitleTone::Yellow`) holds its colour here, the ink of the client's own drawn
+/// caption text; as a TINT it is the identity (`appkit::player_hud::subtitle_tint`), because a
+/// multiplied yellow would recolour an authored ASS script, a picture subtitle or a cue's own inline
+/// colours. Its colour reaches a synthesized text track through the header's primary colour
+/// (`SubtitleTone::text_rgb8`, tied to this entry by a test).
+pub const SUBTITLE_INKS: [[f32; 4]; 7] =
+    [WHITE, CAPTION_YELLOW, CAPTION_85, CAPTION_70, CAPTION_55, CAPTION_40, CAPTION_28];
 
 // ── Type scale ───────────────────────────────────────────────────────────────
 // The ladder is DEFINED in `gfx::tokens` (module-layers step L5): `text` warms exactly these faces and
@@ -207,8 +232,8 @@ pub mod layout {
     /// Reading column for Settings, consent and the shared route-page family.
     /// Independent of the wider full-bleed hero column so adjacent tables retain their measure.
     pub const ROUTE_COPY_W: f32 = 660.0;
-    /// Narrowest an in-player popover (Tracks, More) is drawn, at 1080p. A small page (Style, a
-    /// Size / Position / Color picker, the More menu) would otherwise shrink to its labels and wrap
+    /// Narrowest an in-player popover (Tracks, More) is drawn, at 1080p. A small page (a language
+    /// page, the More menu) would otherwise shrink to its labels and wrap
     /// its note into a column too narrow to read; this floor keeps it a panel. A FLOOR only: wider
     /// content still grows the panel up to `ui::table::MENU_MAX_W`.
     pub const PLAYER_MENU_MIN_W: f32 = 440.0;
@@ -219,9 +244,15 @@ pub mod layout {
 
 /// Full-bleed hero treatment shared by Home and Detail (1920×1080 proposal).
 pub mod hero {
+    pub const INK_PRIMARY: [f32; 4] = super::WHITE;
+    pub const INK_READING: [f32; 4] = super::with_a(super::WHITE, 0.80);
+    pub const INK_READING_SECONDARY: [f32; 4] = super::with_a(super::WHITE, 0.65);
+    pub const INK_SECONDARY: [f32; 4] = super::with_a(super::WHITE, 0.70);
+    pub const INK_TERTIARY: [f32; 4] = super::with_a(super::WHITE, 0.50);
     /// Both full-bleed heroes use the same reading column in the proposal.
     pub const TEXT_W: f32 = 943.0;
-    /// Edition, kind, genres and content rating in both heroes: regular 24 px, as in the PDF.
+    /// Edition, kind, genres and content rating on the Detail hero: regular 24 px, as in the PDF.
+    /// Home's hero draws no identity line (board CW-13 v2).
     pub const IDENTITY_SIZE: i32 = super::size::CAPTION;
     /// Long titles without a clearLogo wrap over at most two DISPLAY lines.
     pub const TITLE_LINES: usize = 2;
@@ -231,15 +262,97 @@ pub mod hero {
 
     /// Minimum Play/Resume capsule; translated labels may grow beyond it.
     pub const PLAY_MIN_W: f32 = 224.0;
-    /// Atmospheric midpoint, 62% of the distance from the 34% origin to the foot.
-    pub const SCRIM_MID_Y: f32 = (0.34 + (1.0 - 0.34) * 0.62) * crate::consts::SCR_H;
-    /// People-column corner weight: four wrapped credit lines retain the 2.5:1 pure-white
-    /// contrast floor under the lighter atmosphere; its feather starts higher for the raised credits.
-    pub const SCRIM_RIGHT_A: f32 = 0.78;
-    /// Opacity at the atmospheric midpoint. The corner wedges supply local contrast.
-    pub const SCRIM_MID_A: f32 = 0.55;
+    /// Detail's lower shade reaches the credits at this knee.
+    pub const SCRIM_MID_Y: f32 = 650.0;
+    /// Opacity at the atmospheric midpoint. The shade ([`super::shade`]) supplies local contrast.
+    pub const SCRIM_MID_A: f32 = 0.66;
     /// Opacity at the foot: retain the artwork's colour under the action row.
     pub const SCRIM_FOOT_A: f32 = 0.86;
+
+    // ---- Home's hero (owner's board CW-13, v2). Detail's ladder and scrim are NOT these. ----
+
+    /// Top of Home's action row: Play, the Watchlist disc, Info (the pager follows Info on the row's
+    /// centre line). Everything above it on Home is one ladder that grows up from this
+    /// line (`landing_hero::home_rows`).
+    pub const HOME_ACTIONS_Y: f32 = 668.0;
+    /// The Home pager recedes as the Continue Watching shelf gains focus.
+    pub const HOME_PAGER_SHELF_ALPHA: f32 = 0.85;
+    /// The block above the action row (the hero's one line: an episode label, a resumed movie's
+    /// time left, or an introduced hero's premise) ends this far above [`HOME_ACTIONS_Y`]: 638, the
+    /// board's own number (it is not a rung of `space`).
+    pub const HOME_ACTIONS_GAP: f32 = 30.0;
+    /// The title's foot stands this far above the block under it.
+    pub const HOME_TITLE_GAP: f32 = super::space::SM;
+    /// Home's premise (the first sentence of a summary, `landing_hero::first_sentence`) wraps to this
+    /// column, narrower than the shared [`TEXT_W`] reading column.
+    pub const HOME_SYNOPSIS_W: f32 = 700.0;
+    /// ...and to at most this many lines (a third would climb into the title's band).
+    pub const HOME_SYNOPSIS_LINES: usize = 2;
+}
+
+/// Shared ink and geometry for the continuous Home and Detail edge fields and Catalog's
+/// feathered content blocks. Both field types use `gfx::scrim::GroundShade`.
+pub mod shade {
+    /// **Detail's side shade is an ellipse about the screen's bottom-left corner** (`gfx::scrim::SideShade`):
+    /// nothing on and outside these semi-axes (x along the bottom, y up the left edge), so on the
+    /// left edge it starts at y = 120, where the box it replaced started, and never sooner; wide,
+    /// so its iso-lines run in one long arc over the title's right end down toward the bottom-right.
+    pub const DETAIL_SIDE_REACH: [f32; 2] = [2200.0, 960.0];
+    /// **How far inside that ellipse the shade rises to full strength**, in px along its shorter
+    /// axis (wider along the longer one): a smoothstep, so the shade never changes faster than
+    /// `1.5 * DETAIL_SIDE_A / DETAIL_SIDE_FEATHER` per px in any direction. Wide on purpose: a
+    /// narrower band reads as an edge, which a tester took for a backlight fault (discussion #1460).
+    pub const DETAIL_SIDE_FEATHER: f32 = 380.0;
+    /// Grow the side shade's reach upward as the preview logo travels into the corner.
+    pub const DETAIL_PREVIEW_RISE: f32 = 260.0;
+    /// Full-width top fade behind the compact preview title and the full-screen hint.
+    pub const DETAIL_PREVIEW_TOP_Y: [f32; 2] = [20.0, 245.0];
+    pub const DETAIL_PREVIEW_TOP_A: f32 = 0.45;
+    /// Top and knee of the preview's bottom ramp, below the gap and behind the first lines of copy.
+    pub const DETAIL_PREVIEW_FOOT_Y: [f32; 2] = [520.0, 630.0];
+    /// Detail's edge shade strength before the preview boost.
+    pub const DETAIL_SIDE_A: f32 = 0.65;
+    /// Inactive pagination dots still need contrast against the art.
+    pub const PAGER_IDLE_A: f32 = 0.50;
+
+    /// Home's side shade before it moved to the screen-space vignette
+    /// (`gfx::scrim::SideShade::Vignette`): the box that feathered inside the copy column and kept
+    /// its right edge clear above the shelf. Kept as the record of the box the vignette replaced (and
+    /// what `theme::shade::HOME_SIDE_A` still names for the shade's own comparisons).
+    pub const HOME_SIDE_X: [f32; 2] = [850.0, 1650.0];
+    /// Where the edge shade begins and reaches full strength down the screen.
+    pub const HOME_SIDE_Y: [f32; 2] = [110.0, 405.0];
+    /// Strength at the left under the logo, metadata and actions.
+    pub const HOME_SIDE_A: f32 = 0.59;
+    /// Opacity difference over which the side and shelf shades softly join.
+    pub const EDGE_JOIN: f32 = 0.10;
+
+    /// How far a block's darkness falls away beyond the edge of the content's rounded box, in px:
+    /// it holds its full alpha inside the box and reaches exactly nothing this far out (a smoothstep,
+    /// so neither end has a visible edge). Generous on purpose: the shade should read as a soft
+    /// weather behind the copy, never as a plate with an outline.
+    pub const FEATHER: f32 = 140.0;
+    /// The corner radius of the box the shade holds its full alpha inside, in px.
+    pub const RADIUS: f32 = 32.0;
+    /// How far that box stands out past the content's own rect on every side, in px, so a glyph at
+    /// the content's edge still sits inside the held alpha, never on the feather.
+    pub const PAD: f32 = 24.0;
+    /// The darkness held behind copy and a logo or typed title (text over an unknown photograph):
+    /// the value `widgets_hero_scrim_tests`' legibility contract is graded at, on every line.
+    pub const COPY_A: f32 = 0.60;
+    /// The darkness held behind the action row: its pills carry their own glass, so the shade only
+    /// settles the ground the discs and the pager stand on.
+    pub const CONTROLS_A: f32 = 0.45;
+    /// **The shelf fade's foot**: how dark the hero photograph is held at the Continue Watching
+    /// row's caption line (`landing_hero::shelf_fade`), as a fraction of [`SCRIM_INK`]. Near-black on
+    /// purpose, 0.93 (the board asks for 0.92 to 0.95): the captions are small secondary-ink type
+    /// standing straight on the backdrop with no plate behind them, and a bright rock behind a bar
+    /// or a "5m left" competes with them at any lower value.
+    pub const SHELF_FOOT_A: f32 = 0.93;
+    /// The shelf fade's darkness at the tiles' own mid-line, the knee of its two segments: the ease
+    /// in. Low on purpose, so the fade starts at the tiles' top without a visible edge and does its
+    /// work in the lower half of the tiles, where the captions are.
+    pub const SHELF_MID_A: f32 = 0.25;
 }
 
 /// Shared logo presence: target bounding-box area, with independent width/height limits.
@@ -261,6 +374,34 @@ pub mod logo {
     pub const COMPACT_W_MAX: f32 = HERO_W_MAX * COMPACT_BAND_H / HERO_BAND_H;
     /// The compact strip's overscan and following content use this height limit too.
     pub const COMPACT_H_MAX: f32 = 72.0;
+    /// The Continue Watching deck card's logo (`card_art::compose`'s baked composite, 420x236). The
+    /// area is chosen so an ordinary wordmark lands where the covers Plex bakes put theirs (a 5.7:1
+    /// mark 232x41, a 6.7:1 one 253x38, a 3.7:1 one 189x51); tall marks clamp at [`CARD_H_MAX`].
+    pub const CARD_AREA: f32 = 9_600.0;
+    /// The card's logo slot is this tall, and no mark is taller.
+    pub const CARD_BAND_H: f32 = CARD_H_MAX;
+    /// Tall and square marks stop here instead of growing into the card's subject.
+    pub const CARD_H_MAX: f32 = 56.0;
+    /// Wide wordmarks stop here, well inside the 420 px card.
+    pub const CARD_W_MAX: f32 = 270.0;
+    /// The logo's BOTTOM edge sits this far above the card's bottom edge: 12 px clear of the 24 px
+    /// footer text line that rides 12 px above the card bottom.
+    pub const CARD_BOTTOM_INSET: f32 = 48.0;
+    /// A Live TV channel's logo on its plate ([`CHANNEL_PLATE`](super::CHANNEL_PLATE), 250x140): the
+    /// ink area an ordinary wordmark is sized to. Chosen so a 6.5:1 wordmark reaches the width limit
+    /// and a 2.6:1 mark stands 61 px tall, which is where the handoff's LTV-17 board puts them. The
+    /// board's per-logo sizes follow an ink-area measure of each source, and so does the plate now: it is
+    /// fitted to the logo's INK box (`art_fit::ink_of`), not its canvas (`hero_logo::fit_ink`). The number
+    /// was chosen against the board's two sizes and is unchanged by that.
+    pub const CHANNEL_AREA: f32 = 10_000.0;
+    /// The channel logo's slot is this tall, and no mark is taller (the handoff's 218 x 84 box).
+    pub const CHANNEL_H_MAX: f32 = 84.0;
+    /// ...and this wide: the tile's 250 less 16 px on each side.
+    pub const CHANNEL_W_MAX: f32 = 218.0;
+    /// A logo sized by its ink box ([`hero_logo::fit_ink`](crate::hero_logo::fit_ink)) is drawn at most this many
+    /// pixels per texel of the box: a mark only a few texels across stands as a small smear, not a slot-filling one.
+    /// A Pluto-size logo (576 x 288, decoded 436 wide) is drawn at no more than 0.65 px per texel (measured on 40 of them), far under it.
+    pub const INK_UPSCALE: f32 = 2.0;
 }
 
 // ── Accent / control ─────────────────────────────────────────────────────────
@@ -424,6 +565,9 @@ pub const CONTROL_CAST_FOCUS: [(f32, f32, f32); 2] = [(5.0, 32.0, 0.34), (1.0, 6
 /// MEDIUM gray, deliberately not near-black: the focused-card drop-shadow only reads against a base
 /// this light (on the old near-black 25,25,29 a black shadow had almost nothing to darken).
 pub const SURFACE_APP: [f32; 4] = NEUTRAL_500;
+/// [`SURFACE_APP`] as the bytes a one-texel ground texture carries (the art ground's flat stand-in for art with a
+/// clear ground, [`crate::art_ground::SPEC`]). Pinned equal by a test.
+pub const SURFACE_APP_RGB8: [u8; 3] = [0x2c, 0x2c, 0x2e];
 /// Opaque sheet drawn over the hardware video plane when a detail page scrolls the hero away.
 /// Same stop as [`SURFACE_APP`] so the rising page and the cover are one surface. Different role:
 /// this hides the plane. It is not atmosphere, so [`scrim`] is the wrong token.
@@ -438,14 +582,41 @@ pub const SURFACE_PANEL: [f32; 4] = NEUTRAL_650;
 pub const PANEL_TOP: [f32; 4] = with_a(NEUTRAL_650, 0.985);
 /// Near-opaque sheet gradient — bottom stop (kept distinct; the gradient is deliberate).
 pub const PANEL_BOT: [f32; 4] = with_a(NEUTRAL_750, 0.985);
-/// The glass menu face's gradient, top stop (design board `WatchlistOptions`: `rgba(58,58,64,.78)`).
-/// A neutral a touch cooler and lighter than the opaque [`PANEL_TOP`] (no existing palette stop is
-/// near it: `NEUTRAL_650` is `#222224`), because it sits over the menu's frozen ground (the latched
-/// underlay field, `popover_glass`) rather than being its own ground. The primitive is private to this role; `popover_glass` names the role.
-pub const MENU_GLASS_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.78);
-/// The glass menu face's gradient, bottom stop: the board's `rgba(40,40,46,.86)`; see
+/// The glass menu face's gradient, top stop, over a real FROST (owner decision, 2026-11-17: "blur +
+/// thin face .36/.44"): `rgb(58,58,64)` at .36, down from the board's .78, because the body under it
+/// is a blur of the page behind the menu (`popover_glass`, `gfx::GlassFrost`) and no longer a colour
+/// wash. A neutral a touch cooler and lighter than the opaque [`PANEL_TOP`] (no existing palette stop
+/// is near it: `NEUTRAL_650` is `#222224`). The primitive is private to this role; `popover_glass` names the role.
+pub const MENU_GLASS_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.36);
+/// The glass menu face's gradient, bottom stop, over a frost: `rgb(40,40,46)` at .44 (was .86); see
 /// [`MENU_GLASS_TOP`].
-pub const MENU_GLASS_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.86);
+pub const MENU_GLASS_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.44);
+/// The face's density where there is NO frost to stand on (a menu whose page was not snapshotted,
+/// before the frost exists, the frost variant unlinked, a failed build or bake): the board's `rgba(58,58,64,.78)` over the latched underlay
+/// field, which is a colour wash with no shapes and so needs the heavier face. Same hue as
+/// [`MENU_GLASS_TOP`].
+pub const MENU_GLASS_FIELD_TOP: [f32; 4] = with_a(rgb8(58, 58, 64), 0.78);
+/// The field-ground face's bottom stop: the board's `rgba(40,40,46,.86)`; see [`MENU_GLASS_FIELD_TOP`].
+pub const MENU_GLASS_FIELD_BOT: [f32; 4] = with_a(rgb8(40, 40, 46), 0.86);
+/// **The brightest a menu's frosted body may be, per channel**, in display codes. The frost is a blur
+/// of the page, so under the thin face a white poster would put white ink on a near-white ground.
+/// The ceiling is DERIVED, not chosen: the largest grey body `g` for which the shipped inks keep
+/// their floors (primary and secondary 4.5:1, tertiary 3:1, as `underlay_tests`' contrast test
+/// states them) over the composite `g * (1 - a) + face * a` at the face's THINNEST stop (the top,
+/// `a` = [`MENU_GLASS_TOP`]'s .36, `face` rgb(58,58,64)). Grey is the worst case of a per-channel
+/// cap (relative luminance is largest at equal channels), and the tertiary ink is the one that
+/// binds: `g` = 0.3372 gives it exactly 3.00:1 (secondary 4.64, primary 8.18). 1/255 comes off for
+/// the dither, 0.3372 - 0.0039 = 0.333. The cap is applied after the modal dim, so the dim only adds
+/// to the margin. `popover_glass`'s test re-derives this number from the tokens.
+pub const FROST_BODY_CEILING: f32 = 0.333;
+/// Where the body's soft knee starts, as a share of [`FROST_BODY_CEILING`]: a body at or below it is
+/// UNTOUCHED, and only the last tenth bends. Above it `knee + headroom * o / (o + headroom)`
+/// (`o` the excess over the knee, `headroom` = ceiling - knee) leaves the knee at slope 1, so there is
+/// no kink, and approaches the ceiling without reaching it: a body of 1.0 comes out at 0.9955 of the
+/// ceiling. It was 0.6, which squashed nearly every poster pixel (a 0.43 body came out ~0.28) and left
+/// the frost a flat dark panel; the ceiling is the contrast floors' number and did not move, so the
+/// knee only decides how much of the page's shape survives under it.
+pub const FROST_BODY_KNEE_AT: f32 = 0.9;
 /// The glass menu's drop shadow ink: the board's `0 24px 60px rgba(0,0,0,.45)` weight over
 /// [`CARD_SHADOW`]'s black.
 pub const MENU_SHADOW: [f32; 4] = with_a(CARD_SHADOW, 0.45);
@@ -543,11 +714,12 @@ impl Material {
 /// context menu passes almost nothing of the page behind it.
 ///
 /// **A menu spends neither half since it moved onto frozen ground.** `widgets::panel_ground` with
-/// `Ground::Menu` draws `popover_glass`, whose body is the latched underlay field itself under the
-/// menu's gradient face (no blur, so no `deep()` sample, and no frost quad), for the MENUS only;
-/// a `Ground::Sheet` (the centred alerts, About, Track information, the person bio, the decision
-/// alert), and a menu with no latched field, takes the field ground, which spends the `frost()`
-/// half alone.
+/// `Ground::Menu` draws `popover_glass`, whose body is the menu's own once-per-snapshot frost of the
+/// host page (`gfx::GlassFrost`; the latched underlay field is its fallback body). That frost is not
+/// [`Material`]'s `deep()`, so a menu spends neither half of `PANEL_MATERIAL` and draws no frost
+/// quad. That is for the MENUS only: a `Ground::Sheet` (the centred alerts, About, Track
+/// information, the person bio, the decision alert), and a menu with no latched field, takes the
+/// field ground, which spends the `frost()` half alone.
 pub const PANEL_MATERIAL: Material = Material::UltraThick;
 // The five `MODAL_*` tokens that stood here — `MODAL_SAMPLE_MATERIAL`, `MODAL_FROST_ALPHA`,
 // `MODAL_BLUR_TAPS`, `MODAL_BLUR_TINT`, `MODAL_BLUR_SATURATION` — were the material of a
@@ -662,6 +834,13 @@ pub const CARD_PLACEHOLDER: [f32; 4] = PLACEHOLDER_SENTINEL;
 /// painted identically, but it is ABSENCE, not a wait: the sentinel build leaves it alone, so the
 /// pixel oracle never flags a tile that is correct to show.
 pub const CARD_ABSENT: [f32; 4] = COOL_850;
+/// The plate a Live TV channel's logo stands on (the Live TV handoff's Recent-channel tile, `#22272d`:
+/// the top bar's own tone). A logo is drawn contained on it ([`logo::CHANNEL_AREA`]), so a mark on a
+/// transparent ground reads the same whatever the channel's brand colour is.
+pub const CHANNEL_PLATE: [f32; 4] = COOL_825;
+/// [`CHANNEL_PLATE`] as the bytes a one-texel ground texture carries (a poster tile that contains a
+/// picture with a transparent ground, [`crate::art_fit::CopySpec::ground`]). Pinned equal by a test.
+pub const CHANNEL_PLATE_RGB8: [u8; 3] = [0x22, 0x27, 0x2d];
 /// Loading-skeleton gradient — top. The same `COOL_850` stop as [`CARD_PLACEHOLDER`]: a card whose
 /// artwork is on the way and one with none to load are the same object at rest. Both lean BLUE,
 /// away from the neutral panel greys, so a missing poster never reads as a panel. The sentinel
@@ -688,14 +867,8 @@ pub const SCRIM_BLACK_INK: [f32; 3] = [BLACK[0], BLACK[1], BLACK[2]];
 ///
 /// MEASURED, not chosen. The panel is plain 888 with no sRGB framebuffer anywhere in the tree, so a
 /// token value IS an sRGB code and GL's blend is a straight lerp in that space — which makes the
-/// whole derivation arithmetic. It lives on [`crate::widgets::hero_scrim`] and is asserted by
-/// that component's anchor table, so brightening a text token and re-deriving this stay one edit.
-/// The binding case is a `TEXT_SECONDARY` BODY line where the hero's bottom-up ramp supplies only
-/// ~0.29: it needs 0.655 total, so the wedge must carry ~0.51 there and rather more at the title.
-///
-/// The wider, two-line fallback can end at x=1039 above the atmospheric ramp. Its corner
-/// treatment peaks at .84 across the full frame width to preserve the bright-art and pure-white
-/// contrast floors. The treatment's geometry and these floors are pinned together by the tests.
+/// whole derivation arithmetic. Home and Detail grade their continuous fields separately in
+/// `widgets_hero_shade_tests` and `widgets_hero_scrim_tests`.
 pub const SCRIM_TEXT_A: f32 = 0.84;
 
 /// **White overlay at alpha `a`** — the ramp every overlay on this palette rides.
@@ -711,6 +884,12 @@ pub const fn white(a: f32) -> [f32; 4] {
 /// Near-black scrim at alpha `a` — hero/scroll dimming.
 pub const fn scrim(a: f32) -> [f32; 4] {
     [SCRIM_INK[0], SCRIM_INK[1], SCRIM_INK[2], a]
+}
+
+/// The live banner's scrim ink at alpha `a`: `rgba(8,8,10)` of the handoff (SPEC-4), the primitive stop
+/// `NEUTRAL_950`, a hair off black so the banner's ground belongs to the app's neutral family.
+pub const fn live_scrim(a: f32) -> [f32; 4] {
+    [NEUTRAL_950[0], NEUTRAL_950[1], NEUTRAL_950[2], a]
 }
 
 /// Pure-black scrim at alpha `a` — HUD/modal dimming.
@@ -835,6 +1014,13 @@ pub const RAIL_FILL: [f32; 4] = with_a(WHITE, 0.95);
 /// [`ACCENT`] used to be: a page GROUND, never a control. Its own role rather than a borrowed one,
 /// so retuning a focus colour can never silently restyle a page background.
 pub const WASH_WARM: [f32; 4] = SAND_100;
+/// The Live TV page's FIXED ground: the four corner colours of the handoff's ambient haze (top left,
+/// top right, bottom left, bottom right, the order of `AmbientWash`'s corners), each leaned toward at
+/// [`WASH_LIVE_TV_W`] from the app surface (`AmbientWash::target`). It does not follow focus: the page has
+/// no artwork it is about, only channels.
+pub const WASH_LIVE_TV: [[f32; 4]; 4] = [HAZE_TOP_LEFT, HAZE_TOP_RIGHT, HAZE_BOTTOM_LEFT, HAZE_BOTTOM_RIGHT];
+/// How far the Live TV page's ground leans toward each of [`WASH_LIVE_TV`]'s corners: the handoff's 50%.
+pub const WASH_LIVE_TV_W: f32 = 0.5;
 /// Frozen ambient envelope for a route that intentionally appears before Home has fetched any
 /// artwork (Shared Sources).  It is a DESIGN-SYSTEM fallback, not a screen colour: the graphite
 /// and amber stops create the low-frequency wallpaper light of an UltraBlur envelope without
@@ -842,6 +1028,12 @@ pub const WASH_WARM: [f32; 4] = SAND_100;
 /// [`crate::route_screen::RouteGround`] uses that instead.
 pub const ROUTE_GROUND_FALLBACK: [[f32; 4]; 4] =
     [ATMOS_WARM_GREY, ATMOS_CHARCOAL, ATMOS_UMBER, ATMOS_ASH];
+/// The subtitle style page's ground (`Settings > Audio & Subtitles > Subtitle style`) where a scene has
+/// no picture of its own: a neutral frame drawn in code, under the same sample caption. Dark at the
+/// top, as most film frames are, and lightest at the bottom left, under the caption, so the outline
+/// is judged against a bright ground too. Corner order is `Painter::ambient`'s: top-left, top-right,
+/// bottom-right, bottom-left.
+pub const SUBTITLE_SAMPLE_GROUND: [[f32; 4]; 4] = [SAMPLE_SLATE, SAMPLE_NIGHT, SAMPLE_STONE, SAMPLE_PALE_STONE];
 /// Warm amber Continue-Watching progress fill (Plex-specific; no player equivalent). `#fab82e`.
 pub const RESUME_FILL: [f32; 4] = with_a(AMBER_300, 0.95);
 /// Plex's own "Plex Pass" gold, `#e5a00d` — a BRAND REFERENCE, not a palette member
@@ -890,6 +1082,24 @@ pub const ROW_VALUE_INK_ON_DIM: [f32; 4] = with_a(ACCENT_INK, 0.38);
 /// label; a read-out at the live row's ink made the row look half-available. That same ink
 /// quietened, as [`TEXT_SEPARATOR`] is, rather than a grey of its own.
 pub const ROW_VALUE_INK_DIM: [f32; 4] = with_a(TEXT_TERTIARY, 0.45);
+
+/// **The DISABLED control state, as one value** — what a table row that is present but cannot be
+/// used wears ([`crate::table::Row::disabled`]):
+///
+/// * `label` — the name off the pill: [`TEXT_TERTIARY`], the dim row's label rung.
+/// * `value` — the read-out beside it (a row's value): [`ROW_VALUE_INK_DIM`], the label's ink
+///   quietened one step.
+///
+/// A poster tile is not a control and never wears it (the Under posters picture dims by
+/// [`crate::follow_copy::DIM`] instead).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Disabled {
+    pub label: [f32; 4],
+    pub value: [f32; 4],
+}
+
+/// The one disabled state.
+pub const DISABLED: Disabled = Disabled { label: TEXT_TERTIARY, value: ROW_VALUE_INK_DIM };
 
 // ── The watched TICK on artwork (the tile's one state mark) ──────────────────
 /// The tick's ink: `COOL_0`, the same near-white a title is set in. **No disc, no plate** — the
@@ -1208,6 +1418,18 @@ pub const TAB_PLATE_SELECTED: [f32; 4] = with_a(WHITE, 0.20);
 pub const TAB_PLATE_SELECTED_OVER: [f32; 4] = with_a(WHITE, 0.13);
 /// An unselected plated segment — present, but only just: it says "this is a control" and nothing more.
 pub const TAB_PLATE_IDLE: [f32; 4] = with_a(WHITE, 0.08);
+/// **The Guide's focused programme cell** (the Live TV handoff's `SPEC-3` item 7): white at .92, over the
+/// plate it replaces, with [`GUIDE_CELL_FOCUS_INK`] on it and the card shadow at its focused ceiling.
+pub const GUIDE_CELL_FOCUS: [f32; 4] = with_a(WHITE, 0.92);
+/// The ink on [`GUIDE_CELL_FOCUS`] and on the now chip: the cool 900 stop (`--color-cool-900`).
+pub const GUIDE_CELL_FOCUS_INK: [f32; 4] = COOL_900;
+/// A focused cell's time line, one step back from [`GUIDE_CELL_FOCUS_INK`].
+pub const GUIDE_CELL_FOCUS_INK_QUIET: [f32; 4] = with_a(COOL_900, 0.72);
+/// The Guide's now line and now chip (`SPEC-3` item 4): white at .95.
+pub const GUIDE_NOW: [f32; 4] = with_a(WHITE, 0.95);
+/// Time already aired (`SPEC-3` item 4): black at .22, over the aired part of each programme cell in that cell's own
+/// outline (never over the gaps between cells).
+pub const GUIDE_AIRED_SHADE: [f32; 4] = with_a(BLACK, 0.22);
 /// Softer selection panel — the lightest weight on the overlay ramp, and deliberately NOT
 /// [`TAB_PLATE_IDLE`]'s .08 one step up. The design project briefly resolved this role to that .08
 /// stop while its own specimen card and readme both said .07; holding the product at .07 was the
@@ -1231,8 +1453,21 @@ pub const PILL_KEYLINE_BG: [f32; 4] = scrim_black(0.55);
 /// Filled metadata chip (the About column's CC/SDH/AD accessibility badges). A COOL tint rather than
 /// plain white at a weight, so a chip reads as a plate rather than as a gap in the panel.
 pub const BADGE_FILL: [f32; 4] = with_a(COOL_150, 0.20);
+/// The player banner's LIVE badge fill, `#ff453a`: a state mark ("this channel is live"), allowed
+/// beside the no-red rule, which is about failure read-outs (owner default, Live TV PR4 / Q4).
+pub const LIVE_BADGE_FILL: [f32; 4] = RED_LIVE;
+/// Ink on [`LIVE_BADGE_FILL`].
+pub const LIVE_BADGE_INK: [f32; 4] = WHITE;
+/// The chip radius of the design system (`--radius-chip`): the filled metadata chip's corner, and the
+/// LIVE badge's.
+pub const RADIUS_CHIP: f32 = 7.0;
 /// No-op texture tint (structural: draw an RGBA texture unmodified).
 pub const TINT_WHITE: [f32; 4] = WHITE;
+/// The brightness the blurred copy a tile draws BEHIND its contained art keeps
+/// ([`crate::art_fit::backdrop_of`], baked into the copy when it is made): the picture's own colours at
+/// 55%, so the whole picture laid on top of it reads as the subject and the backdrop as its ground,
+/// never as two competing pictures. A flat ground ([`CHANNEL_PLATE`]) is drawn as it is, undimmed.
+pub const ART_BACKDROP_DIM: f32 = 0.55;
 
 // ── Shield layout navigation (`shield_nav`: the icon rail, the side panel, the clock pill) ─────
 // The optional Shield layout's chrome, measured off the Plex app on Android TV. Its panel is truly
@@ -1375,6 +1610,10 @@ pub const RATING_CERTIFIED: [f32; 4] = AMBER_300;
 /// deliberately NOT uniform: critics go red-for-good (a ripe tomato), audience goes green-for-good
 /// (a healthy crowd). Each mark is read against itself, not against its neighbour.
 pub const RATING_AUDIENCE: [f32; 4] = GREEN_400;
+/// The presence dot while a Watch Party room is connected.
+pub const PRESENCE_ON: [f32; 4] = GREEN_400;
+/// The presence dot while a Watch Party room is reconnecting.
+pub const PRESENCE_WAIT: [f32; 4] = AMBER_300;
 /// The **calyx** green — the tomato's leaf-and-stem, on a fresh or certified body. `#2fae5b`, and
 /// deliberately not [`RATING_AUDIENCE`]: they are two marks' greens that land close, and folding
 /// them would let an audience tweak silently restyle a leaf.
@@ -1399,6 +1638,26 @@ pub const CARD_RING_RAD: f32 = 14.0;
 /// (1.07): on a 420×236 still that overlaps the neighbouring slot, and 1.04 reads as a lift rather
 /// than a zoom.
 pub const EP_CARD_FOCUS_SCALE: f32 = 1.04;
+
+/// Corner radius of the Continue Watching row's landscape tile (the handoff's `still-radius`); the
+/// tile's size and gap are the episode strip's own ([`crate::card_row::RowStyle::EPISODE`]).
+pub const STILL_RADIUS: f32 = 12.0;
+
+/// The gap between two Continue Watching stills (owner's board CW-13 v2: pitch 460 with the 420 tile).
+/// The Detail episode strip keeps [`crate::card_row::RowStyle::EPISODE`]'s 28.
+pub const STILL_GAP: f32 = 40.0;
+
+/// The Continue Watching footer line's top stands this far under the tile's foot (the board's 244 for
+/// a 236 tile): the line is OFF the art, which carries no scrim and keeps four rounded corners.
+pub const STILL_FOOTER_DROP: f32 = 8.0;
+
+/// Gap from the Continue Watching footer to the next shelf's heading. The two shelves can
+/// share the viewport with the first heading clear of the nav and the second caption in overscan.
+pub const STILL_FOOTER_AIR: f32 = space::LG * 0.5;
+
+/// Baseline rise for the stills heading. Leave room for the shared live focus lift to raise it
+/// farther when a nearby card grows.
+pub const STILL_HEADING_RISE: f32 = space::XS * 0.25;
 
 /// How far the focused episode still rises, in px, at full focus — with [`EP_CARD_FOCUS_SCALE`] it
 /// separates the focused card from the row instead of merely enlarging it in place.

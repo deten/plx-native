@@ -1,7 +1,8 @@
 //! **The event log** — `/tmp/plxnative-events.log` on the television, the app's one support channel.
 //!
 //! [`log`] is the ONE sink every module writes through; [`redact_tokens`] and [`scrub`] are the
-//! guards every line passes on the way, and [`ring`] is the lab's tap. It lives in the base layer
+//! guards every line passes on the way, and [`ring`] is the lab's tap; [`set_tap`] is the platform's (a network exit, so it takes only the lines the full
+//! [`scrub::scrub`] pass keeps). It lives in the base layer
 //! (docs/module-layers.md) and names nothing outside itself but `paths`, so any module may log
 //! without naming the application, and the log closes no module cycle. It
 //! used to be `log` in `lib.rs`, and reaching the lab ring through `lab` from there put every
@@ -68,7 +69,7 @@ pub fn events_log() -> std::path::PathBuf {
 /// when `f` panics).
 ///
 /// **A host test that reads the log back must not read the shared one.** A host test run resolves the
-/// log to the bare `/tmp/plxnative-events.log` (only the `hostsim` feature lets
+/// log to the bare `/tmp/plxnative-events.log` (only the `sim` feature lets
 /// `PLXNATIVE_RUNTIME_DIR` steer it, [`crate::paths::ENV_STEERABLE`]), and that file is one for the
 /// whole machine: every test binary of this `make check`, and of any other checkout's, appends to
 /// it. `serial()` is one process's lock. With two `make check` runs side by side,
@@ -150,7 +151,62 @@ mod private_log_tests {
     }
 }
 
-/// The mode of the event log and its two siblings (`plxnative-crash.log`, `plxnative-stderr.log`,
+/// The platform's tap. It is a once-set process global, so ONE test sets it, in the order that proves each claim: no
+/// tap, nothing changes; the tap, the scrubbed text; a second set, refused. Every other test in the process logs
+/// freely afterwards, and the tap ignores any line that does not carry this test's marker.
+#[cfg(test)]
+mod tap_tests {
+    use super::{events_log, log, set_tap, tap_refused, with_private_log};
+    use std::sync::Mutex;
+
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LATE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn collect(line: &str) {
+        if line.contains("tap-test:") {
+            SEEN.lock().unwrap().push(line.to_string());
+        }
+    }
+
+    fn collect_late(line: &str) {
+        LATE.lock().unwrap().push(line.to_string());
+    }
+
+    #[test]
+    fn the_tap_sees_the_scrubbed_line_and_a_second_set_is_refused() {
+        with_private_log(|| {
+            log("tap-test: before the tap X-Plex-Token=BEFOREQQ77");
+            assert!(SEEN.lock().unwrap().is_empty(), "no tap is set, so nothing was handed anywhere");
+            let file = std::fs::read_to_string(events_log()).unwrap();
+            assert!(file.contains("tap-test: before the tap"), "and the file got the line as it always does: {file:?}");
+
+            assert!(set_tap(collect).is_ok(), "the first set is accepted");
+            log("tap-test: planted GET /x?X-Plex-Token=SECRETQQ99 ok");
+            {
+                let seen = SEEN.lock().unwrap();
+                assert_eq!(seen.len(), 1, "{seen:?}");
+                assert!(seen[0].contains("X-Plex-Token=<redacted> ok"), "the tap saw the redacted form: {:?}", seen[0]);
+                assert!(!seen[0].contains("SECRETQQ99"), "{:?}", seen[0]);
+            }
+            let file = std::fs::read_to_string(events_log()).unwrap();
+            assert!(file.contains("X-Plex-Token=<redacted> ok") && !file.contains("SECRETQQ99"), "{file:?}");
+
+            let refused_before = tap_refused();
+            log("tap-test: auth ok, Bearer eyJhbGciOi.abc");
+            let file = std::fs::read_to_string(events_log()).unwrap();
+            assert!(file.contains("tap-test: auth ok, Bearer"), "the file keeps a line the network exit refuses: {file:?}");
+            assert_eq!(SEEN.lock().unwrap().len(), 1, "but the tap was not handed it: {:?}", SEEN.lock().unwrap());
+            assert!(tap_refused() > refused_before, "and the refusal was counted");
+
+            assert!(set_tap(collect_late).is_err(), "a second set is refused");
+            log("tap-test: after the refused set");
+            assert_eq!(SEEN.lock().unwrap().len(), 2, "the first tap is still the one called");
+            assert!(LATE.lock().unwrap().is_empty(), "the refused tap was never called");
+        });
+    }
+}
+
+/// The creation mode of the event log and its two siblings (`plxnative-crash.log`, `plxnative-stderr.log`,
 /// which `src/main.c`'s `open_fd_log` opens at the same mode): owner read/write, the app's own
 /// group (gid 5000 on the television) read, nothing for anyone else.
 ///
@@ -166,7 +222,7 @@ mod private_log_tests {
 /// files; `docs/distribution.md` §6.9 states that residual risk and the audit behind it.
 const LOG_MODE: u32 = 0o640;
 
-/// Open a log sink for append at [`LOG_MODE`] — **the one open discipline every Rust-side sink
+/// Open a log sink for append with permissions capped at [`LOG_MODE`] — **the one open discipline every Rust-side sink
 /// goes through** (the event log below and the panic hook's crash log in `app::boot`), the twin of
 /// `src/main.c`'s `open_fd_log`. The path is in the shared, sticky `/tmp`, so the open is a
 /// security boundary and refuses, with the file untouched:
@@ -176,42 +232,58 @@ const LOG_MODE: u32 = 0o640;
 /// * **a file with more than one link** (`st_nlink != 1`). A co-resident app in the same gid that
 ///   can link names in `/tmp` can `link(2)` one of OUR 0600 files — the `auth.json` session
 ///   fallback sits in the same runtime directory — onto a sink name when `fs.protected_hardlinks`
-///   is off. The open then lands on an inode that passes every other check because it IS ours, and
-///   the `fchmod` below would publish it to the group. Asked of the OPENED descriptor, so there is
-///   no window between the check and the use.
+///   is off. Appending through that second name would corrupt the original file.
 ///
-/// An existing name is opened without `O_CREAT`; only a name that does not exist is created, with
-/// `O_EXCL`, so the mode correction runs on an inode this process just made or on a single-link one
-/// it already owned. The mode is set with `fchmod` rather than trusted to `open(2)`, so it does not
-/// depend on the umask and an append target that survived from a 0600 release is corrected on its
-/// first write.
+/// Only a successful exclusive create proves this file is a new log. Set its mode explicitly to
+/// account for the umask. Existing files can only lose permission bits: in a mutable runtime
+/// directory an existing name can point to a renamed private file with one link and the right uid.
 pub fn open_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_log_append_checked(path, None)
+}
+
+/// Open a support log at 0640 on exclusive creation if its group is the app's effective group.
+/// A new file starts at 0600 because the filesystem may inherit its group from the parent
+/// directory, and an existing file can only lose permission bits.
+pub fn open_app_group_log_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_log_append_checked(path, Some(unsafe { libc::getegid() }))
+}
+
+fn open_log_append_checked(
+    path: &std::path::Path,
+    group: Option<u32>,
+) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     let open = |create: bool| {
         let mut options = std::fs::OpenOptions::new();
         options.append(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
         if create {
-            options.create_new(true).mode(LOG_MODE);
+            options.create_new(true).mode(if group.is_some() { 0o600 } else { LOG_MODE });
         }
         options.open(path)
     };
-    let file = match open(false) {
+    let (file, created) = match open(false) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => match open(true) {
             // Lost a race to another creator (the C shim, a second thread): check that file instead.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => open(false)?,
-            other => other?,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (open(false)?, false),
+            other => (other?, true),
         },
-        other => other?,
+        other => (other?, false),
     };
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.nlink() != 1 {
+    if !meta.file_type().is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.nlink() != 1
+        || group.is_some_and(|gid| meta.gid() != gid)
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "unsafe log sink",
         ));
     }
-    if meta.permissions().mode() & 0o777 != LOG_MODE {
-        file.set_permissions(std::fs::Permissions::from_mode(LOG_MODE))?;
+    let current = meta.mode() & 0o7777;
+    let mode = if created { LOG_MODE } else { current & LOG_MODE };
+    if current != mode {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
     }
     Ok(file)
 }
@@ -260,7 +332,50 @@ pub fn log(m: &str) {
     // Compiled out without the `lab-diagnostics` feature — see `lab`.
     #[cfg(feature = "lab-diagnostics")]
     crate::eventlog::ring::record(&line);
+    // The platform's tap is a NETWORK exit (the hosted platform's datagram sender), so it gets the line only when the
+    // network exit would keep it: `scrub_local` keeps a line the full pass refuses, and that line stays in the file
+    // (the append below is unchanged) but is not handed on, and is counted ([`tap_refused`]). It does its own IO;
+    // this only hands it the text.
+    if let Some(tap) = TAP.get() {
+        if scrub::still_looks_secret(&line) {
+            TAP_REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            tap(&line);
+        }
+    }
     let _ = append_record(&p, &line);
+}
+
+/// The platform's log tap: a plain function [`log`] calls with the lines the network exit keeps, once set.
+static TAP: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Lines the tap was NOT handed because the network exit refuses them ([`scrub::still_looks_secret`]), counted as the
+/// upload counts its refusals.
+static TAP_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many lines were kept from the tap since it was set, because the network exit would refuse them. They are in the
+/// file all the same.
+pub fn tap_refused() -> u64 {
+    TAP_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Install the log tap, once per process. A platform whose log is not the file at [`events_log`]
+/// (a hosted one, whose files nobody can fetch) sets it before it runs the application, and
+/// forwards each line where it can be read.
+///
+/// **The tap is a remote exit, so it gets the network exit's rule: rewrite or refuse** (`scrub`'s module doc). It receives
+/// the line after [`scrub::scrub_local`], and only when [`scrub::still_looks_secret`], the full pass's own refuse
+/// decision, keeps it; a line the full pass would drop (a bare `Bearer` token, which `scrub_local` rewrites no
+/// further) reaches the file but never the tap, and is counted in [`tap_refused`]. So what it sees is a subset of the
+/// file, never more, and it inherits every redaction. It runs on whichever
+/// thread logged, inside [`log`], so it must be quick, must not block and must not log (that
+/// would re-enter it): a failure it cannot report it drops. The base does no IO for it: any
+/// socket or file is the platform's own.
+///
+/// A second call is refused with the function it tried to install, and the first stays: one
+/// platform per process, and a late set must not swap the channel under running threads.
+pub fn set_tap(tap: fn(&str)) -> Result<(), fn(&str)> {
+    TAP.set(tap)
 }
 
 /// The log's credential backstop. These run on the pure function, so they need no filesystem.
@@ -330,6 +445,33 @@ mod log_sink_tests {
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     #[test]
+    fn a_support_log_with_the_wrong_group_never_gains_group_read() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = crate::testscratch::process_dir("support-log-group");
+        let path = dir.join("support.log");
+        let wrong_group = std::fs::metadata(&dir).unwrap().gid().wrapping_add(1);
+        let wrong_group = if wrong_group == unsafe { libc::getegid() } {
+            wrong_group.wrapping_add(1)
+        } else {
+            wrong_group
+        };
+        for _ in 0..2 {
+            // First create the sink and then reopen it. Neither path may grant group access.
+            let error = super::open_log_append_checked(&path, Some(wrong_group)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        }
+        let actual_gid = std::fs::metadata(&path).unwrap().gid();
+        // Reopening an existing 0600 file even with matching group must never widen permissions.
+        drop(super::open_log_append_checked(&path, Some(actual_gid)).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o7777, 0o600);
+        // A freshly created support log with matching group upgrades its new 0600 inode to 0640.
+        let fresh = dir.join("fresh-support.log");
+        drop(super::open_log_append_checked(&fresh, Some(actual_gid)).unwrap());
+        assert_eq!(std::fs::metadata(&fresh).unwrap().mode() & 0o7777, 0o640);
+    }
+
+    #[test]
     fn a_symlink_cannot_redirect_the_rust_log_sink() {
         let _g = crate::testlock::serial();
         let dir = std::env::temp_dir().join(format!("plx-rust-log-{}", std::process::id()));
@@ -361,8 +503,8 @@ mod log_sink_tests {
     /// **The hard-link confused deputy.** A co-resident app in the shared gid can `link(2)` one of
     /// OUR files onto a sink name in the shared, sticky `/tmp` (when `fs.protected_hardlinks` is
     /// off, which the television's kernel config does not promise). The open then lands on an inode
-    /// that passes `O_NOFOLLOW`, `S_ISREG` and "owned by us" because it IS ours; widening its mode
-    /// would publish a file that was 0600 on purpose (the `auth.json` session fallback lives in the
+    /// that passes `O_NOFOLLOW`, `S_ISREG` and "owned by us" because it IS ours; writing through it
+    /// would append to or corrupt a private 0600 file (the `auth.json` session fallback lives in the
     /// same runtime directory). `st_nlink != 1` is the only thing that tells it from a real sink, and
     /// it has to be asked of the OPENED descriptor.
     #[test]
@@ -387,11 +529,6 @@ mod log_sink_tests {
         assert_eq!(std::fs::read(&other).unwrap(), b"session", "and never written to");
         assert_eq!(meta.nlink(), 2, "the refusal removes nothing either");
 
-        // The same file with its second name gone is an ordinary single-link survivor again, so
-        // the upgrade correction (a 0600 file left by an older release becomes 0640) still runs.
-        std::fs::remove_file(&sink).unwrap();
-        drop(open_log_append(&other).unwrap());
-        assert_eq!(std::fs::metadata(&other).unwrap().mode() & 0o7777, 0o640);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -401,12 +538,8 @@ mod log_sink_tests {
     /// restrictive umask here would silently change the mode of every file another test creates
     /// during the window.
     ///
-    /// The contract is the one `plxnative-diag.log` already ships: **0640** whatever the creating
-    /// process's umask says — group read, so a Dev Mode user (whose only tool is webOS Dev Manager,
-    /// reading as an unprivileged user in the app's group) can download the file, and nothing at
-    /// all for anyone outside that group. Three starting states, because each reaches the mode by
-    /// a different route: a fresh create (the umask masks `open(2)`'s mode, so only the explicit
-    /// chmod can give 0640), a target left at 0600 by the previous release, and one left at 0666.
+    /// Fresh logs are 0640 regardless of umask so Dev Mode users can download them. Existing
+    /// targets can only lose permissions, including when some but not all allowed bits are set.
     #[test]
     fn the_event_log_is_0640_even_under_a_restrictive_umask() {
         use std::os::unix::fs::MetadataExt;
@@ -446,7 +579,12 @@ mod log_sink_tests {
             // Linux, where /tmp is not setgid, so 5000 on the television; the DIRECTORY's group on
             // a BSD/macOS host) and nothing here chowns. The mode is the contract.
         }
-        for (name, previous) in [("from-0600", 0o600), ("from-0666", 0o666)] {
+        for (name, previous, expected) in [
+            ("from-0600", 0o600, 0o600),
+            ("from-0644", 0o644, 0o640),
+            ("from-0666", 0o666, 0o640),
+            ("from-0604", 0o604, 0o600),
+        ] {
             let path = dir.join(name);
             std::fs::write(&path, b"kept").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(previous)).unwrap();
@@ -454,8 +592,8 @@ mod log_sink_tests {
             file.write_all(b" and appended").unwrap();
             assert_eq!(
                 std::fs::metadata(&path).unwrap().mode() & 0o7777,
-                0o640,
-                "pre-existing {name} target"
+                expected,
+                "pre-existing {name} target may only lose permissions"
             );
             assert_eq!(
                 std::fs::read(&path).unwrap(),

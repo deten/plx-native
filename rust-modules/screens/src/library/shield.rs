@@ -25,7 +25,7 @@ use std::ffi::CString;
 
 use plx_data::browse::GenreEntry;
 use plx_data::stores::browse::QueryEdit;
-use plx_ui::caption_policy::{CaptionPolicy, DetailsKind};
+use plx_ui::caption_policy::{CaptionPolicy, DetailParts};
 use plx_ui::icons::Icon;
 use plx_ui::page_header::{HeaderItem, HeaderLayout, HeaderRow, ItemRect, PageHeader, PageHeaderSpec, Slot};
 use plx_ui::screen::{Activate, Hover, Stop};
@@ -45,9 +45,9 @@ const TILE_BASE: u32 = 0x0c00_0000;
 const TILE_MASK: u32 = 0xff00_0000;
 
 /// The captions a Browse card wears: its title, then its year and length.
-pub(super) const CAPTIONS: CaptionPolicy = CaptionPolicy { title: true, details: DetailsKind::YearLength };
+pub(super) const CAPTIONS: CaptionPolicy = CaptionPolicy::same(true, DetailParts::MOVIE_DEFAULT);
 /// The band policy a Browse grid opens under its focused row: none, since every card is captioned.
-pub(super) const NO_BAND: CaptionPolicy = CaptionPolicy { title: false, details: DetailsKind::None };
+pub(super) const NO_BAND: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 
 thread_local! {
     /// The Recommended page's Categories tab asked for the Categories view of the Library beneath
@@ -85,9 +85,9 @@ impl Dress {
 }
 
 /// The label policy a grid of `layout` captions its cards with: a Shield poster grid's own, else
-/// the Under posters setting.
-pub(super) fn label_policy(layout: &Layout) -> CaptionPolicy {
-    if layout.shield_grid() { CAPTIONS } else { super::parts::caption_policy() }
+/// `standard`, the Under posters setting as the page's inputs carry it.
+pub(super) fn label_policy(layout: &Layout, standard: CaptionPolicy) -> CaptionPolicy {
+    if layout.shield_grid() { CAPTIONS } else { standard }
 }
 
 /// **A Shield library page's header row**: the Recommended, Browse and Categories tabs (`browse` is
@@ -97,7 +97,7 @@ pub(super) fn label_policy(layout: &Layout) -> CaptionPolicy {
 /// paints it.
 pub(super) fn head_row(measure: &dyn plx_machine::machine::Measure, browse: u32, selected: u32,
     controls: Vec<(Option<u32>, sb::Control, HeaderItem)>) -> HeaderRow {
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
     let tabs = [
         (RECOMMENDED, msg::library_header_recommended()),
         (browse, msg::shield_library_browse()),
@@ -221,7 +221,7 @@ impl LibraryScreen {
                     HeaderItem { label: count, readout: true, ..Default::default() }));
             }
             controls.push((Some(MORE), sb::Control::Round, HeaderItem {
-                label: plx_platform::i18n::msg::browse_library_libraries().to_owned(), focusable: true,
+                label: plx_os::i18n::msg::browse_library_libraries().to_owned(), focusable: true,
                 glyph: Some(Icon::More), ..Default::default() }));
         }
         head_row(measure, TAB_BROWSE, selected, controls)

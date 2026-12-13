@@ -21,12 +21,12 @@ use plx_ui::hstack::{Align, HStack, Item};
 use plx_ui::widgets::CircleButton;
 use plx_ui::{theme, Rect};
 
-/// Maximum row: Play, bookmark, Go to Show, Version, Restart, Trailer, Alt, watch face and More.
-pub const MAX_CTLS: usize = 9;
+/// Maximum row: Play, bookmark, Go to Show, Version, Audio & Subtitles, Restart, Trailer, Alt, watch face and More.
+pub const MAX_CTLS: usize = 10;
 
 /// How many of the row's controls are discs that unfurl to a verb on focus: Restart, Trailer, the
-/// watch toggle, Play Version and Go to Show (the bookmark disc never unfurls).
-pub const DISCS: usize = 5;
+/// watch toggle, Play Version, Go to Show and Audio & Subtitles (the bookmark disc never unfurls).
+pub const DISCS: usize = 6;
 
 /// The Play/Resume pill's minimum width: a pathologically short label still gets a pill.
 pub const PW: f32 = theme::hero::PLAY_MIN_W;
@@ -68,18 +68,16 @@ pub fn pill_w(measure: &dyn Measure, label: &CStr, sz: i32, icon: bool, trailing
 }
 
 /// **The one verb for the Play control: "Resume" when the title has a resume point, else "Play".**
-/// The Home hero's pill, the Detail hero's pill and the card menu's first row all say it through
-/// this function (and [`play_text`]), so one resume point can never be called "Continue" on one
-/// page and "Resume" on the next.
+/// Shared by the Detail hero and card menu, and by Home when it has no resume duration to show.
 pub fn play_label(resumes: bool) -> &'static CStr {
     if resumes {
-        plx_platform::i18n::msg::browse_detail_resume_c()
+        plx_os::i18n::msg::browse_detail_resume_c()
     } else {
-        plx_platform::i18n::msg::browse_detail_play_c()
+        plx_os::i18n::msg::browse_detail_play_c()
     }
 }
 
-/// Play/Resume geometry for both heroes. Labels grow naturally beyond the design minimum.
+/// Geometry for the text-only Play/Resume pills. Labels grow naturally beyond the design minimum.
 pub fn play_width(measure: &dyn Measure, label: &CStr) -> f32 {
     pill_w(measure, label, theme::size::BODY, true, None).max(PW)
 }
@@ -87,9 +85,9 @@ pub fn play_width(measure: &dyn Measure, label: &CStr) -> f32 {
 /// [`play_label`] as text, for the rows that take a `&str`.
 pub fn play_text(resumes: bool) -> &'static str {
     if resumes {
-        plx_platform::i18n::msg::browse_detail_resume()
+        plx_os::i18n::msg::browse_detail_resume()
     } else {
-        plx_platform::i18n::msg::browse_detail_play()
+        plx_os::i18n::msg::browse_detail_play()
     }
 }
 
@@ -138,6 +136,17 @@ pub fn row_rect(widths: &[f32], i: usize, y: f32) -> Rect {
     let w = widths.get(i).or(widths.last()).copied().unwrap_or(0.0);
     let leading_air = if at == 0 || at == n { 0.0 } else { capsule_focus_air(w) * air_scale };
     Rect::new(x + leading_air, y, w, CD)
+}
+
+/// **Home's action row as ONE stack**: `items` from the left margin, each exactly [`CGAP`] after the
+/// one before it, between VISIBLE marks, none carrying focus air. Detail's row ([`row_rect`]) keeps
+/// the Play capsule's pop in its width, which opens a wider first gap; Home's board spaces Play, the
+/// Watchlist disc and Info alike, and the pill's own pop closes on that gap instead. A control is its
+/// box (a pill, a disc), so the one gap is the gap the eye reads between every pair, whatever follows
+/// what. (The billboard's pager is not in this run: it follows the last control with its own spacing,
+/// `screens::home::hero_pager`.)
+pub fn flat_row(items: &[Item]) -> HStack<'_> {
+    HStack::new(items, CGAP, Align::Leading(plx_ui::consts::MARGIN_X))
 }
 
 /// Reserved right edge, including a capsule's focus expansion, for the unfurl budget.
@@ -190,15 +199,11 @@ pub fn time_facts(year: i64, aired: &str, episode: bool, dur_ms: i64, resume_ms:
     let length = (dur_ms >= 60_000).then(|| {
         if resumes {
             let left = dur_ms.saturating_sub(resume_ms);
-            if left < 3_600_000 { plx_platform::i18n::msg::browse_detail_minutes_left((left / 60_000).max(1)) }
+            if left < 3_600_000 { plx_os::i18n::msg::browse_detail_minutes_left((left / 60_000).max(1)) }
             else { plx_ui::fmt::time_left(left) }
         } else { plx_ui::fmt::duration(dur_ms) }
     });
     (date, length)
-}
-
-pub fn listing_facts(item: &plx_data::pms::PmsMovie) -> (String, Option<String>) {
-    time_facts(i64::from(item.year), &item.aired, item.kind == 3, item.dur_ns / 1_000_000, item.resume_ms)
 }
 
 /// An on-deck episode supplies its own date and runtime; an unstarted show keeps its extent.
@@ -209,9 +214,9 @@ pub fn meta_facts(d: &Detail, episode: Option<&Episode>) -> (String, Option<Stri
     let facts = time_facts(d.year, &d.aired, d.kind == "episode", d.dur_ms, d.resume_ms);
     if !d.is_show || d.seasons.is_empty() { return facts; }
     let episodes: i64 = d.seasons.iter().map(|season| season.leaf_count).sum();
-    let seasons = plx_platform::i18n::msg::browse_detail_seasons(d.seasons.len() as i64);
+    let seasons = plx_os::i18n::msg::browse_detail_seasons(d.seasons.len() as i64);
     let extent = if episodes > 0 {
-        plx_platform::i18n::msg::browse_detail_extent(&plx_platform::i18n::msg::browse_detail_episodes(episodes), &seasons)
+        plx_os::i18n::msg::browse_detail_extent(&plx_os::i18n::msg::browse_detail_episodes(episodes), &seasons)
     } else { seasons };
     (facts.0, Some(extent))
 }

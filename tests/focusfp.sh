@@ -103,10 +103,10 @@ run_flow() {
   local d="$OUT/root-$n"
   local fp="$OUT/$n-$name.fp"
   rm -rf "$d"; mkdir -p "$d"
-  if [ -n "$REC" ] && { [ "$n" = 1 ] || [ "$n" = 6 ] || [ "$n" = 12 ]; } && [ -n "$MOCK_PID" ]; then
+  if [ -n "$REC" ] && { [ "$n" = 1 ] || [ "$n" = 6 ] || [ "$n" = 12 ] || [ "$n" = 13 ]; } && [ -n "$MOCK_PID" ]; then
     # Complete typed initial inputs, before boot. Never seed/copy an auth file or rewrite an ID
     # in a completed recording. These are the supported synthetic bootstrap domains.
-    if [ "$n" = 12 ]; then
+    if [ "$n" = 12 ] || [ "$n" = 13 ]; then
       "$SIM_BIN" --write-synthetic-initial "$d/plxnative-app-init" "$SEED" "$PMS_PORT" flow12
     elif [ "$n" = 6 ]; then
       "$SIM_BIN" --write-synthetic-initial "$d/plxnative-app-init" "$SEED" "$PMS_PORT" settings=root
@@ -264,10 +264,10 @@ record_flow 4 search-shelf-detail-back "search=s0" "sleep:2 down down ok sleep:2
 # 5 Detail -> Person -> Detail -> BACK -> Person -> BACK -> Detail
 record_flow 5 detail-person-detail "detail=$RK_MOVIE detailsec=1 detailok" "sleep:2 down ok sleep:2 back sleep:1 back sleep:1 down ok sleep:2 back" 'route=person'
 # 6 chip -> Account -> Settings -> Privacy -> Legal -> document -> BACK x4
-# The synthetic token boot has no signed-in account: Favourites is absent, so the root is Playback,
-# Language, Privacy, Legal, About and Privacy is row 2. Step down twice, visit it and toggle its
-# first choice, then return to row 2 and step down once to Legal.
-record_flow 6 settings-family "settings=root" "sleep:1 down down ok sleep:1 ok sleep:0.3 back sleep:1 down ok sleep:1 ok sleep:0.3 back back sleep:1 back" 'overlay=settings'
+# The synthetic token boot has no signed-in account: Favourites is absent, so the Settings v2 root is
+# Playback, Language, Privacy, Diagnostics, Legal, About and Privacy is row 2. Step down twice, visit
+# it and toggle its first choice, then return to row 2 and step down twice (past Diagnostics) to Legal.
+record_flow 6 settings-family "settings=root" "sleep:1 down down ok sleep:1 ok sleep:0.3 back sleep:1 down down ok sleep:1 ok sleep:0.3 back back sleep:1 back" 'overlay=settings'
 # 7 first-run consent -> onboard -> Home
 record_flow 7 firstrun-consent-onboard "firstrun" "sleep:1 ok sleep:1 ok sleep:1 down ok sleep:2" 'route='
 # 8 Detail -> hold on Related -> ItemMenu -> BACK. detailsec is a DOWN count, not a section id:
@@ -296,6 +296,18 @@ record_flow 11 pointer-stops "" "ck:960,92 sleep:1 ck:133,92 sleep:1 back sleep:
 # produces the failed provider replies without a WAN call. Replay supplies every recorded reply
 # and admission with the mock off and resource execution denied.
 record_flow 12 filmography-detail-return "detail=$RK_MOVIE detailsec=1 detailok filmography personcredits nowan" "sleep:2 down ok sleep:2 back sleep:2 back" 'route=person'
+
+# 13 The by-id inputs (a11y-ids plan, D3/D6) on Flow 12's controlled domain, the only manifest shape
+# the closed fixture gates admit. `focus:nav.watchlist` is first REFUSED (Filmography owns input and has
+# no strip: one `a11y: refused ...` log line, which ALPHABET lists literally), `focus:` seats a credit
+# row, and `press:` on the first row is the OK Down/Up that opens Detail exactly as Flow 12's `down ok`
+# does. Four BACKs unwind the stack to Home (Filmography, Person, Detail, Home), where
+# `focus:nav.watchlist` RESOLVES to the strip's Watchlist tab. No press on Home: a Home press
+# (nav.profile, nav.movies, home.hero.info) records an application effect the controlled replay
+# refuses. The sleeps are one second because the loader's decoded-recording budget
+# (rec/strict_json.rs Budget) refuses a longer take at load ("record JSON/budget", a 1.5 MB take failed
+# at line 13918 of 15444): Home frames cost ~100 KB per 100 frames. Same triggers and checks as 12.
+record_flow 13 by-id-filmography "detail=$RK_MOVIE detailsec=1 detailok filmography personcredits nowan" "sleep:2 focus:nav.watchlist focus:filmography.row.3 press:filmography.row.0 sleep:1 back sleep:1 back sleep:1 back sleep:1 back sleep:1 focus:nav.watchlist" 'route=person'
 
 echo "=== focusfp: $passed passed, $fails failed, $skipped skipped of $selected ==="
 [ "$fails" -eq 0 ]

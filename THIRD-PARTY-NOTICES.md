@@ -4,7 +4,7 @@ This file accompanies the **PlxNative** application package (`com.beb.plxnative`
 native Plex client for LG webOS 4.x televisions. PlxNative itself is Copyright (c) 2026 Gleb
 Linnik and is distributed under GPL-3.0-or-later (see `LICENSE`; the brand reservation and the
 non-affiliation statements are in `TRADEMARKS.md`, alongside it in both the repository and this
-package).
+package). The Tizen package (`plxntizen0`) carries this file too: section 2.8 is its ADDITIONAL entry, and says, heading by heading, which of the other sections cover it.
 
 The file is organised by **relationship**. Both the applicable license and the actual
 relationship affect obligations; dynamic linking is not a blanket exemption:
@@ -34,20 +34,20 @@ they no longer do, because the TV's version moves with the firmware (libavformat
 
 | Shipped file | Upstream | Licence |
 |---|---|---|
-| `libavutil-plx.so.61`, `libavcodec-plx.so.63`, `libavformat-plx.so.63` | FFmpeg **9.0.2**, unmodified | LGPL-2.1-or-later |
+| `libavutil-plx.so.61`, `libavcodec-plx.so.63`, `libavformat-plx.so.63` | FFmpeg **9.1**, unmodified | LGPL-2.1-or-later |
 
 **These libraries are covered by the GNU Lesser General Public License, version 2.1 or later.** A
 complete copy of that licence is supplied with this package at `licenses/LGPL-2.1.txt`.
 
 **Complete corresponding source.** The exact upstream tarball these were built from —
-`ffmpeg-9.0.2.tar.xz`, sha256 `8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e`,
+`ffmpeg-9.1.tar.xz`, sha256 `1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433`,
 from <https://ffmpeg.org/releases/> — is attached to every PlxNative release alongside the `.ipk`.
 The sources are **unmodified**: no patches are applied. The complete configure invocation that
 produced them, including every enabled component, is `ci/build-ffmpeg.sh` in the PlxNative
 repository, which is also attached to each release. The attached script takes the version, the
 digest and the tarball from its environment, so it needs no network and none of the manifest
 tooling: from a checkout of the release's tag (or its source bundle), with the attached tarball,
-`FFMPEG_VERSION=9.0.2 FFMPEG_SHA256=8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e FFMPEG_TARBALL=/path/to/ffmpeg-9.0.2.tar.xz ci/build-ffmpeg.sh`
+`FFMPEG_VERSION=9.1 FFMPEG_SHA256=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 FFMPEG_TARBALL=/path/to/ffmpeg-9.1.tar.xz ci/build-ffmpeg.sh`
 (the script also reads the checkout's `ci/arm-cc.py` and `ci/check-link-evidence.py`, which it
 has always done).
 
@@ -77,15 +77,17 @@ built from a different release will be declined rather than misread.
 
 `libass-plx.so.0` contains the PlxNative facade and this pinned, statically linked stack.
 The macOS simulator uses the same sources in `libass-plx.0.dylib`; the Linux simulator
-uses `libass-plx-host.so.0`.
+uses `libass-plx-host.so.0`. The Tizen packages carry the same library too, as
+`res/libass-plx.so.0` (armv7, the same cross build as this package's) or `res/libass-plx-host.so.0`
+(the emulator package, the Linux host build): section 2.8.
 
 | Component | Version | Licence |
 |---|---|---|
 | libass | 0.17.5 | ISC (`licenses/libass-ISC.txt`) |
 | FreeType | 2.15.0 | Elected FreeType License; contributed MIT and Zlib code (`licenses/FreeType.txt`, `licenses/Zlib.txt`) |
 | FriBidi | 1.0.18 | LGPL-2.1-or-later (`licenses/LGPL-2.1.txt`) |
-| HarfBuzz | 15.0.0 | Old MIT (`licenses/HarfBuzz-Old-MIT.txt`) |
-| libunibreak | 8.0 | zlib (`licenses/libunibreak-Zlib.txt`) |
+| HarfBuzz | 15.2.0 | Old MIT (`licenses/HarfBuzz-Old-MIT.txt`) |
+| libunibreak | 8.0.1 | zlib (`licenses/libunibreak-Zlib.txt`) |
 
 Portions of this software are copyright © 2026 The FreeType Project
 (https://freetype.org). All rights reserved. Its built-in gzip reader contains
@@ -113,7 +115,9 @@ dependencies. FreeType's optional external compression/image libraries are disab
 HarfBuzz uses FreeType and its built-in Unicode data, without ICU or platform shapers.
 
 You may modify and rebuild the complete library, including FriBidi, using the
-matching source release, then replace `libass-plx.so.0` in the app directory. The
+matching source release, then replace `libass-plx.so.0` in the app directory (in a Tizen
+package the app directory is `res/`; that package is signed, so the replaced library goes into a
+package you build and sign yourself, `docs/tizen.md`). The
 application loads that file by absolute path and checks the PlxNative facade ABI.
 This distribution supplies source for the entire combined library, including the
 GPL-3.0-or-later facade, so recipients can rebuild and relink it. No library in this
@@ -291,6 +295,21 @@ Their runs are shaped by the bundled ASS renderer's UI text surface (HarfBuzz, F
 FreeType, section 1.2), so Arabic, Persian, Urdu and Hebrew titles draw joined and in reading
 order instead of as empty boxes.
 
+**Subtitle font** — `subfont-arimo-bold.ttf`
+The face the subtitle Font choice offers besides Inter and the television's own LG Display (which is
+read from the set and not shipped): the upstream static Bold TrueType, shipped byte for byte
+(**unmodified**):
+
+- **Arimo Bold** — Copyright 2026 The Arimo Project Authors (https://github.com/googlefonts/arimo).
+  sha256 `d7a8b187cf8444d4cfee102e8eae9e3043682fd5106d5d33ed677fe268a0e2ba`.
+
+Licence: **SIL Open Font License 1.1**; the font's copyright statement and the licence text ship in
+this package as `OFL-subtitle-fonts.txt`. The copyright statement declares no **Reserved Font
+Name**, so the family name is retained.
+
+*Why it ships:* text subtitles are drawn in the face the viewer picks (`player::text_style`'s
+`FontFace`); letters a face lacks fall back to Inter and the Noto subtitle faces above.
+
 ### 2.4 Rust code statically linked into `plxnative`
 
 The application core is Rust. The Rust standard library (the pinned stable toolchain's
@@ -304,7 +323,7 @@ stated; election does not alter your rights under the other arms.
 
 | Package | Version(s) | Declared licence | Copyright |
 |---|---|---|---|
-| The Rust standard library (`core`, `alloc`, `std`, `panic_unwind`, `unwind`, and the `rustc-std-workspace-*` shims) | rustc 1.99.1 (58cf8f9c3 2026-10-13) | MIT OR Apache-2.0 | The Rust Project Developers |
+| The Rust standard library (`core`, `alloc`, `std`, `panic_unwind`, `unwind`, and the `rustc-std-workspace-*` shims) | rustc 1.100.1 (20ddd0171 2026-11-25) | MIT OR Apache-2.0 | The Rust Project Developers |
 | — its in-tree backtrace support (`library/backtrace`) | 0.3.76 | MIT OR Apache-2.0 | 2014 Alex Crichton |
 | — its in-tree mpmc channels (`library/std/src/sync/mpmc`) | in-tree | MIT OR Apache-2.0 | 2019 The Crossbeam Project Developers |
 | addr2line | 0.27.1 | Apache-2.0 OR MIT | The `addr2line` authors |
@@ -319,8 +338,9 @@ stated; election does not alter your rights under the other arms.
 | crc | 3.4.0 | MIT OR Apache-2.0 | 2017 crc-rs Developers |
 | crc-catalog | 2.5.0 | MIT OR Apache-2.0 | Akhil Velagapudi |
 | crc32fast | 1.5.0 | MIT OR Apache-2.0 | 2018 Sam Rijs, Alex Crichton and contributors |
+| ed25519-compact | 2.6.1 | MIT | 2020-2026 Frank Denis |
 | either | 1.18.0 | MIT OR Apache-2.0 | Copyright (c) 2015 (the upstream notice names no holder) |
-| encoding_rs | 0.8.42 | (Apache-2.0 OR MIT) AND BSD-3-Clause | Mozilla Foundation. Its encoding tables derive from the WHATWG Encoding Standard, whose data files are BSD-3-Clause (`licenses/WHATWG-BSD-3-Clause.txt`) |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | Mozilla Foundation. Its encoding tables derive from the WHATWG Encoding Standard, whose data files are BSD-3-Clause (`licenses/WHATWG-BSD-3-Clause.txt`) |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | 2016–2023 The equivalent authors |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | The image-rs Developers |
 | flate2 | 1.1.9 | MIT OR Apache-2.0 | 2014-2026 Alex Crichton |
@@ -361,7 +381,7 @@ stated; election does not alter your rights under the other arms.
 | bitvec | 1.1.1 | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | bitvec_helpers | 4.0.2 | Copyright (c) 2026 quietvoid |
 | core_maths | 0.1.1 | Copyright (c) 2024 Robert Bastian |
-| dolby_vision | 3.4.0 | Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`plx_media`'s `ff.rs`); used unmodified, with no optional features |
+| dolby_vision | 3.4.0 | Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`plx_play_feed`'s `ff.rs`); used unmodified, with no optional features |
 | funty | 2.0.0 | Copyright (c) 2020 myrrlyn (Alexander Payne) |
 | libm | 0.2.16 | Copyright (c) 2018 Jorge Aparicio and the third-party copyright notices preserved verbatim in `licenses/libm.txt` |
 | qrcodegen | 1.8.0 | Copyright (c) Project Nayuki. The complete upstream MIT notice is preserved in `licenses/qrcodegen.txt` |
@@ -370,7 +390,7 @@ stated; election does not alter your rights under the other arms.
 | tap | 1.0.1 | Copyright (c) 2017 Elliot Linder |
 | wyz | 0.5.1 | Copyright (c) 2018 myrrlyn (Alexander Payne) |
 | zmij | 1.0.21 | David Tolnay (a Rust port of Victor Zverovich's C++ `zmij`) |
-| rust-lang/libm — compiled *inside* `compiler_builtins` and exposed as intrinsics on this target | as vendored in rustc 1.99.1 | (c) 2018 Jorge Aparicio; musl libc (c) 2005-2020 Rich Felker, et al.; CORE-MATH; and the fdlibm-derived notice: (c) 1993, 2004 Sun Microsystems; (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl; (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier; (c) 2017-2018 Arm Limited |
+| rust-lang/libm — compiled *inside* `compiler_builtins` and exposed as intrinsics on this target | as vendored in rustc 1.100.1 | (c) 2018 Jorge Aparicio; musl libc (c) 2005-2020 Rich Felker, et al.; CORE-MATH; and the fdlibm-derived notice: (c) 1993, 2004 Sun Microsystems; (c) 2003-2011 David Schultz; (c) 2003-2009 Steven G. Kargl; (c) 2003-2009 Bruce D. Evans; (c) 2008 Stephen L. Moshier; (c) 2017-2018 Arm Limited |
 
 <!-- END GENERATED notices:mit-only -->
 
@@ -504,7 +524,7 @@ enable it) — verified absent from the binary. `rustc-literal-escaper`, `proc_m
 
 ### 2.6 Native crash capture
 
-**Sentry Native 0.17.5** — Copyright (c) 2019 Sentry and individual contributors. Licence:
+**Sentry Native 0.17.7** — Copyright (c) 2019 Sentry and individual contributors. Licence:
 **MIT** (`licenses/MIT.txt`). Its client library is statically linked into `plxnative`; the
 out-of-process `sentry-crash` handler is shipped beside it. The handler is built with its HTTP
 transport disabled: it writes a crash envelope for PlxNative's consent-aware sender to deliver on
@@ -529,23 +549,139 @@ header comments.
 a television whose trust store predates the 2025 roots cannot verify a chain that ends in
 ISRG Root YR or YE. For a `*.plex.direct` host whose verification against the television's own
 store failed for that reason, the application retries once against this file, with the
-certificate chain, its dates and the host name all still checked. It is offered for no other host
-name, and only after the television's own store has said no (for ten minutes after it has verified a
+certificate chain, its dates and the host name all still checked. Among Plex requests it is offered for
+no other host name, and only after the television's own store has said no (for ten minutes after it has verified a
 host, a request to that host starts there instead of repeating the handshake the store failed). A
 redirect is a request of its own, verified against the television's own store, and is offered this
 file only if its target is itself a `*.plex.direct` name that fails the same way.
+
+The Watch Party runtime's `wss://` connections to the Open Watch Party relays (2.9) take the same
+retry, for any host name: when the television's own store lacks the issuer, the connection is
+retried once against this file (`rust-modules/net/src/net/connect_only.rs`).
+
+### 2.8 The Tizen package: SDL2, SDL2_ttf and FreeType, statically linked into `libplx.so`, and the ASS renderer beside it
+
+This section applies to the **Tizen** packages (`PlxNative-x86_64.tpk` from `make PLATFORM=tizen tizen-tpk`,
+and `plxnative-tizen-v<label>-armv7.tpk` from `make PLATFORM=tizen TIZEN_ARCH=armv7 RELEASE=1 tizen-tpk-nightly`; see `docs/tizen.md`), not to the
+webOS `.ipk`. A Tizen television carries no SDL, so that package links its own, statically, into its one native library
+`lib/libplx.so`, and exports none of it. Both are fetched at build time from the pins in `ci/dependencies.json` (`sdl2`, `sdl2-ttf`: the
+upstream release archives and their sha256), compiled unaltered by `tizen/build-sdl.sh`, and are not kept in this repository:
+
+| Component | Version | Licence | Note |
+|---|---|---|---|
+| SDL2 | 2.32.10 | Zlib (`licenses/Zlib.txt`) | Copyright (C) 1997-2025 Sam Lantinga and contributors (surface and dummy-video half only; SDL never opens a window in this package) |
+| SDL2_ttf | 2.24.0 | Zlib (`licenses/Zlib.txt`) | Copyright (C) 1997-2025 Sam Lantinga and contributors; built without HarfBuzz |
+| FreeType | the copy bundled inside the SDL2_ttf 2.24.0 archive (`external/freetype`); its version was not read from a build | Elected FreeType License; contributed MIT and Zlib code (`licenses/FreeType.txt`, `licenses/Zlib.txt`) | Credit required by the FreeType License, given below |
+
+Portions of this software are copyright © The FreeType Project (https://freetype.org). All rights reserved.
+
+The package also carries the ASS renderer of section 1.2, unchanged: the PlxNative facade over the statically linked libass, FreeType (its
+own copy, 2.15.0, separate from SDL2_ttf's), FriBidi, HarfBuzz and libunibreak, built by the same recipe (`ci/build-libass.py`) from the same
+pinned archives, as `res/libass-plx.so.0` (armv7: the webOS cross build itself, from the same NDK) or `res/libass-plx-host.so.0` (x86_64, the
+emulator package: the recipe's Linux host build), staged by `tizen/package.py` and checked by `ci/check-tizen-so.py verify --ass` (its
+`DT_NEEDED` is the C runtime only and it exports only the `plx_ass_*` functions of `include/ass.h`). `libplx.so` opens it by absolute path from
+the application directory (`res/`): the subtitle renderer (`rust-modules/media/src/player/ass.rs:1272`) and the right-to-left text path
+(`rust-modules/gfx/src/rtl.rs:55`, Arabic and Hebrew). It is not linked into `libplx.so`. Section 1.2's terms, its FriBidi offer and its
+statement of the complete corresponding source apply to it as written; the five archives are in the release's source bundle with the rest.
+
+The Tizen package carries this file as `res/THIRD-PARTY-NOTICES.md` and the licence texts it names as `res/licenses/` (`tizen/package.py`,
+`stage_notices`: `LICENSE`, `LICENSING.md`, `TRADEMARKS.md` and every `licenses/*.txt`; `OFL.txt` ships as `res/OFL.txt`), and refuses a package
+without them. This entry is ADDITIONAL. The LINK-time inputs of `libplx.so` are the whole-archived `libplx_platform_tizen.a` (the application and its Rust crates,
+the main input), `svg.o`, SDL2_ttf, SDL2 and the system libraries (`mk/platform-tizen.mk`, the `cc -shared` line); `tizen-verify` refuses any other
+undefined symbol or `DT_NEEDED` entry (`ci/check-tizen-so.py`: `NEEDED_ALLOWED`, `NEEDED_REQUIRED`). The library also opens libraries BY NAME at run
+time (`plx_base::dynlib!`; the crates it compiles are the `cargo tree` of `plx_platform_tizen` with `TIZEN_FEATURES`). Those are:
+the renderer above, which the package carries; `libcurl.so.4` or `libcurl.so.5` (`rust-modules/net/src/net.rs:91`, `curlio.rs:179`, `net/connect_only.rs:14`); `libEGL.so.1`
+(`rust-modules/platform-tizen/src/egl.rs:27`); `libecore_wl2.so.1`, `libecore_input.so.1` and `libwayland-egl.so.1`
+(`rust-modules/platform-tizen/src/ecore.rs:40-114` and `:423-427`; `libecore_wl2` brings in `libwayland-client`, which this library does not name); and, only
+if the user starts a playback trace in Settings, `libgstreamer-1.0.so.0` (`rust-modules/os/src/playback_trace.rs:29`); and, only if the user runs Settings >
+Diagnostics > Packet player test, the elementary-stream player `libesplusplayer.so` and `libcapi-media-player.so.0`, whose media-stream push symbols it only looks
+up (`rust-modules/platform-tizen/src/esprobe/api.rs`, `esprobe/run.rs` `fallback_presence`). The .NET host also opens
+two by name when it P/Invokes them (`tizen/host/PlxHost/PlayerNative.cs`): the device's media player library `libcapi-media-player.so.0`, which plays the
+video the application asks for (the host's `player_open` and `player_verb`; it is probed with `dlopen` at start and a device without it simply plays nothing),
+and `libecore_wl2.so.1` again, to find the window `libplx.so` made. All of them are the Tizen image's own; none is staged. The library also tries names this package does NOT ship, which fail to open: the bundled FFmpeg (`libavformat-plx.so.63`,
+`libavcodec-plx.so.63`, `libavutil-plx.so.61`, and the dev capture's scaler; `rust-modules/media-codecs/src/ffi.rs:310-455`, the `ff: ... MISSING` lines of
+`docs/tizen.md`), the renderer's name of the OTHER architecture (each package carries one of `libass-plx.so.0` and `libass-plx-host.so.0`) and, in a `devtriggers` build with the dev capture on, `libturbojpeg.so.0` in the application directory (`rust-modules/src/capture.rs:472`).
+Not compiled into this library at all: the webOS port (`libhelpers.so.2`, `rust-modules/platform-webos/src/system.rs:985`), the separate storage
+service binary (`luna-service2` and `glib-2.0`, `rust-modules/os/src/storage_service/bus.rs:23,42`), Sentry Native (declared by the webOS platform, `rust-modules/platform-webos/src/crash_capture.rs`) and zlib (the `lab-diagnostics` feature, `rust-modules/base/src/diag.rs:7`, which
+`TIZEN_FEATURES` does not enable). EGL lookups by `rust-modules/gfx/src/egl.rs:110` only look at an EGL already mapped (`RTLD_NOLOAD`) and open nothing.
+The package's only assemblies are our own `bin/PlxHost.dll` (with its `bin/PlxHost.pdb`) and its only native libraries are `lib/libplx.so` and the
+renderer in `res/` (beside them it holds the manifest, the signatures, `PlxHost.deps.json`, the rest of `res/` and `shared/res/`). `PlxHost.deps.json` of the emulator-run package gives runtime
+assets for `PlxHost/1.0.0` alone, and lists four referenced packages with no runtime or native assets: `Tizen.NET` and `Tizen.NET.API8` (both
+8.0.0.15631), which the device's runtime provides; `Tizen.NET.Sdk` 1.1.9, which is build-time only; and `Microsoft.NETCore.Platforms` 3.1.0, a metadata
+package with no assemblies. None of them is carried. `verify_tpk`
+(`tizen/package.py`, `ALLOWED_BIN`, `ALLOWED_LIB`, `ASS_NAMES`) refuses a package with any other file under `bin/` or `lib/` or any other ELF object
+outside `lib/`, so a new assembly or native library needs an entry in this section first. Every other heading of this file has exactly one disposition for the `.tpk`:
+
+- **1.1 FFmpeg: does not apply.** Not linked and not staged; the library's attempt to open its own FFmpeg names finds nothing.
+- **1.2 Native ASS rendering: applies as written**, to the renderer in `res/` (above); the "app directory" there is `res/`. The FreeType and zlib
+  texts section 5 attributes to 1.2 serve this section's SDL2_ttf FreeType as well.
+- **1.3 Libraries provided by your television: applies with a difference.** `libplx.so` links the Tizen image's glibc dynamically
+  (`libc.so.6` is required; `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `librt.so.1` and `libutil.so.1` appear as `--as-needed` leaves them), under
+  the ordinary shared-library mechanism of LGPL-2.1 §6(b) and the reading of 1.3, at THAT image's version, not the table's; `licenses/LGPL-2.1.txt`
+  travels with the package. The renderer links the same glibc the same way (`libc.so.6`, and `libm.so.6`, `libpthread.so.0` and `librt.so.1` as its
+  build leaves them; `ci/check-tizen-so.py`, `ASS_NEEDED_ALLOWED`). libcurl is opened at run time by name, the image's own, as on webOS (and under the curl licence, as 1.3 says), at
+  that image's version; GLib is not used. 1.3's last paragraph (glibc's startup fragments linked in by the webOS NDK) is the
+  webOS binary's: see 2.5.
+- **2.1 Pinned C source (nanosvg): applies as written.** `svg.o` is linked into `libplx.so`.
+- **2.2 Icon artwork: applies as written.** The icons are compiled into the library (`include_str!`).
+- **2.3 Fonts: applies as written.** Inter (`res/appfont.ttf`, `res/appfont-bold.ttf`), the Noto CJK, Emoji, Arabic and Hebrew faces
+  (`res/appfont-*.ttf`), Arimo (`res/subfont-arimo-bold.ttf`), the Noto Sans script faces and their manifest (`res/fonts/subs/`),
+  `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` are staged.
+- **2.4 Rust code: applies as written.** The same crates, built for `x86_64-unknown-linux-gnu`.
+- **2.5 Compiler runtime fragments: does not apply.** The startup objects named there are the webOS NDK's and `src/compat/getauxval.c` is built for
+  32-bit ARM Linux only. This library is linked by the build host's own compiler; GCC's startup objects, if that compiler is GCC, are under the
+  same GCC Runtime Library Exception, whose text (`licenses/GCC-exception-3.1.txt`) the package carries anyway.
+- **2.6 Native crash capture: does not apply.** The webOS platform declares the Sentry Native symbols. The Tizen package has no native crash handler.
+- **2.7 Public CA root certificates: does not apply.** `le-roots.pem` is not staged.
+- **2.8** (this section): the Tizen package's own entry for SDL2, SDL2_ttf and FreeType, and where it carries the 1.2 renderer.
+- **2.9 The Open Watch Party relay list: applies as written.** It is part of `plx_owp`, which the library links.
+- **3 Dynamically linked: applies with a difference.** It describes the webOS television's libraries. For the Tizen package every library below
+  is the Tizen image's own, at that image's versions (none is the table's), and none is distributed here: glibc and `libgcc_s.so.1` (linked,
+  `DT_NEEDED`); `libGLESv2.so.2` (linked, required; see 4); libcurl, `libEGL.so.1`, `libecore_wl2.so.1`, `libecore_input.so.1`, `libwayland-egl.so.1`,
+  `libwayland-client` (through Ecore_Wl2), `libcapi-media-player.so.0` (opened by the host at run time, above) and, on request, `libgstreamer-1.0.so.0` and
+  `libesplusplayer.so` (opened at run time, above). SDL2, SDL2_ttf and FreeType are NOT
+  dynamically linked (statically linked, above), and the renderer's FreeType, FriBidi, HarfBuzz, libunibreak and libass are its own (1.2), never
+  the image's. Not loaded by this library: zlib, luna-service2 and GLib (above).
+- **4 Not determined: applies with a difference.** Its "licence not established" list is the `.ipk`'s (LG's `libGLESv2.so.2`, `libAcbAPI`,
+  `libplayerAPIs`, `libpf`); the Tizen library does not link the last three. The Tizen image's own `libGLESv2.so.2` is required by the library and
+  its licence is likewise not established; the licences of the other Tizen-image libraries listed in 3 (libEGL, Ecore, `libwayland-egl`,
+  `libwayland-client`, `libcapi-media-player`, `libgstreamer`, `libesplusplayer`) have not been read here, and none is distributed. The historical NDK archive paragraph does not apply (ARM
+  webOS builds). The non-affiliation paragraph and the third-party-brands paragraph apply as written, and PlxNative is likewise not affiliated with
+  Samsung or Tizen, whose names are their owners'.
+- **5 The `licenses/` directory: applies with a difference.** Its table is written for the `.ipk` (it names FFmpeg, libass and Sentry Native).
+  The `.tpk` ships the same `licenses/*.txt` set under `res/licenses/` (and `LICENSE`, `LICENSING.md`, `TRADEMARKS.md` beside them rather than at a
+  package root); the texts this package's contents need are `Zlib.txt` and `FreeType.txt` (this section and 1.2), `libass-ISC.txt`,
+  `HarfBuzz-Old-MIT.txt` and `libunibreak-Zlib.txt` (1.2), `MIT.txt`, `Apache-2.0.txt`, `LLVM-exception.txt`, `Unicode-3.0.txt`, `ICU4X.txt`,
+  `libm.txt` and `qrcodegen.txt` (2.2, 2.4, 2.9), `LGPL-2.1.txt` (1.2's FriBidi, 1.3), `res/OFL.txt`, and `res/OFL-subtitle-fonts.txt` (2.3). `verify_tpk` refuses a package without
+  the 1.2 texts.
+- **6 Deliberately not listed: applies as written.** libjpeg-turbo (looked up in the application directory by the dev capture, and not staged),
+  jsmpeg and the Open Watch Party test data are not in the `.tpk` either (nothing of them is staged or linked).
+- **Source-only attribution: applies with a difference.** The Frank Muller paragraph applies as written, and the last paragraph (no SDL2, GLES2 or KHR headers or
+  sources in the repository) names this package's SDL2, SDL2_ttf and FreeType (this section). The first paragraph (the historical polyfill archive, checked by `ci/check-link-evidence.py` and `ci/check-packaged-elf.py`)
+  is the webOS ELF's; `tizen-verify` checks this library's `DT_NEEDED`, undefined symbols, exports and static SDL/SDL_ttf/FreeType symbols, which is not
+  the exact-linker-input proof `ci/check-link-evidence.py` gives the webOS ELF.
+
+### 2.9 The Open Watch Party public relay list
+
+**`relays.json`** — the list of the public Open Watch Party relays, copied unchanged from
+[edde746/openwatchparty](https://github.com/edde746/openwatchparty) at revision `d8c3c2abc753`.
+Licence: **Apache-2.0** (`licenses/Apache-2.0.txt`; the repository's own copy is
+`rust-modules/owp/fixtures/LICENSE`). It is compiled into `plx_owp` (`EMBEDDED_PUBLIC_LIST`): a watch
+party starts from it until its first refresh (SDK.md §3.1). A release `plxnative` starts a watch party on
+the public relays once the viewer has accepted the privacy notice, so the list is installed with it. The rest of
+`rust-modules/owp/fixtures/` is test data and is not installed (section 6).
 
 ---
 
 ## 3. Dynamically linked, not redistributed
 
-The libraries below are part of your television's software. This package contains no copy of
+*This section describes the webOS package.* The libraries below are part of your television's software. This package contains no copy of
 them; PlxNative loads them at run time. Their upstream terms and the applicable GPL linking basis must be assessed separately; absence
 of a bundled copy alone does not establish that no obligation applies.
 
 | Library | Version on this build | Licence | Note |
 |---|---|---|---|
-| FFmpeg (libavformat / libavcodec / libavutil) | **9.0.2, shipped in this package** | LGPL-2.1-or-later | See section 1.1 |
+| FFmpeg (libavformat / libavcodec / libavutil) | **9.1, shipped in this package** | LGPL-2.1-or-later | See section 1.1 |
 | GLib | 2.48.2 | LGPL-2.1-or-later | See section 1 |
 | GNU C Library | 2.24 | LGPL-2.1-or-later | See section 1 |
 | SDL2 (LG fork) | 2.0.4 | Zlib | Copyright (C) 1997-2016 Sam Lantinga |
@@ -555,7 +691,7 @@ of a bundled copy alone does not establish that no obligation applies.
 | libwayland-client | 0.3.0 | MIT | Copyright © 2008-2012 Kristian Høgsberg; © 2010-2012 Intel Corporation; © 2011 Benjamin Franzke; © 2012 Collabora, Ltd. The licence of *this LG build specifically* was not read off the device |
 | luna-service2 | 3.21.2 | Apache-2.0 | Licence taken from the webOS OSE upstream project; not read off this LG build |
 | libgcc_s | the television's own | GPL-3.0-or-later WITH GCC-exception-3.1 | Version not determined; its exported symbol versions stop at `GCC_4.7.0`. Exact source and applicable Runtime Library Exception require audit |
-| FreeType | libtool 6.16.0, i.e. release 2.9.0 (inferred from the so-version, not read from the binary) | FTL OR GPL-2.0-or-later | **Not** linked by PlxNative — reached only inside the television's own SDL2_ttf. Credit given voluntarily: *Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved.* |
+| FreeType | libtool 6.16.0, i.e. release 2.9.0 (inferred from the so-version, not read from the binary) | FTL OR GPL-2.0-or-later | **Not** linked by the webOS package of PlxNative — reached only inside the television's own SDL2_ttf (the Tizen package links its own FreeType, section 2.8). Credit given voluntarily: *Portions of this software are copyright © The FreeType Project (www.freetype.org). All rights reserved.* |
 
 ---
 
@@ -601,7 +737,7 @@ runtime notices listed below:
 |---|---|
 | `licenses/LGPL-2.1.txt` | FFmpeg, FriBidi, GLib, GNU C Library (§1) — GNU Lesser General Public License, version 2.1 |
 | `licenses/MIT.txt` | Feather Icons, Heroicons, the MIT-elected Rust packages, Sentry Native and libunwind (§2.2, §2.4, §2.6). One copy of the MIT text; the copyright holders it refers to are the ones named in this file |
-| `licenses/Apache-2.0.txt` | Google Material Design Icons; calendrical_calculations; moxcms; pxfm; compiler_builtins (§2.2, §2.4) |
+| `licenses/Apache-2.0.txt` | Google Material Design Icons; calendrical_calculations; moxcms; pxfm; compiler_builtins; the Open Watch Party relay list (§2.2, §2.4, §2.9) |
 | `licenses/LLVM-exception.txt` | compiler_builtins (§2.4) |
 | `licenses/Unicode-3.0.txt` | Unicode Character Database tables in Rust `core` (§2.4) — UNICODE LICENSE V3, "Copyright © 1991-2024 Unicode, Inc." |
 | `licenses/ICU4X.txt` | ICU4X runtime code and compiled locale data, including its Unicode and IBM notices (§2.4) |
@@ -629,11 +765,20 @@ the GPL-3.0-or-later election. Also retain `licenses/GCC-exception-3.1.txt` and
 
 ## 6. Deliberately not listed
 
-Two third-party components exist in the PlxNative source repository but are **not** part of this
+Three third-party components exist in the PlxNative source repository but are **not** part of this
 package, and therefore carry no obligation discharged here: **libjpeg-turbo**
-(`libturbojpeg.so.0`, copied to developer televisions by the development deploy step only) and
+(`libturbojpeg.so.0`, copied to developer televisions by the development deploy step only),
 **jsmpeg** (a host-side development tool; `tools/stream-screen.py` downloads it at the upstream commit
-`ci/dependencies.json` pins, so no copy of it is in the repository; its licence is `licenses/jsmpeg.txt`). Neither is present in the installed application.
+`ci/dependencies.json` pins, so no copy of it is in the repository; its licence is `licenses/jsmpeg.txt`), and
+the **Open Watch Party** conformance data described below. None of the three is present in the installed application,
+apart from the relay list of the third that a build may carry (§2.9).
+
+The Open Watch Party data in `rust-modules/owp/fixtures/` holds test vectors,
+descriptor and `setMedia` examples and the public relay list, copied unchanged from
+[edde746/openwatchparty](https://github.com/edde746/openwatchparty) at revision `d8c3c2abc753`
+(Apache-2.0, its text in `rust-modules/owp/fixtures/LICENSE`, the file list and hashes in that
+directory's `README.md`). The `plx_owp` tests read them, and none of them is installed except the relay
+list `relays.json`, which is compiled into `plx_owp` and which a build may carry (§2.9).
 
 ## Source-only attribution
 
@@ -646,4 +791,5 @@ and `ci/check-packaged-elf.py`, which is what proves the old archive is absent f
 then-current MIT grant. That original grant and Gleb Linnik notice are preserved in
 `licenses/PlxNative-historical-MIT.txt`; no ownership transfer is claimed.
 
-The repository carries no copy of the SDL2, GLES2 or KHR headers; `include/` holds only the project's own `ass.h` facade.
+The repository carries no copy of the SDL2, GLES2 or KHR headers or sources; `include/` holds only the project's own `ass.h` facade. The Tizen
+package's SDL2, SDL2_ttf and FreeType (section 2.8) are fetched by pinned hash at build time, like the other pinned C sources.

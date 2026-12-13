@@ -89,7 +89,7 @@ pub(super) fn defaults() {
     restore_deck_press(DeckPress::Details);
     restore_quality(Quality::Original);
     restore_subtitle_size(SubtitleSize::Medium);
-    restore_subtitle_position(SubtitlePosition::Low);
+    restore_subtitle_position(SubtitlePosition::LOW);
     crate::player::restore_subtitle_tone(SubtitleTone::White);
     crate::player::restore_audio_enhancements(AudioEnhancements::NONE);
 }
@@ -397,7 +397,7 @@ fn an_unchanged_confirm_or_size_position_pick_writes_nothing_and_reports_saved()
     assert!(writes(|| select_subtitle_size(SubtitleSize::Medium, Some(tx))), "size");
     assert!(recv(&rx));
     let (tx, rx) = mpsc::channel();
-    assert!(writes(|| select_subtitle_position(SubtitlePosition::Low, Some(tx))), "position");
+    assert!(writes(|| select_subtitle_position(SubtitlePosition::LOW, Some(tx))), "position");
     assert!(recv(&rx));
 
     assert!(!writes(|| assert!(set_direct_play_mode(DirectPlayMode::Auto))), "direct play");
@@ -409,7 +409,7 @@ fn an_unchanged_confirm_or_size_position_pick_writes_nothing_and_reports_saved()
     assert!(!writes(|| select_subtitle_size(SubtitleSize::Medium, Some(tx))), "size");
     assert!(recv(&rx));
     let (tx, rx) = mpsc::channel();
-    assert!(!writes(|| select_subtitle_position(SubtitlePosition::Low, Some(tx))), "position");
+    assert!(!writes(|| select_subtitle_position(SubtitlePosition::LOW, Some(tx))), "position");
     assert!(recv(&rx));
 }
 
@@ -432,16 +432,16 @@ fn optimistic_size_and_position_publish_before_the_write() {
     let (pos_tx, pos_rx) = mpsc::channel();
     session::with_io_for_test(|| {
         select_subtitle_size(SubtitleSize::Large, Some(size_tx));
-        select_subtitle_position(SubtitlePosition::High, Some(pos_tx));
+        select_subtitle_position(SubtitlePosition::HIGH, Some(pos_tx));
         assert_eq!(subtitle_size(), SubtitleSize::Large);
-        assert_eq!(subtitle_position(), SubtitlePosition::High);
+        assert_eq!(subtitle_position(), SubtitlePosition::HIGH);
         assert_eq!(size_rx.try_recv(), Err(mpsc::TryRecvError::Empty), "the write has not run");
         assert_eq!(pos_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     });
     assert!(recv(&size_rx));
     assert!(recv(&pos_rx));
     assert_eq!(picked::<SubtitleSizePref>(), Some(SubtitleSize::Large));
-    assert_eq!(picked::<SubtitlePositionPref>(), Some(SubtitlePosition::High));
+    assert_eq!(picked::<SubtitlePositionPref>(), Some(SubtitlePosition::HIGH));
 }
 
 /// The same for the three Optimistic rows that take no reply: tone, enhancements, and the player's
@@ -485,11 +485,11 @@ fn optimistic_failure_keeps_the_value_replies_false_and_logs() {
     select_subtitle_size(SubtitleSize::ExtraLarge, Some(tx));
     assert!(!recv(&rx));
     let (tx, rx) = mpsc::channel();
-    select_subtitle_position(SubtitlePosition::High, Some(tx));
+    select_subtitle_position(SubtitlePosition::HIGH, Some(tx));
     assert!(!recv(&rx));
 
     assert_eq!(subtitle_size(), SubtitleSize::ExtraLarge, "the live pick stands");
-    assert_eq!(subtitle_position(), SubtitlePosition::High);
+    assert_eq!(subtitle_position(), SubtitlePosition::HIGH);
     let log = mark.since();
     assert!(log.contains(&format!("subtitle size: {WRITE_FAILED}")), "{log}");
     assert!(log.contains(&format!("subtitle position: {WRITE_FAILED}")), "{log}");
@@ -561,14 +561,14 @@ fn optimistic_size_and_position_never_republish_over_a_newer_pick() {
     let (pos_tx, pos_rx) = mpsc::channel();
     session::with_io_for_test(|| {
         select_subtitle_size(SubtitleSize::Large, Some(size_tx));
-        select_subtitle_position(SubtitlePosition::High, Some(pos_tx));
+        select_subtitle_position(SubtitlePosition::HIGH, Some(pos_tx));
         restore_subtitle_size(SubtitleSize::Small); // a newer pick, before the worker runs
-        restore_subtitle_position(SubtitlePosition::Low);
+        restore_subtitle_position(SubtitlePosition::LOW);
     });
     assert!(recv(&size_rx));
     assert!(recv(&pos_rx));
     assert_eq!(subtitle_size(), SubtitleSize::Small);
-    assert_eq!(subtitle_position(), SubtitlePosition::Low);
+    assert_eq!(subtitle_position(), SubtitlePosition::LOW);
     assert_eq!(picked::<SubtitleSizePref>(), Some(SubtitleSize::Large), "the older pick is what the record holds");
 }
 
@@ -691,7 +691,7 @@ fn the_players_quality_pick_skips_only_a_stored_equal_rung() {
 /// `How::Confirm` door). A Durable write publishes unconditionally, so a newer cell value written
 /// between a restore and the write is overwritten with the written value.
 ///
-/// This row used to be plan delta 3's "before": `app::playback::play_automatically` was exactly
+/// This row used to be plan delta 3's "before": `app::playback::perform_recovery(Recovery::PlayAutomatically)` was exactly
 /// this pair, a `restore_direct_play_mode(Auto)` on the caller's thread and then a queued
 /// `set_direct_play_mode(Auto)` that republished from the storage worker. It has not used the pair
 /// since delta 3, which publishes Auto once through `choose` (`How::Optimistic`); the hostsim test
@@ -734,11 +734,42 @@ fn a_refused_direct_play_write_does_not_republish_auto() {
 }
 
 // =====================================================================================
+// 11b. A platform that keeps nothing across launches (`StoreMode::MemoryOnly`)
+// =====================================================================================
+
+/// **A Confirm pick under `MemoryOnly` is still a pick.** The write answers `Ephemeral` rather than
+/// `Durable`, which the door counts as taken: the cell moves, the profile's own record in the
+/// process-local session holds the value, the signed-in account survives the edit, and nothing is
+/// written to the data directory (`secure::StoreMode`, `plex/src/plex/CLAUDE.md`).
+#[test]
+fn a_memory_only_confirm_pick_moves_the_cell_and_keeps_the_signed_in_session() {
+    use plx_os::tv::secure::{set_mode_for_test, StoreMode};
+    let _g = plx_base::testlock::serial();
+    let _mode = set_mode_for_test(StoreMode::MemoryOnly);
+    let session = session::TempSession::new("prefs-char-memory-only");
+    sign_in(&session);
+    let _restore = Restore::take();
+    defaults();
+
+    let (saved, events) = plx_telemetry::diag::test_events::capture(|| set_direct_play_mode(DirectPlayMode::Forced));
+    assert!(saved, "an ephemeral write is a pick that took");
+    assert_eq!(direct_play_mode(), DirectPlayMode::Forced);
+    assert_eq!(picked::<DirectPlayModePref>(), Some(DirectPlayMode::Forced), "the process-local record holds it");
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(session::peek().account_token, TOKEN, "the edit does not cost the session");
+    assert!(set_skip_interval(SkipInterval::Seconds30), "and a second pick lands the same way");
+    assert_eq!(skip_interval(), SkipInterval::Seconds30);
+    assert_eq!(picked::<SkipIntervalPref>(), Some(SkipInterval::Seconds30));
+    assert_eq!(session::peek().account_token, TOKEN);
+    assert!(!session.path().exists(), "no credential file was written");
+}
+
+// =====================================================================================
 // 12. Indices and seeds
 // =====================================================================================
 
 /// **The in-memory index of every live cell**, read back from the raw atomics (the numbers the
-/// future `Packed::to_u8` must reproduce). Out-of-range indices fall back to the documented
+/// future `Packed::to_bits` must reproduce). Out-of-range indices fall back to the documented
 /// default of each type, never a neighbouring rung.
 #[test]
 fn live_cell_indices_are_pinned() {
@@ -770,22 +801,25 @@ fn live_cell_indices_are_pinned() {
         assert_eq!(DECK_PRESS.raw(), index, "{press:?}");
     }
     assert_eq!(DeckPress::from_index(250), DeckPress::Details);
+    // a size is packed as its px, so a size between the named ones round-trips
     for (size, index) in [
-        (SubtitleSize::Small, 0),
-        (SubtitleSize::Medium, 1),
-        (SubtitleSize::Large, 2),
-        (SubtitleSize::ExtraLarge, 3),
-        (SubtitleSize::Huge, 4),
+        (SubtitleSize::Small, 28),
+        (SubtitleSize::Medium, 36),
+        (SubtitleSize::Large, 45),
+        (SubtitleSize::ExtraLarge, 54),
+        (SubtitleSize::Huge, 65),
+        (SubtitleSize::from_px(40), 40),
     ] {
         restore_subtitle_size(size);
         assert_eq!(SUBTITLE_SIZE.raw(), index, "{size:?}");
     }
     assert_eq!(SubtitleSize::from_index(250), SubtitleSize::Medium);
-    for (position, index) in [(SubtitlePosition::Low, 0), (SubtitlePosition::Middle, 1), (SubtitlePosition::High, 2)] {
+    // the px ladder runs 10..=420 in 10 px rungs: Low (100 px) is rung 9
+    for (position, index) in [(SubtitlePosition::LOW, 9), (SubtitlePosition::MIDDLE, 25), (SubtitlePosition::HIGH, 41)] {
         restore_subtitle_position(position);
         assert_eq!(SUBTITLE_POSITION.raw(), index, "{position:?}");
     }
-    assert_eq!(SubtitlePosition::from_index(250), SubtitlePosition::Low);
+    assert_eq!(SubtitlePosition::from_index(250), SubtitlePosition::LOW);
 
     // quality: the index is the rung's position in QUALITY_LADDER (Auto first, Original second)
     for (q, index) in [
@@ -807,11 +841,12 @@ fn live_cell_indices_are_pinned() {
     // bit values themselves are private to `player`)
     for (tone, index) in [
         (SubtitleTone::White, 0),
-        (SubtitleTone::Silver, 1),
-        (SubtitleTone::LightGrey, 2),
-        (SubtitleTone::Grey, 3),
-        (SubtitleTone::DarkGrey, 4),
-        (SubtitleTone::Charcoal, 5),
+        (SubtitleTone::Yellow, 1),
+        (SubtitleTone::Silver, 2),
+        (SubtitleTone::LightGrey, 3),
+        (SubtitleTone::Grey, 4),
+        (SubtitleTone::DarkGrey, 5),
+        (SubtitleTone::Charcoal, 6),
     ] {
         assert_eq!(tone.index(), index, "{tone:?}");
         crate::player::restore_subtitle_tone(tone);
@@ -828,7 +863,7 @@ fn live_cell_indices_are_pinned() {
 /// **What a cell reads before anything has restored it** (the seeds): quality Original, skip 10 s,
 /// size Medium, everything else the first variant, tone White, enhancements none. The statics are
 /// shared by the whole test binary, so this runs in a CHILD process that executes only this test
-/// (the pattern of `platform::storage::diagnostics`'s umask test); the parent asserts the child ran
+/// (the pattern of `os::storage::diagnostics`'s umask test); the parent asserts the child ran
 /// and passed.
 #[test]
 fn unrestored_cells_hold_their_seeds() {
@@ -856,8 +891,8 @@ fn unrestored_cells_hold_their_seeds() {
     assert_eq!(NEXT_EPISODE_MODE.raw(), 0);
     assert_eq!(SKIP_INTERVAL.raw(), 1);
     assert_eq!(DECK_PRESS.raw(), 0);
-    assert_eq!(SUBTITLE_SIZE.raw(), 1);
-    assert_eq!(SUBTITLE_POSITION.raw(), 0);
+    assert_eq!(SUBTITLE_SIZE.raw(), SubtitleSize::Medium.px());
+    assert_eq!(SUBTITLE_POSITION.raw(), u16::from(SubtitlePosition::LOW.index()));
     assert_eq!(QUALITY.raw(), 1);
     assert_eq!(quality(), Quality::Original);
     assert_eq!(direct_play_mode(), DirectPlayMode::Auto);
@@ -865,7 +900,7 @@ fn unrestored_cells_hold_their_seeds() {
     assert_eq!(skip_interval(), SkipInterval::Seconds10);
     assert_eq!(deck_press(), DeckPress::Details);
     assert_eq!(subtitle_size(), SubtitleSize::Medium);
-    assert_eq!(subtitle_position(), SubtitlePosition::Low);
+    assert_eq!(subtitle_position(), SubtitlePosition::LOW);
     assert_eq!(crate::player::subtitle_tone(), SubtitleTone::White);
     assert_eq!(crate::player::audio_enhancements(), AudioEnhancements::NONE);
 }

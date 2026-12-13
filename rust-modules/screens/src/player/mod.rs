@@ -12,28 +12,33 @@
 //! region and the capture skip — are the loop's three privileged calls (§3.3 steps 1, 9 and 10) and
 //! are not made here.
 //!
-//! **What is here and what is not.** Phase 9 moves the STATE and the DRAW; the key ladder in
-//! `app/run.rs` remains a CALLER of this screen for the bare transport, exactly as `ui::press`'s
-//! typed facade left the ladders callers of `App.input.press` in phase 2 (§14, "Press during
-//! coexistence"). The overlays are different: they are entries on this page's own
-//! `ModalStack` and own their input outright, so their arms left the ladder with them.
+//! **Input ownership.** The dispatcher delivers keys and pointer input to this page and its
+//! overlays. Both row input modes arm the dispatcher's single press and receive an addressed
+//! commit; the application performs only the resulting typed command or stand-in request.
 //!
 //! Two fields are PUBLISHED rather than owned by `player::TX` (§2.3): `hud.until` and `scrub.ns`.
 //! [`PlayerScreen::publish`] mirrors both into the atomics the draw path and the engine read, and
 //! is the only writer of either.
 
 mod ass_subtitles;
+mod room_ask;
+pub mod room_panel;
 mod seek_jump;
+mod live;
+#[cfg(test)]
+mod live_tests;
+pub mod zap;
 pub mod input;
 pub mod overlay;
 #[cfg(test)]
-mod overlay_tests;
+pub(crate) mod overlay_tests;
 #[cfg(test)]
 mod compiled_geometry_tests;
 
 use std::borrow::Cow;
 
 use crate::registry::{AppFx, AppLike, AppMsg, PlayerLike, PlayerReq, RepeatGate, PANEL_REPEAT_MS};
+use plx_ui::a11y::{A11y, A11yPath, Role};
 use plx_ui::consts;
 use plx_ui::frame::Budget;
 use plx_machine::machine::{
@@ -53,7 +58,7 @@ use plx_ui::screen::{
 use plx_appkit::up_next::{self, Countdown};
 use plx_ui::Rect;
 
-use input::{HudState, Scrub, Sections};
+use input::{HudNav, HudState, Scrub, Sections};
 
 /// The player's heartbeat word — byte-identical to `app::words::route_word(&AppArg::Player)`, and
 /// what `tests/run.py` selects fps samples by (`tests/manifest.json`'s `route` field).
@@ -69,8 +74,8 @@ pub const WORD: &str = "player";
 /// The fields [`PlayerScreen::write`] canonicalises, for the recorder's shape pin (§5.4).
 pub const SHAPE: &str =
     "PlayerScreen{hud:{focus:i32,btn:i32,tab:i32,until:u32,dismissed:bool,visible_at_press:bool,\
-     exit_armed:bool,back_leaves_at_press:bool,offer:Option<(u32,i64)>,was_standin:bool},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
-     ns:i64},seek_burst:Option<(i64,u32)>,auto_skip:{elapsed:u32,consumed:bool,presented:bool,in_flight:bool,offer:Option<(u64,u32,u32,u32,i64,i64,bool)>,drawn:Option<(u64,u32,u32,u32,i64,i64,bool)>,declined_pair:Option<(u64,u32,u32,u32,i64,i64,bool)>},transport_tap:bool,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32}}";
+     exit_armed:bool,back_leaves_at_press:bool,offer:Option<(u32,i64)>,was_standin:bool},back_motion:{position:Option<(f32,f32)>,anchor:Option<Option<(f32,f32)>>},scrub:{dir:i32,hold:bool,reveal:bool,drag:bool,\
+     ns:i64},seek_burst:Option<(i64,u32)>,auto_skip:{elapsed:u32,consumed:bool,presented:bool,in_flight:bool,offer:Option<(u64,u32,u32,u32,i64,i64,bool)>,drawn:Option<(u64,u32,u32,u32,i64,i64,bool)>,declined_pair:Option<(u64,u32,u32,u32,i64,i64,bool)>},transport_tap:bool,origin:Option<u32>,repair_alert:{open:bool,confirm:bool,scroll:u32},live:{zap:u32,art:u32,banner:Option<u32>}}";
 
 /// **The page this playback was launched from**, as the container's own identity.
 ///
@@ -116,11 +121,37 @@ pub enum HudPolicy {
     Hidden,
 }
 
+/// Wait for displacement from the point at which Back dismissed the transport.
+#[derive(Default)]
+struct BackMotion {
+    position: Option<(f32, f32)>,
+    // Outer None is open. Inner None awaits the first sample after a keyboard-only entry.
+    anchor: Option<Option<(f32, f32)>>,
+}
+
+impl BackMotion {
+    const WAKE_DISTANCE: f32 = 4.0;
+
+    fn allows(&mut self, x: f32, y: f32) -> bool {
+        self.position = Some((x, y));
+        match self.anchor {
+            None => true,
+            Some(None) => {
+                self.anchor = Some(self.position);
+                false
+            }
+            Some(Some((ax, ay))) => (x - ax).abs() + (y - ay).abs() >= Self::WAKE_DISTANCE,
+        }
+    }
+}
+
 pub struct PlayerScreen {
+    room_line: plx_appkit::watch_party::LineShown,
     auto_skip: plx_appkit::skip_policy::OfferTimer,
     drawn_watch: Option<plx_appkit::skip_policy::OfferId>,
     declined_pair: Option<plx_appkit::skip_policy::OfferId>,
     entry: EntryId,
+    back_motion: BackMotion,
     /// The transport HUD's timer, cursor, dismissal and control-row edges.
     pub hud: HudState,
     /// The scrub-seek gesture, including its preview position.
@@ -156,6 +187,8 @@ pub struct PlayerScreen {
     /// Who owns the "pipeline is working" signal this frame — resolved once, after `player::pump`,
     /// and handed to both the transport and the read-out so they can never both light.
     pub busy: plx_appkit::player_hud::Busy,
+    /// The same complete app publication consumed by keys, stops and the failure painter.
+    pub presentation: player_hud::Presentation,
     /// What the surfaces over this page do to the transport this frame — see [`HudPolicy`].
     /// Pushed once per frame by `app/run.rs` through [`Self::set_hud_policy`].
     hud_policy: HudPolicy,
@@ -165,16 +198,22 @@ pub struct PlayerScreen {
     /// The page's one decision card: the sandbox repair's confirmation.
     repair_alert: plx_ui::decision_alert::DecisionAlert,
     repair_scroll: u32,
+    room_ask: Option<plx_appkit::watch_party::RoomAsk>,
+    room_asks: plx_appkit::watch_party::AskWatch,
+    room_waiting: Option<plx_appkit::watch_party::RoomAsk>,
+    room_view: std::sync::Arc<plx_appkit::watch_party::PartyView>,
+    watch_once_accepted: bool,
     /// Which control of the failure read-out's row holds focus — an index into
     /// `player_hud::FailureReadout::actions`, reset to the primary each time a failure takes the
     /// frame. The screen owns it the way `HudNav` owns the transport's highlight.
     failure_sel: usize,
-    /// Did a failure own the frame at the last Tick — the edge that resets `failure_sel`.
-    failure_up: bool,
+    /// The attempt of the failure the read-out showed at the last Tick (`None`: none) — what a different value
+    /// resets `failure_sel` on: a failure appearing, or a second one after a retry (its attempt is new).
+    failure_seen: Option<i64>,
     /// The transport clocks' prewarm memo — a render resource, not logical state (`prepare`).
     clock_warm: plx_appkit::player_hud::motion::ClockWarm,
     /// **This frame's snapshot of everything the HUD's presentation reads from the player's
-    /// globals** (`TX.paused`, the scrub target, the playhead, the duration, the subtitle picks).
+    /// globals** (`FEED_TX.paused`, the scrub target, the playhead, the duration, the subtitle picks).
     /// The app assigns it before input/Tick and refreshes it before `prepare` and `draw`. So do the
     /// stops a key press resolves against (`row_enabled`, `row_command`, `geometry_for`: the row's enabled
     /// predicates and the paused state pick the compiled state). Automatic-skip Tick consumes the
@@ -185,12 +224,17 @@ pub struct PlayerScreen {
     /// the process's language is fixed, so a language change waits for the next launch). A page always has one (it is a constructor argument): the mount
     /// never compiles, and there is no state in which the page draws or places from anything else.
     pub compiled: std::sync::Arc<plx_appkit::hud_format::compile::Compiled>,
+    /// **The live player's decision state** (Live TV PR4): the zap, the art ground and the banner, three
+    /// named phases stepped by keys and the frame ([`zap::Live`]). Idle on every VOD playback, which draws and
+    /// answers nothing from it.
+    live: zap::Live,
 }
 
 impl PlayerScreen {
     pub fn new(entry: EntryId, compiled: std::sync::Arc<plx_appkit::hud_format::compile::Compiled>) -> Self {
         Self {
             entry,
+            back_motion: BackMotion::default(),
             hud: HudState::IDLE,
             scrub: Scrub::IDLE,
             seek_burst: player_hud::seek_jump::SeekBurst::IDLE,
@@ -199,8 +243,15 @@ impl PlayerScreen {
             row: HudMotion::new(),
             up_next: Countdown::default(),
             auto_skip: Default::default(), drawn_watch: None, declined_pair: None,
+            room_line: Default::default(),
+            room_ask: None,
+            room_asks: Default::default(),
+            room_waiting: None,
+            room_view: Default::default(),
+            watch_once_accepted: false,
             slot: ControlSlot::Discs(player_hud::Controls::NONE),
             busy: plx_appkit::player_hud::Busy::None,
+            presentation: Default::default(),
             hud_policy: HudPolicy::Normal,
             origin: None,
             render: PlayerRender::default(),
@@ -211,11 +262,39 @@ impl PlayerScreen {
             },
             repair_scroll: 0,
             failure_sel: 0,
-            failure_up: false,
+            failure_seen: None,
             clock_warm: Default::default(),
             model: HudModel::default(),
             compiled,
+            live: zap::Live::default(),
         }
+    }
+
+    /// The live zap's phase, for a host test that drives the page through the real loop.
+    pub fn zap(&self) -> &zap::Zap {
+        &self.live.zap
+    }
+
+    pub fn set_presentation(&mut self, presentation: player_hud::Presentation) {
+        self.busy = presentation.busy;
+        self.presentation = presentation;
+    }
+
+    pub fn set_model(&mut self, model: HudModel) {
+        if self.model.playback_id != model.playback_id {
+            self.back_motion = BackMotion::default();
+        }
+        self.model = model;
+    }
+
+    fn back_cursor<H: AppLike>(&mut self, change: crate::registry::BackCursorChange, fx: &mut Effects<'_, H>) {
+        use crate::registry::BackCursorChange;
+        if change == BackCursorChange::Hide {
+            self.back_motion.anchor = Some(self.back_motion.position);
+        } else if self.back_motion.anchor.take().is_none() {
+            return;
+        }
+        Self::ask(fx, PlayerReq::BackCursor { owner: fx.from(), playback: self.model.playback_id, change });
     }
 
     /// **Mirror the two published fields into `player::TX`** (§2.3).
@@ -304,8 +383,8 @@ impl PlayerScreen {
         plx_appkit::player_hud::draw_subtitle_bitmap(&mut self.render.subs, hud_up, band, &self.model);
     }
 
-    /// The transport, with this instance's own springs, memo and countdown. Records whether Watch
-    /// was actually painted for the next Tick. Pointer hits are registered by [`Self::record_stops`],
+    /// The transport, with this instance's own springs, memo and countdown. Reports frame-local
+    /// Watch paint evidence; only an owned step after final swap applies it. Pointer hits are registered by [`Self::record_stops`],
     /// from this screen's `Focusable`.
     ///
     /// It draws the compiled package ([`Self::compiled`]: `builtin:classic` unless the seated profile chose an
@@ -313,7 +392,7 @@ impl PlayerScreen {
     /// frame `builtin:classic` is never in, `classic_answers_every_frame_the_player_can_be_in`), and says so
     /// ONCE in the event log rather than every frame; its geometry is the same empty report
     /// (`player_hud::geometry::geometry`), so what is drawn and what is hit stay one statement.
-    pub fn draw_hud<H: Host>(
+    pub fn draw_hud<H: Host<Msg = AppMsg>>(
         &mut self,
         ps: &plx_media::route::PlaybackSession,
         now: u32,
@@ -328,12 +407,18 @@ impl PlayerScreen {
             .then(|| self.auto_skip.progress());
         let frame = plx_appkit::player_hud::render::Frame {
             entry: self.entry,
+            press: plx_machine::machine::PressRead {
+                scale: df.press.scale, identity: df.press.identity,
+                live: df.press.live, active: df.press.active,
+                is_long: df.press.is_long, held_ms: df.press.held_ms,
+                owner: df.press.owner.and_then(|k| k.elem.index().map(|elem| plx_machine::machine::FocusKey { entry: k.entry, elem })),
+            },
             ps,
             model: &model,
             up: &self.up_next,
             open: self.hud.sections.bits(),
             slot: self.draw_slot(),
-            busy: self.busy,
+            busy: self.room_line.busy(self.busy),
             focus: self.hud.nav.focus,
             btn: self.hud.nav.btn,
             tab: self.hud.nav.tab,
@@ -341,14 +426,17 @@ impl PlayerScreen {
             transport: self.middle_up(),
             measure,
             meta,
+            room_line: self.room_line.shown(now),
         };
         let receipt = plx_appkit::player_hud::render::draw_with_receipt(&self.compiled, &frame, df, &mut self.row, plx_ui::Painter::root());
-        self.drawn_watch = if receipt.offer_drawn && self.watch_visible() {
-            self.auto_skip.presented();
+        let watch = if receipt.offer_drawn && self.watch_visible() {
             self.draw_slot().marker().map(|marker| plx_appkit::skip_policy::OfferId {
                 scope: self.model.marker_prefs.scope, entry: self.entry.0,
                 playback: self.model.playback_id, marker })
         } else { None };
+        df.report_presentation(AppMsg::PlayerPresented {
+            watch, paired: self.draw_slot().is_up_next_pair(),
+        });
         if !receipt.state_exists && !self.render.no_state_logged {
             self.render.no_state_logged = true;
             plx_base::eventlog::log("hud: the package has no state for this frame; nothing is drawn or placed for it");
@@ -451,7 +539,7 @@ impl PlayerScreen {
 
     /// **Everything this page draws from a CLOCK, folded into ONE value** (spec §8.3, §9).
     ///
-    /// The loop compares it with the previous frame's and raises `plx_machine::idle::invalidate()` when it
+    /// The loop compares it with the previous frame's and applies owned lifecycle damage when it
     /// changes; `Player::note_clock` owns the comparison. This is what replaces the exemption the
     /// player route used to have from the present gate.
     ///
@@ -483,7 +571,7 @@ impl PlayerScreen {
     ///   the HUD auto-hidden, where nothing else in the frame moves at all.
     pub fn clock_fingerprint(&self, ps: &plx_media::route::PlaybackSession, now: u32) -> u64 {
         use std::sync::atomic::Ordering::Relaxed;
-        let pos = plx_media::player::playpos_ns();
+        let pos = plx_media::player::playpos_ns(ps);
         let hud_up = self.hud_up(ps, now);
         let mut h: u64 = 0;
         let mut mix = |v: u64| {
@@ -496,8 +584,9 @@ impl PlayerScreen {
         // picture nobody is drawing — playback spends ~99% of its time with the HUD auto-hidden,
         // where the frame is already 0 draw calls, and a report there is the gate turned off.
         if hud_up {
-            mix(pos as u64);
-            mix(plx_media::player::seek_display_ns() as u64);
+            mix(pos.unwrap_or(0) as u64);
+            mix(self.model.end_time.map_or(0, |[hour, minute]| 1 + (hour * 60 + minute) as u64));
+            mix(plx_media::player::seek_display_ns(ps).unwrap_or(-1) as u64);
             mix(plx_media::player::TX.scrub_ns.load(Relaxed) as u64);
             // the scrub's fades, card and knob clock: a frame is owed for as long as one runs
             if self.row.scrub_motion_animating(now) {
@@ -507,14 +596,28 @@ impl PlayerScreen {
         if self.auto_skip.pending() && self.auto_skip_visible() && self.model.advancing && !self.model.paused {
             mix(u64::from(now));
         }
-        mix(u64::from(plx_media::player::TX.paused.load(Relaxed)));
+        // A live channel: the zap's, the art ground's and the banner's phases and fades, and the minute the
+        // banner's clock face and "22m left" are worded in. Nothing here moves a VOD frame.
+        if plx_media::route::is_live(ps) {
+            let shown = self.live.zap.target().or(plx_media::route::live_info(ps).map(|info| &info.channel));
+            mix(self.live.fingerprint(now, shown));
+            // The banner's airing line ("21:00-22:00 · 22m left") changes when the airing's phase does (a minute
+            // counted up or down, just started becoming running, its end) or the zone does, never with the
+            // second: its stamp is the term, so no line is worded to compare. The clock face is the minute.
+            mix(self.model.wall.map_or(0, |w| w.unix_s().div_euclid(60) as u64));
+            if let (Some(info), Some(wall)) = (plx_media::route::live_info(ps), self.model.wall) {
+                mix(plx_ui::fmt::phase(info.channel.airings.begins_at(), info.channel.airings.ends_at(), wall.unix_s()).stamp());
+                mix(i64::from(wall.utc_offset_s) as u64);
+            }
+        }
+        mix(u64::from(self.model.paused));
         // …subtitles are NOT conditional: they are drawn on every frame of the route, HUD or no
         // HUD, which is exactly why a cue appearing had to become a report.
         mix(self.render.ass.fingerprint());
         // the sidecar failure notice lapsing on the wall clock: nothing else on the screen moves
         // then, so the instant it expires still owes a frame
         mix(u64::from(plx_media::player::sidecar::notice_shown()));
-        mix(plx_media::player::active_bitmap_key(pos).unwrap_or(0) as u64);
+        mix(pos.and_then(plx_media::player::active_bitmap_key).unwrap_or(0) as u64);
         mix(u64::from(hud_up));
         mix(u64::from(
             self.row
@@ -524,12 +627,12 @@ impl PlayerScreen {
         // opening or closing a section is a whole-page change with no spring behind it
         mix(u64::from(self.hud.sections.bits()));
         mix(match self.eff_slot() {
-            ControlSlot::Discs(controls) => 4 + u64::from(controls.pair()) + 2 * u64::from(controls.previous) + 4 * u64::from(controls.next) + 8 * u64::from(controls.restart),
+            ControlSlot::Discs(controls) => 4 + u64::from(controls.pair()) + 2 * u64::from(controls.previous) + 4 * u64::from(controls.next),
             ControlSlot::Skip(_) => 2,
             ControlSlot::UpNext(_) => 3,
             ControlSlot::AutomaticUpNext(_) => 32,
         });
-        mix(match plx_appkit::player_hud::busy(ps) {
+        mix(match self.busy {
             plx_appkit::player_hud::Busy::None => 1,
             plx_appkit::player_hud::Busy::Transport => 2,
             // the caption is a `&'static CStr`: its ADDRESS is a stable identity for the message
@@ -545,7 +648,8 @@ impl PlayerScreen {
     /// gated HERE, not just at the draw call site, so [`Self::clock_fingerprint`] (which calls this
     /// too) sees the same answer the frame draws.
     pub fn hud_up(&self, ps: &plx_media::route::PlaybackSession, now: u32) -> bool {
-        self.hud.visible(ps, now, plx_media::player::TX.paused.load(std::sync::atomic::Ordering::Relaxed))
+        !plx_media::route::is_live(ps)
+            && self.hud.visible(ps, now, self.model.paused)
             && self.hud_policy != HudPolicy::Hidden
     }
 
@@ -591,7 +695,8 @@ impl PlayerScreen {
     /// Is the transport actually DRAWN this frame? Whenever the captions lift for it, unless the
     /// repair alert has the screen.
     fn hud_drawn(&self, ps: &plx_media::route::PlaybackSession, now: u32) -> bool {
-        self.subs_lift(ps, now) && !self.repair_alert.visible()
+        // a live channel has no transport: its banner is drawn by [`Self::draw_live_banner`]
+        !plx_media::route::is_live(ps) && self.subs_lift(ps, now) && !self.repair_alert.visible()
     }
 }
 
@@ -623,8 +728,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// [`Stop`]s — see [`Screen::draw`]) is resolved the same way `PlayerOverlayScreen::step`
     /// resolves one. Anything privileged (pausing/resuming, seeking, presenting an overlay, leaving
     /// the player) is a `fx.push(Fx::App(AppFx::Player(PlayerReq::…)))` request, exactly as
-    /// [`PlayerOverlayScreen::ask`] performs one — `PlayerReq::OpenOverlay`/`ArmControlRow`/`Exit`
-    /// are the three variants this package added for it. `Exit`, the remote's own key, is the one
+    /// [`PlayerOverlayScreen::ask`] performs one — for example `PlayerReq::OpenOverlay`/`Exit`.
+    /// `Exit`, the remote's own key, is the one
     /// this screen deliberately does NOT try to own (see the doc this replaced); it is not matched
     /// below and falls to `Handled::No`.
     ///
@@ -662,6 +767,25 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
     /// this the stop landed on `key_ok`'s final `else` and toggled play/pause, and the drag flag
     /// was a field of the loop's pointer machine whose producer had become unreachable.
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.set_presentation(H::screen_inputs(cx).player_presentation.clone());
+        if self.room_line.follow(&H::screen_inputs(cx).watch_party, cx.tick.ms) {
+            self.hud.extend(cx.tick.ms, input::HUD_LINGER_MS);
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        }
+        let room = std::sync::Arc::clone(&H::screen_inputs(cx).watch_party);
+        if let Some(ask) = self.room_asks.follow(&room) {
+            self.raise_room(ask, &room, fx);
+        }
+        if !self.repair_alert.visible() {
+            if let Some(ask) = self.room_waiting.take() {
+                self.raise_room(ask, &room, fx);
+            }
+        }
+        if self.watch_once_accepted && room.here == plx_appkit::watch_party::Here::Away {
+            self.watch_once_accepted = false;
+            fx.push(Fx::App(AppFx::Loop(crate::registry::LoopReq::WatchWithRoom)));
+        }
+        self.room_view = room;
         if self.repair_alert.visible() {
             match ev {
                 ScreenEvent::FocusMoved { to, .. } => {
@@ -705,8 +829,150 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
         let strip_ev = if matches!(ev, ScreenEvent::Tick(_)) { None } else { self.step_strip(ev, cx, fx) };
         match ev {
             // The app performed a `toggle_section` command (a tab's OK or click, a package's disc).
+            ScreenEvent::Presented(receipt) => {
+                let AppMsg::PlayerPresented { watch, paired } = receipt.message() else { return Handled::No; };
+                // Only the addressed, successfully swapped frame can reach this event. The
+                // player still validates the exact current offer: a late paint is not a new grant.
+                let current = self.draw_slot().automatic_marker().map(|marker| plx_appkit::skip_policy::OfferId {
+                    scope: self.model.marker_prefs.scope, entry: self.entry.0,
+                    playback: self.model.playback_id, marker,
+                });
+                if *paired == self.draw_slot().is_up_next_pair()
+                    && (watch.is_none() || (*watch == current && self.watch_visible())) {
+                    self.drawn_watch = *watch;
+                    if watch.is_some() { self.auto_skip.presented(); }
+                }
+                Handled::Yes
+            }
             ScreenEvent::App(AppMsg::AutoSkipResolved { id, outcome }) => {
                 self.auto_skip.resolve(*id, *outcome);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::LiveTuneRefused) => {
+                self.live.refused();
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::LiveChannelPicked { sid, dvr, channel }) => {
+                self.live_pick(H::session(cx), H::lineup(cx), (*sid, dvr, channel), cx.tick.ms);
+                fx.invalidate(plx_machine::present::Provenance::Input);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerStart { now, hud_ms }) => {
+                self.live.started(*now);
+                self.hud = HudState::IDLE;
+                self.scrub = Scrub::IDLE;
+                self.up_next.reset();
+                self.row.drop_strip();
+                self.hud.extend(*now, *hud_ms);
+                Self::repair_focus(fx, self.rest_group());
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerAskRoom(ask)) => {
+                let view = std::sync::Arc::clone(&self.room_view);
+                self.raise_room(ask.clone(), &view, fx);
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerPinHud { now, duration_ms, tab }) => {
+                self.hud.extend(*now, *duration_ms);
+                if let Some(tab) = tab {
+                    self.hud.nav.focus = GROUP_TABS;
+                    self.hud.nav.tab = *tab;
+                    Self::repair_focus(fx, GROUP_TABS);
+                }
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerSlot { slot, primary }) => {
+                self.slot = *slot;
+                if *primary {
+                    self.hud.nav.btn = self.row_primary();
+                    Self::repair_focus(fx, GROUP_ROW);
+                }
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerFollowRow { slot, now }) => {
+                // Seat reads `self.slot`. The loop publishes that occupant again in a later
+                // message; leaving the discs in place until then makes the engine park on
+                // Previous when the queue has no successor. Previous is index 0, and index 0 of
+                // the automatic pair is Watch, so the countdown reads the seat as a decline.
+                self.slot = *slot;
+                let offer = slot.offer();
+                let fresh = offer.is_some() && offer != self.hud.last_offer;
+                if offer.is_some() { self.hud.last_offer = offer; }
+                if fresh {
+                    if let Some((kind, start)) = offer {
+                        plx_base::eventlog::log(&format!("marker offer: {kind:?} at {}s", start / 1000));
+                    }
+                    self.raise_for_offer(*now, slot.primary_btn());
+                    Self::repair_focus(fx, self.hud.nav.focus);
+                } else if player_hud::standin_left_the_ring(self.hud.was_standin, *slot,
+                    self.hud.nav.focus == GROUP_ROW) {
+                    self.hud.nav = HudNav::HOME;
+                    Self::repair_focus(fx, self.rest_group());
+                }
+                self.hud.was_standin = !slot.is_discs();
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerCancelNext { decline }) => {
+                if *decline { self.decline_pair(); } else { self.up_next.cancel(); }
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerHudCommand { command, now }) => {
+                match command {
+                    player_hud::command::HudCommand::TogglePlay => {
+                        let request = self.toggle_play(None, *now);
+                        Self::ask(fx, request);
+                    }
+                    player_hud::command::HudCommand::Seek(by) => {
+                        let interval = H::screen_inputs(cx).preference::<plx_plex::plex::session::SkipIntervalPref>();
+                        let step = by.step_ns(player_hud::scrub_step_ns(interval));
+                        if let Some(target) = self.jump_by(H::session(cx), step, true, *now) {
+                            Self::ask(fx, PlayerReq::CommitSeek(target));
+                        }
+                    }
+                    _ => {}
+                }
+                self.hud.extend(*now, input::HUD_LINGER_MS);
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerModel(model)) => {
+                self.set_model(*model);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerCompiled(compiled)) => {
+                self.compiled = std::sync::Arc::clone(compiled);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerHudPolicy(policy)) => {
+                self.set_hud_policy(*policy);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerTransportReset { for_reload }) => {
+                self.transport_reset(*for_reload);
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerExtendHud { now, duration_ms }) => {
+                self.hud.extend(*now, *duration_ms);
+                self.publish();
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerToggleHud { now, duration_ms }) => {
+                let ps = H::session(cx);
+                if !self.hud.sections.any() && !self.scrub.is_live() && self.hud.visible(ps, *now, self.model.paused) {
+                    self.hud.hide(false);
+                    self.scrub.cancel();
+                    self.back_cursor(crate::registry::BackCursorChange::Hide, fx);
+                } else {
+                    self.hud.dismissed = false;
+                    self.hud.exit_armed = false;
+                    self.hud.extend(*now, *duration_ms);
+                }
+                self.publish();
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::HudSection(section)) => {
@@ -733,6 +999,18 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         self.hud.nav.focus = GROUP_ROW;
                         self.hud.nav.btn = btn;
                         self.scrub.cancel();
+                        // Watch is the cancel of an automatic intro. A restore or a reconcile can
+                        // land there while the row is still the discs (Previous is also index 0);
+                        // that seat is not the viewer reaching for Watch. A direction, a pointer
+                        // and an accessibility move are. A paused or loading intro still waits and
+                        // resumes its countdown, as it always has.
+                        if self.slot.is_automatic_skip()
+                            && btn == up_next::BTN_CREDITS
+                            && !self.model.paused && !self.model.loading
+                            && matches!(*by, By::Dir | By::Pointer | By::Script)
+                        {
+                            self.decline_pair();
+                        }
                     }
                 } else {
                     self.hud.nav.focus = group;
@@ -748,7 +1026,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         self.hud.nav.btn = (to.elem - player_hud::ELEM_CHAPTER_BASE) as i32;
                     }
                 }
-                if *by == By::Dir && from.and_then(|f| Self::hud_group_of(f.elem)) != Some(group) {
+                if matches!(*by, By::Dir | By::Script) && from.and_then(|f| Self::hud_group_of(f.elem)) != Some(group) {
                     if group != GROUP_SCRUB {
                         self.scrub.ns = -1;
                         self.scrub.disengage();
@@ -780,28 +1058,32 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                     Self::repair_focus(fx, GROUP_ROW);
                 }
                 self.render.ass.update(H::session(cx), tick.ms);
+                self.live_tick(H::session(cx), H::lineup(cx), tick.ms, fx);
                 self.hud.settle(plx_media::player::loading(H::session(cx)));
                 let failed = player_hud::readout_owns_frame(self.busy);
-                if failed && !self.failure_up {
+                let failure = self.presentation.failure.as_ref().map(|readout| readout.attempt());
+                if failure.is_some() && failure != self.failure_seen {
                     self.failure_sel = 0;
                 }
-                self.failure_up = failed;
+                self.failure_seen = failure;
                 if failed && self.hud.sections.any() {
                     // a failure owns the frame outright: the sections go with the picture they were over
                     self.hud.sections = Sections::NONE;
                     self.row.cut_sections();
-                    self.hud.nav.focus = GROUP_SCRUB;
-                    Self::repair_focus(fx, GROUP_SCRUB);
+                    self.hud.nav.focus = self.rest_group();
+                    Self::repair_focus(fx, self.rest_group());
                 }
                 let stale = !H::session(cx).jail_load_blocked;
-                if self.repair_alert.visible() && stale { self.repair_alert.close(); }
+                if self.repair_alert.visible() && stale && self.room_ask.is_none() { self.repair_alert.close(); }
                 self.repair_alert.update(tick.dt());
+                if !self.repair_alert.visible() { self.room_ask = None; }
                 // The control row's springs and the resume clock are stepped once per FRAME and
                 // never from `draw_hud` — this row is not drawn on every frame of the route, so a
                 // spring advanced in the draw would run at a rate that depended on which overlay
                 // was open (`HudMotion::step`'s own doc).
                 self.row
-                    .step(self.eff_slot(), self.hud.nav.focus, self.hud.nav.btn, tick.dt(), tick.ms);
+                    .step(self.eff_slot(), self.hud.nav.focus, self.hud.nav.btn, tick.dt(), tick.ms,
+                        plx_media::player::is_started(H::session(cx)), H::transport_paused(cx));
                 // …and the sections' appear springs, pointed at the sections that are open (a write to
                 // `hud.sections` that did not tell them is caught up here) and stepped once per frame.
                 self.row.follow(self.hud.sections.bits());
@@ -821,6 +1103,19 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // running whichever panel is up (`up_next::tick`).
                 self.up_next.tick(self.slot, tick.ms);
                 if self.pair_declined() { self.up_next.cancel(); }
+                if self.up_next.armed() {
+                    if plx_appkit::up_next::countdown_may_run(!self.model.covered && !self.hud.sections.any(),
+                        self.hud.nav.focus == GROUP_ROW,
+                        self.hud.nav.btn == plx_appkit::up_next::BTN_NEXT) {
+                        self.hud.dismissed = false;
+                        self.hud.extend(tick.ms, input::HUD_LINGER_MS);
+                    } else { self.decline_pair(); }
+                }
+                if !self.hud.visible(H::session(cx), tick.ms, self.model.paused)
+                    && self.hud.nav.focus != HudNav::HOME.focus {
+                    self.hud.nav = HudNav::HOME;
+                    Self::repair_focus(fx, self.rest_group());
+                }
                 if self.model.marker_prefs.needs_refresh {
                     fx.push(Fx::App(AppFx::Preferences(crate::registry::PreferenceCmd::EnsureMarkerAccess)));
                 }
@@ -829,12 +1124,18 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // per-loop-iteration block, now on this screen's own Tick: the continuous
                 // accelerating advance with its lost-keyup net. Neither it nor anything else on
                 // this Tick seeks: a key target waits for OK.
-                self.step_scrub_hold(tick.ms);
+                self.step_scrub_hold(H::session(cx), tick.ms);
                 self.hold_the_transport_for_a_target(tick.ms);
                 self.publish();
                 Handled::Yes
             }
+            ScreenEvent::Cover | ScreenEvent::Suspend | ScreenEvent::WillLeave(_) => {
+                self.back_cursor(crate::registry::BackCursorChange::Release, fx);
+                self.back_motion.position = None;
+                Handled::Yes
+            }
             ScreenEvent::Unmount => {
+                self.back_cursor(crate::registry::BackCursorChange::Release, fx);
                 // The GL names in the subtitle set are OWNED. A static could never be told that a
                 // playback had ended; an instance is told exactly once.
                 self.render.subs.release();
@@ -848,27 +1149,58 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         // The ENGINE's focus decides what OK means and which group a re-delivered
                         // edge belongs to; `hud.nav` only mirrors it.
                         let focused = cx.focus.current.map(|k| k.elem);
+                        let classified = consts::classify_input(*key, *sym, *wcode);
+                        if *edge == Edge::Down && !at_edge {
+                            if *key != plx_machine::machine::Key::Other || consts::is_remote_bound(*sym, *wcode) {
+                                self.hud.note_fresh_press(ps, input.at.ms, H::transport_paused(cx));
+                            }
+                            if matches!(classified, consts::Key::Up | consts::Key::Down
+                                | consts::Key::Left { alt: false } | consts::Key::Right { alt: false })
+                            {
+                                self.back_cursor(crate::registry::BackCursorChange::Release, fx);
+                            }
+                        }
+                        // A live channel has no transport: its keys are its own (`live.rs`), except the failure
+                        // read-out's, which own the frame on a live channel as on any other.
+                        if plx_media::route::is_live(ps) && !player_hud::readout_owns_frame(self.busy) {
+                            if let Some(handled) = self.live_key(
+                                ps, H::lineup(cx), classified, *sym, *wcode, *edge, *at_edge, input.at.ms, fx)
+                            {
+                                return handled;
+                            }
+                        }
                         self.handle_key(
-                            ps, consts::classify_input(*key, *sym, *wcode), *edge, *at_edge, input.at.ms,
+                            ps, cx.measure, classified, *edge, *at_edge, input.at.ms,
                             focused, self.focused_command(focused), fx, H::metadata(cx),
+                            H::screen_inputs(cx).preference::<plx_plex::plex::session::InstantDpadSeekingPref>(), H::screen_inputs(cx).preference::<plx_plex::plex::session::SkipIntervalPref>(),
                         )
                     }
-                    InputKind::Click { hit, x, .. } => {
+                    InputKind::Click { hit, x, y } => {
+                        self.back_motion.position = Some((*x, *y));
+                        // The front hit map may still be from before a Back in this batch.
+                        let hit = if self.back_motion.anchor.is_some() && self.hud.dismissed { None } else { *hit };
+                        self.back_cursor(crate::registry::BackCursorChange::Wake, fx);
                         self.end_jump_gesture();
-                        self.handle_click(ps, *hit, *x, plx_appkit::chapters_panel::has_chapters(H::metadata(cx)), input.at.ms, fx)
+                        self.handle_click(ps, cx.measure, hit, *x, plx_appkit::chapters_panel::has_chapters(H::metadata(cx)), input.at.ms, fx)
                     }
                     // §7.5: a drag drives its CONTROL. Only the scrubber has one here, and only
                     // once a click has seated the gesture on it — a drag that began anywhere else
                     // must not capture the bar the moment it passes over it.
-                    InputKind::Drag { x, .. } => {
+                    InputKind::Drag { x, y, .. } => {
+                        self.back_motion.position = Some((*x, *y));
                         self.end_jump_gesture();
-                        self.handle_drag(*x, plx_appkit::chapters_panel::has_chapters(H::metadata(cx)), input.at.ms)
+                        self.handle_drag(H::session(cx), *x,
+                            plx_appkit::chapters_panel::has_chapters(H::metadata(cx)), input.at.ms)
                     },
                     // Pointer MOTION over the bare transport raises it and clears a hand
                     // dismissal, which is how a Magic Remote user finds the HUD over full-screen
                     // video. `app/run.rs`'s own motion arm did this and then RETURNED, so the page
                     // never saw a pointer event at all.
-                    InputKind::Pointer { .. } => {
+                    InputKind::Pointer { x, y, .. } => {
+                        if !self.back_motion.allows(*x, *y) {
+                            return Handled::Yes;
+                        }
+                        self.back_cursor(crate::registry::BackCursorChange::Wake, fx);
                         self.end_jump_gesture();
                         self.hud.dismissed = false;
                         self.hud.extend(input.at.ms, input::HUD_LINGER_MS);
@@ -880,6 +1212,26 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             }
             _ => Handled::No,
         }
+    }
+}
+
+/// **The ratingKey of the item the session is playing**, `None` when it holds none (a URL playback has no key).
+/// What a player control that restarts or finishes the playing item names as its accessibility subject
+/// ([`PlayerScreen::control_subject`]).
+fn playing_rk(ps: &plx_media::route::PlaybackSession) -> Option<String> {
+    let rk = plx_media::route::cur_rk(ps);
+    (!rk.is_empty()).then_some(rk)
+}
+
+/// What a pick of a rung of the More menu's quality ladder names as its accessibility subject: the title it
+/// re-resolves, read the way the performer reads it (`app::playback::apply_more_action`). On a failed play the pick is
+/// the failure read-out's Retry at the chosen rung, so it repeats the failed REQUEST ([`plx_media::route::retry_rk`]);
+/// on a live one it asks the route again for the item playing.
+fn quality_pick_subject(ps: &plx_media::route::PlaybackSession) -> Option<String> {
+    if matches!(plx_media::player::state(ps), plx_media::player::PlaybackState::Error) {
+        plx_media::route::retry_rk(ps)
+    } else {
+        playing_rk(ps)
     }
 }
 
@@ -897,17 +1249,18 @@ impl PlayerScreen {
             && id.entry == self.entry.0 && id.playback == self.model.playback_id
             && self.slot.marker().is_some_and(|m| m.kind == id.marker.kind && m.start_ms == id.marker.start_ms))
     }
-    /// Watch and taking hold of the old pair stop its clock, while keeping manual Next available.
+    /// Watch and taking hold of a timed pair (Up Next, or the Automatic skip prompt) stop its clock, while
+    /// keeping the filled action available.
     /// The identity survives a grant refresh, a timer-mode change and temporary buffering.
     pub fn decline_pair(&mut self) {
-        if !self.slot.is_up_next_pair() { return; }
+        if !self.slot.is_timed_pair() { return; }
         self.declined_pair = self.slot.marker().map(|marker| plx_appkit::skip_policy::OfferId {
             scope: self.model.marker_prefs.scope, entry: self.entry.0, playback: self.model.playback_id, marker });
         self.up_next.cancel();
         self.auto_skip.cancel();
     }
     fn hold_pair_for_next(&mut self, elem: Option<u32>) {
-        if self.slot.is_up_next_pair() && elem.and_then(player_hud::row_index) == Some(up_next::BTN_NEXT) {
+        if self.slot.is_timed_pair() && elem.and_then(player_hud::row_index) == Some(up_next::BTN_NEXT) {
             self.decline_pair();
         }
     }
@@ -917,7 +1270,7 @@ impl PlayerScreen {
     }
     fn auto_skip_visible(&self) -> bool {
         self.watch_visible() && self.hud.nav.focus == GROUP_ROW
-            && (!self.slot.is_up_next_pair() || self.hud.nav.btn == up_next::BTN_NEXT)
+            && (!self.slot.is_timed_pair() || self.hud.nav.btn == up_next::BTN_NEXT)
     }
     fn cancel_watch<H: AppLike>(&mut self, now: u32, fx: &mut Effects<'_, H>) -> bool {
         let Some(id) = self.drawn_watch else { return false; };
@@ -960,11 +1313,18 @@ impl PlayerScreen {
             .map(|marker| plx_appkit::skip_policy::OfferId { scope: self.model.marker_prefs.scope,
                 entry: self.entry.0, playback: self.model.playback_id, marker });
         if self.model.seeking || self.scrub.ns >= 0 { self.auto_skip.reset(); }
-        if matches!(self.slot, ControlSlot::AutomaticUpNext(_)) && !self.model.paused && !self.model.loading
+        // Taking hold of the Up Next pair refuses its countdown (`countdown_may_run` reads the
+        // cursor as a steady state: every way of leaving Next is that). The automatic intro's
+        // Watch button is not that steady state. A restore seats the row and can land on index 0
+        // for a reason that is not the viewer; only a deliberate move onto Watch
+        // (`FocusMoved` with `By::Dir`, `By::Pointer` or `By::Script`) declines it.
+        let held = self.slot.is_up_next_pair()
+            && !up_next::countdown_may_run(self.watch_visible(), self.hud.nav.focus == GROUP_ROW,
+                self.hud.nav.btn == up_next::BTN_NEXT);
+        if self.slot.automatic_marker().is_some() && !self.model.paused && !self.model.loading
             && (self.drawn_watch.is_some_and(|shown| Some(shown) == id)
                 || (id.is_some() && self.auto_skip.id() == id && self.auto_skip.progress() > 0.0))
-            && !up_next::countdown_may_run(self.watch_visible(), self.hud.nav.focus == GROUP_ROW,
-                self.hud.nav.btn == up_next::BTN_NEXT) {
+            && held {
             self.decline_pair();
         }
         if self.pair_declined() { self.auto_skip.cancel(); }
@@ -1011,19 +1371,37 @@ impl PlayerScreen {
     /// Perform control `idx` of the failure read-out's row — the ONE resolution a key and a click
     /// share, through the same table the row was drawn from (`player::failure_actions`), so a
     /// press can only ever do what the focused control says.
-    fn failure_activate<H: AppLike>(&mut self, ps: &plx_media::route::PlaybackSession, idx: usize, fx: &mut Effects<'_, H>) {
+    fn failure_activate<H: AppLike>(
+        &mut self, ps: &plx_media::route::PlaybackSession, idx: usize, measure: &dyn plx_machine::machine::Measure, fx: &mut Effects<'_, H>,
+    ) {
         use plx_media::player::FailureAction as A;
-        let readout = player_hud::FailureReadout::now(ps);
+        let Some(readout) = self.presentation.failure.as_ref() else { return; };
         let Some(action) = readout.actions().get(idx).copied() else { return };
         self.failure_sel = idx;
         match action {
-            A::PlayAutomatically => Self::ask(fx, PlayerReq::PlayAutomatically),
-            A::TryAgain => Self::ask(fx, PlayerReq::RetryPlayback),
+            A::PlayAutomatically => Self::ask(fx, PlayerReq::Recover(plx_media::player::Recovery::PlayAutomatically)),
+            A::TryAgain => Self::ask(fx, PlayerReq::Recover(plx_media::player::Recovery::RetrySame)),
             A::ChangeQuality => Self::ask(fx, PlayerReq::OpenOverlay(overlay::OverlayKind::More { page: Some(plx_appkit::more_menu::MorePage::Quality) })),
+            // The picker hangs off the control that opened it, by the drawn rect (the Detail hero's rule), not
+            // off a fallback: it opens beside its own button and keeps that anchor when a page is pushed.
+            A::ChangeTracks => {
+                // A control the read-out drew no frame for has nothing to hang off: it opens nothing.
+                let Some(rect) = readout.frames(measure).get(idx).copied().flatten() else { return };
+                let anchor = [rect.x, rect.y, rect.w, rect.h].map(f32::to_bits);
+                Self::ask(fx, PlayerReq::OpenFailedTracks { anchor })
+            }
+            // The same: the item's versions hang off the control that opened them.
+            A::SelectVersion => {
+                let Some(rect) = readout.frames(measure).get(idx).copied().flatten() else { return };
+                let anchor = [rect.x, rect.y, rect.w, rect.h].map(f32::to_bits);
+                Self::ask(fx, PlayerReq::OpenFailedVersions { anchor })
+            }
             A::Repair => {
-                if ps.repair_status == plx_platform::tv::sandbox::State::Idle && !self.repair_alert.visible() {
+                if ps.repair_status == plx_os::tv::native_video::State::Idle && !self.repair_alert.visible() {
                     self.repair_scroll = 0;
-                    self.repair_alert.open_with_body(plx_platform::i18n::msg::widgets_repair_question_c(), plx_platform::i18n::msg::widgets_repair_body());
+                    self.room_ask = None;
+                    self.repair_alert.set_last_is_note(false);
+                    self.repair_alert.open_with_body(plx_os::i18n::msg::widgets_repair_question_c(), plx_os::i18n::msg::widgets_repair_body());
                     Self::repair_focus(fx, GROUP_REPAIR);
                 }
             }
@@ -1033,9 +1411,57 @@ impl PlayerScreen {
     fn repair_answer<H: AppLike>(&mut self, confirm: bool, fx: &mut Effects<'_, H>) {
         if !self.repair_alert.is_open() { return; }
         self.repair_alert.dismiss();
+        if let Some(ask) = self.room_ask.clone() {
+            for reply in room_ask::replies(ask, confirm) {
+                match reply {
+                    room_ask::Reply::Exit => Self::ask(fx, PlayerReq::Exit),
+                    room_ask::Reply::Room(request) => fx.push(Fx::App(AppFx::WatchParty(request))),
+                    room_ask::Reply::WatchOnceAccepted => self.watch_once_accepted = true,
+                    room_ask::Reply::Panel => Self::ask(fx, PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)),
+                }
+            }
+            Self::repair_focus(fx, self.rest_group());
+            return;
+        }
         if confirm { Self::ask(fx, PlayerReq::RepairSandbox); }
         Self::repair_focus(fx, GROUP_FAILURE);
     }
+    fn raise_room<H: AppLike>(
+        &mut self, ask: plx_appkit::watch_party::RoomAsk, view: &plx_appkit::watch_party::PartyView, fx: &mut Effects<'_, H>,
+    ) {
+        if self.repair_alert.visible() && self.room_ask.is_none() {
+            self.room_waiting = Some(ask);
+            return;
+        }
+        let card = room_ask::card(&ask, view, self.model.playpos_ns / 1_000_000);
+        if matches!(ask, plx_appkit::watch_party::RoomAsk::Ended { .. }) {
+            Self::ask(fx, PlayerReq::Transport(Some(false)));
+        }
+        self.repair_scroll = 0;
+        self.repair_alert.set_last_is_note(card.note);
+        self.repair_alert.open_card(card.title, card.paragraphs, card.answers);
+        self.room_ask = Some(ask);
+        Self::repair_focus(fx, GROUP_REPAIR);
+        fx.invalidate(plx_machine::present::Provenance::Input);
+    }
+    fn leave<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        if self.room_view.leaving_stops_others() && !self.repair_alert.visible() {
+            let view = std::sync::Arc::clone(&self.room_view);
+            self.raise_room(plx_appkit::watch_party::RoomAsk::StopForEveryone, &view, fx);
+        } else {
+            Self::ask(fx, PlayerReq::Exit);
+        }
+    }
+    /// The confirmation's answers as an accessibility id names them: `repair.cancel`, and
+    /// `repair.confirm` while the alert offers two.
+    fn repair_answers(&self) -> plx_ui::decision_alert::AlertAnswers {
+        match &self.room_ask {
+            Some(ask) => room_ask::answers(ask, GROUP_REPAIR, REPAIR_CANCEL, REPAIR_CONFIRM),
+            None => plx_ui::decision_alert::AlertAnswers::new(GROUP_REPAIR, REPAIR_CANCEL, REPAIR_CONFIRM, "cancel", "confirm").under("repair"),
+        }
+        .counted(self.repair_alert.answers())
+    }
+
     fn repair_rect(&self, confirm: bool, measure: &dyn plx_machine::machine::Measure) -> Rect {
         let (cancel, repair) = self.repair_alert.frames(measure);
         if confirm { repair } else { cancel }
@@ -1058,6 +1484,7 @@ impl PlayerScreen {
     fn handle_click<H: AppLike>(
         &mut self,
         ps: &plx_media::route::PlaybackSession,
+        measure: &dyn plx_machine::machine::Measure,
         hit: Option<u32>,
         x: f32,
         chapters: bool,
@@ -1065,7 +1492,7 @@ impl PlayerScreen {
         fx: &mut Effects<'_, H>,
     ) -> Handled {
         use player_hud::{ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_TAB_BASE};
-        let failed = plx_appkit::player_hud::transport_hidden(ps);
+        let failed = player_hud::readout_owns_frame(self.busy);
         let Some(elem) = hit else {
             // **A click that lands on no control at all toggles play/pause** — the `else` arm of
             // the old pointer block, and the reason clicking the PICTURE works: over full-screen
@@ -1099,14 +1526,14 @@ impl PlayerScreen {
                 // the same gate `group_drawn` registers the row behind: a row that is not drawn
                 // is not clickable
                 if player_hud::failure_row_drawn(self.busy) {
-                    self.failure_activate(ps, (e - ELEM_FAILURE_BASE) as usize, fx);
+                    self.failure_activate(ps, (e - ELEM_FAILURE_BASE) as usize, measure, fx);
                 }
                 Handled::Yes
             }
             e if e == ELEM_SCRUB => {
-                let dur = plx_media::player::duration_ns();
-                if dur > 0 {
-                    self.hud.nav.focus = GROUP_SCRUB;
+                if plx_media::route::is_live(ps) { return Handled::Yes; }
+                if let Some(dur) = plx_media::player::duration_ns(ps).filter(|dur| *dur > 0) {
+                    self.hud.nav.focus = self.rest_group();
                     self.seat_elem(fx, ELEM_SCRUB);
                     self.scrub.ns = self.pointed_ns(x, chapters, dur);
                     self.scrub.drag = true; // the release commits; nothing else does
@@ -1123,7 +1550,7 @@ impl PlayerScreen {
                 }
                 self.hud.nav.btn = btn;
                 self.seat_elem(fx, e);
-                self.arm_control_row(fx);
+                self.arm_control_row(e, fx);
                 Handled::Yes
             }
             e if (ELEM_TAB_BASE..ELEM_FAILURE_BASE).contains(&e) => {
@@ -1154,12 +1581,12 @@ impl PlayerScreen {
     /// bar (`Scrub::drag`): a drag that began on some other control, or on nothing, must not
     /// capture the scrubber the moment it passes over it. Nothing is committed — that is the
     /// release's job.
-    fn handle_drag(&mut self, x: f32, chapters: bool, now: u32) -> Handled {
-        if !self.scrub.drag {
+    fn handle_drag(&mut self, ps: &plx_media::route::PlaybackSession,
+        x: f32, chapters: bool, now: u32) -> Handled {
+        if !self.scrub.drag || plx_media::route::is_live(ps) {
             return Handled::No;
         }
-        let dur = plx_media::player::duration_ns();
-        if dur > 0 {
+        if let Some(dur) = plx_media::player::duration_ns(ps).filter(|dur| *dur > 0) {
             self.scrub.ns = self.pointed_ns(x, chapters, dur);
         }
         self.hud.dismissed = false;
@@ -1199,6 +1626,7 @@ impl PlayerScreen {
     fn handle_key<H: AppLike>(
         &mut self,
         ps: &plx_media::route::PlaybackSession,
+        measure: &dyn plx_machine::machine::Measure,
         key: consts::Key,
         edge: Edge,
         at_edge: bool,
@@ -1207,6 +1635,8 @@ impl PlayerScreen {
         command: Option<player_hud::command::HudCommand>,
         fx: &mut Effects<'_, H>,
         meta: plx_data::metadata::MetadataView<'_>,
+        instant_dpad_seeking: plx_plex::plex::session::InstantDpadSeeking,
+        interval: plx_plex::plex::session::SkipInterval,
     ) -> Handled {
         use consts::Key;
         if edge == Edge::Down && !matches!(key, Key::Left { .. } | Key::Right { .. }) {
@@ -1223,7 +1653,7 @@ impl PlayerScreen {
         // Info card over a read-out from a tab row nothing had painted. Port of `key_player_failed`,
         // whose loop arm this replaces; the panel-first half of its BACK is the container's now
         // (an open `…` popover is a surface and answers the key before this screen sees it).
-        if plx_appkit::player_hud::transport_hidden(ps) && !matches!(key, Key::Exit) {
+        if player_hud::readout_owns_frame(self.busy) && !matches!(key, Key::Exit) {
             // …every key but EXIT, which is the remote's own and ends the PROCESS. It is not a
             // control on this frame, so "nothing that is not drawn may be driven" does not reach
             // it, and swallowing it would make a failed playback the one screen in the app an
@@ -1237,13 +1667,13 @@ impl PlayerScreen {
                     Key::Right { .. } => input::FailedKey::Right,
                     _ => input::FailedKey::Other,
                 };
-                let n = player_hud::FailureReadout::now(ps).actions().len();
+                let n = self.presentation.failure.as_ref().map_or(0, |readout| readout.actions().len());
                 match input::failed_key_action(key, self.failure_sel, n) {
                     input::FailedKeyAction::Focus(i) => {
                         self.failure_sel = i;
-                        plx_machine::idle::invalidate();
+                        fx.invalidate(plx_machine::present::Provenance::Input);
                     }
-                    input::FailedKeyAction::Activate(i) => self.failure_activate(ps, i, fx),
+                    input::FailedKeyAction::Activate(i) => self.failure_activate(ps, i, measure, fx),
                     input::FailedKeyAction::Return => Self::ask(fx, PlayerReq::Exit),
                     input::FailedKeyAction::Ignore => {}
                 }
@@ -1256,7 +1686,11 @@ impl PlayerScreen {
         if self.hud.sections.any() && self.modal() && matches!(key, Key::Left { alt: true } | Key::Right { alt: true }) {
             return Handled::Yes;
         }
-        if self.jump_key(ps, key, edge, now, fx) {
+        let live = plx_media::route::is_live(ps);
+        if live && matches!(key, Key::Left { alt: true } | Key::Right { alt: true }) {
+            return Handled::Yes;
+        }
+        if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
             return Handled::Yes;
         }
         if self.hud.visible_at_press && matches!(self.hud.nav.focus, GROUP_ROW | GROUP_STRIP)
@@ -1323,7 +1757,7 @@ impl PlayerScreen {
                 Handled::Yes
             }
             Key::Back if edge == Edge::Down && self.hud.back_leaves_at_press => {
-                Self::ask(fx, PlayerReq::Exit);
+                self.leave(fx);
                 Handled::Yes
             }
             // **BACK over an offered stand-in dismisses the OFFER, not the transport.** A Skip
@@ -1342,17 +1776,18 @@ impl PlayerScreen {
                 Handled::Yes
             }
             Key::Back if edge == Edge::Down && self.hud.visible_at_press => {
-                self.hud.nav.focus = GROUP_SCRUB;
-                Self::repair_focus(fx, GROUP_SCRUB);
+                self.hud.nav.focus = self.rest_group();
+                Self::repair_focus(fx, self.rest_group());
                 self.scrub.ns = -1;
                 self.scrub.disengage();
                 self.hud.hide(plx_media::player::loading(ps));
+                self.back_cursor(crate::registry::BackCursorChange::Hide, fx);
                 self.publish();
                 Handled::Yes
             }
             Key::Stop | Key::Back => {
                 if edge == Edge::Down {
-                    Self::ask(fx, PlayerReq::Exit);
+                    self.leave(fx);
                 }
                 Handled::Yes
             }
@@ -1369,13 +1804,14 @@ impl PlayerScreen {
                     return Handled::Yes;
                 }
                 if !self.hud.visible_at_press {
-                    self.hud.nav.focus = GROUP_SCRUB;
-                    Self::repair_focus(fx, GROUP_SCRUB);
+                    self.hud.nav.focus = self.rest_group();
+                    Self::repair_focus(fx, self.rest_group());
                     self.hud.extend(now, input::HUD_LINGER_MS);
                     return Handled::Yes;
                 }
                 Handled::No
             }
+            Key::Left { .. } | Key::Right { .. } if live => Handled::No,
             Key::Left { .. } | Key::Right { .. } => {
                 match edge {
                     Edge::Down => {
@@ -1385,7 +1821,7 @@ impl PlayerScreen {
                         if self.scrub.key.release_pending() && !self.scrub.key.continues(fwd, now) {
                             self.end_hold("a different press settled the release");
                         }
-                        self.key_scrub_fresh(ps, key, now, fx, meta)
+                        self.key_scrub_fresh(ps, key, now, fx, meta, interval)
                     }
                     Edge::Repeat => self.key_scrub_repeat(now),
                     Edge::Up => self.key_scrub_release(now),
@@ -1484,11 +1920,15 @@ impl PlayerScreen {
         }
     }
 
-    /// The control row's deferred press (`PlayerReq::ArmControlRow`). It takes the page from the
-    /// scrubber, so a pending target is cancelled with it.
-    fn arm_control_row<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+    /// Arm the exact clicked row control in the dispatcher's input owner. Commit follows the
+    /// same addressed `PressCommit` and command/stand-in path as a keyboard press.
+    fn arm_control_row<H: AppLike>(&mut self, elem: u32, fx: &mut Effects<'_, H>) {
         self.scrub.cancel();
-        Self::ask(fx, PlayerReq::ArmControlRow);
+        fx.push(Fx::Press(plx_machine::machine::PressArm {
+            key: FocusKey { entry: self.entry, elem },
+            from: plx_machine::machine::PressFrom::Pointer,
+            holdable: false,
+        }));
     }
 
     /// **The screen's answer to `Step::Edge`**: the dispatcher re-delivers a direction the engine
@@ -1526,11 +1966,11 @@ impl PlayerScreen {
             // fire when the page closes: it is swallowed, and the ring stays where it is
             (Some(_), consts::Key::Up) if transport && order.top() == group && self.hud.sections.any() => {}
             (Some(_), consts::Key::Up) if transport && order.top() == group => {
-                self.hud.nav.focus = GROUP_SCRUB;
+                self.hud.nav.focus = self.rest_group();
                 self.scrub.ns = -1;
                 self.scrub.disengage();
                 self.hud.hide(false);
-                Self::repair_focus(fx, GROUP_SCRUB);
+                Self::repair_focus(fx, self.rest_group());
             }
             (Some(_), consts::Key::Down) if transport && order.bottom() == group => {
                 self.scrub.ns = -1;
@@ -1666,9 +2106,10 @@ impl PlayerScreen {
         now: u32,
         fx: &mut Effects<'_, H>,
         meta: plx_data::metadata::MetadataView<'_>,
+        interval: plx_plex::plex::session::SkipInterval,
     ) {
         let fwd = matches!(key, consts::Key::Right { .. });
-        let dur = plx_media::player::duration_ns();
+        let Some(dur) = plx_media::player::duration_ns(ps) else { return };
         // **A key-up then a key-down inside the bounce window is one hold, not two gestures.**
         // The key driver was measured doing exactly that mid-hold, and the old code committed the
         // seek on the `Up` and began again on the `Down`. Now the pending release is cancelled and
@@ -1691,8 +2132,8 @@ impl PlayerScreen {
         self.hud.extend(now, input::HUD_LINGER_MS);
         match act {
             input::ScrubPress::Reveal => {
-                self.hud.nav.focus = GROUP_SCRUB;
-                Self::repair_focus(fx, GROUP_SCRUB);
+                self.hud.nav.focus = self.rest_group();
+                Self::repair_focus(fx, self.rest_group());
                 if dur > 0 {
                     self.scrub.begin(now, fwd);
                     self.scrub.reveal = true;
@@ -1719,7 +2160,7 @@ impl PlayerScreen {
                     self.scrub.ns = plx_media::player::intended_pos_ns(ps);
                 }
                 if !self.scrub.key.engaged {
-                    let step = if fwd { input::scrub_step_ns() } else { -input::scrub_step_ns() };
+                    let step = input::scrub_step_ns(interval) * if fwd { 1 } else { -1 };
                     self.scrub.ns = Scrub::clamp_target(self.scrub.ns.max(0) + step, dur);
                 }
                 self.scrub.key.press(now, fwd);
@@ -1808,7 +2249,7 @@ impl PlayerScreen {
     /// followed by ONE keyup, and a dropped keyup leaves the hold engaged with the preview slewing at
     /// up to `SCRUB_MAX` for as long as the page is up. Every repeat proves the key down, so
     /// `HeldKey::lost` (`SCRUB_LOST_MS` without one) is the release that never arrived.
-    fn step_scrub_hold(&mut self, now: u32) {
+    fn step_scrub_hold(&mut self, ps: &plx_media::route::PlaybackSession, now: u32) {
         // The release that survived the bounce window is the real one.
         if self.scrub.key.release_due(now) {
             self.end_hold("keyup survived the bounce window");
@@ -1822,7 +2263,7 @@ impl PlayerScreen {
             return;
         }
         let was = self.scrub.ns;
-        let dur = plx_media::player::duration_ns();
+        let Some(dur) = plx_media::player::duration_ns(ps) else { return };
         let s = Scrub::clamp_target(was + self.scrub.key.advance_ns(now), dur);
         self.scrub.ns = s;
         // Real travel is what turns a reveal into a scrub — not the hold edge, which fires a beat
@@ -1915,7 +2356,12 @@ impl PlayerScreen {
     /// **The order vertical travel follows this frame**: the transport's groups that have a stop, top to bottom as
     /// the layout draws them ([`player_hud::travel::order`]). `chapters` is whether the item has any.
     fn travel_order(&self, chapters: bool) -> player_hud::travel::Order {
-        player_hud::travel::order_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)
+        player_hud::travel::order_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(),
+            chapters, self.model.is_episode, self.model.paused)
+    }
+
+    fn rest_group(&self) -> GroupId {
+        GROUP_SCRUB
     }
 
     /// **The control that opened the open section focus is leaving**, when it is in group `into`: where the key
@@ -2089,8 +2535,8 @@ impl PlayerScreen {
                 Self::repair_focus(fx, self.hud.nav.focus);
             }
             (None, None) => {
-                self.hud.nav.focus = GROUP_SCRUB;
-                Self::repair_focus(fx, GROUP_SCRUB);
+                self.hud.nav.focus = self.rest_group();
+                Self::repair_focus(fx, self.rest_group());
             }
         }
         self.publish();
@@ -2121,15 +2567,7 @@ impl PlayerScreen {
     ) {
         let Some(i) = focused.and_then(|e| e.checked_sub(player_hud::ELEM_SECTION_BASE)) else { return };
         let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
-        let command = player_hud::geometry::frame_state_content(
-            &self.compiled,
-            self.hud.sections.bits(),
-            self.eff_slot(),
-            chapters,
-            self.model.is_episode,
-            self.model.paused,
-        )
-        .and_then(|(state, skip)| player_hud::geometry::section_command(state.skip_variant(skip), i as usize));
+        let command = self.section_command_at(chapters, i as usize);
         // A command that is not meaningful now (Go to details with no detail page) is not asked, but the press still
         // puts the page away: the overlay's card closed when it had no action to report, too.
         let Some(command) = command else { return };
@@ -2147,7 +2585,8 @@ impl PlayerScreen {
     /// ([`Self::record_stops`]) ask once and read it through [`Self::groups_in`] and [`Self::place_in`];
     /// a pointer event and the caption draw ask for their own.
     fn geometry_for(&self, chapters: bool) -> HudGeometry {
-        player_hud::geometry::geometry_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(), chapters, self.model.is_episode, self.model.paused)
+        player_hud::geometry::geometry_content(&self.compiled, self.hud.sections.bits(), self.eff_slot(),
+            chapters, self.model.is_episode, self.model.paused)
     }
 
     /// [`Self::geometry_for`] for the content the `Cx` holds.
@@ -2253,9 +2692,12 @@ impl PlayerScreen {
                 reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.repair_rect(false, cx.measure).union(self.repair_rect(true, cx.measure)), len, elem: plx_ui::screen::ElemKind::Control });
             return;
         }
+        // A live channel has no transport: no stop of it is declared (its keys are `live_key`'s); the failure
+        // read-out's group below still is.
+        let transport = !plx_media::route::is_live(H::session(cx));
         // A modal section holds the middle of the transport: the scrubber and the row are not on screen, so they
         // have no group (`middle_up`).
-        if self.middle_up() {
+        if transport && self.middle_up() {
             out.push(GroupSpec {
                 id: GROUP_SCRUB,
                 kind: GroupKind::Free,
@@ -2266,6 +2708,8 @@ impl PlayerScreen {
                 len: 1,
                 elem: plx_ui::screen::ElemKind::Control,
             });
+        }
+        if transport && self.middle_up() {
             // Every item of whatever occupies the row — the Up Next PAIR included, which is two
             // controls the D-pad walks and so two stops (the compile's `items`).
             let row_len = self.row_len(plx_appkit::chapters_panel::has_chapters(H::metadata(cx))).max(1);
@@ -2287,7 +2731,7 @@ impl PlayerScreen {
         // reports pills only). A package whose openers are discs of the row (the reference's) has none, and its discs are
         // stops of the row group; a group with no stop in the state is not declared, so no step can land on it.
         // `len` reaches the last tab drawn, as the stops are addressed `ELEM_TAB_BASE + tab`.
-        if let (Some(first), Some(last)) = (geo.tabs.iter().flatten().next(), geo.tabs.iter().rposition(Option::is_some)) {
+        if let (true, Some(first), Some(last)) = (transport, geo.tabs.iter().flatten().next(), geo.tabs.iter().rposition(Option::is_some)) {
             out.push(GroupSpec {
                 id: GROUP_TABS,
                 kind: GroupKind::Row { wrap: false },
@@ -2331,7 +2775,8 @@ impl PlayerScreen {
             self.busy,
             plx_appkit::player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, _)
         ) {
-            let frames = player_hud::FailureReadout::now(H::session(cx)).frames(cx.measure);
+            let Some(readout) = self.presentation.failure.as_ref() else { return; };
+            let frames = readout.frames(cx.measure);
             let extent = frames.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or(Rect::FULL);
             out.push(GroupSpec {
                 id: GROUP_FAILURE,
@@ -2371,7 +2816,7 @@ impl PlayerScreen {
                 geo.tabs.get((e - ELEM_TAB_BASE) as usize).copied().flatten()?
             }
             e if (ELEM_FAILURE_BASE..ELEM_FAILURE_END).contains(&e) => {
-                player_hud::FailureReadout::now(H::session(cx)).frames(cx.measure)[(e - ELEM_FAILURE_BASE) as usize]?
+                self.presentation.failure.as_ref()?.frames(cx.measure)[(e - ELEM_FAILURE_BASE) as usize]?
             }
             e if (player_hud::ELEM_SECTION_BASE..player_hud::ELEM_SECTION_END).contains(&e) => {
                 let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
@@ -2380,6 +2825,84 @@ impl PlayerScreen {
             _ => return None,
         };
         Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: None })
+    }
+
+    /// The word that names item `i` of the control row in an id (`player_hud::geometry::row_word`): the
+    /// command of the control the package placed there, whether enabled or not, or the stand-in's own.
+    fn row_word(&self, i: i32) -> Option<&'static str> {
+        player_hud::geometry::row_word(&self.compiled, self.hud.sections.bits(), self.eff_slot(), &self.model, i)
+    }
+
+    /// **The id of item `i` of the control row**, relative to the screen: `control.<word>` where the
+    /// item has a word (`next`, `subtitles`, `skip`, `next_episode`) and no earlier item of the row
+    /// has the same one, else `control.<i>`, its position. A package can place two controls with one
+    /// command (two seeks), so a word alone is not an id; the position is unique by construction.
+    /// Both spellings are built from static names and an integer, never from content.
+    fn control_path(&self, i: i32) -> A11yPath {
+        let path = A11yPath::new().name("control");
+        match self.control_word(i) {
+            Some(word) => path.name(word),
+            None => path.index(i as usize),
+        }
+    }
+
+    /// The word item `i`'s id is spelled with ([`Self::control_path`]): its [`Self::row_word`] when no earlier item of
+    /// the row has the same one, `None` when the id is the item's position.
+    fn control_word(&self, i: i32) -> Option<&'static str> {
+        self.row_word(i).filter(|&word| (0..i).all(|j| self.row_word(j) != Some(word)))
+    }
+
+    /// The command the package placed at item `i` of the row, enabled or not (`player_hud::geometry::row_declared`).
+    fn row_declared(&self, i: i32) -> Option<HudCommand> {
+        player_hud::geometry::row_declared(&self.compiled, self.hud.sections.bits(), self.eff_slot(), &self.model, i)
+    }
+
+    /// **The ratingKey a press of item `i` of the control row plays, restarts or finishes**, the subject of its
+    /// accessibility id (`tools/a11y.py`, `SUBJECT_BEARING`), read off the session the way the app's performer
+    /// reads it: Previous and Next the queue neighbour they would start ([`HudCommand::plays_rk`]), From beginning
+    /// the item playing, Up Next's `next_episode` the episode `up_next` holds (`app::playback::play_up_next`), the
+    /// Skip pill the item playing (a final credits segment finishes it). A control that starts or writes no title
+    /// (a seek, a panel opener, `watch`, `watch_credits`) has none and stays pressable bare. An id spelled by POSITION
+    /// hides its word, so `player.control.<i>` is guarded whole and carries the playing item's key when its command
+    /// names no other. No IO: the session is the frame's own copy.
+    fn control_subject(&self, i: i32, ps: &plx_media::route::PlaybackSession) -> Option<String> {
+        let target = match (self.row_declared(i), self.row_word(i)) {
+            (Some(command), _) => command.plays_rk(ps),
+            (None, Some("next_episode")) => plx_media::route::up_next(ps).map(|next| next.rk.clone()).filter(|rk| !rk.is_empty()),
+            (None, Some("skip")) => playing_rk(ps),
+            (None, _) => None,
+        };
+        match self.control_word(i) {
+            Some(_) => target,
+            None => target.or_else(|| playing_rk(ps)),
+        }
+    }
+
+    /// **The command of an open section's button `i`** (`player_hud::geometry::section_command` over the frame's state): what
+    /// [`Self::section_pressed`] performs and what the button's accessibility subject is read from.
+    fn section_command_at(&self, chapters: bool, i: usize) -> Option<HudCommand> {
+        player_hud::geometry::frame_state_content(
+            &self.compiled,
+            self.hud.sections.bits(),
+            self.eff_slot(),
+            chapters,
+            self.model.is_episode,
+            self.model.paused,
+        )
+        .and_then(|(state, skip)| player_hud::geometry::section_command(state.skip_variant(skip), i))
+    }
+
+    /// The failure read-out's row, when the read-out owns the frame: the read-out and each action's rect
+    /// (`None` for a slot the row does not draw). The condition `groups_in` declares the row under.
+    fn failure_row(
+        &self,
+        measure: &dyn plx_machine::machine::Measure,
+    ) -> Option<(&player_hud::FailureReadout, [Option<Rect>; plx_ui::widgets::STATUS_ROW_MAX])> {
+        if !matches!(self.busy, plx_appkit::player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, _)) {
+            return None;
+        }
+        let readout = self.presentation.failure.as_ref()?;
+        Some((readout, readout.frames(measure)))
     }
 }
 
@@ -2489,6 +3012,128 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
         };
         FocusKey { entry: self.entry, elem }
     }
+    /// **The ids** (relative; the host qualifies them `player.`), named from the HUD's own groups and
+    /// slots and never from content: `scrub`; `control.<word>` or `control.<i>` for the row's items
+    /// (the word names the control's command, or the stand-in that has taken the row: `next`,
+    /// `subtitles`, `skip`, `next_episode`); `tab.info` and `tab.chapters`; `section.<i>` for an open
+    /// section's buttons; `chapter.<i>` for the strip's cards; `failure.<action word>` for the
+    /// read-out's row; `repair.cancel` and `repair.confirm` for the confirmation, which hides
+    /// everything else while it is up. An element exists exactly when [`Self::groups_in`] declares
+    /// its group AND the frame places it (`place`): a disc the row cannot use (Previous on a film, or
+    /// on the first episode) and a tab the layout does not draw are cells `GroupSpec::len` counts but
+    /// no elements, like a form table's separator, so they have no id.
+    fn a11y(&self, key: &u32, cx: &Cx<'_, H>) -> Option<A11y<'_>> {
+        use player_hud::{ELEM_CHAPTER_BASE, ELEM_FAILURE_BASE, ELEM_FAILURE_END, ELEM_SCRUB, ELEM_SECTION_BASE, ELEM_SECTION_END, ELEM_TAB_BASE};
+        let key = *key;
+        if self.repair_alert.visible() {
+            let answer = self.repair_answers().a11y(key)?;
+            let plays = key == REPAIR_CONFIRM && matches!(self.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. }));
+            return Some(match self.room_view.chosen_key.clone().filter(|_| plays) {
+                Some(rating_key) => answer.with_subject(rating_key),
+                None => answer,
+            });
+        }
+        let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
+        if key == ELEM_SCRUB {
+            return self.middle_up().then(|| A11y::new(A11yPath::new().name("scrub"), Role::Button));
+        }
+        if let Some(i) = player_hud::row_index(key) {
+            let at = i as usize;
+            if !self.middle_up() || at >= self.row_len(chapters).max(1) || !self.row_enabled(i) {
+                return None;
+            }
+            let item = A11y::new(self.control_path(i), Role::Button);
+            let item = match self.row_word(i) {
+                Some(word) => item.with_label(word),
+                None => item,
+            };
+            return Some(match self.control_subject(i, H::session(cx)) {
+                Some(rk) => item.with_subject(rk),
+                None => item,
+            });
+        }
+        if (ELEM_TAB_BASE..ELEM_FAILURE_BASE).contains(&key) {
+            let tab = (key - ELEM_TAB_BASE) as usize;
+            self.hud_geometry(cx).tabs.get(tab).copied().flatten()?;
+            let word = match Section::of_tab(tab as i32)? {
+                Section::Info => "info",
+                Section::Chapters => "chapters",
+            };
+            return Some(A11y::new(A11yPath::new().name("tab").name(word), Role::Tab));
+        }
+        if (ELEM_FAILURE_BASE..ELEM_FAILURE_END).contains(&key) {
+            let at = (key - ELEM_FAILURE_BASE) as usize;
+            let (readout, frames) = self.failure_row(cx.measure)?;
+            frames.get(at).copied().flatten()?;
+            let action = *readout.actions().get(at)?;
+            let item = A11y::new(A11yPath::new().name("failure").name(player_hud::failure_action_word(action)), Role::Button);
+            // Try again and Play automatically resolve the failed request again (`app::playback::perform_recovery`,
+            // `route::retry_current_play`): the key of THAT request, which a play that failed before its plan landed
+            // holds and `cur_rk` does not. Change quality, Repair and Back start no title.
+            use plx_media::player::FailureAction as Fail;
+            return Some(match action {
+                Fail::TryAgain | Fail::PlayAutomatically => match plx_media::route::retry_rk(H::session(cx)) {
+                    Some(rk) => item.with_subject(rk),
+                    None => item,
+                },
+                Fail::ChangeQuality | Fail::ChangeTracks | Fail::SelectVersion | Fail::Repair | Fail::Back => item,
+            });
+        }
+        if (ELEM_SECTION_BASE..ELEM_SECTION_END).contains(&key) {
+            let at = (key - ELEM_SECTION_BASE) as usize;
+            if at >= self.section_rects(chapters).len() {
+                return None;
+            }
+            // The Info card's buttons (From the beginning, Go to details) are named by POSITION, so the whole
+            // spelling is guarded: the key of what the button's command plays, else the item playing.
+            let ps = H::session(cx);
+            let subject = self.section_command_at(chapters, at).and_then(|command| command.plays_rk(ps)).or_else(|| playing_rk(ps));
+            let item = A11y::new(A11yPath::new().name("section").index(at), Role::Button);
+            return Some(match subject {
+                Some(rk) => item.with_subject(rk),
+                None => item,
+            });
+        }
+        if (ELEM_CHAPTER_BASE..plx_ui::dispatch::STRIP_BASE).contains(&key) {
+            let (_, src) = self.strip_source(cx)?;
+            let at = CardSource::<H>::index_of(&src, &key)?;
+            return Some(A11y::new(A11yPath::new().name("chapter").index(at), Role::Card));
+        }
+        None
+    }
+    /// **Every element of a group, in index order**, read off the group `groups_in` declares (so a
+    /// group the frame does not declare lists nothing). The index groups are addressed contiguously,
+    /// but only the slots the frame places are elements: the row's disabled discs and the tabs the
+    /// layout does not draw are counted by `GroupSpec::len` and listed by nobody, and the failure row
+    /// (whose `len` counts only the drawn actions) is as sparse.
+    fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, H>, out: &mut Vec<u32>) {
+        let geo = self.hud_geometry(cx);
+        let mut declared = Vec::new();
+        self.groups_in(&geo, cx, &mut declared);
+        let Some(len) = declared.iter().find(|spec| spec.id == g).map(|spec| spec.len) else { return };
+        match g {
+            GROUP_REPAIR => self.repair_answers().elems(g, out),
+            GROUP_SCRUB => out.push(player_hud::ELEM_SCRUB),
+            GROUP_ROW => out.extend((0..len as i32).filter(|&i| self.row_enabled(i)).map(player_hud::control_elem)),
+            GROUP_TABS => out.extend(
+                (0..len).filter(|&i| geo.tabs.get(i).copied().flatten().is_some()).map(|i| player_hud::ELEM_TAB_BASE + i as u32),
+            ),
+            GROUP_SECTION => out.extend((0..len).map(|i| player_hud::geometry::section_elem(i as u32))),
+            GROUP_STRIP => {
+                if let Some((_, src)) = self.strip_source(cx) {
+                    out.extend((0..len).map(|i| CardSource::<H>::elem(&src, i)));
+                }
+            }
+            GROUP_FAILURE => {
+                if let Some((_, frames)) = self.failure_row(cx.measure) {
+                    out.extend(
+                        frames.iter().enumerate().filter(|(_, frame)| frame.is_some()).map(|(i, _)| player_hud::ELEM_FAILURE_BASE + i as u32),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl LogicalState for PlayerScreen {
@@ -2504,6 +3149,14 @@ impl LogicalState for PlayerScreen {
             .bool(self.hud.was_standin);
         c.option(self.hud.last_offer.as_ref(), |c, (kind, at)| {
             c.u32(*kind as u32).u64(*at as u64);
+        });
+        c.option(self.back_motion.position.as_ref(), |c, (x, y)| {
+            c.f32(*x).f32(*y);
+        });
+        c.option(self.back_motion.anchor.as_ref(), |c, anchor| {
+            c.option(anchor.as_ref(), |c, (x, y)| {
+                c.f32(*x).f32(*y);
+            });
         });
         c.u32(self.scrub.key.dir as u32)
             .bool(self.scrub.key.engaged)
@@ -2526,6 +3179,9 @@ impl LogicalState for PlayerScreen {
             c.u32(o.entry.0);
         });
         c.bool(self.repair_alert.is_open()).bool(self.repair_alert.choice() == plx_ui::decision_alert::Choice::Destructive).u32(self.repair_scroll);
+        c.u32(match self.live.zap { zap::Zap::Idle => 0, zap::Zap::Pending { .. } => 1, zap::Zap::Tuning { .. } => 2 })
+            .u32(match self.live.art { zap::Art::Waiting => 0, zap::Art::Covering => 1, zap::Art::Fading { .. } => 2, zap::Art::Settled => 3 });
+        c.option(match self.live.banner { zap::Banner::Entering => None, zap::Banner::Shown { until } => Some(until) }.as_ref(), |c, until| { c.u32(*until); });
     }
     fn probe(&self, out: &mut String) {
         out.push_str(WORD);
@@ -2559,7 +3215,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         let order = self.travel_order(self.model.chapters);
         if self.hud.sections.any() && self.modal() {
             if let Some(latest) = self.hud.sections.latest() {
-                out.push(Link { from: GROUP_TABS, dir: order.toward_page(), to: Sections::group_of(latest) });
+                let group = Sections::group_of(latest);
+                out.push(Link { from: GROUP_TABS, dir: order.toward_page(), to: group });
             }
             return;
         }
@@ -2589,6 +3246,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // capsule is the exception: it HIDES the transport rather than sharing its read time, so
         // captions stay at their normal `SUB_BASE_Y` even while it is up (`Self::subs_lift`).
         let subs_lift = self.subs_lift(ps, now);
+        // A live channel's art ground stands over the video plane's hole until its first frame, under the
+        // captions and the banner (`live.rs`).
+        let live = plx_media::route::is_live(ps);
+        if live {
+            self.draw_live_art(ps, H::lineup(f.cx), now, f);
+        }
         // The band the layout occupies, a value from its geometry this frame, not a constant.
         let band = self.caption_band();
         // **Captions draw above an open section** (`docs/hud-plugins.md`, "Captions"): while a section draws
@@ -2607,14 +3270,15 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         //
         // `Activate::Direct` on them, and it is not the same statement `ElemKind` makes
         // elsewhere: the transport's control row DOES dip, and OK on it is the engine's own press
-        // (`key_ok` leaves it alone, the commit is `row_pressed`). A pointer CLICK on it is still
-        // the loop's (`PlayerReq::ArmControlRow` → `press.begin_ctl` → `activate_player_row` on the
-        // spring-back), which the hit census pins; both converge on `perform_hud_command`. Direct
+        // (`key_ok` leaves it alone, the commit is `row_pressed`). A pointer click arms the same
+        // dispatcher input with the clicked row key; both converge on `row_pressed`. Direct
         // delivery, and the screen decides what the element means — including the scrubber, whose
         // meaning needs the click's `x` and so cannot be carried by a bare `ScreenEvent::Activate`
         // at all, and the tabs, which ask their section's toggle at once with no dip to wait for.
         let hud_drawn = self.hud_drawn(ps, now);
-        if hud_drawn {
+        if live {
+            self.draw_live_banner(ps, H::lineup(f.cx), now, f);
+        } else if hud_drawn {
             self.draw_hud(ps, now, f, H::metadata(f.cx));
         } else {
             self.row.reset_title();
@@ -2626,10 +3290,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // terminal `Error` (which is not `is_busy()`, so it does not pin the HUD) keeps its message
         // instead of vanishing with the 4.5 s linger. AFTER the transport, so it is never dimmed by
         // the scrim; BEFORE the overlay panels, which the container draws above this page.
-        plx_appkit::player_hud::classic::draw_readout(ps, self.busy, now, self.failure_sel, f.measure);
+        plx_appkit::player_hud::classic::draw_readout(self.presentation.failure.as_deref(), self.busy, now, self.failure_sel, f.measure);
         if self.repair_alert.visible() {
-            self.repair_alert.draw_scrim();
-            self.repair_alert.draw(plx_platform::i18n::msg::settings_cancel_c(), plx_platform::i18n::msg::widgets_repair_action_c(), f.measure);
+            self.repair_alert.draw_scrim(f);
+            let (cancel, affirm) = self.room_ask.as_ref().map_or(
+                (plx_os::i18n::msg::settings_cancel_c(), plx_os::i18n::msg::widgets_repair_action_c()),
+                room_ask::labels,
+            );
+            self.repair_alert.draw(cancel, affirm, f.measure, f.route_navigation(), f.press);
         }
         self.record_stops(f, hud_drawn);
     }
@@ -2686,24 +3354,25 @@ mod clock_animator_tests {
     /// the machine's comparison, exactly as `app::run`'s prepare phase runs them. `true` = THIS
     /// path raised damage, i.e. this frame is owed a present.
     ///
-    /// Graded on `idle::take_local_damage`, which counts what this THREAD reported, rather than on
-    /// `should_present`, which reads the process-wide `DIRTY`/`DAMAGE_GEN` that every unlocked
-    /// test repainting anything also moves — the flake `plx_machine::idle`'s own `LOCAL_DAMAGE` doc
-    /// describes, and which cost this test two red runs in six before it was written this way.
-    /// The gate's own half is asserted once, below, where it cannot be made false by another
-    /// thread: a spurious `invalidate` elsewhere can only make `should_present` MORE true.
+    /// Apply the clock comparison's explicit changed outcome to an independent owner;
+    /// another input or a worker cannot publish or consume this owner's page damage.
     fn reported(pl: &mut Player, screen: &PlayerScreen, ps: &PlaybackSession, now: u32) -> bool {
-        let _ = plx_machine::idle::take_local_damage();
-        if pl.note_clock(screen.clock_fingerprint(ps, now)) {
-            plx_machine::idle::invalidate();
+        let mut present = plx_machine::present::Present::new();
+        present.take(now);
+        present.acknowledge(now);
+        let changed = pl.note_clock(screen.clock_fingerprint(ps, now));
+        if changed {
+            present.note_in_scope(plx_machine::present::Scope::Page,
+                plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Lifecycle));
         }
-        plx_machine::idle::take_local_damage() > 0
+        assert_eq!(present.take(now), changed, "the actual report must schedule precisely its owned frame");
+        present.page_damaged()
     }
 
     /// Run the page to a standstill, so that a report below can only be this test's own doing.
     fn settled(pl: &mut Player, screen: &PlayerScreen, ps: &PlaybackSession, now: u32) {
-        plx_machine::idle::set_enabled(true);
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         for t in 0..4 {
             reported(pl, screen, ps, now + t);
         }
@@ -2715,9 +3384,7 @@ mod clock_animator_tests {
     }
 
     /// The other half, asserted once per test: a report really does open the gate.
-    fn presents(now: u32) -> bool {
-        plx_machine::idle::should_present(now)
-    }
+
 
     /// **The MEDIA CLOCK class** — the scrub bar, the playhead, both clocks, the hold-to-scrub
     /// ramp. Everything derived from `playpos_ns`, which LG's media thread writes and no spring
@@ -2729,24 +3396,21 @@ mod clock_animator_tests {
     #[test]
     fn a_moving_playhead_presents_a_frame_while_the_plane_is_unbound() {
         let _g = plx_base::testlock::serial();
-        let ps = PlaybackSession::IDLE;
+        let mut ps = super::overlay_tests::playback_session(0, 100_000_000_000);
         let mut pl = Player::new();
         let mut screen = PlayerScreen::new(plx_machine::machine::EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
         screen.hud.extend(1_000, 60_000);
         assert!(screen.hud_up(&ps, 1_005), "the fixture: the scrub bar is on screen");
         assert!(!pl.video_plane_bound, "the window this test is about");
 
-        plx_media::player::SHARED.playpos_ns.store(0, std::sync::atomic::Ordering::Relaxed);
         settled(&mut pl, &screen, &ps, 1_000);
-        plx_media::player::SHARED
-            .playpos_ns
-            .store(500_000_000, std::sync::atomic::Ordering::Relaxed);
+        let mut facts = *ps.attempt_view().facts();
+        facts.position_ns = Some(500_000_000);
+        super::overlay_tests::publish_facts(&mut ps, facts);
         assert!(
             reported(&mut pl, &screen, &ps, 1_005),
             "the playhead moved half a second: the scrub bar and both clocks must report",
         );
-        assert!(presents(1_005), "…and a report is a frame");
-        plx_media::player::SHARED.playpos_ns.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// **The DEADLINE class** — the HUD's auto-hide. At `now == until` the whole transport leaves
@@ -2766,7 +3430,6 @@ mod clock_animator_tests {
             reported(&mut pl, &screen, &ps, 2_600),
             "the transport disappeared on this frame: it must report",
         );
-        assert!(presents(2_600), "…and a report is a frame");
     }
 
     /// **The TRANSPORT MARK class** — the two-second `Play` glyph, whose own doc used to record
@@ -2777,7 +3440,7 @@ mod clock_animator_tests {
         let ps = PlaybackSession::IDLE;
         let mut pl = Player::new();
         let mut screen = PlayerScreen::new(plx_machine::machine::EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
-        // A resume edge at t=5s. Stamped directly rather than derived from `player::TX`, which
+        // A resume edge at t=5s. Stamped directly rather than derived from `player::FEED_TX`, which
         // every playback test in the crate moves: what is under test is the CLOCK, not the
         // observer that reads the transport.
         screen.row.force_play_at_for_test(5_000);
@@ -2792,7 +3455,6 @@ mod clock_animator_tests {
             reported(&mut pl, &screen, &ps, after),
             "the Play mark stopped being drawn on this frame: it must report",
         );
-        assert!(presents(after), "…and a report is a frame");
     }
 
     /// **The READ-OUT class** — `busy`, i.e. the centred status surface appearing and vanishing.
@@ -2801,26 +3463,20 @@ mod clock_animator_tests {
     #[test]
     fn a_read_out_appearing_presents_a_frame_while_the_plane_is_unbound() {
         let _g = plx_base::testlock::serial();
-        let ps = PlaybackSession::IDLE;
+        let mut ps = PlaybackSession::IDLE;
         let mut pl = Player::new();
         let mut screen = PlayerScreen::new(plx_machine::machine::EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
         screen.busy = plx_appkit::player_hud::Busy::None;
 
         settled(&mut pl, &screen, &ps, 9_000);
         // The fingerprint reads `player_hud::busy(ps)` for itself rather than this field, so the
-        // state has to move where the read-out reads it — the pipeline state the pump publishes.
-        plx_media::player::SHARED.pb_state.store(
-            plx_media::player::PlaybackState::Error as u8,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        // state has to move where the read-out reads it — the session's readout, which the pump
+        // updates with the state it derives.
+        super::overlay_tests::derive_state(&mut ps, plx_media::player::PlaybackState::Error);
+        screen.set_presentation(super::overlay_tests::presentation_fixture(&ps));
         assert!(
             reported(&mut pl, &screen, &ps, 9_005),
             "the failure read-out took the screen on this frame: it must report",
-        );
-        assert!(presents(9_005), "…and a report is a frame");
-        plx_media::player::SHARED.pb_state.store(
-            plx_media::player::PlaybackState::Idle as u8,
-            std::sync::atomic::Ordering::Relaxed,
         );
     }
 }
@@ -2873,16 +3529,16 @@ mod travel_rig {
 
     const INST: InstanceId = InstanceId(3);
 
-    pub(super) struct Rig {
+    pub(super) struct Rig<'a> {
         entry: EntryId,
         engine: FocusEngine<u32>,
         now: u32,
+        session: &'a plx_media::route::PlaybackSession,
     }
 
-    impl Rig {
-        /// An engine holding focus where `page.hud.nav` says it is, by that group's own seat.
-        pub(super) fn on(page: &PlayerScreen, entry: EntryId) -> Self {
-            let mut rig = Self { entry, engine: FocusEngine::new(), now: 1_000 };
+    impl<'a> Rig<'a> {
+        pub(super) fn on_session(page: &PlayerScreen, entry: EntryId, session: &'a plx_media::route::PlaybackSession) -> Self {
+            let mut rig = Self { entry, engine: FocusEngine::new(), now: 1_000, session };
             let cx = rig.cx();
             rig.engine.enter(
                 rig.owner(),
@@ -2921,13 +3577,14 @@ mod travel_rig {
             self.engine.current(self.owner()).map(|k| k.elem)
         }
 
-        pub(super) fn cx(&self) -> Cx<'static, TestHost> {
+        pub(super) fn cx(&self) -> Cx<'a, TestHost> {
             Cx {
-                views: (),
+                views: self.session,
                 tick: Tick { ms: self.now, dt_us: 0 },
                 measure: &FixtureMeasure,
                 focus: self.engine.read(self.owner()),
                 press: Default::default(),
+                modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
                 owner: self.owner(),
             }
         }
@@ -2964,6 +3621,7 @@ mod travel_rig {
             page: &mut PlayerScreen,
             ev: ScreenEvent<TestHost>,
         ) -> (Handled, Vec<PlayerReq>) {
+            crate::player::overlay_tests::publish_presentation_fixture(crate::player::overlay_tests::presentation_fixture(self.session));
             let mut reqs = Vec::new();
             let mut first = None;
             let mut queue = VecDeque::from([ev]);
@@ -3019,6 +3677,13 @@ mod travel_rig {
             (first.expect("one event went in"), reqs)
         }
     }
+
+    impl Rig<'static> {
+        /// An engine holding focus where `page.hud.nav` says it is, by that group's own seat.
+        pub(super) fn on(page: &PlayerScreen, entry: EntryId) -> Self {
+            Self::on_session(page, entry, plx_media::route::idle_session_for_test())
+        }
+    }
 }
 
 /// **The transport ladder, ported onto `PlayerScreen::step`** (restructure phase 12, D2 Part C).
@@ -3030,18 +3695,20 @@ mod travel_rig {
 /// inventing a fixture.
 ///
 /// **Every case holds `testlock::serial()` since phase 12 (PX-PLAYER), and none did before.**
-/// `handle_key`'s first test is now `player_hud::transport_hidden`, which reads the crate-global
-/// playback state — so a case in another module driving that state to `Error` turns every key
-/// here into the failure read-out's policy. It was not hypothetical: the failure-escape case in
-/// `scrub_ownership_tests` below does exactly that, and two cases here failed on the first run
+/// `handle_key`'s first test is now `player_hud::transport_hidden`, which reads `player::state`.
+/// That state was a crate global when this was written, so a case in another module driving it to
+/// `Error` turned every key here into the failure read-out's policy: the failure-escape case in
+/// `scrub_ownership_tests` below did exactly that, and two cases here failed on the first run
 /// after it was written, in the shape `docs/agent-reference.md` describes — plausible wrong data
 /// rather than a clean failure (`ok_elsewhere_toggles_play_pause` asked for the quality ladder).
-/// A screen that reads a crate global from its input path owes the lock to every test that drives
-/// that path.
+/// The derived state is the session's own readout now, and a case that needs one steps it on a
+/// session it owns (`overlay_tests::derive_state`) and hands THAT to the `Cx` (`bound_press_over`),
+/// so it can no longer reach another case; `player::state` still reads other crate globals
+/// (`seeking`, the resolve window), which is what the lock is for.
 #[cfg(test)]
-mod step_ladder_tests {
+pub(crate) mod step_ladder_tests {
     use super::*;
-    use crate::player::overlay_tests::TestHost;
+    use crate::player::overlay_tests::{derive_state, TestHost};
     use crate::registry::AppFx;
     use plx_ui::consts::{
         SDLK_DOWN, SDLK_RETURN, SDLK_UP, WCODE_BACK, WCODE_PAUSE, WCODE_PLAY, WCODE_PLAYPAUSE,
@@ -3056,14 +3723,27 @@ mod step_ladder_tests {
 
     const ENTRY: EntryId = EntryId(9);
     const INST: InstanceId = InstanceId(3);
+    const BACK_HIDE: [PlayerReq; 1] = [PlayerReq::BackCursor {
+        owner: MachineId::Instance(INST),
+        playback: 0,
+        change: crate::registry::BackCursorChange::Hide,
+    }];
 
     fn cx() -> Cx<'static, TestHost> {
+        cx_over(plx_media::route::idle_session_for_test())
+    }
+
+    /// [`cx`] over a session the case owns: the one a case that needs a derived state (a stalled
+    /// load, a seek in flight) steps `overlay_tests::derive_state` on, since `player::state` reads
+    /// the session's own readout.
+    fn cx_over(ps: &plx_media::route::PlaybackSession) -> Cx<'_, TestHost> {
         Cx {
-            views: (),
+            views: ps,
             tick: Tick::default(),
             measure: &FixtureMeasure,
             focus: Default::default(),
             press: Default::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             owner: InputOwner::Entry(ENTRY),
         }
     }
@@ -3071,6 +3751,18 @@ mod step_ladder_tests {
     /// One key press through `PlayerScreen::step`, returning `(handled, the PlayerReqs it asked
     /// for)` — the same shape `overlay_tests.rs::press` returns for the sibling surface.
     fn press(page: &mut PlayerScreen, sym: u32, wcode: u32, edge: Edge) -> (Handled, Vec<PlayerReq>) {
+        press_over(plx_media::route::idle_session_for_test(), page, sym, wcode, edge)
+    }
+
+    /// [`press`] over the session `ps`, for a case whose page reads a derived state.
+    fn press_over(
+        ps: &plx_media::route::PlaybackSession,
+        page: &mut PlayerScreen,
+        sym: u32,
+        wcode: u32,
+        edge: Edge,
+    ) -> (Handled, Vec<PlayerReq>) {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
         let mut out = Vec::new();
         let mut present = plx_machine::present::Present::new();
         let ev = ScreenEvent::<TestHost>::Input(InputEvent {
@@ -3086,7 +3778,7 @@ mod step_ladder_tests {
         });
         let handled = page.step(
             &ev,
-            &cx(),
+            &cx_over(ps),
             &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
         );
         let reqs = out
@@ -3100,6 +3792,7 @@ mod step_ladder_tests {
     }
 
     fn click(page: &mut PlayerScreen, elem: u32) -> (Handled, Vec<PlayerReq>) {
+        super::overlay_tests::publish_presentation_fixture(page.presentation.clone());
         let mut out = Vec::new();
         let mut present = plx_machine::present::Present::new();
         let ev = ScreenEvent::<TestHost>::Input(InputEvent {
@@ -3112,6 +3805,16 @@ mod step_ladder_tests {
             &cx(),
             &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
         );
+        if player_hud::row_index(elem).is_some() {
+            let arms: Vec<_> = out.iter().filter_map(|e| match &e.fx {
+                Fx::Press(arm) => Some(arm),
+                _ => None,
+            }).collect();
+            assert_eq!(arms.len(), 1, "one dispatcher arm for a clicked control");
+            assert_eq!(arms[0].key, FocusKey { entry: ENTRY, elem });
+            assert_eq!(arms[0].from, plx_machine::machine::PressFrom::Pointer);
+            assert!(!arms[0].holdable);
+        }
         let reqs = out
             .into_iter()
             .filter_map(|e| match e.fx {
@@ -3124,34 +3827,40 @@ mod step_ladder_tests {
 
     /// One frame's `ScreenEvent::Tick` through `PlayerScreen::step`: the per-frame half of the page,
     /// where nothing is pressed.
-    fn tick(page: &mut PlayerScreen, ms: u32) {
+    fn tick(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, ms: u32) {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
         let mut out = Vec::new();
         let mut present = plx_machine::present::Present::new();
         page.step(
             &ScreenEvent::<TestHost>::Tick(Tick { ms, dt_us: 16_000 }),
-            &cx(),
+            &cx_over(ps),
             &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
         );
     }
 
     fn fresh(page: &mut PlayerScreen) {
-        page.hud.visible_at_press = true;
+        page.hud.until = 5_000;
     }
 
-    /// One BOUND key press as the app delivers it: `note_global_press` samples the fresh-press
-    /// state (`HudState::note_fresh_press`) and only then does the page's `key` arm run. [`fresh`]
-    /// skips that sample, which is right for a test of one arm's body and wrong for anything about
-    /// what the PREVIOUS press left behind — the two-press BACK reads exactly that.
+    /// One fresh bound key as the dispatcher delivers it.
     fn bound_press(page: &mut PlayerScreen, sym: u32, wcode: u32) -> (Handled, Vec<PlayerReq>) {
-        page.hud.note_fresh_press(TestHost::session(&cx()), 1_000, false);
-        press(page, sym, wcode, Edge::Down)
+        bound_press_over(plx_media::route::idle_session_for_test(), page, sym, wcode)
+    }
+
+    /// [`bound_press`] over the session `ps`.
+    fn bound_press_over(
+        ps: &plx_media::route::PlaybackSession,
+        page: &mut PlayerScreen,
+        sym: u32,
+        wcode: u32,
+    ) -> (Handled, Vec<PlayerReq>) {
+        press_over(ps, page, sym, wcode, Edge::Down)
     }
 
     /// [`bound_press`] for UP and DOWN, which the page leaves to the focus engine: the press goes
     /// through the dispatcher's own order ([`travel_rig`]), so the travel under test is the page's
     /// declared links and edge rules and nothing a test wrote.
     fn bound_travel(rig: &mut Rig, page: &mut PlayerScreen, sym: u32) -> (Handled, Vec<PlayerReq>) {
-        page.hud.note_fresh_press(TestHost::session(&cx()), 1_000, false);
         rig.key(page, sym, 0, Edge::Down, 1_000)
     }
 
@@ -3203,6 +3912,63 @@ mod step_ladder_tests {
         assert_ne!(expired, shown, "the notice lapsing is a change");
         assert_eq!(expired, quiet, "and nothing else moved");
         plx_media::player::sidecar::reset();
+    }
+
+    /// **A live airing's words changing owes a frame.** The banner's "22m left" is worded at draw
+    /// from the model's wall time, and nothing else on the screen moves when the minute turns, so the
+    /// fingerprint follows the airing's phase: it moves when a minute counts down (not with the second
+    /// inside it), when just-started becomes running and when the airing ends, and not at all for an
+    /// ordinary playback or a model with no wall time.
+    #[test]
+    fn a_live_airing_changing_its_words_changes_the_clock_fingerprint() {
+        let _g = plx_base::testlock::serial();
+        const BEGIN: i64 = 1_795_640_400;
+        let channel = plx_data::livetv::Channel {
+            sid: plx_plex::plex::ServerId::from_raw(0), dvr: "7".into(), channel: "C101.242.ersatztv.org".into(),
+            vcn: "101".into(), name: "Family Channel".into(), thumb: String::new(),
+            airings: plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring::new("Family Show", BEGIN, BEGIN + 3_600), Vec::new()),
+        };
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::mark_live_channel_for_test(&mut ps, channel);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.until = 5_000;
+        let at = |page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, unix_s: Option<i64>, offset: i32| {
+            page.set_model(HudModel { wall: unix_s.map(|unix_s| plx_ui::fmt::Wall::from_secs(unix_s, offset)), ..Default::default() });
+            assert_eq!(page.hud_up(ps, 1_000), !plx_media::route::is_live(ps), "a live channel has no transport: the banner's words are what move");
+            page.clock_fingerprint(ps, 1_000)
+        };
+        let started = at(&mut page, &ps, Some(BEGIN + 20 * 60), 0);
+        assert_eq!(started, at(&mut page, &ps, Some(BEGIN + 20 * 60 + 30), 0), "the seconds inside a minute owe nothing");
+        let next = at(&mut page, &ps, Some(BEGIN + 21 * 60), 0);
+        assert_ne!(started, next, "a minute counted down");
+        assert_ne!(next, at(&mut page, &ps, Some(BEGIN + 3_600), 0), "the airing ended");
+        assert_ne!(started, at(&mut page, &ps, Some(BEGIN + 20 * 60), 3_600), "the zone changed: the clock times moved");
+        assert_ne!(started, at(&mut page, &ps, None, 0), "a replay's no-time is a change from a time");
+        // An ordinary playback has no airing: the wall time moves nothing.
+        let idle = plx_media::route::idle_session_for_test();
+        let (a, b) = (at(&mut page, idle, Some(BEGIN + 20 * 60), 0), at(&mut page, idle, Some(BEGIN + 21 * 60), 0));
+        assert_eq!(a, b);
+    }
+
+    /// The wall time arrives on the model the app sends and is what the screen keeps: it has no second
+    /// route to it, so a model without one leaves the screen with none.
+    #[test]
+    fn the_screen_keeps_the_wall_time_the_model_carries() {
+        let _g = plx_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let cx = cx();
+        let wall = plx_ui::fmt::Wall::from_secs(1_795_640_400, 3_600);
+        let step = |page: &mut PlayerScreen, wall| {
+            super::overlay_tests::publish_presentation_fixture(page.presentation.clone());
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            let model = HudModel { wall, ..Default::default() };
+            page.step(&ScreenEvent::App(AppMsg::PlayerModel(model)), &cx, &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present));
+        };
+        step(&mut page, Some(wall));
+        assert_eq!(page.model.wall, Some(wall));
+        step(&mut page, None);
+        assert_eq!(page.model.wall, None, "a replay's publication of nothing is nothing");
     }
 
     /// A text cue appearing or clearing reaches the frame gate through libass's own fingerprint
@@ -3300,10 +4066,10 @@ mod step_ladder_tests {
     #[test]
     fn the_capsule_leaving_leaves_the_transport_dismissed_however_it_closed() {
         let _g = plx_base::testlock::serial();
-        let paused = plx_media::player::TX.paused.swap(true, std::sync::atomic::Ordering::Relaxed);
         let cx = cx();
         let ps = TestHost::session(&cx);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.paused = true; // the HUD reads the screen's model, not `FEED_TX.paused`
         assert!(page.hud_drawn(ps, 1_000), "paused: the transport is up before the capsule");
         page.set_hud_policy(HudPolicy::Hidden);
         assert!(!page.hud_drawn(ps, 1_000), "hidden under the capsule");
@@ -3311,7 +4077,6 @@ mod step_ladder_tests {
         assert!(!page.hud_drawn(ps, 1_000), "and stays down once the capsule has left");
         page.hud.note_fresh_press(ps, 1_100, true);
         assert!(page.hud_drawn(ps, 1_100), "a bound key raises it again");
-        plx_media::player::TX.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// **A fresh LEFT on the capsule while paused keeps the transport hidden.** The capsule's own
@@ -3321,10 +4086,10 @@ mod step_ladder_tests {
     #[test]
     fn a_fresh_press_on_the_capsule_while_paused_keeps_the_transport_hidden() {
         let _g = plx_base::testlock::serial();
-        let paused = plx_media::player::TX.paused.swap(true, std::sync::atomic::Ordering::Relaxed);
         let cx = cx();
         let ps = TestHost::session(&cx);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.paused = true; // the HUD reads the screen's model, not `FEED_TX.paused`
         page.set_hud_policy(HudPolicy::Hidden);
         page.hud.dismissed = true;
         page.hud.note_fresh_press(ps, 1_000, true); // the LEFT that steps the capsule
@@ -3332,7 +4097,6 @@ mod step_ladder_tests {
         assert!(!page.hud_up(ps, 1_000), "yet the transport stays hidden under the capsule");
         assert!(!page.hud_drawn(ps, 1_000));
         assert!(!page.subs_lift(ps, 1_000), "and the captions do not lift for it");
-        plx_media::player::TX.paused.store(paused, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// **A click lands on the disc under it, and falls through to the scrubber in the gaps and past the row's
@@ -3412,11 +4176,12 @@ mod step_ladder_tests {
         assert!(matches!(skip, ControlSlot::Skip(_)) && matches!(up_next, ControlSlot::UpNext(_)));
         let failed = Busy::Readout(plx_ui::widgets::StatusKind::Failed, c"Playback failed");
         let row = |n: u32| (0..n).map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>();
-        let failure_n = player_hud::FailureReadout::now(TestHost::session(&cx())).actions().len() as u32;
+        let failure = std::sync::Arc::new(super::overlay_tests::failure_fixture(TestHost::session(&cx())));
+        let failure_n = failure.actions().len() as u32;
         assert!(failure_n >= 1, "Back is always offered");
         let cases: [(&str, ControlSlot, Busy, Vec<u32>); 5] = [
             ("discs", ControlSlot::Discs(player_hud::Controls::NONE), Busy::None, [(2..5).map(|i| ELEM_CONTROL_BASE + i).collect::<Vec<_>>(), vec![ELEM_TAB_BASE]].concat()),
-            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true, restart: false }),
+            ("episode", ControlSlot::Discs(player_hud::Controls { previous: true, next: true }),
                 Busy::None, [row(5), vec![ELEM_TAB_BASE]].concat()),
             ("skip", skip, Busy::None, [row(1), vec![ELEM_TAB_BASE]].concat()),
             ("up next", up_next, Busy::None, [row(2), vec![ELEM_TAB_BASE]].concat()),
@@ -3426,6 +4191,7 @@ mod step_ladder_tests {
             let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
             page.slot = slot;
             page.busy = busy;
+            page.presentation = player_hud::Presentation { busy, failure: Some(failure.clone()) };
                 let cx = cx();
             let mut f = DrawFrame::new(&cx, plx_ui::Painter::root());
             page.record_stops(&mut f, true);
@@ -3457,12 +4223,12 @@ mod step_ladder_tests {
                     page.repair_alert.close();
                     continue;
                 }
-                assert!(!reqs.is_empty(), "{name}: a click on {elem} asked for nothing");
+                assert!(player_hud::row_index(elem).is_some() || !reqs.is_empty(), "{name}: a click on {elem} asked for nothing");
                 assert!(!reqs.iter().any(|r| matches!(r, PlayerReq::Transport(_))), "{name}: {elem} -> {reqs:?}");
                 assert!(page.hud.until >= 1_000 + input::HUD_LINGER_MS, "{name}: a click re-arms the linger");
                 if player_hud::row_index(elem).is_some() {
                     assert_eq!(page.hud.nav.btn, (elem - ELEM_CONTROL_BASE) as i32, "{name}: the CLICKED item arms");
-                    assert_eq!(reqs, vec![PlayerReq::ArmControlRow]);
+                    assert!(reqs.is_empty(), "the pointer arm is a dispatcher effect");
                 }
                 if elem == ELEM_TAB_BASE {
                     assert_eq!(reqs, vec![PlayerReq::Command(HudCommand::ToggleSection(Section::Info))], "{name}: Info");
@@ -3485,6 +4251,36 @@ mod step_ladder_tests {
             let (handled, reqs) = press(&mut page, 0, wcode, Edge::Down);
             assert_eq!(handled, Handled::Yes);
             assert_eq!(reqs, vec![PlayerReq::Transport(want)], "wcode {wcode}");
+        }
+    }
+
+    #[test]
+    fn channel_keys_leave_the_non_live_hud_untouched() {
+        let _g = plx_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let until = page.hud.until;
+        for (sym, wcode) in [(consts::SDLK_PAGEUP, 0), (0, consts::WCODE_CH_DOWN_KEY)] {
+            let (_, reqs) = press(&mut page, sym, wcode, Edge::Down);
+            assert!(reqs.is_empty(), "ordinary playback asks for no channel");
+            assert_eq!(page.hud.until, until, "the channel rocker does not extend the HUD");
+        }
+    }
+
+    #[test]
+    fn a_live_channel_declares_no_transport_stop_and_seeks_nothing() {
+        let _g = plx_base::testlock::serial();
+        let mut session = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::mark_live_for_test(&mut session);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.set_model(HudModel { duration_ns: 60_000_000_000, ..Default::default() });
+        let cx = cx_over(&session);
+        let mut groups = Vec::new();
+        page.groups(&cx, &mut groups);
+        assert!(!groups.iter().any(|group| matches!(group.id, GROUP_ROW | GROUP_SCRUB | GROUP_TABS)), "no transport group: {groups:?}");
+        for wcode in [consts::WCODE_FASTFORWARD, consts::WCODE_REWIND] {
+            let (_, requests) = press_over(&session, &mut page, 0, wcode, Edge::Down);
+            assert!(requests.is_empty());
+            assert!(!page.scrub.is_live());
         }
     }
 
@@ -3514,15 +4310,14 @@ mod step_ladder_tests {
         page.hud.nav.focus = GROUP_TABS; // parked on the tabs row, to see the ring come home
         let (handled, reqs) = press(&mut page, 0, WCODE_BACK, Edge::Down);
         assert_eq!(handled, Handled::Yes);
-        assert!(reqs.is_empty(), "the first BACK only hides the transport: {reqs:?}");
+        assert_eq!(reqs, BACK_HIDE, "the first BACK hides the transport and cursor");
         assert!(page.hud.dismissed, "the transport is dismissed");
         assert_eq!(page.hud.nav.focus, GROUP_SCRUB, "ring parked on the scrubber");
         assert_eq!(page.scrub.ns, -1, "no scrub target left behind");
         // A bound key un-dismisses; BACK itself is bound, so the second press must sample the
         // dismissed state BEFORE that, which is what `visible_at_press` is for.
-        page.hud.note_fresh_press(TestHost::session(&cx()), 1_000, false);
-        assert!(!page.hud.visible_at_press, "a hand-hidden transport is not on screen at the press");
         let (_, reqs) = press(&mut page, 0, WCODE_BACK, Edge::Down);
+        assert!(!page.hud.visible_at_press, "a hand-hidden transport is not on screen at the press");
         assert_eq!(reqs, vec![PlayerReq::Exit], "the second BACK leaves");
     }
 
@@ -3592,7 +4387,6 @@ mod step_ladder_tests {
         let mut rig = Rig::on(&page, ENTRY);
         rig.reseat(&mut page, GROUP_ROW);
         rig.seat_on(player_hud::control_elem(page.slot.primary_btn()));
-        page.hud.note_fresh_press(TestHost::session(&cx()), 1_000, false);
         let (handled, reqs) = rig.key(&mut page, 0, WCODE_BACK, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes);
         assert_eq!(reqs, vec![PlayerReq::DismissOffer(credits)]);
@@ -3621,7 +4415,7 @@ mod step_ladder_tests {
         page.hud.nav.focus = GROUP_SCRUB;
         page.hud.until = 5_000;
         let (_, reqs) = bound_press(&mut page, 0, WCODE_BACK);
-        assert!(reqs.is_empty(), "the first BACK only hides the transport");
+        assert_eq!(reqs, BACK_HIDE, "the first BACK hides the transport and cursor");
         assert!(page.hud.dismissed, "the transport is hidden");
         assert_eq!(page.slot.offer(), Some((MarkerKind::Intro, intro.start_ms)), "it is still offered");
     }
@@ -3635,14 +4429,14 @@ mod step_ladder_tests {
         use plx_media::player::PlaybackState::{Buffering, Resolving};
         let _g = plx_base::testlock::serial();
         for busy in [Resolving, Buffering] {
-            let was = plx_media::player::swap_state_for_test(busy);
+            let mut ps = plx_media::route::PlaybackSession::IDLE;
+            derive_state(&mut ps, busy);
             let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-            let (handled, first) = bound_press(&mut page, 0, WCODE_BACK);
+            let (handled, first) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
             let latched = (page.hud.dismissed, page.hud.exit_armed);
-            let (_, second) = bound_press(&mut page, 0, WCODE_BACK);
-            plx_media::player::restore_state_for_test(was);
+            let (_, second) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
             assert_eq!(handled, Handled::Yes);
-            assert_eq!(first, vec![], "the first BACK over a {busy:?} load only hides the transport");
+            assert_eq!(first, BACK_HIDE, "the first BACK over a {busy:?} load only hides");
             assert_eq!(latched, (true, true), "{busy:?}: the hide is latched and arms the exit");
             assert_eq!(second, vec![PlayerReq::Exit], "the second BACK over a {busy:?} load leaves");
         }
@@ -3653,13 +4447,13 @@ mod step_ladder_tests {
     #[test]
     fn back_during_a_seek_hides_rather_than_leaves() {
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Seeking);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, plx_media::player::PlaybackState::Seeking);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
         assert!(!page.scrub.is_live(), "the fixture: a committed seek leaves no live scrub");
-        let (handled, reqs) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
+        let (handled, reqs) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         assert_eq!(handled, Handled::Yes);
-        assert_eq!(reqs, vec![], "BACK during a seek must not leave the film");
+        assert_eq!(reqs, BACK_HIDE, "BACK during a seek must not leave the film");
         assert!(page.hud.dismissed, "BACK during a seek latches the hide");
     }
 
@@ -3668,12 +4462,12 @@ mod step_ladder_tests {
     #[test]
     fn a_second_back_during_a_seek_leaves() {
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Seeking);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, plx_media::player::PlaybackState::Seeking);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let (_, first) = bound_press(&mut page, 0, WCODE_BACK);
-        let (_, second) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
-        assert_eq!(first, vec![], "the first BACK only hides");
+        let (_, first) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        let (_, second) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        assert_eq!(first, BACK_HIDE, "the first BACK only hides");
         assert_eq!(second, vec![PlayerReq::Exit], "the second BACK leaves");
     }
 
@@ -3683,18 +4477,18 @@ mod step_ladder_tests {
     fn a_back_hide_in_play_does_not_arm_the_exit_for_a_later_rebuffer() {
         use plx_media::player::PlaybackState::{Buffering, Playing};
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(Playing);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, Playing);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
         page.hud.until = 5_000; // the transport is up and lingering
-        let (_, hide) = bound_press(&mut page, 0, WCODE_BACK);
+        let (_, hide) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         let hidden = (page.hud.dismissed, page.hud.exit_armed);
-        plx_media::player::swap_state_for_test(Buffering);
-        let (_, one) = bound_press(&mut page, 0, WCODE_BACK);
-        let (_, two) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
-        assert_eq!(hide, vec![], "the first BACK hides the transport");
+        derive_state(&mut ps, Buffering);
+        let (_, one) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        let (_, two) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        assert_eq!(hide, BACK_HIDE, "the first BACK hides the transport");
         assert_eq!(hidden, (true, false), "…and, with nothing busy, arms nothing");
-        assert_eq!(one, vec![], "one BACK over the rebuffer hides again");
+        assert_eq!(one, BACK_HIDE, "one BACK over the rebuffer hides again");
         assert_eq!(two, vec![PlayerReq::Exit], "the next one leaves");
     }
 
@@ -3708,21 +4502,21 @@ mod step_ladder_tests {
     fn a_busy_hide_stops_arming_the_exit_once_the_pipeline_settles() {
         use plx_media::player::PlaybackState::{Buffering, Playing};
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(Buffering);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, Buffering);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let (_, hide) = bound_press(&mut page, 0, WCODE_BACK);
+        let (_, hide) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         let armed = (page.hud.dismissed, page.hud.exit_armed);
-        plx_media::player::swap_state_for_test(Playing);
-        tick(&mut page, 2_000);
+        derive_state(&mut ps, Playing);
+        tick(&ps, &mut page, 2_000);
         let settled = (page.hud.dismissed, page.hud.exit_armed);
-        plx_media::player::swap_state_for_test(Buffering);
-        let (_, one) = bound_press(&mut page, 0, WCODE_BACK);
-        let (_, two) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
-        assert_eq!(hide, vec![], "the first BACK over a Buffering load only hides the transport");
+        derive_state(&mut ps, Buffering);
+        let (_, one) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        let (_, two) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        assert_eq!(hide, BACK_HIDE, "the first BACK over a Buffering load only hides");
         assert_eq!(armed, (true, true), "the fixture: that busy hide armed the exit");
         assert_eq!(settled, (true, false), "a Tick over a settled pipeline drops the arming, not the hide");
-        assert_eq!(one, vec![], "one BACK over the later rebuffer does not leave");
+        assert_eq!(one, BACK_HIDE, "one BACK over the later rebuffer does not leave");
         assert_eq!(two, vec![PlayerReq::Exit], "the next one leaves");
     }
 
@@ -3732,18 +4526,18 @@ mod step_ladder_tests {
     fn an_up_hide_does_not_arm_the_exit_for_a_later_rebuffer() {
         use plx_media::player::PlaybackState::{Buffering, Playing};
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(Playing);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, Playing);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
         page.hud.until = 5_000;
         page.hud.nav.focus = GROUP_ROW; // on the control row, where UP hides
-        let mut rig = Rig::on(&page, ENTRY);
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
         bound_travel(&mut rig, &mut page, SDLK_UP);
         let hidden = (page.hud.dismissed, page.hud.exit_armed);
-        plx_media::player::swap_state_for_test(Buffering);
-        let (_, one) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
+        derive_state(&mut ps, Buffering);
+        let (_, one) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         assert_eq!(hidden, (true, false), "the fixture: UP hid the transport and armed nothing");
-        assert_eq!(one, vec![], "one BACK over the rebuffer does not leave");
+        assert_eq!(one, BACK_HIDE, "one BACK over the rebuffer does not leave");
     }
 
     /// …and an UP-hide done WHILE the pipeline is busy arms nothing either: only a BACK-hide is the
@@ -3754,16 +4548,16 @@ mod step_ladder_tests {
     fn an_up_hide_while_busy_does_not_arm_the_exit() {
         use plx_media::player::PlaybackState::Buffering;
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(Buffering);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, Buffering);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
         page.hud.nav.focus = GROUP_ROW; // on the control row, where UP hides
-        let mut rig = Rig::on(&page, ENTRY);
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
         bound_travel(&mut rig, &mut page, SDLK_UP);
         let hidden = (page.hud.dismissed, page.hud.exit_armed);
-        let (_, one) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
+        let (_, one) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         assert_eq!(hidden, (true, false), "the fixture: UP hid the transport over a Buffering load and armed nothing");
-        assert_eq!(one, vec![], "one BACK after an UP-hide over a busy load does not leave");
+        assert_eq!(one, BACK_HIDE, "one BACK after an UP-hide over a busy load does not leave");
     }
 
     /// Any other bound press between the two BACKs spends the arming: BACK, DOWN, BACK is a hide, a
@@ -3771,19 +4565,19 @@ mod step_ladder_tests {
     #[test]
     fn another_bound_press_between_the_backs_disarms_the_exit() {
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Buffering);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, plx_media::player::PlaybackState::Buffering);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let (_, first) = bound_press(&mut page, 0, WCODE_BACK);
-        bound_press(&mut page, SDLK_DOWN, 0);
+        let (_, first) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        bound_press_over(&ps, &mut page, SDLK_DOWN, 0);
         // DOWN walks the ring; it must not have started a scrub, whose own BACK arm would then
         // swallow the next press and make this test pass without the disarm.
         let scrubbing = page.scrub.is_live();
-        let (_, third) = bound_press(&mut page, 0, WCODE_BACK);
-        let (_, fourth) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
-        assert_eq!(first, vec![]);
+        let (_, third) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        let (_, fourth) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        assert_eq!(first, BACK_HIDE);
         assert!(!scrubbing, "the fixture: DOWN started no scrub");
-        assert_eq!(third, vec![], "a BACK after another key is a fresh first BACK");
+        assert_eq!(third, BACK_HIDE, "a BACK after another key is a fresh first BACK");
         assert_eq!(fourth, vec![PlayerReq::Exit], "…and it re-arms the exit for the next one");
     }
 
@@ -3792,14 +4586,14 @@ mod step_ladder_tests {
     #[test]
     fn a_segment_offer_between_the_backs_disarms_the_exit() {
         let _g = plx_base::testlock::serial();
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Buffering);
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, plx_media::player::PlaybackState::Buffering);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        let (_, first) = bound_press(&mut page, 0, WCODE_BACK);
+        let (_, first) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
         page.hud.raise_for_offer(1_000, 1);
-        let (_, second) = bound_press(&mut page, 0, WCODE_BACK);
-        plx_media::player::restore_state_for_test(was);
-        assert_eq!(first, vec![]);
-        assert_eq!(second, vec![], "an offer put the transport back: this BACK is a first one");
+        let (_, second) = bound_press_over(&ps, &mut page, 0, WCODE_BACK);
+        assert_eq!(first, BACK_HIDE);
+        assert_eq!(second, BACK_HIDE, "an offer put the transport back: this BACK is a first one");
     }
 
     /// STOP leaves even with the transport up, and BACK's key-up edge does nothing either way.
@@ -3830,6 +4624,8 @@ mod step_ladder_tests {
         rig.key(&mut page, SDLK_UP, 0, Edge::Down, 1_000);
         assert_eq!(page.hud.nav.focus, GROUP_SCRUB, "control row has nothing above: hides+reparks");
         assert_eq!(rig.current(), Some(player_hud::ELEM_SCRUB), "…and the engine is home too");
+        rig.key(&mut page, SDLK_DOWN, 0, Edge::Down, 1_000);
+        assert_eq!(page.hud.nav.focus, GROUP_SCRUB, "the first Down reveals the hidden HUD");
         rig.key(&mut page, SDLK_DOWN, 0, Edge::Down, 1_000);
         assert_eq!(page.hud.nav.focus, GROUP_TABS, "scrubber -> tabs");
         rig.key(&mut page, SDLK_DOWN, 0, Edge::Down, 1_000);
@@ -3979,7 +4775,7 @@ mod step_ladder_tests {
         assert_eq!(handled, Handled::Yes);
         assert_eq!(page.hud.nav.focus, GROUP_ROW);
         assert_eq!(page.hud.nav.btn, player_hud::BTN_AUDIO);
-        assert_eq!(reqs, vec![PlayerReq::ArmControlRow]);
+        assert!(reqs.is_empty(), "the pointer arm is a dispatcher effect");
     }
 
     /// The scrubber's registered `Stop` is the exact band `scrub_hit` tests, so a click resolved
@@ -3997,6 +4793,362 @@ mod step_ladder_tests {
         .expect("the scrubber always places");
         let want = player_hud::audit_geometry().grab;
         assert_eq!((placed.rect.x, placed.rect.y, placed.rect.w, placed.rect.h), (want.x, want.y, want.w, want.h));
+    }
+
+    /// **The HUD's elements have ids, named from its geometry and never from content**, and each id
+    /// finds its element again: the scrubber, each classic disc by its command, and the Info tab. A
+    /// disc the row cannot use (Previous and Next on a film) is a cell the group counts and no
+    /// element: it has no id, by its command or by its position.
+    #[test]
+    fn every_hud_element_answers_an_id() {
+        assert!(!player_conforms().is_empty());
+    }
+
+        /// The player page on a film (the classic HUD), run through the id conformance with the id asserts
+    /// above (`AppArg::Player`; the coverage table calls this, and so does the test above).
+    pub(crate) fn player_conforms() -> plx_ui::a11y::Namespaces {
+        use plx_ui::a11y::conform;
+        let mut namespaces = Vec::new();
+        let _g = plx_base::testlock::serial();
+        let page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let cx = cx();
+        namespaces.push(conform::<TestHost, _>(&page, &cx));
+        let by_id = |text: &str| {
+            let path = plx_ui::a11y::A11yPath::parse_relative(text).expect("a well-formed path");
+            Focusable::<TestHost>::a11y_find(&page, &path, &cx)
+        };
+        assert_eq!(by_id("scrub"), Some(player_hud::ELEM_SCRUB));
+        for (id, ordinal) in [
+            ("control.subtitles", player_hud::BTN_SUBTITLES),
+            ("control.audio", player_hud::BTN_AUDIO),
+            ("control.more", player_hud::BTN_MORE),
+        ] {
+            assert_eq!(by_id(id), Some(player_hud::control_elem(ordinal)), "{id} is classic's control {ordinal}");
+        }
+        assert_eq!(by_id("tab.info"), Some(player_hud::ELEM_TAB_BASE));
+        assert_eq!(by_id("control.5"), None, "classic has five controls");
+        for id in ["control.previous", "control.next", "control.0", "control.1"] {
+            assert_eq!(by_id(id), None, "{id}: a film's row has no Previous or Next to name");
+        }
+        let previous = player_hud::control_elem(player_hud::BTN_PREVIOUS);
+        assert!(Focusable::<TestHost>::a11y(&page, &previous, &cx).is_none(), "Previous is no element on a film");
+        let subtitles = Focusable::<TestHost>::a11y(&page, &player_hud::control_elem(player_hud::BTN_SUBTITLES), &cx)
+            .expect("Subtitles projects");
+        assert!(subtitles.loaded);
+        assert_eq!(subtitles.role, plx_ui::a11y::Role::Button);
+    
+        namespaces
+    }
+
+    /// **A pair with one live button names that one**: on the first episode Previous is disabled and
+    /// Next is live, so `control.next` is the element and the disabled Previous is a cell of the
+    /// group (the row still counts its slot) with no id, as it has no stop and no place.
+    #[test]
+    fn the_live_button_of_a_pair_has_an_id_and_the_disabled_one_none() {
+        let _g = plx_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let controls = player_hud::Controls::for_item(true, false, true);
+        page.slot = ControlSlot::Discs(controls);
+        page.model.controls = controls;
+        page.model.is_episode = true;
+        let cx = cx();
+        plx_ui::a11y::conformance::<TestHost, _>(&page, &cx);
+        let by_id = |text: &str| {
+            let path = plx_ui::a11y::A11yPath::parse_relative(text).expect("a well-formed path");
+            Focusable::<TestHost>::a11y_find(&page, &path, &cx)
+        };
+        assert_eq!(by_id("control.next"), Some(player_hud::control_elem(player_hud::BTN_NEXT)));
+        assert_eq!(by_id("control.previous"), None, "a disabled disc is no element");
+        assert_eq!(by_id("control.subtitles"), Some(player_hud::control_elem(player_hud::BTN_SUBTITLES)));
+        let mut groups = Vec::new();
+        Focusable::<TestHost>::groups(&page, &cx, &mut groups);
+        let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");
+        let mut elems = Vec::new();
+        Focusable::<TestHost>::a11y_elems(&page, GROUP_ROW, &cx, &mut elems);
+        assert_eq!(elems.len(), 4, "Next, Subtitles, Audio and More");
+        assert!(row.len > elems.len(), "the group counts the disabled Previous too: {} cells", row.len);
+    }
+
+    /// **A middle episode names BOTH Previous and Next**: `every_hud_element_answers_an_id` reads a film,
+    /// where the pair is absent, and the test above reads the first episode, where Previous is not live.
+    /// With both live, `control.previous` and `control.next` each project, place and resolve, and the
+    /// id an element projects finds that same element again.
+    #[test]
+    fn a_middle_episode_names_both_previous_and_next() {
+        let _g = plx_base::testlock::serial();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let controls = player_hud::Controls::for_item(true, true, true);
+        assert!(controls.previous && controls.next, "rig: both neighbours are live");
+        page.slot = ControlSlot::Discs(controls);
+        page.model.controls = controls;
+        page.model.is_episode = true;
+        let cx = cx();
+        plx_ui::a11y::conformance::<TestHost, _>(&page, &cx);
+        let mut elems = Vec::new();
+        Focusable::<TestHost>::a11y_elems(&page, GROUP_ROW, &cx, &mut elems);
+        for (id, ordinal) in [("control.previous", player_hud::BTN_PREVIOUS), ("control.next", player_hud::BTN_NEXT)] {
+            let key = player_hud::control_elem(ordinal);
+            let named = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+            assert!(elems.contains(&key), "{id} is listed by the row's group");
+            assert!(Focusable::<TestHost>::place(&page, &key, &cx, At::Drawn).is_some(), "{id} places");
+            let projected = Focusable::<TestHost>::a11y(&page, &key, &cx).unwrap_or_else(|| panic!("{id} projects"));
+            assert_eq!(projected.path, named, "the element projects the id it is found by");
+            assert_eq!(projected.role, plx_ui::a11y::Role::Button, "{id}");
+            assert_eq!(Focusable::<TestHost>::a11y_find(&page, &named, &cx), Some(key), "{id} resolves");
+            assert_eq!(
+                Focusable::<TestHost>::a11y_find(&page, &projected.path, &cx),
+                Some(key),
+                "{id}: a11y_find(a11y(k).path) == Some(k)"
+            );
+        }
+        assert_eq!(elems.len(), 5, "Previous, Next, Subtitles, Audio and More");
+        let mut groups = Vec::new();
+        Focusable::<TestHost>::groups(&page, &cx, &mut groups);
+        let row = groups.iter().find(|g| g.id == GROUP_ROW).expect("the row is declared");
+        assert_eq!(row.len, elems.len(), "with both live no cell of the row is a hole");
+    }
+
+    /// The `subject` of the element `id` names on `page`, `None` when it names none or is no element.
+    fn subject_of(page: &PlayerScreen, cx: &Cx<'_, TestHost>, id: &str) -> Option<String> {
+        let path = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+        let key = Focusable::<TestHost>::a11y_find(page, &path, cx)?;
+        Focusable::<TestHost>::a11y(page, &key, cx)?.subject.map(Cow::into_owned)
+    }
+
+    /// **The controls that start a title name the one they start** (`SUBJECT_BEARING`, so the harness's press
+    /// must name it), read the way the app's performer reads it: Previous and Next the queue neighbour
+    /// (`queue_transport::step`), Up Next's `next_episode` the episode `up_next` holds (`play_up_next`), the Skip pill
+    /// the item playing (a final credits segment finishes it). The rest of the row starts no title and names none, so
+    /// `tests/player_shots.sh` still opens its panels bare.
+    #[test]
+    fn the_player_controls_that_start_a_title_name_the_one_they_start() {
+        use plx_data::metadata::{Marker, MarkerKind};
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let controls = player_hud::Controls::for_item(true, true, true);
+        page.slot = ControlSlot::Discs(controls);
+        page.model.controls = controls;
+        page.model.is_episode = true;
+        let playing = cx_over(&ps);
+        assert_eq!(subject_of(&page, &playing, "control.next").as_deref(), Some("12"), "Next plays the following episode");
+        assert_eq!(subject_of(&page, &playing, "control.previous").as_deref(), Some("10"), "Previous plays the preceding one");
+        for id in ["control.subtitles", "control.audio", "control.more"] {
+            assert_eq!(subject_of(&page, &playing, id), None, "{id} opens a panel: it names no title");
+        }
+
+        let marker = |kind| Marker { kind, start_ms: 1_000, end_ms: 2_000, final_seg: kind == MarkerKind::Credits };
+        page.slot = player_hud::slot_for(Some(marker(MarkerKind::Credits)), true, plx_media::route::NextEpisodeMode::Countdown);
+        assert!(matches!(page.slot, ControlSlot::UpNext(_)), "rig: the Up Next pair");
+        assert_eq!(subject_of(&page, &playing, "control.next_episode").as_deref(), Some("12"), "Next Episode plays what up_next holds");
+        assert_eq!(subject_of(&page, &playing, "control.watch_credits"), None, "Watch Credits starts nothing");
+
+        page.slot = player_hud::slot_for(Some(marker(MarkerKind::Intro)), false, plx_media::route::NextEpisodeMode::Countdown);
+        assert!(matches!(page.slot, ControlSlot::Skip(_)), "rig: the Skip pill");
+        assert_eq!(subject_of(&page, &playing, "control.skip").as_deref(), Some("11"), "Skip acts on the item playing");
+
+        // an idle session names nothing: nothing to play, so the guarded doors cannot press the control
+        let idle = cx();
+        page.slot = ControlSlot::Discs(controls);
+        assert_eq!(subject_of(&page, &idle, "control.next"), None, "no queue: Next plays nothing");
+    }
+
+    /// **An id spelled by position hides its word, so it is guarded whole**: a package placing two Next controls
+    /// (or any command twice) names the second `control.<i>`, and that id carries what its command plays, else the
+    /// item playing, so a bare `press player.control.5` cannot start the queue's next episode behind the word.
+    #[test]
+    fn a_position_spelled_control_carries_a_subject_whatever_its_command() {
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let controls = player_hud::Controls::for_item(true, true, true);
+        let positional = |command: &str| {
+            let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::reference_with_forward_as_for_test(command));
+            page.slot = ControlSlot::Discs(controls);
+            page.model.controls = controls;
+            page.model.is_episode = true;
+            let cx = cx_over(&ps);
+            let mut elems = Vec::new();
+            Focusable::<TestHost>::a11y_elems(&page, GROUP_ROW, &cx, &mut elems);
+            let ids: Vec<_> = elems
+                .iter()
+                .filter_map(|key| Focusable::<TestHost>::a11y(&page, key, &cx))
+                .filter(|a| a.path.to_string().rsplit('.').next().is_some_and(|last| last.chars().all(|c| c.is_ascii_digit())))
+                .map(|a| (a.path.to_string(), a.subject.map(Cow::into_owned)))
+                .collect();
+            (subject_of(&page, &cx, "control.next"), ids)
+        };
+        let (first, ids) = positional("next");
+        assert_eq!(first.as_deref(), Some("12"), "the first Next keeps its word");
+        assert_eq!(ids, [("control.5".to_owned(), Some("12".to_owned()))], "the second is `control.5` and plays the same episode");
+        let (_, ids) = positional("toggle_play");
+        assert_eq!(ids, [("control.5".to_owned(), Some("11".to_owned()))], "a repeated pause names the item playing");
+    }
+
+    /// **The failure read-out's Try again and Play automatically resolve the failed REQUEST again**
+    /// (`perform_recovery`, `route::retry_current_play`), so each names the request's key and not `cur_rk`: a
+    /// play that failed before its plan landed holds the item it asked for in the one and the previous item in the
+    /// other. Change quality, Repair and Back start no title and name none; a session that made no request (a URL)
+    /// has nothing to retry and names none.
+    #[test]
+    fn the_failure_actions_that_play_again_name_the_request_they_repeat() {
+        use plx_media::player::FailureAction as Fail;
+        let _g = plx_base::testlock::serial();
+        let mut ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let subjects = |ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen| {
+            let cx = cx_over(ps);
+            let actions = vec![Fail::PlayAutomatically, Fail::TryAgain, Fail::ChangeQuality, Fail::Back];
+            let readout = plx_appkit::player_hud::FailureReadout::captured(
+                0, plx_media::player::error_for_test(ps), actions, String::new(), ps.repair_status);
+            let busy = player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, c"Playback failed");
+            page.busy = busy;
+            page.presentation = player_hud::Presentation { busy, failure: Some(std::sync::Arc::new(readout)) };
+            ["failure.play_automatically", "failure.try_again", "failure.change_quality", "failure.back"].map(|id| {
+                let path = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+                let key = Focusable::<TestHost>::a11y_find(page, &path, &cx).unwrap_or_else(|| panic!("{id} is an element"));
+                Focusable::<TestHost>::a11y(page, &key, &cx).expect(id).subject.map(Cow::into_owned)
+            })
+        };
+        assert_eq!(subjects(&ps, &mut page), [None, None, None, None], "no request was made: nothing to retry");
+        // the item playing is `11`; the request that failed is `99` (its plan never landed)
+        plx_media::route::seed_request_for_test(&mut ps, "99");
+        assert_eq!(plx_media::route::cur_rk(&ps), "11", "rig: the session holds another item");
+        assert_eq!(
+            subjects(&ps, &mut page),
+            [Some("99".to_owned()), Some("99".to_owned()), None, None],
+            "Try again and Play automatically name the request's key, not `cur_rk`"
+        );
+    }
+
+    /// **The failure read-out's *Audio & Subtitles* asks the app for the picker** over the failed player
+    /// (`PlayerReq::OpenFailedTracks`), by the same resolution as every other control of the row.
+    #[test]
+    fn the_failure_entry_for_tracks_asks_for_the_picker() {
+        use plx_media::player::FailureAction as Fail;
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let actions = vec![Fail::TryAgain, Fail::ChangeQuality, Fail::ChangeTracks, Fail::Back];
+        let readout = plx_appkit::player_hud::FailureReadout::captured(
+            0, plx_media::player::error_for_test(&ps), actions, String::new(), ps.repair_status);
+        page.presentation = player_hud::Presentation {
+            busy: player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, c"Playback failed"),
+            failure: Some(std::sync::Arc::new(readout)),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let mut fx = Effects::new(&mut out, MachineId::Instance(INST), &mut present);
+        page.failure_activate::<TestHost>(&ps, 2, &plx_ui::fixture::FixtureMeasure, &mut fx);
+        assert!(
+            out.iter().any(|e| matches!(e.fx, Fx::App(AppFx::Player(PlayerReq::OpenFailedTracks { anchor })) if anchor != [0; 4])),
+            "the third control is Audio & Subtitles, anchored on its own drawn rect"
+        );
+        assert_eq!(page.failure_sel, 2, "the row remembers where the viewer pressed");
+        assert_eq!(plx_appkit::player_hud::failure_action_word(Fail::ChangeTracks), "change_tracks");
+    }
+
+    /// **Each control of the failure row asks the app for exactly one thing**, the same for a key and a click (one
+    /// resolution, `failure_activate`): *Play automatically* and *Try again* ask to start the failed request again, the
+    /// two pickers ask to be opened (the rung and the pair are chosen there, and come back as their own requests), and
+    /// *Back* leaves.
+    #[test]
+    fn each_failure_control_asks_the_app_for_its_one_request() {
+        use plx_media::player::FailureAction as Fail;
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let show = |page: &mut PlayerScreen, actions: Vec<Fail>| {
+            let readout = plx_appkit::player_hud::FailureReadout::captured(
+                0, plx_media::player::error_for_test(&ps), actions, String::new(), ps.repair_status);
+            page.presentation = player_hud::Presentation {
+                busy: player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, c"Playback failed"),
+                failure: Some(std::sync::Arc::new(readout)),
+            };
+        };
+        show(&mut page, vec![Fail::PlayAutomatically, Fail::TryAgain, Fail::ChangeQuality, Fail::ChangeTracks]);
+        let asked = |page: &mut PlayerScreen, idx: usize| {
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            let mut fx = Effects::new(&mut out, MachineId::Instance(INST), &mut present);
+            page.failure_activate::<TestHost>(&ps, idx, &plx_ui::fixture::FixtureMeasure, &mut fx);
+            out.into_iter().filter_map(|e| match e.fx {
+                Fx::App(AppFx::Player(req)) => Some(req),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&mut page, 0), [PlayerReq::Recover(plx_media::player::Recovery::PlayAutomatically)]);
+        assert_eq!(asked(&mut page, 1), [PlayerReq::Recover(plx_media::player::Recovery::RetrySame)]);
+        assert_eq!(asked(&mut page, 2), [PlayerReq::OpenOverlay(overlay::OverlayKind::More {
+            page: Some(plx_appkit::more_menu::MorePage::Quality) })]);
+        assert!(matches!(asked(&mut page, 3).as_slice(), [PlayerReq::OpenFailedTracks { .. }]));
+        show(&mut page, vec![Fail::TryAgain, Fail::ChangeTracks, Fail::SelectVersion, Fail::Back]);
+        assert!(matches!(asked(&mut page, 2).as_slice(), [PlayerReq::OpenFailedVersions { anchor }] if *anchor != [0; 4]),
+            "Select Version opens the item's versions, anchored on its own drawn rect");
+        show(&mut page, vec![Fail::TryAgain, Fail::Back]);
+        assert_eq!(asked(&mut page, 1), [PlayerReq::Exit]);
+    }
+
+    /// **A second failure reseats the row.** The row's focus is the viewer's own while one failure stands, and a failure
+    /// that follows a retry is a different value (its attempt is new), so the row starts at the primary again; a standing
+    /// failure's frames never move it. (The edge used to be "a failure took the frame", which a failure replacing another
+    /// between two frames would have missed.)
+    #[test]
+    fn a_second_failure_reseats_the_row() {
+        use plx_media::player::FailureAction as Fail;
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        let show = |attempt: i64| {
+            let actions = vec![Fail::TryAgain, Fail::ChangeQuality, Fail::ChangeTracks, Fail::Back];
+            let readout = plx_appkit::player_hud::FailureReadout::captured(
+                attempt, plx_media::player::error_for_test(&ps), actions, String::new(), ps.repair_status);
+            // the page reads its presentation from the frame's inputs on every step
+            super::overlay_tests::publish_presentation_fixture(player_hud::Presentation {
+                busy: player_hud::Busy::Readout(plx_ui::widgets::StatusKind::Failed, c"Playback failed"),
+                failure: Some(std::sync::Arc::new(readout)),
+            });
+        };
+        let frame = |page: &mut PlayerScreen, ms: u32| {
+            let mut out = Vec::new();
+            let mut present = plx_machine::present::Present::new();
+            page.step(
+                &ScreenEvent::<TestHost>::Tick(Tick { ms, dt_us: 16_000 }),
+                &cx_over(&ps),
+                &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
+            );
+        };
+        show(1);
+        frame(&mut page, 16);
+        page.failure_sel = 2;
+        frame(&mut page, 32);
+        assert_eq!(page.failure_sel, 2, "a standing failure's frames leave the viewer's focus where it is");
+        show(2);
+        frame(&mut page, 48);
+        assert_eq!(page.failure_sel, 0, "the failure of a retry reseats the row on its primary");
+        page.failure_sel = 3;
+        show(2);
+        frame(&mut page, 64);
+        assert_eq!(page.failure_sel, 3, "the same attempt keeps the focus");
+    }
+
+    /// **The Info card's buttons are named by position, so each carries a subject**: From the beginning restarts
+    /// the item playing and Go to details leaves for its page, both naming it (`section.<i>` is guarded whole).
+    #[test]
+    fn the_info_cards_buttons_name_the_item_playing() {
+        let _g = plx_base::testlock::serial();
+        let ps = super::overlay_tests::middle_episode_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::reference_with_info_actions_for_test());
+        page.model.chapters = true;
+        page.model.is_episode = true;
+        page.hud.sections = input::Sections::NONE.toggled(Section::Info, false);
+        let playing = cx_over(&ps);
+        assert_eq!(page.section_command_at(true, 0), Some(HudCommand::FromBeginning), "rig: the Info card's first button");
+        assert_eq!(subject_of(&page, &playing, "section.0").as_deref(), Some("11"), "From the beginning restarts the item playing");
+        assert_eq!(page.section_command_at(true, 1), Some(HudCommand::GoToDetail), "rig: the second button");
+        assert_eq!(subject_of(&page, &playing, "section.1").as_deref(), Some("11"), "Go to details names the same item");
+        assert_eq!(subject_of(&page, &playing, "section.2"), None, "there is no third button");
+        let idle = cx();
+        assert_eq!(subject_of(&page, &idle, "section.0"), None, "nothing playing: nothing to name");
     }
 
     /// Every group this screen declares resolves back through `group_of` to the group it came
@@ -4068,40 +5220,43 @@ mod scrub_ownership_tests {
     /// at the 10 s every build before the preference made.
     const DEFAULT_HOP: i64 = 10_000_000_000;
 
-    fn cx() -> Cx<'static, TestHost> {
+    fn cx(ps: &plx_media::route::PlaybackSession) -> Cx<'_, TestHost> {
         Cx {
-            views: (),
+            views: ps,
             tick: Tick::default(),
             measure: &FixtureMeasure,
             focus: Default::default(),
             press: Default::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             owner: InputOwner::Entry(ENTRY),
         }
     }
 
-    /// The playback globals these cases read, restored on the way out. Held together with
-    /// `testlock::serial()` by every caller: `duration_ns`/`playpos_ns`/`paused` are crate-wide.
-    struct Fixture(i64, i64, bool);
+    /// A physical feed attempt owns the readout used by the screen. The physical pause flag is
+    /// still restored because transport control has not yet moved into the session view.
+    struct Fixture {
+        session: plx_media::route::PlaybackSession,
+        saved_pause: bool,
+    }
     impl Fixture {
         fn new(paused: bool) -> Self {
             use std::sync::atomic::Ordering::Relaxed;
-            let was = Fixture(
-                plx_media::player::SHARED.duration_ns.load(Relaxed),
-                plx_media::player::SHARED.playpos_ns.load(Relaxed),
-                plx_media::player::TX.paused.load(Relaxed),
-            );
-            plx_media::player::SHARED.duration_ns.store(DUR, Relaxed);
-            plx_media::player::SHARED.playpos_ns.store(0, Relaxed);
-            plx_media::player::TX.paused.store(paused, Relaxed);
-            was
+            Self {
+                session: super::overlay_tests::playback_session(0, DUR),
+                saved_pause: plx_play_feed::shared::FEED_TX.paused.swap(paused, Relaxed),
+            }
+        }
+
+        fn playhead(&mut self, ns: i64) {
+            let mut facts = *self.session.attempt_view().facts();
+            facts.position_ns = Some(ns);
+            super::overlay_tests::publish_facts(&mut self.session, facts);
         }
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
             use std::sync::atomic::Ordering::Relaxed;
-            plx_media::player::SHARED.duration_ns.store(self.0, Relaxed);
-            plx_media::player::SHARED.playpos_ns.store(self.1, Relaxed);
-            plx_media::player::TX.paused.store(self.2, Relaxed);
+            plx_play_feed::shared::FEED_TX.paused.store(self.saved_pause, Relaxed);
         }
     }
 
@@ -4109,17 +5264,18 @@ mod scrub_ownership_tests {
     /// below begins from.
     fn page_on_the_bar() -> PlayerScreen {
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        page.hud.visible_at_press = true;
+        page.hud.until = 5_000;
         page.hud.nav.focus = GROUP_SCRUB;
         page
     }
 
-    fn run(page: &mut PlayerScreen, ev: ScreenEvent<TestHost>) -> (Handled, Vec<PlayerReq>) {
+    fn run(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, ev: ScreenEvent<TestHost>) -> (Handled, Vec<PlayerReq>) {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
         let mut out = Vec::new();
         let mut present = plx_machine::present::Present::new();
         let handled = page.step(
             &ev,
-            &cx(),
+            &cx(ps),
             &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
         );
         let reqs = out
@@ -4132,12 +5288,13 @@ mod scrub_ownership_tests {
         (handled, reqs)
     }
 
-    fn key(page: &mut PlayerScreen, sym: u32, edge: Edge, ms: u32) -> (Handled, Vec<PlayerReq>) {
-        key_w(page, sym, 0, edge, ms)
+    fn key(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, sym: u32, edge: Edge, ms: u32) -> (Handled, Vec<PlayerReq>) {
+        key_w(ps, page, sym, 0, edge, ms)
     }
 
     /// …and the same with a `wcode`, which is the only field BACK, STOP and EXIT arrive in.
     fn key_w(
+        ps: &plx_media::route::PlaybackSession,
         page: &mut PlayerScreen,
         sym: u32,
         wcode: u32,
@@ -4145,7 +5302,7 @@ mod scrub_ownership_tests {
         ms: u32,
     ) -> (Handled, Vec<PlayerReq>) {
         run(
-            page,
+            ps, page,
             ScreenEvent::Input(InputEvent {
                 kind: InputKind::Key {
                     key: plx_machine::machine::Key::Other,
@@ -4161,18 +5318,19 @@ mod scrub_ownership_tests {
     }
 
     fn pointer(
+        ps: &plx_media::route::PlaybackSession,
         page: &mut PlayerScreen,
         kind: InputKind<u32>,
         ms: u32,
     ) -> (Handled, Vec<PlayerReq>) {
         run(
-            page,
+            ps, page,
             ScreenEvent::Input(InputEvent { kind, at: Tick { ms, dt_us: 0 }, source: Source::Sdl }),
         )
     }
 
-    fn tick(page: &mut PlayerScreen, ms: u32) -> (Handled, Vec<PlayerReq>) {
-        run(page, ScreenEvent::Tick(Tick { ms, dt_us: 16_000 }))
+    fn tick(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, ms: u32) -> (Handled, Vec<PlayerReq>) {
+        run(ps, page, ScreenEvent::Tick(Tick { ms, dt_us: 16_000 }))
     }
 
     /// Every request that MOVES THE PLAYHEAD, whichever variant carries it — so a case counts
@@ -4198,29 +5356,29 @@ mod scrub_ownership_tests {
     #[test]
     fn one_right_tap_moves_the_target_and_ok_is_the_one_seek() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
-        let (handled, reqs) = key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        let (handled, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes);
         assert!(seeks(reqs).is_empty(), "the press moves the TARGET and commits nothing");
         assert_eq!(page.scrub.ns, DEFAULT_HOP, "…and the target hopped 10 s");
 
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
         assert!(seeks(reqs).is_empty(), "the release does not commit");
 
         let mut all = Vec::new();
         for t in [1_020 + plx_appkit::player_hud::TAP_COMMIT_MS + 1, 3_000, 60_000] {
-            all.extend(seeks(tick(&mut page, t).1));
+            all.extend(seeks(tick(&f.session, &mut page, t).1));
         }
         assert!(all.is_empty(), "no timer commits a key target: {all:?}");
         assert_eq!(page.scrub.ns, DEFAULT_HOP, "the target is still pending");
 
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Down, 61_000);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Down, 61_000);
         assert_eq!(seeks(reqs), vec![PlayerReq::SeekTo(DEFAULT_HOP)], "OK takes the target: the one seek");
         assert_eq!(page.scrub.ns, -1, "…and the gesture is over");
 
-        let (_, reqs) = tick(&mut page, 62_000);
+        let (_, reqs) = tick(&f.session, &mut page, 62_000);
         assert!(seeks(reqs).is_empty(), "…and it is not repeated on every frame after it");
     }
 
@@ -4230,11 +5388,10 @@ mod scrub_ownership_tests {
     fn a_press_hops_the_chosen_skip_interval_in_both_directions_and_clamps() {
         use plx_plex::plex::session::SkipInterval;
         use plx_ui::consts::SDLK_LEFT;
-        use std::sync::atomic::Ordering::Relaxed;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let mut f = Fixture::new(false);
         const S: i64 = 1_000_000_000;
-        plx_media::player::SHARED.playpos_ns.store(50 * S, Relaxed);
+        f.playhead(50 * S);
         for (interval, fwd, back) in [
             (SkipInterval::Seconds5, 55 * S, 45 * S),
             (SkipInterval::Seconds10, 60 * S, 40 * S),
@@ -4242,10 +5399,10 @@ mod scrub_ownership_tests {
             (SkipInterval::Seconds30, 80 * S, 20 * S),
             (SkipInterval::Seconds60, DUR - 3 * S, 0),
         ] {
-            let _i = player_hud::SkipIntervalGuard::set(interval);
+            let _i = super::overlay_tests::SkipIntervalGuard::set(interval);
             for (sym, want) in [(SDLK_RIGHT, fwd), (SDLK_LEFT, back)] {
                 let mut page = page_on_the_bar();
-                let (handled, reqs) = key(&mut page, sym, Edge::Down, 1_000);
+                let (handled, reqs) = key(&f.session, &mut page, sym, Edge::Down, 1_000);
                 assert_eq!(handled, Handled::Yes);
                 assert!(seeks(reqs).is_empty(), "{interval:?}: the press commits nothing");
                 assert_eq!(page.scrub.ns, want, "{interval:?} sym {sym}");
@@ -4272,13 +5429,13 @@ mod scrub_ownership_tests {
     #[test]
     fn a_scrub_seek_taken_while_paused_holds_the_pause() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(true);
+        let f = Fixture::new(true);
         let mut page = page_on_the_bar();
 
         let (mx, my) = on_the_bar(0.75);
-        pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
+        pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
         let target = page.scrub.ns;
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 1_080);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_080);
         assert_eq!(
             seeks(reqs),
             vec![PlayerReq::CommitSeek(target)],
@@ -4297,21 +5454,21 @@ mod scrub_ownership_tests {
     #[test]
     fn a_held_direction_leaves_its_target_pending_on_release_and_on_the_lost_keyup_net() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
 
         // …the release that does arrive.
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
         assert!(page.scrub.key.engaged, "a hardware repeat engages the continuous scrub");
-        tick(&mut page, 1_400); // the ramp travels
+        tick(&f.session, &mut page, 1_400); // the ramp travels
         let travelled = page.scrub.ns;
         assert!(travelled > DEFAULT_HOP, "the ramp advanced past the press's own hop");
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Up, 1_420);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_420);
         assert!(seeks(reqs).is_empty(), "the release waits out the key-bounce window first");
         let mut all = Vec::new();
         for t in [1_420 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1, 5_000, 60_000] {
-            all.extend(seeks(tick(&mut page, t).1));
+            all.extend(seeks(tick(&f.session, &mut page, t).1));
         }
         assert!(all.is_empty(), "a hold's release does not seek, now or ever: {all:?}");
         assert_eq!(page.scrub.ns, travelled, "the target waits for OK");
@@ -4319,11 +5476,11 @@ mod scrub_ownership_tests {
 
         // …and the release that never does.
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
-        let (_, reqs) = tick(&mut page, 1_050 + plx_appkit::player_hud::SCRUB_LOST_MS / 2);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
+        let (_, reqs) = tick(&f.session, &mut page, 1_050 + plx_appkit::player_hud::SCRUB_LOST_MS / 2);
         assert!(seeks(reqs).is_empty(), "inside the net's window the ramp just runs");
-        let (_, reqs) = tick(&mut page, 1_050 + plx_appkit::player_hud::SCRUB_LOST_MS + 1);
+        let (_, reqs) = tick(&f.session, &mut page, 1_050 + plx_appkit::player_hud::SCRUB_LOST_MS + 1);
         assert!(seeks(reqs).is_empty(), "the repeats stopped without a keyup: let go, seek nothing");
         assert_eq!(page.scrub.key.dir, 0, "…and the gesture is over, not slewing forever");
         assert!(page.scrub.ns >= 0, "…with the target kept");
@@ -4339,41 +5496,41 @@ mod scrub_ownership_tests {
     #[test]
     fn a_key_bounce_mid_hold_continues_the_hold_instead_of_committing() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
         let since = page.scrub.key.since;
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
-        tick(&mut page, 2_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
+        tick(&f.session, &mut page, 2_000);
         let before = page.scrub.ns;
 
         // …the bounce: up, then down 1 ms later.
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Up, 2_050);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 2_050);
         assert!(seeks(reqs).is_empty());
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Down, 2_051);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 2_051);
         assert!(seeks(reqs).is_empty(), "the re-press is not a hop and not a commit");
         assert!(page.scrub.key.engaged && page.scrub.key.dir == 1, "the hold goes on");
         assert_eq!(page.scrub.key.since, since, "…and the ramp keeps its speed");
 
         // The repeats do not resume for ~500 ms. The preview keeps moving, and the lost-keyup net
         // (400 ms) must not fire inside the restarted repeat delay.
-        let (_, reqs) = tick(&mut page, 2_051 + plx_appkit::player_hud::SCRUB_LOST_MS + 50);
+        let (_, reqs) = tick(&f.session, &mut page, 2_051 + plx_appkit::player_hud::SCRUB_LOST_MS + 50);
         assert!(seeks(reqs).is_empty(), "the net waits out the restarted repeat delay");
         assert!(page.scrub.ns > before, "the preview kept slewing through the gap");
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 2_560);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 2_960);
-        tick(&mut page, 3_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 2_560);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 2_960);
+        tick(&f.session, &mut page, 3_000);
         let travelled = page.scrub.ns;
 
         // …and the real release, once, after the window: the hold is over and the target waits.
-        key(&mut page, SDLK_RIGHT, Edge::Up, 3_020);
-        let (_, reqs) = tick(&mut page, 3_020 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 3_020);
+        let (_, reqs) = tick(&f.session, &mut page, 3_020 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1);
         assert!(seeks(reqs).is_empty(), "the release seeks nothing, however many times the key bounced");
         assert_eq!(page.scrub.key.dir, 0, "the hold is over");
         assert_eq!(page.scrub.ns, travelled, "…and the target is where the hold left it");
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Down, 4_000);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Down, 4_000);
         assert_eq!(seeks(reqs), vec![PlayerReq::SeekTo(travelled)], "OK: ONE seek for the whole hold");
         assert!(travelled > before);
     }
@@ -4383,16 +5540,16 @@ mod scrub_ownership_tests {
     #[test]
     fn a_bounced_hold_whose_repeats_never_resume_still_hits_the_lost_keyup_net() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
-        tick(&mut page, 2_000);
-        key(&mut page, SDLK_RIGHT, Edge::Up, 2_050);
-        key(&mut page, SDLK_RIGHT, Edge::Down, 2_051);
-        let (_, reqs) = tick(&mut page, 2_051 + plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS + 1);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
+        tick(&f.session, &mut page, 2_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 2_050);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 2_051);
+        let (_, reqs) = tick(&f.session, &mut page, 2_051 + plx_appkit::player_hud::SCRUB_REPEAT_RESTART_MS + 1);
         assert!(seeks(reqs).is_empty(), "no repeat ever came: let go, seeking nothing");
         assert_eq!(page.scrub.key.dir, 0);
         assert!(page.scrub.ns >= 0, "the target is kept");
@@ -4402,16 +5559,16 @@ mod scrub_ownership_tests {
     #[test]
     fn an_opposite_press_inside_the_window_is_not_a_bounce() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
-        tick(&mut page, 2_000);
-        key(&mut page, SDLK_RIGHT, Edge::Up, 2_050);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_500);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_950);
+        tick(&f.session, &mut page, 2_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 2_050);
         let before = page.scrub.ns;
-        let (_, reqs) = key(&mut page, plx_ui::consts::SDLK_LEFT, Edge::Down, 2_051);
+        let (_, reqs) = key(&f.session, &mut page, plx_ui::consts::SDLK_LEFT, Edge::Down, 2_051);
         assert!(seeks(reqs).is_empty(), "the RIGHT hold's release is real, but it seeks nothing");
         assert_eq!(page.scrub.key.dir, -1, "the new direction owns the gesture");
         assert!(!page.scrub.key.engaged, "…as a fresh press, not a continuation");
@@ -4425,18 +5582,18 @@ mod scrub_ownership_tests {
     #[test]
     fn a_direction_press_during_a_drag_discards_the_drags_preview() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
         let (mx, my) = on_the_bar(0.75);
         pointer(
-            &mut page,
+            &f.session, &mut page,
             InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) },
             1_000,
         );
         assert!(page.scrub.drag && page.scrub.ns > DUR / 2, "the fixture: a drag is under way");
 
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Down, 1_100);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_100);
         assert!(seeks(reqs).is_empty());
         assert!(!page.scrub.drag, "the pointer no longer owns the gesture");
         assert_eq!(
@@ -4451,13 +5608,12 @@ mod scrub_ownership_tests {
     /// the easiest to lose in a port that dispatches on a resolved element.
     #[test]
     fn a_click_on_the_picture_toggles_play_pause_but_not_over_a_failure() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let mut f = Fixture::new(false);
         let mut page = page_on_the_bar();
 
         let (handled, reqs) = pointer(
-            &mut page,
+            &f.session, &mut page,
             InputKind::Click { x: 960.0, y: 400.0, hit: None },
             1_000,
         );
@@ -4466,19 +5622,15 @@ mod scrub_ownership_tests {
 
         // …and not while a failure owns the frame: there is nothing to toggle, and the read-out's
         // one drawn target is its own escape.
-        let was = plx_media::player::SHARED.pb_state.load(Relaxed);
-        plx_media::player::SHARED
-            .pb_state
-            .store(plx_media::player::PlaybackState::Error as u8, Relaxed);
+        super::overlay_tests::derive_state(&mut f.session, plx_media::player::PlaybackState::Error);
         let mut page = page_on_the_bar();
         let (handled, reqs) = pointer(
-            &mut page,
+            &f.session, &mut page,
             InputKind::Click { x: 960.0, y: 400.0, hit: None },
             1_000,
         );
         assert_eq!(handled, Handled::Yes, "swallowed, as the old block's early return did");
         assert!(reqs.is_empty());
-        plx_media::player::SHARED.pb_state.store(was, Relaxed);
     }
 
     /// **The failure read-out's own two escapes, as the page's first test rather than a ladder
@@ -4492,30 +5644,26 @@ mod scrub_ownership_tests {
     /// `transport_hidden` FIRST, which is the same precedence expressed as one condition.
     #[test]
     fn a_failed_playback_answers_only_its_two_drawn_escapes() {
-        use std::sync::atomic::Ordering::Relaxed;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        let was = plx_media::player::SHARED.pb_state.load(Relaxed);
-        plx_media::player::SHARED
-            .pb_state
-            .store(plx_media::player::PlaybackState::Error as u8, Relaxed);
+        let mut f = Fixture::new(false);
+        super::overlay_tests::derive_state(&mut f.session, plx_media::player::PlaybackState::Error);
 
         // With no Plex request behind it nothing can be retried, so the row is only the way out
         // (`player::failure_actions`; the support facts are the footer, never a control); OK
         // performs the FOCUSED control — the first, Back.
         let mut page = page_on_the_bar();
-        let (handled, reqs) = key(&mut page, SDLK_RETURN, Edge::Down, 1_000);
+        let (handled, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes);
         assert_eq!(reqs, vec![PlayerReq::Exit], "no quality ladder, no retry, no Details card");
         assert!(!page.repair_alert.is_open());
 
         let mut page = page_on_the_bar();
-        let (handled, reqs) = key_w(&mut page, 0, WCODE_BACK, Edge::Down, 1_000);
+        let (handled, reqs) = key_w(&f.session, &mut page, 0, WCODE_BACK, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes);
         assert_eq!(reqs, vec![PlayerReq::Exit], "…and BACK is the way out of it");
 
         let mut page = page_on_the_bar();
-        let (handled, reqs) = key_w(&mut page, SDLK_RIGHT, 0, Edge::Down, 1_000);
+        let (handled, reqs) = key_w(&f.session, &mut page, SDLK_RIGHT, 0, Edge::Down, 1_000);
         assert_eq!(handled, Handled::Yes, "RIGHT walks the read-out's row and is not acted on");
         assert!(reqs.is_empty());
         assert_eq!(page.scrub.ns, -1, "…and nothing that is not drawn was driven");
@@ -4524,11 +5672,9 @@ mod scrub_ownership_tests {
         // swallow: a failed playback would otherwise be the one screen an EXIT press cannot
         // leave (LG checklist item 38).
         let mut page = page_on_the_bar();
-        let (handled, reqs) = key_w(&mut page, 0, WCODE_EXIT, Edge::Down, 1_000);
+        let (handled, reqs) = key_w(&f.session, &mut page, 0, WCODE_EXIT, Edge::Down, 1_000);
         assert_eq!(handled, Handled::No, "EXIT falls through to the loop's own arm");
         assert!(reqs.is_empty());
-
-        plx_media::player::SHARED.pb_state.store(was, Relaxed);
     }
 
     /// **The failure table never offers more controls than the read-out's row has slots.** The
@@ -4538,6 +5684,7 @@ mod scrub_ownership_tests {
     /// table's own property test.
     #[test]
     fn the_failure_table_never_outgrows_the_read_outs_row() {
+        assert_eq!(plx_media::player::FAILURE_ROW_SLOTS, plx_ui::widgets::STATUS_ROW_MAX, "the table's cap is the row's slots");
         for (kind, cx, row) in plx_media::player::every_failure_row() {
             assert!(
                 row.len() <= plx_ui::widgets::STATUS_ROW_MAX,
@@ -4554,18 +5701,18 @@ mod scrub_ownership_tests {
         use std::sync::atomic::Ordering::Relaxed;
         use plx_ui::screen::DrawFrame;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Playing);
+        let mut f = Fixture::new(false);
+        super::overlay_tests::derive_state(&mut f.session, plx_media::player::PlaybackState::Playing);
         plx_media::player::TX.scrub_ns.store(-1, Relaxed);
         let elems = |page: &PlayerScreen| {
-            let cx = cx();
-            let mut f = DrawFrame::new(&cx, plx_ui::Painter::root());
-            page.record_stops(&mut f, true);
-            let mut v: Vec<u32> = f.into_stops().iter().map(|s| s.key.elem).collect();
+            let cx = cx(&f.session);
+            let mut frame = DrawFrame::new(&cx, plx_ui::Painter::root());
+            page.record_stops(&mut frame, true);
+            let mut v: Vec<u32> = frame.into_stops().iter().map(|s| s.key.elem).collect();
             v.sort_unstable();
             v
         };
-        let step = |page: &mut PlayerScreen, now: u32| page.row.step(ControlSlot::Discs(player_hud::Controls::NONE), GROUP_SCRUB, 0, 0.016, now);
+        let step = |page: &mut PlayerScreen, now: u32| page.row.step(ControlSlot::Discs(player_hud::Controls::NONE), GROUP_SCRUB, 0, 0.016, now, Some(true), false);
         let mut page = page_on_the_bar();
         step(&mut page, 1_000);
         let before = elems(&page);
@@ -4582,7 +5729,6 @@ mod scrub_ownership_tests {
         assert_eq!(elems(&page), vec![player_hud::ELEM_SCRUB], "still hidden in the 150 ms wait");
         step(&mut page, 2_300);
         assert_eq!(elems(&page), before, "back, and clickable again");
-        plx_media::player::restore_state_for_test(was);
     }
 
     /// **A reveal tap is not a scrub, so it does not blink the chrome.** LEFT/RIGHT on a HIDDEN
@@ -4594,14 +5740,14 @@ mod scrub_ownership_tests {
     fn a_reveal_tap_does_not_publish_a_live_scrub() {
         use std::sync::atomic::Ordering::Relaxed;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Playing);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        super::overlay_tests::derive_state(&mut f.session, plx_media::player::PlaybackState::Playing);
+        f.playhead(50 * S);
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
         assert!(!page.hud.visible_at_press, "the fixture: the transport is hidden");
-        let step = |page: &mut PlayerScreen, now: u32| page.row.step(ControlSlot::Discs(player_hud::Controls::NONE), GROUP_SCRUB, 0, 0.016, now);
+        let step = |page: &mut PlayerScreen, now: u32| page.row.step(ControlSlot::Discs(player_hud::Controls::NONE), GROUP_SCRUB, 0, 0.016, now, Some(true), false);
 
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
         page.publish();
         assert!(page.scrub.reveal && page.scrub.ns >= 0, "the fixture: a reveal is armed on the seed");
         assert_eq!(plx_media::player::TX.scrub_ns.load(Relaxed), -1, "…but no scrub is published");
@@ -4611,16 +5757,16 @@ mod scrub_ownership_tests {
         }
 
         // the key comes up: still nothing, and the gesture is retired without a seek
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Up, 1_320);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_320);
         page.publish();
         assert!(seeks(reqs).is_empty());
         assert_eq!(plx_media::player::TX.scrub_ns.load(Relaxed), -1);
 
         // …whereas a hold that really TRAVELS is a scrub, and is published as one
         let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
-        key(&mut page, SDLK_RIGHT, Edge::Down, 2_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 2_050);
-        tick(&mut page, 2_400);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 2_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 2_050);
+        tick(&f.session, &mut page, 2_400);
         page.publish();
         assert!(!page.scrub.reveal && page.scrub.ns > 50 * S, "the fixture: the hold travelled");
         assert_eq!(plx_media::player::TX.scrub_ns.load(Relaxed), page.scrub.ns);
@@ -4628,7 +5774,6 @@ mod scrub_ownership_tests {
         assert!(!page.row.chrome_interactive(), "a travelled hold is a scrub: the chrome is away");
 
         page.transport_reset(true);
-        plx_media::player::restore_state_for_test(was);
     }
 
     /// **(c) The scrubber's stop is a SEEK target, and a drag previews across it.**
@@ -4644,61 +5789,60 @@ mod scrub_ownership_tests {
         use plx_ui::hit::{HitMap, PointerKind};
         use plx_ui::screen::DrawFrame;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        let was = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Playing);
+        let mut f = Fixture::new(false);
+        super::overlay_tests::derive_state(&mut f.session, plx_media::player::PlaybackState::Playing);
         for y in [870.0, 890.0] {
             let mut page = page_on_the_bar();
             page.hud.dismissed = true;
             let mut map = HitMap::new();
-            let cx = cx();
-            let mut f = DrawFrame::new(&cx, plx_ui::Painter::root());
-            page.record_stops(&mut f, false);
-            map.fill(f.into_stops());
+            let cx = cx(&f.session);
+            let mut frame = DrawFrame::new(&cx, plx_ui::Painter::root());
+            page.record_stops(&mut frame, false);
+            map.fill(frame.into_stops());
             map.swap();
             map.note_dpad();
 
             // All four ck events enter before another frame can paint. Motion reveals the HUD
             // state, but click still resolves against the LAST presented frame's empty hit map.
-            pointer(&mut page, InputKind::Pointer { x: 1400.0, y, hit: None }, 1_000);
+            pointer(&f.session, &mut page, InputKind::Pointer { x: 1400.0, y, hit: None }, 1_000);
             assert!(!page.hud.dismissed && page.hud_up(TestHost::session(&cx), 1_000));
             let hit = map.resolve(Some(ENTRY), PointerKind::Click, 1400.0, y, None);
             assert!(hit.hit.is_none());
-            let (_, reqs) = pointer(&mut page, InputKind::Click { x: 1400.0, y, hit: None }, 1_000);
+            let (_, reqs) = pointer(&f.session, &mut page, InputKind::Click { x: 1400.0, y, hit: None }, 1_000);
             assert_eq!(reqs, vec![PlayerReq::Transport(None)], "a hidden scrubber is the picture's click");
             assert!(!page.scrub.drag);
 
             // A separate pm token lets a frame present the HUD before pd/ck. Register precisely
             // the stops the production draw uses, then keep D-pad hover suppression armed at the
             // SAME point: even with zero pointer travel, a click on a drawn control must work.
-            let mut f = DrawFrame::new(&cx, plx_ui::Painter::root());
-            page.record_stops(&mut f, true);
-            map.fill(f.into_stops());
+            let mut frame = DrawFrame::new(&cx, plx_ui::Painter::root());
+            page.record_stops(&mut frame, true);
+            map.fill(frame.into_stops());
             map.swap();
             map.note_dpad();
             let hit = map.resolve(Some(ENTRY), PointerKind::Click, 1400.0, y, None);
             assert!(map.dpad_mode, "the hover gate remains armed");
             assert_eq!(hit.hit.map(|key| key.elem), Some(player_hud::ELEM_SCRUB));
-            let (_, reqs) = pointer(&mut page,
+            let (_, reqs) = pointer(&f.session, &mut page,
                 InputKind::Click { x: 1400.0, y, hit: hit.hit.map(|key| key.elem) }, 1_040);
             assert!(reqs.is_empty());
             assert!(page.scrub.drag);
             let previewed = page.scrub.ns;
-            assert_eq!(seeks(key(&mut page, SDLK_RETURN, Edge::Up, 1_080).1),
+            assert_eq!(seeks(key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_080).1),
                 vec![PlayerReq::CommitSeek(previewed)]);
         }
-        plx_media::player::restore_state_for_test(was);
     }
 
     #[test]
     fn a_click_on_the_scrubber_seeks_and_a_drag_previews_before_it() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
         let tol = DUR / 1_000; // 100 ms: the band's own f32 arithmetic, not a behaviour
 
         let (mx, my) = on_the_bar(0.5);
         let (handled, reqs) = pointer(
-            &mut page,
+            &f.session, &mut page,
             InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) },
             1_000,
         );
@@ -4715,7 +5859,7 @@ mod scrub_ownership_tests {
 
         let (dx, dy) = on_the_bar(0.25);
         let (_, reqs) = pointer(
-            &mut page,
+            &f.session, &mut page,
             InputKind::Drag { x: dx, y: dy, hit: Some(player_hud::ELEM_SCRUB) },
             1_040,
         );
@@ -4727,7 +5871,7 @@ mod scrub_ownership_tests {
         );
 
         let previewed = page.scrub.ns;
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 1_080);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_080);
         assert_eq!(
             seeks(reqs),
             vec![PlayerReq::CommitSeek(previewed)],
@@ -4743,21 +5887,17 @@ mod scrub_ownership_tests {
     /// never performed, so the playhead moves when a test says it does — which is what lets "back
     /// to where the scrub started" tell the origin from zero, and one gesture's origin from the
     /// next one's.
-    fn playhead(ns: i64) {
-        plx_media::player::SHARED.playpos_ns.store(ns, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    fn back(page: &mut PlayerScreen, ms: u32) -> (Handled, Vec<PlayerReq>) {
-        key_w(page, 0, WCODE_BACK, Edge::Down, ms)
+    fn back(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, ms: u32) -> (Handled, Vec<PlayerReq>) {
+        key_w(ps, page, 0, WCODE_BACK, Edge::Down, ms)
     }
 
     /// A RIGHT tap at `ms`, then OK 100 ms later; returns the instant of the OK and the seeks it
     /// made.
-    fn tap_and_commit(page: &mut PlayerScreen, ms: u32) -> (u32, Vec<PlayerReq>) {
-        key(page, SDLK_RIGHT, Edge::Down, ms);
-        key(page, SDLK_RIGHT, Edge::Up, ms + 20);
+    fn tap_and_commit(ps: &plx_media::route::PlaybackSession, page: &mut PlayerScreen, ms: u32) -> (u32, Vec<PlayerReq>) {
+        key(ps, page, SDLK_RIGHT, Edge::Down, ms);
+        key(ps, page, SDLK_RIGHT, Edge::Up, ms + 20);
         let at = ms + 120;
-        let (_, reqs) = key(page, SDLK_RETURN, Edge::Down, at);
+        let (_, reqs) = key(ps, page, SDLK_RETURN, Edge::Down, at);
         (at, seeks(reqs))
     }
 
@@ -4767,15 +5907,15 @@ mod scrub_ownership_tests {
     #[test]
     fn back_cancels_a_hold_in_progress() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
-        tick(&mut page, 1_400);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
+        tick(&f.session, &mut page, 1_400);
         assert!(page.scrub.ns > 60 * S, "the fixture: the hold has travelled");
 
-        let (handled, reqs) = back(&mut page, 1_500);
+        let (handled, reqs) = back(&f.session, &mut page, 1_500);
         assert_eq!(handled, Handled::Yes);
         assert!(reqs.is_empty(), "BACK cancels: no seek, and not an Exit either: {reqs:?}");
         assert_eq!(page.scrub.ns, -1, "the preview is gone");
@@ -4783,10 +5923,10 @@ mod scrub_ownership_tests {
         assert!(!page.hud.dismissed, "BACK spent itself on the scrub; the transport stays");
 
         // the key coming up, and every frame after: still nothing
-        let (_, reqs) = key(&mut page, SDLK_RIGHT, Edge::Up, 1_520);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_520);
         let mut all = seeks(reqs);
         for t in [1_600, 2_500, 9_000] {
-            all.extend(seeks(tick(&mut page, t).1));
+            all.extend(seeks(tick(&f.session, &mut page, t).1));
         }
         assert!(all.is_empty(), "a cancelled hold never commits: {all:?}");
     }
@@ -4796,17 +5936,17 @@ mod scrub_ownership_tests {
     #[test]
     fn back_cancels_a_pending_target() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         for at in [1_200, 30_000] {
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
-            let (_, reqs) = back(&mut page, at);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
+            let (_, reqs) = back(&f.session, &mut page, at);
             assert!(reqs.is_empty(), "BACK at {at} ms: {reqs:?}");
             assert_eq!(page.scrub.ns, -1);
             assert!(!page.hud.dismissed, "BACK spent itself on the target; the transport stays");
-            let (_, reqs) = tick(&mut page, at + input::HUD_LINGER_MS + 50);
+            let (_, reqs) = tick(&f.session, &mut page, at + input::HUD_LINGER_MS + 50);
             assert!(seeks(reqs).is_empty(), "nothing is left to commit");
         }
     }
@@ -4816,17 +5956,17 @@ mod scrub_ownership_tests {
     #[test]
     fn back_cancels_a_seated_drag() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
         let (mx, my) = on_the_bar(0.75);
-        pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
+        pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
         assert!(page.scrub.drag && page.scrub.ns > 0, "the fixture: a drag is seated");
 
-        let (_, reqs) = back(&mut page, 1_100);
+        let (_, reqs) = back(&f.session, &mut page, 1_100);
         assert!(reqs.is_empty());
         assert!(!page.scrub.drag && page.scrub.ns == -1);
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 1_150);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_150);
         assert!(seeks(reqs).is_empty(), "the release has nothing left to commit");
     }
 
@@ -4834,13 +5974,16 @@ mod scrub_ownership_tests {
     #[test]
     fn a_second_back_after_a_cancel_has_its_normal_meaning() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
+        let f = Fixture::new(false);
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        back(&mut page, 1_100);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        back(&f.session, &mut page, 1_100);
         assert!(!page.hud.dismissed);
-        let (_, reqs) = back(&mut page, 1_200);
-        assert!(reqs.is_empty() && page.hud.dismissed, "hide the transport: {reqs:?}");
+        let (_, reqs) = back(&f.session, &mut page, 1_200);
+        assert!(page.hud.dismissed);
+        assert!(matches!(reqs.as_slice(), [PlayerReq::BackCursor {
+            change: crate::registry::BackCursorChange::Hide, ..
+        }]));
     }
 
     /// **A commit is final: BACK afterwards is BACK's ordinary meaning** — hide the transport —
@@ -4849,39 +5992,39 @@ mod scrub_ownership_tests {
     #[test]
     fn back_after_a_commit_has_its_normal_meaning_and_seeks_nowhere() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
-        let (at, commit) = tap_and_commit(&mut page, 1_000);
+        let (at, commit) = tap_and_commit(&f.session, &mut page, 1_000);
         assert_eq!(commit, vec![PlayerReq::SeekTo(60 * S)]);
-        playhead(60 * S); // the seek landed
-        let (handled, reqs) = back(&mut page, at + 1_000);
+        f.playhead(60 * S); // the seek landed
+        let (handled, reqs) = back(&f.session, &mut page, at + 1_000);
         assert_eq!(handled, Handled::Yes);
         assert!(seeks(reqs.clone()).is_empty(), "no jump back after a key commit: {reqs:?}");
         assert!(page.hud.dismissed, "BACK hides the transport");
 
         // a HOLD's commit is no different
-        playhead(20 * S);
+        f.playhead(20 * S);
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
-        tick(&mut page, 1_400);
-        key(&mut page, SDLK_RIGHT, Edge::Up, 1_420);
-        tick(&mut page, 1_420 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
+        tick(&f.session, &mut page, 1_400);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_420);
+        tick(&f.session, &mut page, 1_420 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1);
         let at = 3_000;
-        assert_eq!(seeks(key(&mut page, SDLK_RETURN, Edge::Down, at).1).len(), 1, "the fixture: OK committed the hold");
-        playhead(30 * S);
-        let (_, reqs) = back(&mut page, at + 1_000);
+        assert_eq!(seeks(key(&f.session, &mut page, SDLK_RETURN, Edge::Down, at).1).len(), 1, "the fixture: OK committed the hold");
+        f.playhead(30 * S);
+        let (_, reqs) = back(&f.session, &mut page, at + 1_000);
         assert!(seeks(reqs.clone()).is_empty(), "no jump back after a hold's commit: {reqs:?}");
         assert!(page.hud.dismissed);
 
         let mut page = page_on_the_bar();
         let (mx, my) = on_the_bar(0.9);
-        pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 10_000);
+        pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 10_000);
         let target = page.scrub.ns;
-        assert_eq!(seeks(key(&mut page, SDLK_RETURN, Edge::Up, 10_080).1), vec![PlayerReq::CommitSeek(target)]);
-        playhead(target);
-        let (_, reqs) = back(&mut page, 11_000);
+        assert_eq!(seeks(key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 10_080).1), vec![PlayerReq::CommitSeek(target)]);
+        f.playhead(target);
+        let (_, reqs) = back(&f.session, &mut page, 11_000);
         assert!(seeks(reqs.clone()).is_empty(), "no jump back after a drag's release: {reqs:?}");
         assert!(page.hud.dismissed, "BACK hides the transport");
     }
@@ -4890,12 +6033,12 @@ mod scrub_ownership_tests {
     #[test]
     fn back_on_a_hidden_transport_after_a_commit_leaves() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
-        let (at, _) = tap_and_commit(&mut page, 1_000);
-        page.hud.visible_at_press = false; // the transport is not on screen at the press
-        let (_, reqs) = back(&mut page, at + 500);
+        let (at, _) = tap_and_commit(&f.session, &mut page, 1_000);
+        page.hud.dismissed = true; // the transport is not on screen at the press
+        let (_, reqs) = back(&f.session, &mut page, at + 500);
         assert_eq!(reqs, vec![PlayerReq::Exit], "an ordinary BACK over a bare picture: {reqs:?}");
     }
 
@@ -4907,22 +6050,22 @@ mod scrub_ownership_tests {
     fn taps_move_the_target_and_commit_nothing() {
         for paused in [false, true] {
             let _g = plx_base::testlock::serial();
-            let _f = Fixture::new(paused);
-            playhead(50 * S);
+            let mut f = Fixture::new(paused);
+            f.playhead(50 * S);
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
             let mut all = Vec::new();
-            for t in [1_020 + plx_appkit::player_hud::TAP_COMMIT_MS + 1, 3_000, 20_000, 120_000] {
-                all.extend(seeks(tick(&mut page, t).1));
+            for t in [1_020 + plx_appkit::player_hud::TAP_COMMIT_MS + 1, 3_000, 20_000, 129_999] {
+                all.extend(seeks(tick(&f.session, &mut page, t).1));
             }
             assert!(all.is_empty(), "paused {paused}: no timer commits a target: {all:?}");
             assert_eq!(page.scrub.ns, 60 * S, "paused {paused}: the target is still pending");
 
-            key(&mut page, SDLK_RIGHT, Edge::Down, 130_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 130_020);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 130_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 130_020);
             assert_eq!(page.scrub.ns, 70 * S, "the second tap goes on from the target, not the playhead");
-            tick(&mut page, 200_000);
+            tick(&f.session, &mut page, 200_000);
             assert_eq!(page.scrub.ns, 70 * S);
         }
     }
@@ -4934,17 +6077,17 @@ mod scrub_ownership_tests {
     #[test]
     fn a_pending_target_keeps_the_transport_up_while_the_film_plays() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
-        let cx = cx();
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
+        let cx = cx(&f.session);
         let mut all = Vec::new();
         let mut t = 1_020;
         while t < 61_000 {
             t += 16;
-            all.extend(seeks(tick(&mut page, t).1));
+            all.extend(seeks(tick(&f.session, &mut page, t).1));
             assert!(
                 page.hud.visible(TestHost::session(&cx), t, false),
                 "{t} ms: the transport was dropped from under a pending target",
@@ -4954,7 +6097,7 @@ mod scrub_ownership_tests {
         assert_eq!(page.scrub.ns, 60 * S);
 
         // once the target is taken, the transport lingers and then goes, as it always did
-        key(&mut page, SDLK_RETURN, Edge::Down, t);
+        key(&f.session, &mut page, SDLK_RETURN, Edge::Down, t);
         assert!(!page.hud.visible(TestHost::session(&cx), t + 20_000, false));
     }
 
@@ -4964,18 +6107,18 @@ mod scrub_ownership_tests {
     fn a_hold_leaves_its_target_pending_on_release() {
         for paused in [false, true] {
             let _g = plx_base::testlock::serial();
-            let _f = Fixture::new(paused);
-            playhead(50 * S);
+            let mut f = Fixture::new(paused);
+            f.playhead(50 * S);
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
-            tick(&mut page, 1_400);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Repeat, 1_050);
+            tick(&f.session, &mut page, 1_400);
             let travelled = page.scrub.ns;
             assert!(travelled > 60 * S, "the fixture: the hold travelled");
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_420);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_420);
             let mut all = Vec::new();
             for t in [1_420 + plx_appkit::player_hud::SCRUB_RELEASE_DEBOUNCE_MS + 1, 5_000, 60_000] {
-                all.extend(seeks(tick(&mut page, t).1));
+                all.extend(seeks(tick(&f.session, &mut page, t).1));
             }
             assert!(all.is_empty(), "paused {paused}: {all:?}");
             assert_eq!(page.scrub.ns, travelled, "the target waits for OK or PLAY");
@@ -4991,35 +6134,35 @@ mod scrub_ownership_tests {
         use plx_ui::consts::{WCODE_PAUSE, WCODE_PLAY, WCODE_PLAYPAUSE};
         for paused in [false, true] {
             let _g = plx_base::testlock::serial();
-            let _f = Fixture::new(paused);
-            playhead(50 * S);
+            let mut f = Fixture::new(paused);
+            f.playhead(50 * S);
             let pending = || {
                 let mut page = page_on_the_bar();
-                key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-                key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
+                key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+                key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
                 assert_eq!(page.scrub.ns, 60 * S);
                 page
             };
             let mut page = pending();
-            let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Down, 2_000);
+            let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Down, 2_000);
             assert_eq!(reqs, vec![PlayerReq::SeekTo(60 * S)], "paused {paused}: OK: seek and resume, nothing else");
             assert_eq!(page.scrub.ns, -1);
 
             for wcode in [WCODE_PLAY, WCODE_PLAYPAUSE] {
                 let mut page = pending();
-                let (_, reqs) = key_w(&mut page, 0, wcode, Edge::Down, 2_000);
+                let (_, reqs) = key_w(&f.session, &mut page, 0, wcode, Edge::Down, 2_000);
                 assert_eq!(reqs, vec![PlayerReq::SeekTo(60 * S)], "paused {paused}: wcode {wcode}");
                 assert_eq!(page.scrub.ns, -1);
             }
 
             // the key coming up afterwards, and every frame after, adds nothing
-            let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 2_050);
+            let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 2_050);
             let mut all = seeks(reqs);
-            all.extend(seeks(tick(&mut page, 2_500).1));
+            all.extend(seeks(tick(&f.session, &mut page, 2_500).1));
             assert!(all.is_empty(), "{all:?}");
 
             let mut page = pending();
-            key_w(&mut page, 0, WCODE_PAUSE, Edge::Down, 2_000);
+            key_w(&f.session, &mut page, 0, WCODE_PAUSE, Edge::Down, 2_000);
             assert_eq!(page.scrub.ns, 60 * S, "paused {paused}: PAUSE leaves the target alone");
         }
     }
@@ -5030,12 +6173,12 @@ mod scrub_ownership_tests {
     #[test]
     fn the_toggle_play_command_takes_a_pending_target_exactly_as_the_play_keys_do() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let pending = || {
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
             assert_eq!(page.scrub.ns, 60 * S);
             page
         };
@@ -5056,12 +6199,12 @@ mod scrub_ownership_tests {
     fn back_drops_a_pending_target_without_a_seek() {
         for paused in [false, true] {
             let _g = plx_base::testlock::serial();
-            let _f = Fixture::new(paused);
-            playhead(50 * S);
+            let mut f = Fixture::new(paused);
+            f.playhead(50 * S);
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
-            let (_, reqs) = back(&mut page, 5_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
+            let (_, reqs) = back(&f.session, &mut page, 5_000);
             assert!(reqs.is_empty(), "no seek: {reqs:?}");
             assert_eq!(page.scrub.ns, -1);
             assert!(!page.hud.dismissed);
@@ -5075,12 +6218,12 @@ mod scrub_ownership_tests {
     fn whatever_else_takes_the_page_cancels_the_target_and_never_commits_it() {
         use plx_ui::consts::{SDLK_DOWN, SDLK_UP};
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(false);
-        playhead(50 * S);
+        let mut f = Fixture::new(false);
+        f.playhead(50 * S);
         let pending = || {
             let mut page = page_on_the_bar();
-            key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-            key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+            key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
             assert_eq!(page.scrub.ns, 60 * S, "the fixture: a target is pending");
             page
         };
@@ -5088,7 +6231,7 @@ mod scrub_ownership_tests {
             assert_eq!(page.scrub.ns, -1, "{what}: the target is cancelled");
             let mut all = Vec::new();
             for t in [1_500, 3_000, 30_000] {
-                all.extend(seeks(tick(page, t).1));
+                all.extend(seeks(tick(&f.session, page, t).1));
             }
             assert!(all.is_empty(), "{what}: never committed: {all:?}");
         };
@@ -5100,7 +6243,7 @@ mod scrub_ownership_tests {
         }
         for sym in [SDLK_UP, SDLK_DOWN] {
             let mut page = pending();
-            let mut rig = Rig::on(&page, ENTRY);
+            let mut rig = Rig::on_session(&page, ENTRY, &f.session);
             let (_, reqs) = rig.key(&mut page, sym, 0, Edge::Down, 1_100);
             assert!(seeks(reqs).is_empty());
             assert_ne!(page.hud.nav.focus, GROUP_SCRUB, "the fixture: the key left the scrubber");
@@ -5113,7 +6256,7 @@ mod scrub_ownership_tests {
         {
             let mut out = Vec::new();
             let mut present = plx_machine::present::Present::new();
-            page.arm_control_row(&mut Effects::<TestHost>::new(&mut out, MachineId::Instance(INST), &mut present));
+            page.arm_control_row(player_hud::control_elem(page.hud.nav.btn), &mut Effects::<TestHost>::new(&mut out, MachineId::Instance(INST), &mut present));
         }
         settled(&mut page, "the control row's press");
         let mut page = pending();
@@ -5128,13 +6271,13 @@ mod scrub_ownership_tests {
     fn a_drag_release_commits_a_playing_film_plays_on_and_a_paused_one_stays_paused() {
         for paused in [false, true] {
             let _g = plx_base::testlock::serial();
-            let _f = Fixture::new(paused);
-            playhead(50 * S);
+            let mut f = Fixture::new(paused);
+            f.playhead(50 * S);
             let mut page = page_on_the_bar();
             let (mx, my) = on_the_bar(0.75);
-            pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
+            pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
             let target = page.scrub.ns;
-            let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 1_080);
+            let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_080);
             assert_eq!(reqs, vec![PlayerReq::CommitSeek(target)], "paused {paused}: one request, not a resuming one");
         }
     }
@@ -5145,18 +6288,18 @@ mod scrub_ownership_tests {
     #[test]
     fn a_paused_drag_commits_and_stays_paused_and_back_cancels_it() {
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(true);
-        playhead(50 * S);
+        let mut f = Fixture::new(true);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
         let (mx, my) = on_the_bar(0.75);
-        pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
+        pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
         let target = page.scrub.ns;
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Up, 1_080);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Up, 1_080);
         assert_eq!(reqs, vec![PlayerReq::CommitSeek(target)], "one request, and not a resuming one");
 
         let mut page = page_on_the_bar();
-        pointer(&mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
-        let (_, reqs) = back(&mut page, 1_040);
+        pointer(&f.session, &mut page, InputKind::Click { x: mx, y: my, hit: Some(player_hud::ELEM_SCRUB) }, 1_000);
+        let (_, reqs) = back(&f.session, &mut page, 1_040);
         assert!(reqs.is_empty() && page.scrub.ns == -1 && !page.scrub.drag);
     }
 
@@ -5167,20 +6310,20 @@ mod scrub_ownership_tests {
     fn a_pending_target_survives_the_film_being_paused_or_resumed_another_way() {
         use std::sync::atomic::Ordering::Relaxed;
         let _g = plx_base::testlock::serial();
-        let _f = Fixture::new(true);
-        playhead(50 * S);
+        let mut f = Fixture::new(true);
+        f.playhead(50 * S);
         let mut page = page_on_the_bar();
-        key(&mut page, SDLK_RIGHT, Edge::Down, 1_000);
-        key(&mut page, SDLK_RIGHT, Edge::Up, 1_020);
-        tick(&mut page, 2_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Down, 1_000);
+        key(&f.session, &mut page, SDLK_RIGHT, Edge::Up, 1_020);
+        tick(&f.session, &mut page, 2_000);
         assert_eq!(page.scrub.ns, 60 * S);
-        plx_media::player::TX.paused.store(false, Relaxed);
-        tick(&mut page, 2_100);
+        plx_play_feed::shared::FEED_TX.paused.store(false, Relaxed);
+        tick(&f.session, &mut page, 2_100);
         assert_eq!(page.scrub.ns, 60 * S, "resumed: the target stays");
-        plx_media::player::TX.paused.store(true, Relaxed);
-        tick(&mut page, 2_200);
+        plx_play_feed::shared::FEED_TX.paused.store(true, Relaxed);
+        tick(&f.session, &mut page, 2_200);
         assert_eq!(page.scrub.ns, 60 * S, "paused again: the target stays");
-        let (_, reqs) = key(&mut page, SDLK_RETURN, Edge::Down, 2_300);
+        let (_, reqs) = key(&f.session, &mut page, SDLK_RETURN, Edge::Down, 2_300);
         assert_eq!(reqs, vec![PlayerReq::SeekTo(60 * S)]);
     }
 }
@@ -5198,8 +6341,12 @@ mod repair_confirmation_tests {
         type Init = plx_ui::fixture::FixtureArg;
         type Memory = crate::registry::PageMemory;
     }
+    impl crate::registry::ScreenInputsLike for TestHost {
+        fn screen_inputs<'a>(_: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { super::overlay_tests::retained_inputs_fixture() }
+    }
     impl PlayerLike for TestHost {
         fn session<'a>(cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession { cx.views }
+        fn transport_paused(_cx: &Cx<'_, Self>) -> bool { false }
     }
     thread_local! {
         static TEST_METADATA: std::cell::UnsafeCell<plx_data::stores::metadata::MetadataStore> =
@@ -5215,11 +6362,13 @@ mod repair_confirmation_tests {
     }
     fn context(ps: &plx_media::route::PlaybackSession, elem: Option<u32>) -> Cx<'_, TestHost> {
         let mut cx = Cx { views: ps, tick: Tick::default(), measure: &plx_ui::fixture::FixtureMeasure,
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             focus: Default::default(), press: Default::default(), owner: InputOwner::Entry(EntryId(1)) };
         cx.focus.current = elem.map(|elem| FocusKey { entry: EntryId(1), elem });
         cx
     }
     fn deliver(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, elem: Option<u32>, ev: ScreenEvent<TestHost>) -> Vec<PlayerReq> {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
         let mut out = Vec::new();
         let mut present = plx_machine::present::Present::new();
         page.step(&ev, &context(ps, elem), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
@@ -5244,14 +6393,13 @@ mod repair_confirmation_tests {
         let _g = plx_base::testlock::serial();
         // The `failtest` trigger is armed in a PRIVATE trigger root, never in the shared runtime
         // root: that is the bare `/tmp` on a host test run, and another process's player tests
-        // read `plxnative-failtest` there (`player_hud::busy`), so arming it for the length of this
+        // read `plxnative-failtest` there (`app::player_presentation::capture_failure`), so arming it for the length of this
         // test turned their click on the picture into a click on a failed playback.
         plx_base::devtrig::with_private_triggers(|| {
-            let path = plx_base::devtrig::path("failtest");
-            std::fs::write(&path, "jail").unwrap();
+            plx_base::devtrig::write_test_file("failtest", "jail");
             let mut ps = plx_media::route::PlaybackSession::IDLE;
             plx_media::route::reset_player_control_for_test(&ps);
-            let hardware_verdict = plx_platform::tv::sandbox::blocks_native_video();
+            let hardware_verdict = plx_os::tv::native_video::blocked();
             plx_media::player::failure_fixture(&mut ps);
             let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
             assert!(deliver(&mut page, &ps, None, key_event(consts::SDLK_RETURN, 0)).is_empty());
@@ -5259,11 +6407,11 @@ mod repair_confirmation_tests {
             assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 })).is_empty());
             assert!(page.repair_alert.is_open(), "Tick must not retire the jail fixture confirmation");
             assert!(ps.jail_load_blocked);
-            assert_eq!(plx_platform::tv::sandbox::blocks_native_video(), hardware_verdict, "the fixture must not alter the cached hardware verdict");
+            assert_eq!(plx_os::tv::native_video::blocked(), hardware_verdict, "the fixture must not alter the cached hardware verdict");
             ps.jail_load_blocked = false;
             deliver(&mut page, &ps, None, ScreenEvent::Tick(Tick { ms: 32, dt_us: 16_000 }));
             assert!(!page.repair_alert.is_open(), "retiring the session still closes its confirmation");
-            std::fs::write(&path, "tv").unwrap();
+            plx_base::devtrig::write_test_file("failtest", "tv");
             plx_media::player::failure_fixture(&mut ps);
             assert!(!ps.jail_load_blocked, "other failure fixtures must not claim a jail refusal");
         });
@@ -5282,11 +6430,288 @@ mod repair_confirmation_tests {
         let from = Placed { rect: Rect::FULL, rest_rect: Rect::FULL, clip: Rect::FULL, index: None };
         assert_eq!(Focusable::<TestHost>::seat(&page, GROUP_REPAIR, from, &cx).elem, REPAIR_CANCEL);
         assert!(matches!(Focusable::<TestHost>::neighbour(&page, FocusKey { entry: EntryId(1), elem: REPAIR_CANCEL }, Dir::Right, &cx), Step::Move(FocusKey { elem: REPAIR_CONFIRM, .. })));
+        // the confirmation hides the HUD, and its two answers have ids
+        plx_ui::a11y::conformance::<TestHost, _>(&page, &cx);
+        for (id, elem) in [("repair.cancel", REPAIR_CANCEL), ("repair.confirm", REPAIR_CONFIRM)] {
+            let path = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+            assert_eq!(Focusable::<TestHost>::a11y_find(&page, &path, &cx), Some(elem), "{id}");
+        }
+        let scrub = plx_ui::a11y::A11yPath::parse_relative("scrub").expect("a well-formed path");
+        assert_eq!(Focusable::<TestHost>::a11y_find(&page, &scrub, &cx), None, "the confirmation holds the HUD");
         let req = deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
         assert_eq!(req, vec![PlayerReq::RepairSandbox]);
         assert!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))).is_empty());
         page.repair_alert.close();
     }
+    fn deliver_app(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, elem: Option<u32>, ev: ScreenEvent<TestHost>) -> Vec<AppFx> {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        page.step(&ev, &context(ps, elem), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
+        out.into_iter().filter_map(|e| match e.fx { Fx::App(app) => Some(app), _ => None }).collect()
+    }
+    fn room(host: bool) -> plx_appkit::watch_party::PartyView {
+        use plx_appkit::watch_party::{Here, PartyView, Person, Phase, RoomMedia};
+        let person = |name: &str, host: bool| Person { peer: name.to_lowercase(), name: name.to_owned(), you: false, host, status: None };
+        PartyView {
+            phase: Phase::Room,
+            code: "K7M-Q2X".to_owned(),
+            host,
+            people: vec![person("Anna", !host), person("Sam", host)],
+            media: Some(RoomMedia { title: "Sintel".to_owned(), year: None, episode: None, duration_ms: None }),
+            here: Here::Watching,
+            attached: true,
+            ..PartyView::default()
+        }
+    }
+    fn tick(ms: u32) -> ScreenEvent<TestHost> {
+        ScreenEvent::Tick(Tick { ms, dt_us: 16_000 })
+    }
+
+    #[test]
+    fn a_host_watching_with_others_is_asked_before_leaving_and_a_guest_is_not() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        assert!(deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP)).is_empty(), "no exit yet");
+        assert!(page.repair_alert.is_open());
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+        assert_eq!(page.repair_alert.choice(), plx_ui::decision_alert::Choice::Cancel, "Keep watching is seated");
+        assert!(page.repair_alert.last_is_note(), "the way to keep it playing is the note");
+        let cx = context(&ps, Some(REPAIR_CANCEL));
+        plx_ui::a11y::conformance::<TestHost, _>(&page, &cx);
+        for (id, elem) in [("room.keep_watching", REPAIR_CANCEL), ("room.leave", REPAIR_CONFIRM)] {
+            let path = plx_ui::a11y::A11yPath::parse_relative(id).expect("a well-formed path");
+            assert_eq!(Focusable::<TestHost>::a11y_find(&page, &path, &cx), Some(elem), "{id}");
+        }
+        deliver(&mut page, &ps, None, tick(32));
+        assert!(page.repair_alert.is_open(), "a Tick does not retire a room's question");
+        assert_eq!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))), vec![PlayerReq::Exit]);
+
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut guest = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut guest, &ps, None, tick(16));
+        assert_eq!(deliver(&mut guest, &ps, None, key_event(0, consts::WCODE_STOP)), vec![PlayerReq::Exit], "a guest leaves alone");
+        assert!(!guest.repair_alert.is_open());
+    }
+
+    #[test]
+    fn keep_watching_stays_and_back_answers_it() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP));
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::PressCommit(PressId(1))).is_empty());
+        assert!(!page.repair_alert.is_open());
+        deliver(&mut page, &ps, None, key_event(0, consts::WCODE_STOP));
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), key_event(0, consts::WCODE_BACK)).is_empty(), "Back is Keep watching");
+        assert!(!page.repair_alert.is_open());
+        deliver(&mut page, &ps, None, ScreenEvent::Tick(Tick { ms: 2_000, dt_us: 2_000_000 }));
+        assert_eq!(page.room_ask, None, "a closed question is forgotten");
+        for _ in 0..3 {
+            assert!(deliver(&mut page, &ps, None, key_event(0, consts::WCODE_BACK)).iter().all(|req| *req != PlayerReq::Exit), "Back asks too");
+            if page.repair_alert.is_open() { break; }
+        }
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+        let mut armed = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut armed, &ps, None, tick(16));
+        armed.hud.exit_armed = true;
+        armed.hud.dismissed = true;
+        assert!(deliver(&mut armed, &ps, None, key_event(0, consts::WCODE_BACK)).iter().all(|req| *req != PlayerReq::Exit), "an armed Back asks too");
+        assert_eq!(armed.room_ask, Some(plx_appkit::watch_party::RoomAsk::StopForEveryone));
+    }
+
+    #[test]
+    fn a_panel_s_question_rises_on_the_player_s_card() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::{RoomAsk, WatchPartyReq};
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(true));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        let ask = RoomAsk::MakeHost { peer: "anna".to_owned(), name: "Anna".to_owned() };
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(ask.clone())));
+        assert_eq!(page.room_ask, Some(ask));
+        assert!(page.repair_alert.is_open());
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::MakeHost { peer })] if peer == "anna"), "{}", answered.len());
+    }
+
+    #[test]
+    fn a_room_question_waits_behind_the_repair_question() {
+        let _g = plx_base::testlock::serial();
+        let ps = blocked();
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, key_event(consts::SDLK_RETURN, 0));
+        assert!(page.repair_alert.is_open());
+        assert!(!page.repair_alert.last_is_note());
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { gone: true, ..room(false) });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, None, "the repair question stays");
+        assert_eq!(deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1))), vec![PlayerReq::RepairSandbox]);
+        page.repair_alert.close();
+    }
+
+    #[test]
+    fn the_host_ending_the_room_pauses_a_guest_and_says_where() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.playpos_ns = 446_000_000_000;
+        deliver(&mut page, &ps, None, tick(16));
+        let ended = plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        };
+        super::overlay_tests::publish_party_fixture(ended);
+        assert_eq!(deliver(&mut page, &ps, None, tick(32)), vec![PlayerReq::Transport(Some(false))]);
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }));
+        assert_eq!(page.repair_alert.answers(), plx_ui::decision_alert::Answers::One);
+        assert!(page.repair_alert.body_for_test()[0].contains("7:26"), "{:?}", page.repair_alert.body_for_test());
+        assert!(deliver(&mut page, &ps, Some(REPAIR_CANCEL), ScreenEvent::PressCommit(PressId(1))).is_empty());
+    }
+
+    fn repaints(page: &mut PlayerScreen, ps: &plx_media::route::PlaybackSession, ev: ScreenEvent<TestHost>) -> bool {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let before = present.damage_epoch();
+        page.step(&ev, &context(ps, None), &mut Effects::new(&mut out, MachineId::Instance(InstanceId(1)), &mut present));
+        present.damage_epoch() != before
+    }
+
+    #[test]
+    fn a_question_the_room_raises_is_painted_the_frame_it_opens() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        assert!(!repaints(&mut page, &ps, tick(24)), "a quiet tick paints nothing");
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(repaints(&mut page, &ps, tick(32)), "the room's end");
+        assert!(page.repair_alert.visible());
+
+        let mut panel = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        super::overlay_tests::publish_party_fixture(room(true));
+        deliver(&mut panel, &ps, None, tick(16));
+        assert!(!repaints(&mut panel, &ps, tick(24)));
+        let ask = ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice));
+        assert!(repaints(&mut panel, &ps, ask), "a question the room panel hands over");
+        assert!(panel.repair_alert.visible());
+    }
+
+    #[test]
+    fn a_room_question_waits_for_the_repair_question_to_close() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        page.model.playpos_ns = 446_000_000_000;
+        deliver(&mut page, &ps, None, tick(16));
+        page.repair_alert.open_with_body(plx_os::i18n::msg::widgets_repair_question_c(), plx_os::i18n::msg::widgets_repair_body());
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Ended),
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        assert!(deliver(&mut page, &ps, None, tick(32)).is_empty(), "the repair question keeps the screen");
+        assert_eq!(page.room_ask, None);
+        page.repair_alert.close();
+        assert_eq!(deliver(&mut page, &ps, None, tick(48)), vec![PlayerReq::Transport(Some(false))]);
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Ended { by: "Anna".to_owned() }), "then the room's end is told");
+    }
+
+    #[test]
+    fn play_anyway_names_the_copy_it_plays() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        let mut view = room(false);
+        super::overlay_tests::publish_party_fixture(view.clone());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        view.here = plx_appkit::watch_party::Here::Mismatch { delta_ms: 20_000 };
+        view.chosen_key = Some("11571".to_owned());
+        super::overlay_tests::publish_party_fixture(view);
+        deliver(&mut page, &ps, None, tick(32));
+        assert!(matches!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { .. })));
+        let cx = context(&ps, None);
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CONFIRM, &cx).and_then(|a| a.subject).as_deref(), Some("11571"));
+        assert_eq!(Focusable::<TestHost>::a11y(&page, &REPAIR_CANCEL, &cx).and_then(|a| a.subject), None, "Don't play plays nothing");
+    }
+
+    #[test]
+    fn the_notice_s_continue_brings_the_room_panel_back() {
+        let _g = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView::default());
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        deliver(&mut page, &ps, None, ScreenEvent::App(AppMsg::PlayerAskRoom(plx_appkit::watch_party::RoomAsk::Notice)));
+        let answered = deliver(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert_eq!(answered, vec![PlayerReq::OpenOverlay(overlay::OverlayKind::WatchParty)]);
+    }
+
+    #[test]
+    fn a_mismatch_in_the_player_accepts_then_watches_once_the_copy_is_chosen() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::{Here, WatchPartyReq};
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { here: Here::Mismatch { delta_ms: -134_000 }, attached: false, ..room(false) });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Mismatch { delta_ms: -134_000 }));
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::AcceptMismatch)]), "{}", answered.len());
+        let waiting = deliver_app(&mut page, &ps, None, tick(48));
+        assert!(!waiting.iter().any(|fx| matches!(fx, AppFx::Loop(crate::registry::LoopReq::WatchWithRoom))), "not before the copy is chosen");
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView { here: Here::Away, attached: false, ..room(false) });
+        let chosen = deliver_app(&mut page, &ps, None, tick(64));
+        assert_eq!(chosen.iter().filter(|fx| matches!(fx, AppFx::Loop(crate::registry::LoopReq::WatchWithRoom))).count(), 1);
+        assert!(deliver_app(&mut page, &ps, None, tick(80)).iter().all(|fx| !matches!(fx, AppFx::Loop(_))), "once");
+    }
+
+    #[test]
+    fn a_room_gone_while_away_offers_rejoin_with_its_code() {
+        let _g = plx_base::testlock::serial();
+        use plx_appkit::watch_party::WatchPartyReq;
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        plx_media::route::reset_player_control_for_test(&ps);
+        super::overlay_tests::publish_party_fixture(room(false));
+        let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
+        deliver(&mut page, &ps, None, tick(16));
+        super::overlay_tests::publish_party_fixture(plx_appkit::watch_party::PartyView {
+            phase: plx_appkit::watch_party::Phase::Ended(plx_appkit::watch_party::Ending::Expired),
+            code: "K7M-Q2X".to_owned(),
+            gone: true,
+            ..plx_appkit::watch_party::PartyView::default()
+        });
+        deliver(&mut page, &ps, None, tick(32));
+        assert_eq!(page.room_ask, Some(plx_appkit::watch_party::RoomAsk::Gone { code: "K7M-Q2X".to_owned() }));
+        let answered = deliver_app(&mut page, &ps, Some(REPAIR_CONFIRM), ScreenEvent::PressCommit(PressId(1)));
+        assert!(matches!(answered.as_slice(), [AppFx::WatchParty(WatchPartyReq::Rejoin { code })] if code == "K7M-Q2X"), "{}", answered.len());
+    }
+
     #[test]
     fn back_then_stale_commit_and_underlying_click_cannot_repair_or_reopen() {
         let _g = plx_base::testlock::serial();
@@ -5305,7 +6730,7 @@ mod repair_confirmation_tests {
     /// `player` may not name `screens`. The attempt is the `Player` machine's, not the screen's.
     #[test]
     fn repair_survives_screen_and_session_recreation_and_rejects_stale_completions() {
-        use plx_platform::tv::sandbox::{Failure, State};
+        use plx_os::tv::native_video::{Failure, State};
         let mut player = plx_media::player::machine::Player::new();
         let token = player.repair.begin(true).unwrap();
         assert!(!player.repair.complete(token + 1, Ok(())));
@@ -5321,10 +6746,10 @@ mod repair_confirmation_tests {
     #[test]
     fn accepted_attempt_hides_forward_action_after_screen_recreation() {
         let _g = plx_base::testlock::serial();
-        for state in [plx_platform::tv::sandbox::State::Running, plx_platform::tv::sandbox::State::Repaired, plx_platform::tv::sandbox::State::Failed(plx_platform::tv::sandbox::Failure::Timeout)] {
+        for state in [plx_os::tv::native_video::State::Running, plx_os::tv::native_video::State::Repaired, plx_os::tv::native_video::State::Failed(plx_os::tv::native_video::Failure::Timeout)] {
             let mut ps = blocked(); ps.repair_status = state;
             plx_media::route::reset_player_control_for_test(&ps);
-            let row = plx_appkit::player_hud::FailureReadout::now(&ps).actions().to_vec();
+            let row = super::overlay_tests::failure_fixture(&ps).actions().to_vec();
             assert!(!row.contains(&plx_media::player::FailureAction::Repair), "{state:?}: {row:?}");
             let mut page = PlayerScreen::new(EntryId(1), plx_appkit::player_hud::loaded::classic_for_test());
             // OK performs the row's first control, which is no longer the repair question: with
@@ -5349,11 +6774,12 @@ mod caption_order_tests {
 
     fn cx() -> Cx<'static, TestHost> {
         Cx {
-            views: (),
+            views: plx_media::route::idle_session_for_test(),
             tick: Tick::default(),
             measure: &FixtureMeasure,
             focus: Default::default(),
             press: Default::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             owner: InputOwner::Entry(ENTRY),
         }
     }
@@ -5429,6 +6855,78 @@ mod automatic_marker_tests {
     use plx_machine::machine::{InputEvent, MachineId, Source, Tick};
     use plx_plex::plex::session::MarkerSkipMode::Automatic;
 
+    fn presented(message: AppMsg) -> ScreenEvent<TestHost> {
+        ScreenEvent::Presented(plx_machine::machine::PresentationAuthority::default()
+            .receipt(1, EntryId(42), InstanceId(3), message))
+    }
+
+    #[test]
+    fn actual_player_draw_does_not_mutate_logical_watch_or_timer() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, _, _) = page();
+        page.drawn_watch = None;
+        let session = super::overlay_tests::playback_session(10_000_000_000, 120_000_000_000);
+        let rig = Rig::on_session(&page, EntryId(42), &session);
+        let cx = rig.cx();
+        let mut frame = DrawFrame::new(&cx, plx_ui::Painter::recording());
+        let hash = |page: &PlayerScreen| { let mut c = Canon::new(); page.write(&mut c); c.finish() };
+        let before = hash(&page);
+        plx_ui::record_walk(|| Screen::<TestHost>::draw(&mut page, &mut frame));
+        assert_eq!(hash(&page), before, "actual PlayerScreen draw changed canonical Watch/timer state before any swap or owned delivery");
+    }
+
+    #[test]
+    fn actual_visible_player_paint_reports_typed_watch_without_mutating_it() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, meta, id) = page();
+        page.drawn_watch = None;
+        let session = super::overlay_tests::playback_session(10_000_000_000, 120_000_000_000);
+        let mut rig = Rig::on_session(&page, EntryId(42), &session);
+        let cx = rig.cx();
+        let mut frame = DrawFrame::new(&cx, plx_ui::Painter::root());
+        let before = { let mut c = Canon::new(); page.write(&mut c); c.finish() };
+        plx_ui::draw_census::capture(|| Screen::<TestHost>::draw(&mut page, &mut frame));
+        let after = { let mut c = Canon::new(); page.write(&mut c); c.finish() };
+        assert_eq!(after, before, "even the actual visible paint changes only render evidence");
+        assert_eq!(page.drawn_watch, None);
+        assert!(!page.auto_skip.snapshot().3);
+        let message = frame.take_presentation_for_test().expect("actual visible paint has evidence");
+        assert!(matches!(message, AppMsg::PlayerPresented { watch:Some(got), paired:false } if got == id));
+        assert!(frame.take_presentation_for_test().is_none(), "bounded one-shot render evidence");
+        rig.deliver(&mut page, presented(message));
+        assert_eq!(page.drawn_watch, Some(id));
+        assert!(page.auto_skip.snapshot().3);
+        assert!(step(&mut page, &meta, 1_000_000).is_empty());
+        assert_eq!(page.auto_skip.snapshot().1, 1_000_000);
+        assert!(step(&mut page, &meta, 1_000_000).is_empty());
+        assert_eq!(page.auto_skip.snapshot().1, 1_000_000, "one receipt counts only once");
+    }
+
+    #[test]
+    fn late_or_wrong_offer_presentations_do_not_rearm_or_reinterpret_watch() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, meta, id) = page();
+        page.drawn_watch = None;
+        let mut rig = Rig::on(&page, EntryId(42));
+        for stale in [OfferId { playback: id.playback + 1, ..id },
+            OfferId { scope: id.scope + 1, ..id }, OfferId { entry: id.entry + 1, ..id },
+            OfferId { marker: plx_data::metadata::Marker { end_ms: id.marker.end_ms + 1, ..id.marker }, ..id }] {
+            rig.deliver(&mut page, presented(AppMsg::PlayerPresented { watch:Some(stale), paired:false }));
+            assert_eq!(page.drawn_watch, None);
+            assert!(!page.auto_skip.snapshot().3);
+        }
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerPresented { watch:Some(id), paired:false }));
+        assert_eq!(page.drawn_watch, None, "ordinary App input has no presentation capability");
+        rig.deliver(&mut page, presented(AppMsg::PlayerPresented { watch:Some(id), paired:false }));
+        assert_eq!(page.auto_skip.progress(), 0.0, "presentation zero retains cancellation provenance");
+        rig.deliver(&mut page, presented(AppMsg::PlayerPresented { watch:Some(id), paired:true }));
+        assert_eq!(page.drawn_watch, Some(id), "different slot cannot erase the last real opportunity");
+        page.auto_skip.cancel();
+        rig.deliver(&mut page, presented(AppMsg::PlayerPresented { watch:Some(id), paired:false }));
+        assert!(!page.auto_skip.pending(), "a later presented fact cannot undo cancellation");
+        assert!(step(&mut page, &meta, 10_000_000).is_empty());
+    }
+
     fn page() -> (PlayerScreen, plx_data::stores::metadata::MetadataStore, OfferId) {
         let mut page = PlayerScreen::new(EntryId(42), plx_appkit::player_hud::loaded::classic_for_test());
         let marker = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Intro,
@@ -5440,7 +6938,8 @@ mod automatic_marker_tests {
         page.model.duration_ns = 120_000_000_000; page.model.advancing = true;
         page.slot = player_hud::slot_for_preferences(Some(marker), true, false,
             plx_media::route::NextEpisodeMode::Countdown, page.model.marker_prefs);
-        page.hud.nav.focus = GROUP_ROW; page.hud.nav.btn = 0; page.hud.visible_at_press = true;
+        // the row's initial focus is the slot's primary (`ControlSlot::primary_btn`): the filled timed button
+        page.hud.nav.focus = GROUP_ROW; page.hud.nav.btn = page.slot.primary_btn(); page.hud.visible_at_press = true;
         page.hud.until = 10_000;
         let id = OfferId { scope: 7, entry: 42, playback: 3, marker };
         assert!(step(&mut page, &meta, 0).is_empty());
@@ -5542,7 +7041,7 @@ mod automatic_marker_tests {
                 at: Tick { ms: 2_000, dt_us: 0 }, source: Source::Sdl,
                 kind: InputKind::Click { x: 1_600.0, y: 830.0, hit: Some(player_hud::control_elem(button)) },
             }));
-            assert_eq!(reqs, if button == up_next::BTN_NEXT { vec![PlayerReq::ArmControlRow] } else { vec![] });
+            assert!(reqs.is_empty(), "pointer presses arm dispatcher input, not app requests");
             assert_eq!(page.hud.nav.focus, GROUP_ROW);
             assert_eq!(page.hud.nav.btn, button, "the pointer seats the button it chose");
             assert_eq!(rig.current(), Some(player_hud::control_elem(button)));
@@ -5628,6 +7127,133 @@ mod automatic_marker_tests {
             assert!(!page.auto_skip.pending());
         }
     }
+    /// **One rule for both timed prompts** (owner design): the FILLED button is the action the countdown
+    /// performs when it runs out, it is the row's initial focus, and pressing it performs that action NOW;
+    /// the unfilled button one key to its left (item 0) cancels the countdown. Intro = Watch intro + Skip
+    /// intro; credits = Watch credits + Next episode.
+    #[test]
+    fn the_two_timed_prompts_share_one_filled_action_one_initial_focus_and_one_ok_rule() {
+        let _guard = plx_base::testlock::serial();
+        for credits in [false, true] {
+            let (mut page, meta, id) = if credits { pair() } else { page() };
+            assert_eq!(page.slot.items(), 2, "credits={credits}: the cancel button and the filled action");
+            assert_eq!(page.slot.primary_btn(), up_next::BTN_NEXT, "credits={credits}: focus starts on the filled action");
+            assert_eq!(page.hud.nav.btn, up_next::BTN_NEXT);
+            // the filled button's own press performs the action now, and the deadline can no longer fire it again
+            page.auto_skip.presented();
+            assert!(step(&mut page, &meta, 4_999_000).is_empty());
+            let mut rig = Rig::on(&page, EntryId(42));
+            rig.seat_on(player_hud::control_elem(up_next::BTN_NEXT));
+            let (handled, reqs) = rig.key(&mut page, plx_ui::consts::SDLK_RETURN, 0, Edge::Down, 6_000);
+            assert_eq!((handled, reqs.as_slice()), (Handled::No, &[][..]), "credits={credits}: the engine's press dips the control");
+            let (_, reqs) = rig.deliver(&mut page, ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
+            assert_eq!(reqs, vec![PlayerReq::StandIn], "credits={credits}: OK on the filled button acts now");
+            page.auto_skip.presented();
+            assert!(step(&mut page, &meta, 1_000).is_empty(), "credits={credits}: the deadline does not repeat the press");
+            assert!(!page.accepts_auto_skip(id));
+        }
+        // the unfilled button cancels the countdown instead of acting
+        let (mut page, _, id) = page();
+        let mut rig = Rig::on(&page, EntryId(42));
+        rig.seat_on(player_hud::control_elem(up_next::BTN_CREDITS));
+        let (handled, reqs) = rig.key(&mut page, plx_ui::consts::SDLK_RETURN, 0, Edge::Down, 6_000);
+        assert_eq!((handled, reqs), (Handled::Yes, vec![PlayerReq::CancelAutoSkip(id)]));
+    }
+    /// Reaching for the cancel button is taking hold of the prompt: the countdown stops, as it does on the pair.
+    /// A restore that happens to name Watch is not that reach, and putting the cursor back on Skip
+    /// does not restart a countdown the viewer already refused.
+    #[test]
+    fn arrowing_to_the_intro_watch_button_stops_its_countdown_and_back_to_skip_does_not_restart_it() {
+        let _guard = plx_base::testlock::serial();
+        let (mut page, meta, id) = page();
+        let mut rig = Rig::on(&page, EntryId(42));
+        rig.deliver(&mut page, ScreenEvent::FocusMoved {
+            from: Some(FocusKey { entry: EntryId(42), elem: player_hud::control_elem(up_next::BTN_NEXT) }),
+            to: FocusKey { entry: EntryId(42), elem: player_hud::control_elem(up_next::BTN_CREDITS) },
+            by: By::Restore,
+        });
+        assert!(!page.pair_declined(), "a restore onto Watch is the seat, not the viewer");
+        page.auto_skip.presented();
+        assert!(step(&mut page, &meta, 1_000).is_empty());
+        assert!(!page.pair_declined());
+        rig.deliver(&mut page, ScreenEvent::FocusMoved {
+            from: Some(FocusKey { entry: EntryId(42), elem: player_hud::control_elem(up_next::BTN_NEXT) }),
+            to: FocusKey { entry: EntryId(42), elem: player_hud::control_elem(up_next::BTN_CREDITS) },
+            by: By::Dir,
+        });
+        assert!(page.pair_declined(), "walking onto Watch refuses the countdown");
+        page.hud.nav.btn = up_next::BTN_NEXT;
+        page.auto_skip.presented();
+        assert!(step(&mut page, &meta, 10_000_000).is_empty(), "a refused countdown stays refused");
+        assert!(!page.accepts_auto_skip(id));
+        assert_eq!(page.slot.items(), 2, "…and the filled Skip stays available");
+    }
+    /// The HUD is down and the queue has a previous episode but no successor. The discs' primary
+    /// is Previous, index 0, which on the automatic pair is Watch. The offer must seat Skip, let
+    /// the countdown finish, and seek — a restore onto Previous is not the viewer choosing Watch.
+    #[test]
+    fn a_hidden_intro_with_previous_and_no_next_seats_skip_and_seeks() {
+        let _guard = plx_base::testlock::serial();
+        let mut page = PlayerScreen::new(EntryId(42), plx_appkit::player_hud::loaded::classic_for_test());
+        let marker = plx_data::metadata::Marker {
+            kind: plx_data::metadata::MarkerKind::Intro,
+            start_ms: 35_000,
+            end_ms: 90_000,
+            final_seg: false,
+        };
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        plx_data::metadata::set_playing_markers_for_test(meta.state_mut(), vec![marker]);
+        page.model.marker_prefs = MarkerPrefsView {
+            scope: 7,
+            intro_granted: true,
+            intro: Automatic,
+            ..Default::default()
+        };
+        page.model.controls = player_hud::Controls { previous: true, next: false };
+        page.model.is_episode = true;
+        page.model.playback_id = 3;
+        page.model.playpos_ns = 36_000_000_000;
+        page.model.duration_ns = 1_400_000_000_000;
+        page.model.advancing = true;
+        page.slot = ControlSlot::Discs(page.model.controls);
+        page.hud.nav.focus = GROUP_SCRUB;
+        page.hud.dismissed = true;
+        page.hud.until = 0;
+        assert_eq!(page.row_primary(), up_next::BTN_CREDITS, "control: the discs park on Previous, index 0");
+
+        let offer = player_hud::slot_for_preferences(
+            Some(marker),
+            true,
+            false,
+            plx_media::route::NextEpisodeMode::Off,
+            page.model.marker_prefs,
+        );
+        assert!(offer.is_automatic_skip(), "control: the offer is the Watch/Skip pair");
+        assert_eq!(offer.primary_btn(), up_next::BTN_NEXT);
+
+        let mut rig = Rig::on(&page, EntryId(42));
+        let (_, reqs) = rig.deliver(
+            &mut page,
+            ScreenEvent::App(AppMsg::PlayerFollowRow { slot: offer, now: 36_000 }),
+        );
+        assert!(reqs.is_empty());
+        assert_eq!(page.hud.nav.focus, GROUP_ROW);
+        assert_eq!(page.hud.nav.btn, up_next::BTN_NEXT, "the offer seats Skip, not the discs' Previous");
+        assert_eq!(rig.current(), Some(player_hud::control_elem(up_next::BTN_NEXT)));
+        assert!(!page.hud.dismissed, "the hidden transport comes back for the offer");
+        assert!(!page.pair_declined(), "seating Skip is not the viewer choosing Watch");
+
+        let id = OfferId { scope: 7, entry: 42, playback: 3, marker };
+        assert!(step(&mut page, &meta, 0).is_empty(), "the first tick arms the offer and counts nothing");
+        rig.deliver(&mut page, presented(AppMsg::PlayerPresented { watch: Some(id), paired: false }));
+        assert_eq!(page.drawn_watch, Some(id));
+        assert_eq!(
+            step(&mut page, &meta, plx_appkit::skip_policy::COUNTDOWN_US),
+            vec![PlayerReq::AutoSkip { id, reply: MachineId::Instance(InstanceId(3)) }],
+            "five presented seconds on Skip seek out of the intro"
+        );
+    }
+
     #[test]
     fn automatic_marker_fires_once_and_freezes_while_paused_or_covered() {
         let _guard = plx_base::testlock::serial(); let (mut page, meta, id) = page();
@@ -5638,5 +7264,159 @@ mod automatic_marker_tests {
         page.model.covered = false; page.auto_skip.presented();
         assert_eq!(step(&mut page, &meta, 3_000_000), vec![PlayerReq::AutoSkip { id, reply: MachineId::Instance(InstanceId(3)) }]);
         page.auto_skip.presented(); assert!(step(&mut page, &meta, 5_000_000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod toggle_hud_tests {
+    use super::*;
+    use crate::player::overlay_tests::{derive_state, TestHost};
+    use crate::registry::{AppFx, BackCursorChange};
+    use plx_machine::machine::{Cx, Effects, EntryId, Fx, Handled, InputOwner, InstanceId, MachineId, Tick};
+    use plx_media::player::PlaybackState;
+    use plx_ui::fixture::FixtureMeasure;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const ENTRY: EntryId = EntryId(9);
+    const INST: InstanceId = InstanceId(3);
+
+    fn deliver_toggle(
+        ps: &plx_media::route::PlaybackSession,
+        page: &mut PlayerScreen,
+        now: u32,
+        duration_ms: u32,
+    ) -> (Handled, Vec<PlayerReq>) {
+        super::overlay_tests::publish_presentation_fixture(super::overlay_tests::presentation_fixture(ps));
+        let cx = Cx {
+            views: ps,
+            tick: Tick { ms: now, dt_us: 0 },
+            measure: &FixtureMeasure,
+            focus: Default::default(),
+            press: Default::default(),
+            modal: Default::default(),
+            page_image: Default::default(),
+            hold_hint: Default::default(),
+            owner: InputOwner::Entry(ENTRY),
+        };
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        let handled = page.step(
+            &ScreenEvent::<TestHost>::App(AppMsg::PlayerToggleHud { now, duration_ms }),
+            &cx,
+            &mut Effects::new(&mut out, MachineId::Instance(INST), &mut present),
+        );
+        let reqs = out
+            .into_iter()
+            .filter_map(|e| match e.fx {
+                Fx::App(AppFx::Player(req)) => Some(req),
+                _ => None,
+            })
+            .collect();
+        (handled, reqs)
+    }
+
+    #[test]
+    fn toggle_hud_reveals_expired_and_dismissed_hud() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+
+        // 1. Expired HUD reveals and extends deadline.
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.hud.until, 5_500);
+        assert!(page.hud.visible(&ps, 1_000, false));
+        assert_eq!(plx_media::player::TX.hud_until.load(Relaxed), 5_500);
+
+        // 2. Hand-dismissed HUD with remaining timer & exit_armed un-dismisses cleanly.
+        page.hud.until = 20_000;
+        page.hud.dismissed = true;
+        page.hud.exit_armed = true;
+        assert!(!page.hud.visible(&ps, 2_000, false));
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 2_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert_eq!(page.hud.until, 20_000);
+        assert!(page.hud.visible(&ps, 2_000, false));
+    }
+
+    #[test]
+    fn toggle_hud_hides_visible_hud_and_toggles_while_paused_or_busy() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.extend(1_000, 4_500);
+
+        // Playing & visible -> hides and emits BackCursorChange::Hide.
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_500, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert!(!page.hud.visible(&ps, 1_500, false));
+        assert_eq!(
+            reqs,
+            vec![PlayerReq::BackCursor {
+                owner: MachineId::Instance(INST),
+                playback: 0,
+                change: BackCursorChange::Hide,
+            }]
+        );
+
+        // Paused with expired timer -> visible -> hides; toggling again reveals.
+        page.hud = HudState::IDLE;
+        page.model.paused = true;
+        assert!(page.hud.visible(&ps, 3_000, true));
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 3_000, 4_500);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.visible(&ps, 3_000, true));
+        assert_eq!(reqs.len(), 1);
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 3_100, 4_500);
+        assert!(!page.hud.dismissed);
+        assert!(page.hud.visible(&ps, 3_100, true));
+        assert!(reqs.is_empty());
+
+        // Busy pipeline dismisses HUD without arming exit (only BACK arms exit).
+        derive_state(&mut ps, PlaybackState::Buffering);
+        page.model.paused = false;
+        page.hud.extend(4_000, 4_500);
+        let (_, reqs) = deliver_toggle(&ps, &mut page, 4_100, 4_500);
+        assert!(page.hud.dismissed);
+        assert!(!page.hud.exit_armed);
+        assert_eq!(reqs.len(), 1);
+    }
+
+    #[test]
+    fn toggle_hud_refuses_to_hide_while_section_open_or_scrub_live() {
+        let _g = plx_base::testlock::serial();
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        derive_state(&mut ps, PlaybackState::Playing);
+
+        // Open section keeps HUD visible and refuses hide.
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.sections = Sections::NONE.toggled(Section::Info, true);
+        page.hud.dismissed = true;
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 1_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.hud.until, 5_500);
+        assert!(page.hud.sections.any());
+
+        // Live scrub keeps HUD visible and refuses hide without cancelling scrub.
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+        page.hud.extend(1_000, 4_500);
+        page.scrub.ns = 10_000_000_000;
+        let (handled, reqs) = deliver_toggle(&ps, &mut page, 2_000, 4_500);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.is_empty());
+        assert!(!page.hud.dismissed);
+        assert_eq!(page.scrub.ns, 10_000_000_000);
+        assert_eq!(page.hud.until, 6_500);
     }
 }

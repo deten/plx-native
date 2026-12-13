@@ -6,8 +6,6 @@
   "settings.layout.copy": "A Normál az alkalmazás saját elrendezése. A Shield az Android TV-s Plex alkalmazást követi, oldalsó navigációs panellel.",
   "shield.nav.search": "Keresés",
   "shield.nav.libraries": "Könyvtárak",
-  "shield.clock.am": "{hour24}:{minute}",
-  "shield.clock.pm": "{hour24}:{minute}",
   "shield.nav.watchlist": "Figyelőlista",
   "shield.library.browse": "Böngészés",
   "shield.library.categories": "Kategóriák"

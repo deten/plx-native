@@ -202,7 +202,7 @@ fn drawn_strip(generation: u32, faces: &[TabFace]) -> DrawnStrip {
     let mut strip = StripRender::new();
     let mut band = TabBand::new();
     strip.update(labels, 0, TopFocus::Away, DT);
-    strip.draw(labels, Painter::recording(), &mut band);
+    strip.draw(labels, Painter::recording(), &mut band, Default::default());
     let (content, track) = with_tab_metrics_for(labels, |_, _, w| (tab_content_w(w), tab_track_w(w)));
     DrawnStrip { glass: band.face().is_some(), content, track }
 }
@@ -290,93 +290,6 @@ fn the_shipped_cadence_is_every_changed_present() {
     assert!(!decide(Request {z:Z::CHROME,rect:canvas(),valid:true}, &[], &[]).refresh);
 }
 
-/// The one-pass hero ground's WEDGE field must be the four-quad wedge, not a lookalike. Graded
-/// at every corner of both quads [`hero_scrim_quads`] builds, because a bilinear quad IS its
-/// corners — reproduce those and the interiors follow, since both expressions are the same
-/// product of two linear factors. This is the test that would have caught a swapped feather
-/// range or a peak taken at the wrong x.
-#[test]
-fn the_one_pass_ground_reproduces_the_wedge_at_every_corner_of_both_quads() {
-    for strength in [0.0f32, 0.35, 1.0] {
-        let wedge = hero_ground_wedge(strength);
-        let (q, n) = hero_scrim_quads(strength, false);
-        assert_eq!(n, 2, "home's hero has no right wedge");
-        for (r, k) in q.iter().take(n) {
-            // (tl, tr, br, bl) — the order `Painter::grad4` and `fs_ambient.frag` agree on
-            for (corner, (x, y)) in [
-                (k[0], (r.x, r.y)),
-                (k[1], (r.x + r.w, r.y)),
-                (k[2], (r.x + r.w, r.y + r.h)),
-                (k[3], (r.x, r.y + r.h)),
-            ] {
-                let one = hero_ground_wedge_a(wedge, x, y);
-                assert!(
-                    (one - corner[3]).abs() < 1e-6,
-                    "strength {strength} at ({x}, {y}): one-pass {one} vs quad {}",
-                    corner[3]
-                );
-            }
-        }
-    }
-}
-
-/// …and the ATMOSPHERIC ramp must be the SCREEN's own curve, sampled where it bends. Home's is
-/// a two-stop ramp with a midpoint knee and detail's a single linear stop, so the parameters
-/// are the caller's — this pins the packing (`y0, knee, a_knee, a_foot`) against the curve the
-/// legibility table is graded on, at both stops and either side of each.
-#[test]
-fn the_one_pass_ground_reproduces_the_screens_atmospheric_ramp() {
-    for hero_a in [0.2f32, 0.6, 1.0] {
-        let ramp = crate::landing_hero::base_scrim_ramp(hero_a);
-        for y in [
-            0.0f32,
-            200.0,
-            HERO_BASE_SCRIM_Y0,
-            400.0,
-            600.0,
-            702.0,
-            900.0,
-            crate::consts::SCR_H,
-        ] {
-            let one = hero_ground_ramp_a(ramp, y);
-            let quads = crate::landing_hero::base_scrim_a(y, hero_a);
-            assert!(
-                (one - quads).abs() < 1e-6,
-                "hero_a {hero_a} at y {y}: one-pass {one} vs screen {quads}"
-            );
-        }
-    }
-}
-
-/// The whole reason one pass can stand in for three: two straight-alpha layers of ONE ink
-/// compose as `a1 + a2 - a1*a2`, and the art under them folds into the same single blend. This
-/// is `fs_hero.frag`'s algebra, executed — if it is wrong the panel shows a differently-lit
-/// hero and nothing else in the suite would notice.
-#[test]
-fn one_blend_lands_where_three_stacked_ones_do() {
-    let over = |dst: f32, src: f32, a: f32| dst * (1.0 - a) + src * a;
-    for dst in [0.0f32, 0.31, 1.0] {
-        for art in [0.0f32, 0.62, 1.0] {
-            for aa in [0.0f32, 0.4, 1.0] {
-                for a1 in [0.0f32, 0.25, 0.72] {
-                    for a2 in [0.0f32, 0.5, 0.72] {
-                        const INK: f32 = 0.04;
-                        let three = over(over(over(dst, art, aa), INK, a1), INK, a2);
-                        let b = a1 + a2 - a1 * a2;
-                        let s = 1.0 - (1.0 - aa) * (1.0 - b);
-                        let src = (art * aa * (1.0 - b) + INK * b) / s.max(1.0 / 4096.0);
-                        let one = over(dst, src, s);
-                        assert!(
-                            (one - three).abs() < 1e-5,
-                            "dst {dst} art {art} A {aa} a1 {a1} a2 {a2}: {one} vs {three}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// **Every glass policy COMPOSITES**, and the axis that let one not to is gone.
 ///
 /// This test used to assert the source-dim arithmetic — `Glass::DYNAMIC.source_rgb(0.5) == 0.75`
@@ -406,7 +319,9 @@ fn live_glass_carries_no_private_source_policy() {
 /// the library's scroll capsule (`scroll_capsule.rs`: the same standing container over the page
 /// the chrome tucked away from, budgeted by
 /// `scroll_capsule::tests::a_long_names_capsule_stays_inside_the_glass_region_budget`),
-/// plus the frame mechanism and the dev load dial.
+/// the panel of a menu standing IN a page over the page's own picture (`Ground::Page`, drawn by
+/// `panel_ground` in `widgets.rs` and named by `ui::menu` alone, for its `Host::Page`: Settings > Subtitle
+/// style), plus the frame mechanism and the dev load dial.
 ///
 /// A source grep, because the failure it guards is a call that COMPILES: `Glass` and
 /// `Painter::backdrop_blur` stay reachable for the chrome, so a panel that reached for them again
@@ -471,8 +386,9 @@ fn no_popover_panel_uses_the_blur_path_and_every_one_stands_on_the_field() {
         offenders.join("\n")
     );
 
-    // …and the glass scope is exactly the MENUS (owner decision, wave 2 review): Sort & Filter, the
-    // account menu and the item hold menu name `Ground::Menu`; every other panel (alerts, About,
+    // …and the glass scope is exactly the MENUS (owner decision, wave 2 review) and Live TV's number entry
+    // (owner, 2026-11-27: glass while on the GUI): the item hold menu and
+    // number entry name `Ground::Menu`; every other panel (alerts, About,
     // Tracks, the person bio, the Also-available sheet, the decision alert) names `Ground::Sheet`.
     // The player's "…" menu stands over the video plane and draws no `panel_ground` at all.
     let ground_of = |rel: &str| {
@@ -484,11 +400,10 @@ fn no_popover_panel_uses_the_blur_path_and_every_one_stands_on_the_field() {
         let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         (code.contains("Ground::Menu"), code.contains("Ground::Sheet"))
     };
-    for rel in ["screens/src/item_menu.rs", "screens/src/account_menu.rs", "screens/src/library/menu.rs"] {
+    for rel in ["screens/src/channel_entry_panel.rs"] {
         assert_eq!(ground_of(rel), (true, false), "{rel} is a MENU: `Ground::Menu` and nothing else");
     }
     for rel in [
-        "screens/src/alt_sources.rs",
         "screens/src/about_panel.rs",
         "screens/src/tracks_panel.rs",
         "screens/src/person_bio.rs",
@@ -496,4 +411,38 @@ fn no_popover_panel_uses_the_blur_path_and_every_one_stands_on_the_field() {
     ] {
         assert_eq!(ground_of(rel), (false, true), "{rel} is a SHEET: `Ground::Sheet` and nothing else");
     }
+    // The Detail hosts (the item menu, Also available, Select Version, Audio & Subtitles), the Library's Sort & Filter,
+    // Genre and Sources, the account menu and the Watchlist options stand on `ui::menu`,
+    // which derives the ground from the host: glass for a menu that grows out of its control or stands beside
+    // its card, a sheet for one hung under its opener. None of them names a ground, so none can choose one.
+    assert_eq!(ground_of("ui/src/menu.rs"), (true, true), "`ui::menu` owns both grounds, by host");
+    for rel in [
+        "screens/src/item_menu.rs",
+        "screens/src/alt_sources.rs",
+        "screens/src/versions_panel.rs",
+        "screens/src/preplay_panel.rs",
+        "screens/src/account_menu.rs",
+        "screens/src/library/menu.rs",
+        "screens/src/watchlist/menu.rs",
+        "screens/src/watchlist/options.rs",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).expect("read host source");
+        let code: String = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        assert!(
+            !code.contains("Ground::") && !code.contains("panel_ground(") && !code.contains(".panel("),
+            "{rel} stands on `ui::menu`: the ground is the menu's, derived from its host"
+        );
+    }
+    // The live page ground is `ui::menu`'s to derive (its `Host::Page`) and `panel_ground`'s to draw: no screen
+    // and no other panel names it, so live glass cannot spread to a panel by a ground argument.
+    let page_ground: Vec<String> = files
+        .iter()
+        .map(|f| f.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/"))
+        .filter(|rel| !["ui/src/widgets.rs", "ui/src/menu.rs", "ui/src/widgets_glass_budget_tests.rs"].contains(&rel.as_str()))
+        .filter(|rel| {
+            let src = std::fs::read_to_string(root.join(rel)).expect("read source");
+            src.lines().any(|l| !l.trim_start().starts_with("//") && l.contains("Ground::Page"))
+        })
+        .collect();
+    assert!(page_ground.is_empty(), "`Ground::Page` is `ui::menu`'s alone (its `Host::Page`): {page_ground:?}");
 }

@@ -21,7 +21,9 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
 
 pub mod qr;
+pub mod a11y; // accessibility ids: `<ns>.<path>` for every focusable element, so a UI test addresses one by id (plan a11y-ids D1, D2)
 pub mod anim;
+pub mod art_ground; // a programme's art full screen over the video plane's hole until the first frame (Live TV player)
 pub(crate) mod card_row;
 pub mod cards; // shared card sections (plan: shared-card-sections): Shelf, Grid, CardSource, and the card conformance suite
 pub mod marquee; // the focused run's looping glide: a tile's title and caption (card_row), cast name and role, menu rows (table)
@@ -32,7 +34,9 @@ pub mod card_motion_metrics;
 pub mod card_probe; // `plxnative-focusx`: the focused card's drawn rect/index/art of every Shelf and Grid
 pub mod containers; // RESTRUCTURE (spec §6.2): Navigation = TabContainer → NavStack → ModalStack, the transitions, the host fold
 pub mod collection_tile; // the neutral tile a thumb-less collection draws on every surface
+pub mod code_boxes;
 pub mod consts;
+pub mod error_flash;
 pub mod decision_alert;
 pub mod decision_prompt;
 pub mod detail_layout;
@@ -52,12 +56,17 @@ pub mod glassload; // dev-only backdrop-glass LOAD DIAL + the blurred-route-tran
 pub mod hold_hint; // the standing "Hold [OK] for options" capsule: dwell/life schedule, hold-progress cap, fade + rise
 pub mod hit; // RESTRUCTURE (spec §7.6): the double-buffered hit map and the pointer gates
 pub mod placeholder; // placeholder accounting: a per-frame count at every placeholder DRAW + the #FF00FE pixel sentinel (feature `placeholder-sentinel`)
+pub mod art_fit; // how a picture meets a tile of another shape: cover, or contained over its own backdrop
+pub mod card_art; // the Continue Watching card's art: the pure composite (background + logo baked once), the cover/composite/type walk
 pub mod hero_logo; // the ONE clearLogo sizing rule + its fallback-to-title band (both heroes, the compact title)
 pub mod landing_hero; // shared landing hero geometry and scrim curve, also read by route/legibility checks
+pub mod hero_shade; // the hero's soft shade over the content rects it draws: one mechanism for Home and Detail
 pub mod icons;
 pub mod form; // declared, ordered rows with stable keys: Form / FormTable (docs/settings-form.md)
 #[cfg(test)]
 mod form_tests;
+#[cfg(test)]
+mod table_move_tests; // the shared table's reorder surface: inert rows, RowMove, row glide
 #[cfg(test)]
 mod input_tests; // RESTRUCTURE (spec §15.1): the dispatcher's input path — engine, map, press, keyboard, legacy
 pub mod input; // RESTRUCTURE (spec §2.2): the Input machine — owner of the press (an `App` field)
@@ -71,9 +80,12 @@ pub mod master_detail; // RESTRUCTURE (spec §10): reusable two-region focus/ret
 // `Screen` mounted through `app::bridge` rather than a `Popover` reached through `app.rs`'s key
 // ladders. Its deletion readout now borrows the Session owner's immutable publication;
 // no module-level deletion counter remains for a newly mounted screen to poll.
-pub mod page_stack; // the drill-in page stack Tracks and More share
+pub mod page_stack; // the drill-in page stack and the focus-stop functions the menus share
+#[cfg(test)]
+mod menu_tests; // every transition of `menu`, and the illegal combinations
+pub mod menu; // THE menu component: a table of rows in glass / sheet / flat card, its page stack and motion (grew out of page_stack)
 pub mod panel_motion; // the resize/page-slide spring of the in-player table popovers (Tracks, More)
-pub mod nav; // the page transition's PRESENTATION, published once a frame from the container
+
 pub mod breadcrumb; // 'Films > Collections' crumb (PR5)
 pub mod hstack; // one gap between a run of measured items (UIStackView spacing)
 pub mod vstack; // the same stack top to bottom (VStack/VFlow over hstack's engine) + the alert head ladder
@@ -84,6 +96,7 @@ pub mod side_panel; // the optional Shield layout's right-side menu panel: its f
 pub mod shield_browse; // the optional Shield layout's library pages: the page tabs, the Browse controls, the captioned grid and the genre tiles
 pub mod page_header; // the page header row: one layout, paint, focus group and motion for the Library, Collections, Recommended and Watchlist pages
 pub mod page_regions; // the column NAV/HEADER/CONTENT/RAIL: one table for the pages' links, BACK and first seat
+pub mod time_grid; // every row of a list against one clock: the Live TV Guide's board (axis, cells, overlap travel, paging, paint)
 pub mod caption_policy; // "Under posters": what a focused poster's caption band shows and how tall it is (CONTRACT FREEZE: P3 fills)
 pub mod pill; // THE CAPSULE OUTLINE — three blended arcs per corner, solved; not a stadium
 pub(crate) mod poster_grid; // uniform six-column portrait geometry for collection-like pages
@@ -92,13 +105,14 @@ pub mod scroll_capsule; // the scroll capsule + top fade a tucked long page leav
 pub mod popover_glass; // the popover panel's glass: gradient face, rim, highlight, shadow (DS6)
 pub mod popover_morph; // the morph open style (pill -> panel) beside the shared K_APPEAR fade+slide
 pub mod popover; // shared modal open/appear choreography (track menu / info / chapters / account)
-pub mod press; // tvOS-style click: OK-down dips the focused card, OK-up springs it back + activates
+
 pub use plx_gfx::gfx::profile; // the draw-phase profiler lives in `gfx` now (module-layers step L5)
 pub mod preview_controls;
 pub mod route_screen;
 pub mod rec; // RESTRUCTURE (spec §5.3): the recorder — format, bounded writer, loader, TableMeasure
 pub mod replay; // RESTRUCTURE (spec §5.5): `--targets` replay of a recording over the dispatcher
 pub mod screen; // RESTRUCTURE spike (spec §6.1, §7.1): Screen, Focusable, Composed/Part, DrawFrame
+pub mod still_footer; // a landscape still's one-line footer: status text, a mark, the focus cue, and the pure fit rule between them
 pub mod table;
 pub mod table_screen; // Header / TableScreen / DocumentScreen — the route family's screens as components (phase 5a)
 pub mod tex; // RESTRUCTURE spike (spec §10): TexCache — the render-resource half of image caching
@@ -110,6 +124,7 @@ pub mod text_lift; // the animated focus treatment (lift + plate + shadow) for a
 pub mod theme;
 pub mod underlay; // the shared UNDERLAY FIELD: a coarse, spatially faithful colour field of what is drawn beneath an overlay
 pub mod widgets;
+pub mod follow_copy; // the route narrative's sentence that follows focus (+ its display-only picture slot)
 pub mod xfade; // content cross-fade: fade out → swap the data at the floor → fade in
 
 /// The focus fill — a near-white with near-black ink/icons over it, and the only fill a control
@@ -224,7 +239,7 @@ impl Spring {
     /// a card to the focus program for as long as the row keeps focus elsewhere).
     ///
     /// Arrived means within [`LAND_REL`] of the larger magnitude (plus one) and travelling less than
-    /// that per frame (`vel * dt`, the form [`plx_machine::idle::settled`] judges): about 1.2e-4 for
+    /// that per frame (`vel * dt`, the form [`plx_machine::motion::report::settled`] judges): about 1.2e-4 for
     /// a 0..1 pop, a hundredth of a pixel on a 280 px scroll, a thousand times the ulp it has to
     /// catch and a seventeenth of what the idle gate already treats as finished, so nothing visible moves.
     /// The caller picks which springs: a cell that is NOT focused calls it with its rest value.
@@ -241,6 +256,35 @@ impl Spring {
         }
         false
     }
+    /// [`land`](Self::land) by the frame loop's own rest test: put the spring exactly on `target` (position and
+    /// velocity) once [`plx_machine::motion::moving`], the test every integrator reports `Motion` by, stops
+    /// calling it moving at the step's `dt`, and say whether it is there. A spring this lands is one the loop
+    /// was about to stop asking frames for, and a landed spring can never be woken by a later step: it is
+    /// exactly on its target with no velocity, whatever `dt` that step has.
+    ///
+    /// [`land`](Self::land)'s own threshold (about 1e-4) is far tighter than the loop's rest test (a quarter
+    /// pixel at most), which is why it cannot promise that. An UNDERdamped spring rings on below the loop's test
+    /// for many more frames, the loop sleeps, and the idle wake that follows steps it by up to
+    /// [`plx_machine::motion::FRAME_DT_CLAMP`], three times the travel the 16 ms test judged: the spring reports
+    /// motion again, one sub-pixel frame presents, the loop sleeps again. Landing at the `dt` of the very step
+    /// that stops reporting motion leaves no such gap; landing only when the test would pass at
+    /// [`FRAME_DT_CLAMP`](plx_machine::motion::FRAME_DT_CLAMP) would, since a spring still travelling more than
+    /// a quarter pixel in 50 ms but less in 16 ms is quiet, asleep and not landed.
+    ///
+    /// A spring that is not finite is never landed (a broken value must not look quiet), and one already
+    /// exactly on `target` reports nothing, like [`land`](Self::land).
+    #[inline]
+    pub fn land_if_still(&mut self, target: f32, dt: f32) -> bool {
+        if self.pos == target && self.vel == 0.0 {
+            return true;
+        }
+        let finite = self.pos.is_finite() && self.vel.is_finite() && target.is_finite() && dt.is_finite();
+        if finite && !plx_machine::motion::moving(self.pos, target, self.vel, dt) {
+            self.jump(target);
+            return true;
+        }
+        false
+    }
     /// Teleport, with no motion in between. Reports to [`plx_machine::idle`](plx_machine::idle) — a jump
     /// changes the drawn value without ever reaching a spring integrator, so nothing else would
     /// hear it.
@@ -250,7 +294,7 @@ impl Spring {
     /// would pin the loop at 60 fps on precisely the screen the present gate exists for.
     #[inline]
     pub fn jump(&mut self, v: f32) {
-        plx_machine::idle::note_jump(self.pos != v || self.vel != 0.0);
+        plx_machine::motion::report::note_jump(self.pos != v || self.vel != 0.0);
         self.pos = v;
         self.vel = 0.0;
     }
@@ -357,6 +401,50 @@ pub mod draw_census {
     }
 
     thread_local! {
+        static RRECTS: RefCell<Option<Vec<RRectFill>>> = const { RefCell::new(None) };
+        static ROUND: RefCell<Vec<(Rect, f32)>> = const { RefCell::new(Vec::new()) };
+    }
+    /// One rounded-rect fill a recording painter was handed ([`Painter::rrect`]): its screen rect, left and right
+    /// radius, effective colour, and the ROUNDED CLIP in force while it was drawn, as `(rect, radius)`.
+    /// [`note_ink`] carries the rect and the alpha and nothing else, and a fill that must follow a card's corners
+    /// (the Guide's aired shade) needs the radii and the clip: the outline a fill leaves is its own corners cut by
+    /// the clip.
+    #[derive(Clone, Copy, Debug)]
+    pub struct RRectFill {
+        pub rect: Rect,
+        pub rl: f32,
+        pub rr: f32,
+        pub col: [f32; 4],
+        pub round: Option<(Rect, f32)>,
+    }
+    pub fn note_rrect(rect: Rect, rl: f32, rr: f32, col: [f32; 4]) {
+        let round = ROUND.with(|r| r.borrow().last().copied());
+        RRECTS.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push(RRectFill { rect, rl, rr, col, round });
+            }
+        });
+    }
+    /// A recording painter opened a rounded clip scope ([`crate::screen::ClipScope::open_rounded_in`]), which for a
+    /// recording painter changes no GL state and is otherwise invisible: `rect` is as placed, `radius` under the zoom.
+    pub fn open_round(rect: Rect, radius: f32) {
+        ROUND.with(|r| r.borrow_mut().push((rect, radius)));
+    }
+    /// That scope closed.
+    pub fn close_round() {
+        ROUND.with(|r| {
+            r.borrow_mut().pop();
+        });
+    }
+    /// Every rounded-rect fill a recording painter is handed while `f` runs, in draw order. A separate log, so the
+    /// census [`capture`] returns (and the hashes frozen from it) is unchanged.
+    pub fn capture_rrects(f: impl FnOnce()) -> Vec<RRectFill> {
+        RRECTS.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        RRECTS.with(|l| l.borrow_mut().take()).unwrap_or_default()
+    }
+
+    thread_local! {
         static RINGS: RefCell<Option<Vec<(Rect, f32)>>> = const { RefCell::new(None) };
     }
     /// A recording painter was handed a hollow ring ([`Painter::rring`]) of corner radius `rad` in `r`:
@@ -375,6 +463,26 @@ pub mod draw_census {
         RINGS.with(|l| *l.borrow_mut() = Some(Vec::new()));
         f();
         RINGS.with(|l| l.borrow_mut().take()).unwrap_or_default()
+    }
+
+    thread_local! {
+        static FITS: RefCell<Option<Vec<crate::art_fit::ArtFit>>> = const { RefCell::new(None) };
+    }
+    /// A card was asked to draw its art under `fit` ([`crate::widgets::card_fitted`], noted even for a
+    /// recording painter, which draws nothing): the one place a test reads which fit a row's tile
+    /// draw handed the shared card.
+    pub fn note_fit(fit: crate::art_fit::ArtFit) {
+        FITS.with(|l| {
+            if let Some(v) = l.borrow_mut().as_mut() {
+                v.push(fit);
+            }
+        });
+    }
+    /// Every fit a card was asked to draw under while `f` runs, in draw order.
+    pub fn capture_fits(f: impl FnOnce()) -> Vec<crate::art_fit::ArtFit> {
+        FITS.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        FITS.with(|l| l.borrow_mut().take()).unwrap_or_default()
     }
 
     thread_local! {
@@ -416,26 +524,6 @@ pub mod draw_census {
         TEXT.with(|l| *l.borrow_mut() = Some(Vec::new()));
         f();
         TEXT.with(|l| l.borrow_mut().take()).unwrap_or_default()
-    }
-
-    thread_local! {
-        static MARKS: RefCell<Option<Vec<Rect>>> = const { RefCell::new(None) };
-    }
-    /// A recording painter was asked for the amber play mark that leads a caption line
-    /// (`card_row::draw_play_mark`): it paints no pixel, so this is how a test reads WHETHER the
-    /// mark was drawn and where.
-    pub fn note_play_mark(r: Rect) {
-        MARKS.with(|l| {
-            if let Some(v) = l.borrow_mut().as_mut() {
-                v.push(r);
-            }
-        });
-    }
-    /// Every play mark a recording painter is handed while `f` runs, as screen rects.
-    pub fn capture_play_marks(f: impl FnOnce()) -> Vec<Rect> {
-        MARKS.with(|l| *l.borrow_mut() = Some(Vec::new()));
-        f();
-        MARKS.with(|l| l.borrow_mut().take()).unwrap_or_default()
     }
 
     thread_local! {
@@ -509,6 +597,11 @@ pub mod draw_census {
         static CLIP: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
     }
     pub fn note_run(mut run: Run) {
+        // a speculative pass (the text prewarm's walk of a page no frame is drawing) draws nothing: its runs are
+        // not what a frame showed
+        if crate::rec::speculating() {
+            return;
+        }
         run.label = LABEL.with(|c| c.get());
         RUNS.with(|l| {
             if let Some(v) = l.borrow_mut().as_mut() {
@@ -716,7 +809,36 @@ enum Deferrable {
     /// The page's wash: its corners as the GPU receives them and the ink ramp laid over it in the
     /// same pass, taken as a delta (`frame::backdrop::Ground`), and whether the wash's own springs
     /// are at rest (`frame::backdrop::paint_ground`'s `resting`).
-    Ground { corners: [[f32; 3]; 4], ink: ([f32; 3], [f32; 2]), resting: bool },
+    Ground { corners: [[f32; 3]; 4], ink: ([f32; 3], [f32; 2]), scrim: plx_gfx::gfx::scrim::GroundShade, resting: bool },
+}
+
+/// **What a ground pass lays over its field in the same pass** ([`Painter::ambient_inked`],
+/// [`Painter::ambient_art`]): one ink (`ink`'s rgb; its alpha is ignored), at the vertical ramp's
+/// two alphas (`ramp`: the alpha at the rect's top and at its bottom) and, over that, the
+/// [`GroundShade`](plx_gfx::gfx::scrim::GroundShade) field in authored pixels. A screen with no ramp
+/// passes zero alphas, one with no scrim [`GroundShade::NONE`](plx_gfx::gfx::scrim::GroundShade::NONE).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroundInk {
+    pub ink: [f32; 4],
+    pub ramp: [f32; 2],
+    pub scrim: plx_gfx::gfx::scrim::GroundShade,
+}
+
+impl GroundInk {
+    /// A ramp and no scrim: what a ground carried before the scrim existed.
+    pub const fn ramp(ink: [f32; 4], ramp: [f32; 2]) -> Self {
+        Self { ink, ramp, scrim: plx_gfx::gfx::scrim::GroundShade::NONE }
+    }
+    /// No ink at all.
+    pub const NONE: Self = Self::ramp([0.0; 4], [0.0; 2]);
+    pub(crate) fn record(&self, data: &mut Vec<u64>) {
+        use frame::backdrop::Value;
+        self.ink.record(data);
+        self.ramp.record(data);
+        for v in self.scrim.uniforms() {
+            v.record(data);
+        }
+    }
 }
 
 impl Painter {
@@ -757,7 +879,8 @@ impl Painter {
             return true;
         }
         use frame::backdrop::Value;
-        let mut data=vec![tag];
+        let mut data = Vec::with_capacity(24);
+        data.push(tag);
         [self.a,self.out_rgb()].record(&mut data);
         let mut m = self.place(r);
         if matches!(tag, 100..=102) && self.zoom.is_none() {
@@ -773,10 +896,22 @@ impl Painter {
         let bounds=Rect::new(m.x-4.0,m.y-4.0,m.w+8.0,m.h+8.0);
         match mark {
             Some(Deferrable::Dim(dim)) => frame::backdrop::paint_dim(bounds, data, dim),
-            Some(Deferrable::Ground { corners, ink: (ink, ink_a), resting }) => frame::backdrop::paint_ground(
+            Some(Deferrable::Ground { corners, ink: (ink, ink_a), scrim, resting }) => frame::backdrop::paint_ground(
                 bounds,
                 data,
-                frame::backdrop::Ground { corners, rect: [m.x, m.y, m.w, m.h], ink, ink_a },
+                frame::backdrop::Ground {
+                    corners,
+                    rect: [m.x, m.y, m.w, m.h],
+                    ink,
+                    // A glass takes the ground's ink as a ramp over y: the ramp's own alpha with the
+                    // shade's alpha down the rect's centre column over it (a shade is a function of x
+                    // as well, which a ramp is not: the centre column is the bounded stand-in).
+                    ink_a: [
+                        ink_a[0] + (1.0 - ink_a[0]) * scrim.at(m.x + m.w * 0.5, m.y),
+                        ink_a[1] + (1.0 - ink_a[1]) * scrim.at(m.x + m.w * 0.5, m.y + m.h),
+                    ],
+                    scrim,
+                },
                 resting,
             ),
             None => frame::backdrop::paint(bounds, data),
@@ -878,6 +1013,48 @@ impl Painter {
         self.cached_region_in(plx_gfx::gfx::region_paint, key, r, paint)
     }
 
+    /// **[`cached_region`](Self::cached_region) for a GROUND**: an OPAQUE picture that stands in for
+    /// the frame's clear (a page's wash, its photograph and its scrims, `HomeScreen`'s backdrop), whose
+    /// cached frame must be the very pixels the live draw leaves.
+    ///
+    /// The difference is the cascade. `cached_region` serves a picture as a GROUP, so an alpha, a gain
+    /// or a translate on the painter is applied to the texture. A ground does not take them that way:
+    /// its primitives take the alpha one by one (an alpha mixes the wash toward the app ground and
+    /// thins the art over it, [`Painter::ambient`]), which is not the group's blend of the whole, and
+    /// a quad at a translate is not the live draw's pixels. So the ground is cached only through a
+    /// painter that carries NONE of them ([`is_plain`](Self::is_plain): a page at rest, not dipping,
+    /// not sliding); through any other it is drawn live, with `paint` handed this painter. That frame
+    /// does not ask the region cache at all (unlike a call with no key, which does), so the texture
+    /// goes back for it and the first plain frame after fills it again.
+    ///
+    /// **`key` names what the CALLER holds; the renderer adds what only it knows.** `textures` are the
+    /// texture ids the picture samples: the key the region texture is served by is `key` with each one's
+    /// revision (a texture re-specified under the same name is another picture) and the program switches
+    /// the ground's paths read folded in ([`plx_gfx::gfx::region_ground_key`]), so a screen reads no
+    /// renderer state to name its picture and cannot forget one.
+    ///
+    /// Everything else is `cached_region`'s: `key` names the picture and must change with everything
+    /// `paint` draws (`None`: it is not settled, draw it live), `paint` draws no glass and no blur, a
+    /// frame whose page never asks gives the texture back, and the host and the glass's discovery and
+    /// source passes draw it live, so the chrome glass over it sees the primitives it always saw.
+    pub fn cached_ground(self, key: Option<u64>, textures: &[u32], r: Rect, paint: impl FnOnce(Painter)) {
+        let key = key.map(|k| plx_gfx::gfx::region_ground_key(k, textures));
+        self.cached_in(plx_gfx::gfx::region_paint, key, r, true, paint)
+    }
+
+    /// Does this painter carry nothing the picture would have to take through the cascade: no alpha
+    /// below 1, no gain, no translate, no pop, no zoom and no clip? What a [`cached_ground`](
+    /// Self::cached_ground) requires of the painter it is handed.
+    pub fn is_plain(self) -> bool {
+        self.a >= 1.0
+            && self.rgb == 1.0
+            && self.dx == 0.0
+            && self.dy == 0.0
+            && self.scale == 1.0
+            && self.zoom.is_none()
+            && self.clip == Rect::FULL
+    }
+
     /// [`cached_region`](Self::cached_region) over the region `serve` stands for (the renderer's
     /// `region_paint`, or a table-driven stand-in a host test hands it: no GL is linked there).
     fn cached_region_in(
@@ -885,6 +1062,20 @@ impl Painter {
         serve: impl FnOnce(Option<u64>, [f32; 4], [f32; 2], [f32; 4], &mut dyn FnMut()) -> bool,
         key: Option<u64>,
         r: Rect,
+        paint: impl FnOnce(Painter),
+    ) {
+        self.cached_in(serve, key, r, false, paint)
+    }
+
+    /// The one body behind [`cached_region`](Self::cached_region) and [`cached_ground`](
+    /// Self::cached_ground): `exact` asks that the painter be [`is_plain`](Self::is_plain) for the
+    /// picture to be served at all.
+    fn cached_in(
+        self,
+        serve: impl FnOnce(Option<u64>, [f32; 4], [f32; 2], [f32; 4], &mut dyn FnMut()) -> bool,
+        key: Option<u64>,
+        r: Rect,
+        exact: bool,
         paint: impl FnOnce(Painter),
     ) {
         let mut paint = Some(paint);
@@ -897,6 +1088,7 @@ impl Painter {
             && self.scale == 1.0
             && self.a > 0.0
             && self.clip == Rect::FULL
+            && (!exact || self.is_plain())
             && screen::ClipScope::current().is_none()
         {
             let g = self.rgb * self.a;
@@ -1050,7 +1242,10 @@ impl Painter {
     }
     pub fn rrect(self, r: Rect, rl: f32, rr: f32, col: [f32; 4]) {
         #[cfg(any(test, feature = "test-support"))]
-        if self.records() { draw_census::note_ink(2, self.place(r), self.c(col)[3]); }
+        if self.records() {
+            draw_census::note_ink(2, self.place(r), self.c(col)[3]);
+            draw_census::note_rrect(self.place(r), self.px(rl), self.px(rr), self.c(col));
+        }
         if self.declare(r, 2, |data| {
             use frame::backdrop::Value;
             rl.record(data);
@@ -1403,6 +1598,31 @@ impl Painter {
         }
         plx_gfx::gfx::draw_tex_uv(tex, uv, m.x, m.y, m.w, m.h, self.px(rad), t.as_ptr());
     }
+    /// A texture that holds PREMULTIPLIED RGBA (`(rgb * a, a)` per texel), drawn in `r` as one
+    /// square-cornered quad: what [`tex`](Self::tex) does for a straight-alpha one, through
+    /// [`plx_gfx::gfx::draw_tex_premultiplied`]'s blend. `tint` is the STRAIGHT ink and fade `tex`
+    /// takes, and the painter's own cascade (its alpha and colour gain) applies to it exactly as it does
+    /// to `tex`'s, so a subtitle's ink rung or a fade dims a premultiplied picture the way it dims a
+    /// straight one. Used for the libass regions, which the facade composes premultiplied; a texture
+    /// uploaded straight (an image subtitle, a glyph) stays on `tex`. Unlike `tex` it is not cut by an
+    /// ink clip (`widgets::paint_inked`): that path samples a texture as coverage, which a colour
+    /// picture is not.
+    pub fn tex_premultiplied(self, tex: u32, r: Rect, tint: [f32; 4]) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.records() {
+            draw_census::note_tex(tex, self.place(r), self.c(tint)[3]);
+        }
+        if self.declare(r, 15, |data| {
+            use frame::backdrop::Value;
+            tex.record(data);
+            plx_gfx::gfx::tex_ledger::revision(tex).record(data);
+            tint.record(data);
+        }) { return; }
+        if self.records() { return; }
+        let t = self.c(tint);
+        let m = self.place(r);
+        plx_gfx::gfx::draw_tex_premultiplied(tex, m.x, m.y, m.w, m.h, t);
+    }
     /// The FROSTED ground: what the frame drew behind `r`, blurred, clipped to `r`'s rounded rect.
     ///
     /// Returns whether it drew. `false` is not an error — the blur latches itself off on a driver
@@ -1538,6 +1758,48 @@ impl Painter {
             dy,
         );
     }
+    /// [`tex_carded`](Self::tex_carded) for a card whose art is CONTAINED over its own backdrop
+    /// ([`art_fit::Placement::Contained`]): `tex` is the backdrop, windowed by `uv` to the whole card
+    /// and `inner_tex` the picture laid whole in `inner`, in ONE pass (both inked white, under this
+    /// painter's own fade: the backdrop's brightness is baked into the copy). A
+    /// FOCUSED card's rim glow, sheen crown and gloss ramp belong to that pass, so the picture has to
+    /// be composed inside it: a second quad over it paints over them. `false`, having drawn nothing,
+    /// for a resting card (no glow, crown or gloss to lose, and two plain quads are the cheaper program;
+    /// the picture's square edge does cover the constant 1px sheen where it touches the tile) or when the
+    /// specialization did not link: the caller draws the two quads then.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tex_carded_inset(self, tex: u32, uv: [f32; 4], inner_tex: u32, inner: Rect,
+        r: Rect, rad: f32, f: f32) -> bool {
+        if f <= 0.0 { return false; }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.records() {
+            draw_census::note_tex(inner_tex, self.place(inner), self.c(theme::TINT_WHITE)[3]);
+        }
+        if self.declare({ let (b,o,_,_)=card_shadow_params(r.h,f,theme::CARD_SHADOW[3]); Rect::new(r.x-b,r.y+o-b,r.w+2.0*b,r.h+2.0*b) }, 27, |data| {
+            use frame::backdrop::Value;
+            tex.record(data);
+            plx_gfx::gfx::tex_ledger::revision(tex).record(data);
+            inner_tex.record(data);
+            plx_gfx::gfx::tex_ledger::revision(inner_tex).record(data);
+            uv.record(data);
+            [inner.x, inner.y, inner.w, inner.h].record(data);
+            rad.record(data);
+            f.record(data);
+        }) { return true; }
+        if self.records() { return true; }
+        let t = self.c(theme::TINT_WHITE);
+        let (blur, _off, sa, off_l) = card_shadow_params(r.h, f, theme::CARD_SHADOW[3]);
+        let dy = self.px(f.clamp(0.0, 1.0) * off_l);
+        let blur = self.px(blur);
+        let shcol = self.c(theme::with_a(theme::CARD_SHADOW, sa));
+        let pad = blur + dy + 1.0;
+        let (m, mi) = (self.place(r), self.place(inner));
+        plx_gfx::gfx::draw_tex_carded_inset(
+            tex, inner_tex, [mi.x, mi.y, mi.w, mi.h], uv, m.x, m.y, m.w, m.h, self.px(rad),
+            t.as_ptr(), self.px(theme::CARD_SHEEN_W),
+            self.sheen_rim().as_ptr(), pad, blur, shcol.as_ptr(), f, dy,
+        )
+    }
     /// A display-only card dissolving between equally sized images, using the card's own
     /// coverage, sheen and parent cascade once. Returns false if the optional program failed.
     pub fn tex_carded_blend(self, tex: u32, next: u32, mix: f32, uv: [f32; 4], r: Rect, rad: f32) -> bool {
@@ -1592,44 +1854,13 @@ impl Painter {
             self.c(theme::with_a(theme::CARD_SHADOW, sa)), band, self.c(scrim), f, dy,
         )
     }
-    /// THE HERO GROUND IN ONE PASS: the backdrop art with both scrim fields evaluated on it,
-    /// instead of the art and then four blended gradient quads over the same 2.78M fragments.
-    /// [`crate::widgets::hero_ground`] is the component — reach for that, not for this — and
-    /// `fs_hero.frag` carries the algebra that makes it the same picture rather than a cheaper one.
-    ///
-    /// `ramp` is `(y0, knee, alpha_at_knee, alpha_at_foot)` and `wedge` is
-    /// `(peak, width, feather_top, feather_knee)`, both in authored pixels. The two fields' alphas
-    /// take the cascade here, exactly as the layers they replace took it through [`Self::c`] — the
-    /// composite is not linear in them, so folding it anywhere else would quietly change the mix.
-    pub fn hero_ground(self, tex: u32, r: Rect, art_a: f32, ramp: [f32; 4], wedge: [f32; 4]) {
-        if self.declare(r, 15, |data| {
-            use frame::backdrop::Value;
-            tex.record(data);
-            plx_gfx::gfx::tex_ledger::revision(tex).record(data);
-            art_a.record(data);
-            ramp.record(data);
-            wedge.record(data);
-        }) { return; }
-        if self.records() { return; }
-        let tint = self.c(theme::with_a(theme::TINT_WHITE, art_a));
-        let ink = self.c(theme::scrim(1.0));
-        let m = self.place(r);
-        plx_gfx::gfx::draw_hero_ground(
-            tex,
-            m.x, m.y, m.w, m.h,
-            tint.as_ptr(),
-            ink.as_ptr(),
-            [ramp[0], ramp[1], ramp[2] * self.a, ramp[3] * self.a],
-            [wedge[0] * self.a, wedge[1], wedge[2], wedge[3]],
-        );
-    }
     /// Bilinear 4-corner gradient. The written pixels stay OPAQUE — this primitive REPLACES what is
     /// under it (see [`AmbientWash`](crate::widgets::AmbientWash)) — but it is no longer blind
     /// to the cascade: an alpha below 1 mixes every corner toward [`theme::SURFACE_APP`] instead of
     /// being ignored. That is the only reading of "fade this out" an opaque full-screen field HAS,
     /// and it is the right one: the app's ground is what lies behind a page (`gfx::frame_clear` lays
     /// down `theme::CLEAR_RGB`, the same colour), so at alpha 0 the wash IS the ground and
-    /// [`ui::nav`](crate::nav)'s page dip has no seam where the framebuffer was cleared and the
+    /// the owning stack's page dip has no seam where the framebuffer was cleared and the
     /// next screen takes over.
     ///
     /// Alpha 1 is bit-for-bit the old call, which is every call outside a page transition; only the
@@ -1658,7 +1889,7 @@ impl Painter {
         if self.records() {
             draw_census::note_ground(drawn);
         }
-        if self.declare_as(r, 16, Some(Deferrable::Ground { corners: drawn, ink: ([0.0; 3], [0.0; 2]), resting }), |data| {
+        if self.declare_as(r, 16, Some(Deferrable::Ground { corners: drawn, ink: ([0.0; 3], [0.0; 2]), scrim: plx_gfx::gfx::scrim::GroundShade::NONE, resting }), |data| {
             use frame::backdrop::Value;
             dim.record(data);
             k.record(data);
@@ -1682,8 +1913,8 @@ impl Painter {
     ///
     /// [`AmbientWash::draw_ground`]: crate::widgets::AmbientWash::draw_ground
     ///
-    /// `ink` is the screen's ramp over both, exactly as [`ambient_inked`](Self::ambient_inked) takes
-    /// it (zero alphas for none).
+    /// `ink` is the screen's ramp and scrim over both, exactly as [`ambient_inked`](Self::ambient_inked)
+    /// takes it ([`GroundInk::NONE`] for none).
     #[allow(clippy::too_many_arguments)]
     pub fn ambient_art(
         self,
@@ -1693,7 +1924,7 @@ impl Painter {
         art: Rect,
         uv: [f32; 4],
         tint: [f32; 4],
-        ink: ([f32; 4], [f32; 2]),
+        ink: GroundInk,
     ) {
         if self.declare(r, 22, |data| {
             use frame::backdrop::Value;
@@ -1704,12 +1935,11 @@ impl Painter {
             [am.x, am.y, am.w, am.h].record(data);
             uv.record(data);
             tint.record(data);
-            ink.0.record(data);
-            ink.1.record(data);
+            ink.record(data);
         }) { return; }
         if self.records() { return; }
         let t = self.c(tint);
-        let (ink, inka) = self.ink(ink);
+        let (ink, inka, scrim) = self.ink(ink);
         let (m, am) = (self.place(r), self.place(art));
         plx_gfx::gfx::draw_art_wash(
             (m.x, m.y, m.w, m.h),
@@ -1720,26 +1950,27 @@ impl Painter {
             t.as_ptr(),
             ink,
             inka,
+            &scrim,
         );
     }
-    /// [`ambient`](Self::ambient) over `r` with a vertical INK RAMP in the same pass: `ink.0`'s rgb at
-    /// an alpha running linearly from `ink.1[0]` at `r`'s top to `ink.1[1]` at its bottom — the same
-    /// picture as `ambient(r, 1.0, k)` then a full-width `rect` of that ink over it, and the pair it
-    /// replaces. Callers must check `gfx::wash_ink_ok` ([`AmbientWash::draw_ground`] does).
+    /// [`ambient`](Self::ambient) over `r` with a vertical INK RAMP in the same pass: `ink.ink`'s rgb at
+    /// an alpha running linearly from `ink.ramp[0]` at `r`'s top to `ink.ramp[1]` at its bottom — the
+    /// same picture as `ambient(r, 1.0, k)` then a full-width `rect` of that ink over it, and the pair
+    /// it replaces — and, over the ramp, `ink.scrim`'s field of the same ink. Callers must check
+    /// `gfx::wash_ink_ok` ([`AmbientWash::draw_ground`] does).
     ///
     /// [`AmbientWash::draw_ground`]: crate::widgets::AmbientWash::draw_ground
     ///
     /// `resting` is [`ambient`](Self::ambient)'s: the wash's own springs have landed.
-    pub fn ambient_inked(self, r: Rect, k: [[f32; 3]; 4], ink: ([f32; 4], [f32; 2]), resting: bool) {
+    pub fn ambient_inked(self, r: Rect, k: [[f32; 3]; 4], ink: GroundInk, resting: bool) {
         let (k_raw, ink_raw) = (k, ink);
         let resting = resting && self.wash_rests();
         let k = self.wash_corners(k);
-        let (ink, inka) = self.ink(ink);
-        if self.declare_as(r, 23, Some(Deferrable::Ground { corners: k, ink: (ink, inka), resting }), |data| {
+        let (ink, inka, scrim) = self.ink(ink);
+        if self.declare_as(r, 23, Some(Deferrable::Ground { corners: k, ink: (ink, inka), scrim, resting }), |data| {
             use frame::backdrop::Value;
             k_raw.record(data);
-            ink_raw.0.record(data);
-            ink_raw.1.record(data);
+            ink_raw.record(data);
         }) { return; }
         if self.records() { return; }
         let m = self.place(r);
@@ -1749,16 +1980,41 @@ impl Painter {
             [k[0].as_ptr(), k[1].as_ptr(), k[2].as_ptr(), k[3].as_ptr()],
             ink,
             inka,
+            &scrim,
         );
     }
-    /// An ink ramp through the cascade, exactly as the `rect` it stands in for took its two stops
-    /// through [`Self::c`]: rgb by the gain, both alphas by the painter's alpha.
-    fn ink(self, (ink, a): ([f32; 4], [f32; 2])) -> ([f32; 3], [f32; 2]) {
-        let c = self.c(ink);
-        ([c[0], c[1], c[2]], [a[0] * self.a, a[1] * self.a])
+    /// A ground's ink through the cascade, exactly as the `rect` it stands in for took its stops
+    /// through [`Self::c`]: rgb by the gain, every alpha (the ramp's two and each of the scrim's
+    /// terms) by the painter's alpha, and the scrim's field moved to where this painter places the
+    /// rects it is drawn into (its translate, and the zoom's scale).
+    fn ink(self, g: GroundInk) -> ([f32; 3], [f32; 2], plx_gfx::gfx::scrim::GroundShade) {
+        let c = self.c(g.ink);
+        let at = self.place(Rect::new(0.0, 0.0, 1.0, 1.0));
+        (
+            [c[0], c[1], c[2]],
+            [g.ramp[0] * self.a, g.ramp[1] * self.a],
+            g.scrim.scaled(self.a).placed(at.x, at.y, at.w),
+        )
+    }
+    /// **The ground scrim ALONE, blended over what is already drawn** — `ink`'s rgb at the stacked
+    /// alpha of `scrim` over `r`, evaluated per vertex like the ground's own
+    /// ([`ambient_inked`](Self::ambient_inked) carries the same field in its one pass; this is for
+    /// the frames that pass cannot take it: a hero slide's two art layers, a resting hero whose art
+    /// covers the wash). The renderer draws nothing for an `r` the field cannot reach, nor when the
+    /// layer's program did not link (`gfx::draw_scrim_layer`, `gfx::scrim_layer_ok`: it checks
+    /// itself); the cell is declared first, either way, so the recorded stream is the same on every
+    /// GPU and every shade. That is why [`widgets::scrim_layer`] has no check of its own: one above
+    /// the declaration would make the stream depend on the GPU.
+    pub fn scrim_layer(self, r: Rect, ink: [f32; 4], scrim: plx_gfx::gfx::scrim::GroundShade) {
+        let g = GroundInk { ink, ramp: [0.0; 2], scrim };
+        if self.declare(r, 26, |data| g.record(data)) { return; }
+        if self.records() { return; }
+        let (ink, _, scrim) = self.ink(g);
+        let m = self.place(r);
+        plx_gfx::gfx::draw_scrim_layer(m.x, m.y, m.w, m.h, ink, &scrim);
     }
     /// Does the cascade hand a wash's corners to the GPU as they are: no alpha mixing them toward
-    /// [`theme::SURFACE_APP`] (a page dipping for [`ui::nav`](crate::nav)'s route transition moves
+    /// [`theme::SURFACE_APP`] (a page dipping for the owning stack's route transition moves
     /// the drawn corners every frame with every spring at rest) and no gain? Only then is a wash
     /// whose springs have landed also a wash whose drawn corners have stopped changing, which is
     /// what a glass above it re-takes its source on.
@@ -1784,8 +2040,8 @@ impl Painter {
     /// sit OVER artwork. Corner order is the same: tl, tr, br, bl.
     ///
     /// It is the only two-dimensional gradient the renderer has ([`rect`](Self::rect)'s is vertical
-    /// only), which is why a corner-weighted scrim over a hero backdrop goes through here rather
-    /// than through N abutting strips — see `widgets::hero_scrim`. Straight (non-premultiplied) rgba
+    /// only), which is why a corner-weighted fade over a picture (the filmography page's tab fade)
+    /// goes through here rather than through N abutting strips. Straight (non-premultiplied) rgba
     /// interpolates exactly only when the corners share an rgb, so give it ONE ink at four alphas,
     /// not four hues.
     pub fn grad4(self, r: Rect, k: [[f32; 4]; 4]) {
@@ -1847,7 +2103,8 @@ impl Painter {
             tint.record(data);
         }) { return; }
         if self.records() || frame::backdrop::dim_deferred() { return; }
-        // A menu's glass over this dim reads undimmed pictures and applies it at composite.
+        // A menu's glass over this dim applies it at composite to the undimmed pictures it reads (the
+        // rim's snapshot; the field body of a glass with no frost). A frost body has it baked in.
         if !plx_gfx::gfx::blur_source_pass() {
             crate::popover_glass::note_dim(ink);
         }
@@ -1917,6 +2174,11 @@ impl Painter {
     /// its rim's sharp source and the frame's modal `dim` applied to both. `false` when the glass
     /// program or the ground is missing — the caller's cue for its field ground.
     /// `crate::popover_glass::draw` is the component; reach for that.
+    ///
+    /// `morph` is a morphing menu's join ([`plx_gfx::gfx::GlassMorph`]; its clarity is always 0, and
+    /// clarity 1 is the profile chip's lift on the host snapshot); `GlassMorph::NONE` for everything
+    /// else. Joined, the glass is drawn on the box around both shapes, so that box (not `r`) is what
+    /// the draw declares.
     #[allow(clippy::too_many_arguments)]
     pub fn glass_frozen(
         self,
@@ -1928,8 +2190,28 @@ impl Painter {
         tint: [f32; 4],
         rim: plx_gfx::gfx::GlassRim,
         face: plx_gfx::gfx::GlassFace,
+        morph: plx_gfx::gfx::GlassMorph,
     ) -> bool {
-        if self.declare(r, frame::backdrop::GLASS_FROZEN_COMMAND, |data| {
+        self.glass_frosted(r, rad, ground, sharp, dim, tint, rim, face, morph, plx_gfx::gfx::GlassFrost::NONE)
+    }
+    /// [`glass_frozen`](Self::glass_frozen) with the menu's FROST as the body's picture instead of
+    /// `ground` ([`plx_gfx::gfx::GlassFrost`]; `NONE` is the field ground, bit for bit).
+    #[allow(clippy::too_many_arguments)]
+    pub fn glass_frosted(
+        self,
+        r: Rect,
+        rad: f32,
+        ground: u32,
+        sharp: u32,
+        dim: Option<frame::backdrop::Dim>,
+        tint: [f32; 4],
+        rim: plx_gfx::gfx::GlassRim,
+        face: plx_gfx::gfx::GlassFace,
+        morph: plx_gfx::gfx::GlassMorph,
+        frost: plx_gfx::gfx::GlassFrost,
+    ) -> bool {
+        let quad = morph.quad(r.x, r.y, r.w, r.h);
+        if self.declare(quad, frame::backdrop::GLASS_FROZEN_COMMAND, |data| {
             use frame::backdrop::Value;
             rad.record(data);
             ground.record(data);
@@ -1939,11 +2221,26 @@ impl Painter {
             tint.record(data);
             face.scrim_top.record(data); face.scrim_bot.record(data);
             face.rim.record(data); face.rim_lit.record(data); face.rim_w.record(data);
+            let j = morph.merge.map_or([0.0; 4], |j| [j.rect.x, j.rect.y, j.rect.w, j.rect.h]);
+            j.record(data);
+            [morph.merge.map_or(0.0, |j| j.radius), morph.merge.map_or(0.0, |j| j.k), morph.clear, 0.0].record(data);
+            // the join's colour and amount: an amount, not an opacity, so it is recorded as it is and
+            // not through the painter's cascade (a different tint is a different draw)
+            morph.merge.map_or([0.0; 4], |j| j.tint).record(data);
+            // the frost's texture, its region, its cap and the snapshot it was built from
+            frost.tex.record(data);
+            frost.rev.record(data);
+            frost.rect.record(data);
+            [frost.knee, frost.ceiling, 0.0, 0.0].record(data);
         }) { return ground != 0; }
         if self.records() { return false; }
         let t = self.c(tint);
         let m = self.place(r);
-        plx_gfx::gfx::draw_glass_frozen(m.x, m.y, m.w, m.h, self.px(rad), ground, sharp, dim, t.as_ptr(), rim, face)
+        let morph = plx_gfx::gfx::GlassMorph {
+            merge: morph.merge.map(|j| plx_gfx::gfx::GlassMerge { rect: self.place(j.rect), radius: self.px(j.radius), k: self.px(j.k), tint: j.tint }),
+            ..morph
+        };
+        plx_gfx::gfx::draw_glass_frozen(m.x, m.y, m.w, m.h, self.px(rad), ground, sharp, dim, t.as_ptr(), rim, face, morph, frost)
     }
     /// draw text at absolute (x,y) plus the cascade translate; returns width
     pub fn text(
@@ -2000,7 +2297,8 @@ impl Painter {
         plx_gfx::text::draw_text(s, x + self.dx, y + self.dy, sz, c.as_ptr(), align, bold, self.screen_zoom())
     }
     /// [`text`](Self::text) with `letter_spacing` px of tracking between glyphs (DS8; negative
-    /// tightens, `plx_gfx::text::TRACKING_TITLE_TIGHT` is the DS8 title tracking, unused since the Watchlist took the Library's header row). At `0.0` this IS
+    /// tightens, `plx_gfx::text::TRACKING_TITLE_TIGHT` is the DS8 title tracking; Settings tracks through `Label` /
+    /// `TextView`, which call this). At `0.0` this IS
     /// `text`. The discovery pass sees the string's untracked declaration (the tracked draw only moves
     /// glyph gaps inside it); the recording pass prewarms the per-cluster strings the live draw uses.
     #[allow(clippy::too_many_arguments)]
@@ -2022,8 +2320,21 @@ impl Painter {
             // The live draw rasterizes each CLUSTER as its own string, so that is what to prewarm.
             plx_gfx::text::queue_prewarm_tracked(s, sz, bold);
             let w = plx_gfx::text::text_width_tracked(s, sz, bold, letter_spacing);
+            // The census reads a tracked string as it reads a plain one (its text, ink and place), so
+            // a test can name a tracked label by its words; its width is the tracked one.
             #[cfg(any(test, feature = "test-support"))]
-            draw_census::note(100, self.place(Rect::new(x, y, w, 0.0)));
+            {
+                let at = self.place(Rect::new(x, y, w, 0.0));
+                draw_census::note(100, at);
+                if !s.is_null() {
+                    let text = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
+                    draw_census::note_text(text.clone(), at);
+                    draw_census::note_run(draw_census::Run {
+                        text, size: sz, ink: self.c(col), bold: bold != 0, align, at,
+                        clip: draw_census::clip(), fade: None, lead: None, label: false,
+                    });
+                }
+            }
             return w;
         }
         let c = self.c(col);
@@ -2251,8 +2562,10 @@ pub fn hero_alpha(progress: f32, fade_end: f32) -> f32 {
 
 /// The hero synopsis' line pitch. See [`hero_synopsis`].
 pub const HERO_SYN_LEAD: f32 = 36.0;
-/// Lines of blurb before it elides — the mock's own band, and both heroes'. Past it the flow would
-/// walk the action row down the screen (detail) or the pinned row into the peeking shelf (home).
+/// Lines of blurb before it elides on Detail and the catalog page — the mock's own band. Past it the
+/// flow would walk the action row down the screen. Home's premise is not this cap: it is
+/// [`theme::hero::HOME_SYNOPSIS_LINES`] (2), because Home's ladder grows UP from its fixed action row
+/// and a third line would climb into the title's band.
 pub const HERO_SYN_MAXLINES: usize = 3;
 
 /// The height an `n`-line hero synopsis BLOCK occupies — `TextView::measure_h`'s answer, written
@@ -2288,13 +2601,13 @@ pub fn hero_syn_h(lines: usize) -> f32 {
 /// either — that was already this function's job on the detail page, and it is now the same
 /// function.
 pub fn hero_synopsis<'a>(summary: &'a str, lead: &'a str) -> text_view::TextView<'a> {
-    let v = text_view::TextView::new(summary, theme::size::LABEL, theme::TEXT_READING)
+    let v = text_view::TextView::new(summary, theme::size::LABEL, theme::hero::INK_READING_SECONDARY)
         .leading(HERO_SYN_LEAD)
         .max_lines(HERO_SYN_MAXLINES);
     if lead.is_empty() {
         v
     } else {
-        v.lead(lead, theme::TEXT_PRIMARY)
+        v.lead(lead, theme::hero::INK_PRIMARY)
     }
 }
 
@@ -2381,6 +2694,26 @@ mod tests {
         assert_eq!(c, [0.3, 0.2, 0.1, 0.1]);
         assert_eq!(p.rgb, 0.4);
         assert_eq!(p.a, 0.125);
+    }
+
+    /// A premultiplied texture is the same recorded quad as a straight one under the painter's cascade
+    /// (translate and fade), and its shader tint is the cascaded tint premultiplied AFTER the cascade:
+    /// the cascade scales colour by the gain and alpha by the fade, so premultiplying first would leave
+    /// a faded picture's colour too bright.
+    #[test]
+    fn a_premultiplied_texture_takes_the_cascade_of_a_straight_one_and_is_premultiplied_after_it() {
+        let r = Rect::new(10.0, 20.0, 30.0, 40.0);
+        let ink = [0.85, 0.85, 0.85, 1.0];
+        let faded = || Painter::recording().translate(5.0, 6.0).alpha(0.5);
+        let straight = draw_census::capture_tex(|| faded().tex(7, r, 0.0, ink));
+        let premultiplied = draw_census::capture_tex(|| faded().tex_premultiplied(7, r, ink));
+        assert_eq!(premultiplied, vec![(7, Rect::new(15.0, 26.0, 30.0, 40.0), 0.5)]);
+        assert_eq!(premultiplied, straight, "the same texture, place and effective alpha");
+        let tag = |f: &dyn Fn()| draw_census::capture(|| f()).iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(tag(&|| faded().tex(7, r, 0.0, ink)), [12]);
+        assert_eq!(tag(&|| faded().tex_premultiplied(7, r, ink)), [15], "its own command, so a glass replay can tell them apart");
+        let cascaded = Painter::root().alpha(0.5).c(ink);
+        assert_eq!(plx_gfx::gfx::premultiplied_tint(cascaded), [0.425, 0.425, 0.425, 0.5]);
     }
 
     #[test]
@@ -2627,6 +2960,54 @@ mod tests {
             "missing artwork must still traverse the placeholder path");
     }
 
+    /// **A ground is cached only through a painter that carries nothing** (`Painter::cached_ground`): an
+    /// alpha, a gain, a translate, a pop, a zoom or a clip is applied to the picture's primitives one by
+    /// one on the live path (an alpha mixes a wash toward the app ground), and a group blend of the texture
+    /// is not the same pixels. Through such a painter the picture is drawn live with THAT painter, exactly
+    /// once, and the renderer is not asked. A region (`cached_region`) takes the cascade as a group and is
+    /// still served through an alpha or a translate.
+    #[test]
+    fn a_ground_is_served_only_through_a_plain_painter_and_a_region_through_any() {
+        let r = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        // `(times the table was asked, times the picture was drawn, the painter's own alpha / dx at the draw)`
+        let drive = |p: Painter, exact: bool| {
+            let (mut asked, mut drawn, mut seen) = (0, 0, None);
+            p.cached_in(
+                |key, _, _, _, paint| {
+                    asked += 1;
+                    paint();
+                    key.is_some()
+                },
+                Some(3),
+                r,
+                exact,
+                |q| {
+                    drawn += 1;
+                    seen = Some((q.opacity(), q.dx()));
+                },
+            );
+            (asked, drawn, seen)
+        };
+        let plain = Painter::root();
+        assert!(plain.is_plain());
+        assert_eq!(drive(plain, true), (1, 1, Some((1.0, 0.0))), "plain: served, and filled with the identity painter");
+        for (what, p) in [
+            ("an alpha", plain.alpha(0.5)),
+            ("a gain", plain.rgb(0.5)),
+            ("a translate", plain.translate(40.0, 0.0)),
+            ("a pop", plain.scaled(1.05)),
+            ("a clip", plain.clipped(Rect::new(0.0, 0.0, 100.0, 100.0))),
+        ] {
+            assert!(!p.is_plain(), "{what}: not plain");
+            let (asked, drawn, seen) = drive(p, true);
+            assert_eq!((asked, drawn), (0, 1), "{what}: a ground is drawn live, once, and the renderer is not asked");
+            assert_eq!(seen, Some((p.opacity(), p.dx())), "{what}: with the caller's own painter");
+        }
+        // the group form takes an alpha and a translate through the cascade, as it always has
+        assert_eq!(drive(plain.alpha(0.5), false).0, 1, "a region is served through an alpha");
+        assert_eq!(drive(plain.translate(40.0, 0.0), false).0, 1, "and through a translate");
+    }
+
     /// The zoom is ONE transform: a plain rect and every flavour of text land exactly where
     /// `Zoom::map` puts them, and an identity zoom is the plain translate.
     #[test]
@@ -2716,7 +3097,8 @@ mod spring_tests {
     //! `Spring`'s own reports to the present gate. They need `testlock`, which the geometry tests
     //! above do not (`plx_machine::idle`'s gate state is process-wide).
     use super::Spring;
-    use plx_machine::idle::{frame_begin, note_present, reset_for_test, should_present};
+    use plx_machine::motion::report::{frame_begin, reset_for_test};
+    use plx_machine::present::Present;
 
     /// A jump reports only when it actually moved — `home.rs` jumps to the same value every frame
     /// while the hub list is empty, and an unguarded report would pin 60fps on that exact screen.
@@ -2727,14 +3109,18 @@ mod spring_tests {
         let _g = plx_base::testlock::serial();
         reset_for_test();
         let mut s = Spring::at(1.0);
-        note_present(10_000);
+        let mut present = Present::new();
+        present.take(10_000);
+        present.acknowledge(10_000);
         frame_begin(1.0 / 60.0);
         s.jump(1.0); // already there
-        assert!(!should_present(10_016));
+        plx_machine::motion::report::collect_into(&mut present, 10_016);
+        assert!(!present.take(10_016));
 
         frame_begin(1.0 / 60.0);
         s.jump(2.0); // teleported
-        assert!(should_present(10_032));
+        plx_machine::motion::report::collect_into(&mut present, 10_032);
+        assert!(present.take(10_032));
     }
 
     /// `step` parks a released spring one ulp off its target and leaves it there; `land` is what puts
@@ -2781,15 +3167,102 @@ mod spring_tests {
         let _g = plx_base::testlock::serial();
         reset_for_test();
         let mut s = Spring { pos: 1.0 + 1.2e-7, vel: -9.8e-7 }; // where a released pop parks
-        note_present(10_000);
+        let mut present = Present::new();
+        present.take(10_000);
+        present.acknowledge(10_000);
         frame_begin(1.0 / 60.0);
         assert!(s.land(1.0, 1.0 / 60.0));
-        assert!(should_present(10_016), "the landing is a change, so the exactly-resting frame is presented");
-        note_present(10_016);
+        plx_machine::motion::report::collect_into(&mut present, 10_016);
+        assert!(present.take(10_016), "the landing is a change, so the exactly-resting frame is presented");
+        present.acknowledge(10_016);
         frame_begin(1.0 / 60.0);
         assert!(s.land(1.0, 1.0 / 60.0));
-        assert!(!should_present(10_032), "already there: nothing to report");
+        plx_machine::motion::report::collect_into(&mut present, 10_032);
+        assert!(!present.take(10_032), "already there: nothing to report");
         assert!(!Spring::at(1.5).land(1.0, 1.0 / 60.0), "a spring half a unit away has not arrived");
         assert!(!Spring { pos: 1.0, vel: 5.0 }.land(1.0, 1.0 / 60.0), "on the target but still travelling is not arrived");
+    }
+
+    /// [`Spring::land_if_still`] lands by the loop's own rest test, not by `land`'s tight threshold: a ringing
+    /// spring the loop would stop asking frames for lands, one it would still ask for is left alone.
+    #[test]
+    fn land_if_still_lands_exactly_where_the_frame_loops_rest_test_stops_calling_it_moving() {
+        let _g = plx_base::testlock::serial();
+        reset_for_test();
+        let dt = 1.0 / 60.0;
+        // 1.2e-3 off and drifting 1e-3 a frame: below the quarter-pixel rest test, far above `land`'s 1.2e-4.
+        let mut s = Spring { pos: 1.0 - 1.2e-3, vel: 0.06 };
+        assert!(!plx_machine::motion::moving(s.pos, 1.0, s.vel, dt), "the premise: the loop calls it at rest");
+        assert!(!s.land(1.0, dt), "the premise: land's own threshold has not caught it");
+        assert!(s.land_if_still(1.0, dt));
+        assert_eq!((s.pos, s.vel), (1.0, 0.0), "exactly on the target, with no velocity");
+        // The same spring at an idle wake's 50 ms is still travelling more than the test allows: left alone.
+        let mut wake = Spring { pos: 1.0 - 1.2e-3, vel: 0.06 };
+        assert!(plx_machine::motion::moving(wake.pos, 1.0, wake.vel, plx_machine::motion::FRAME_DT_CLAMP));
+        assert!(!wake.land_if_still(1.0, plx_machine::motion::FRAME_DT_CLAMP));
+        assert_eq!((wake.pos, wake.vel), (1.0 - 1.2e-3, 0.06), "a moving spring is not touched");
+        assert!(!Spring::at(1.5).land_if_still(1.0, dt), "half a unit away is moving");
+        assert!(!Spring { pos: 1.0, vel: 5.0 }.land_if_still(1.0, dt), "on the target but still travelling is moving");
+        for bad in [f32::NAN, f32::INFINITY] {
+            let mut broken = Spring { pos: bad, vel: 0.0 };
+            assert!(!broken.land_if_still(1.0, dt), "a broken value must never look quiet");
+            let mut broken = Spring { pos: 1.0, vel: bad };
+            assert!(!broken.land_if_still(1.0, dt));
+        }
+    }
+
+    /// Like [`Spring::land`], it reports to the present gate once when it moves something and not at all when
+    /// the spring is already exactly there.
+    #[test]
+    fn land_if_still_reports_only_when_it_moves_something() {
+        let _g = plx_base::testlock::serial();
+        reset_for_test();
+        let mut s = Spring { pos: 1.0 - 1.2e-3, vel: 0.06 };
+        frame_begin(1.0 / 60.0);
+        assert!(s.land_if_still(1.0, 1.0 / 60.0));
+        assert!(plx_machine::motion::report::read().jumped, "the landing is a change the frame must present");
+        frame_begin(1.0 / 60.0);
+        assert!(s.land_if_still(1.0, 1.0 / 60.0));
+        assert!(!plx_machine::motion::report::read().jumped, "already there: nothing to report");
+    }
+
+    #[test]
+    fn with_cstr_handles_stack_heap_and_interior_nul() {
+        let mut seen = String::new();
+        let res = super::with_cstr("Hello", |ptr| {
+            seen = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            42
+        });
+        assert_eq!(res, Some(42));
+        assert_eq!(seen, "Hello");
+
+        let exact_255 = "a".repeat(255);
+        assert_eq!(
+            super::with_cstr(&exact_255, |ptr| unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes().len()),
+            Some(255)
+        );
+        let heap_256 = "b".repeat(256);
+        assert_eq!(
+            super::with_cstr(&heap_256, |ptr| unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes().len()),
+            Some(256)
+        );
+        assert_eq!(super::with_cstr("a\0b", |_| 1), None);
+    }
+}
+
+/// Calls `f` with a NUL-terminated `*const c_char` view of `s`, using a stack buffer when `s`
+/// fits in 255 bytes and falling back to `CString` for longer strings. Returns `None` if `s`
+/// contains an interior NUL byte.
+pub(crate) fn with_cstr<R>(s: &str, f: impl FnOnce(*const std::ffi::c_char) -> R) -> Option<R> {
+    let bytes = s.as_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() < 256 {
+        let mut buf = [0u8; 256];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(f(buf.as_ptr().cast()))
+    } else {
+        std::ffi::CString::new(s).ok().map(|c| f(c.as_ptr()))
     }
 }

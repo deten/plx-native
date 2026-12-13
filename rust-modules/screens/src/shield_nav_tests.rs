@@ -19,6 +19,9 @@ impl Host for NavHost {
     type Init = plx_ui::fixture::FixtureArg;
     type Memory = PageMemory;
 }
+impl crate::registry::ScreenInputsLike for NavHost {
+    fn screen_inputs<'a>(_: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { crate::registry::caption_fixture() }
+}
 impl DirectoryLike for NavHost {
     fn directory<'a>(cx: &Cx<'a, Self>) -> DirectoryView<'a> {
         cx.views
@@ -69,7 +72,16 @@ fn cx<'a>(directory: &'a DirectorySnapshot, focus: Option<u32>) -> Cx<'a, NavHos
         press: Default::default(),
         focus: FocusRead { current: focus.map(|elem| FocusKey { entry: ENTRY, elem }), ..Default::default() },
         owner: InputOwner::Entry(ENTRY),
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
     }
+}
+
+/// The panel mounted as the registry mounts it and run through the id conformance
+/// (`AppArg::ShieldNav`; the coverage table calls this).
+pub(crate) fn shield_nav_conforms() -> plx_ui::a11y::Namespaces {
+    let directory = directory();
+    let cx = cx(&directory, None);
+    vec![plx_ui::a11y::conform::<NavHost, _>(&panel(Current::Home, &directory), &cx)]
 }
 
 fn step(screen: &mut ShieldNavScreen, ev: ScreenEvent<NavHost>, cx: &Cx<'_, NavHost>) -> (Handled, Vec<Stamped<NavHost>>) {
@@ -226,19 +238,19 @@ fn focus_past_the_frame_scrolls_the_list() {
 fn the_panels_own_words_fit_in_every_shipped_language() {
     use plx_base::fontcov::advances::ShippedMeasure;
     use plx_machine::machine::Measure;
-    for language in plx_platform::i18n::SHIPPED {
-        let _guard = plx_platform::i18n::language_on_this_thread_for_test(language);
+    for language in plx_os::i18n::SHIPPED {
+        let _guard = plx_os::i18n::language_on_this_thread_for_test(language);
         for word in own_entry_words() {
             let w = ShippedMeasure.width_str(word, shield_nav::LABEL_SIZE, false);
             assert!(w <= shield_nav::LABEL_MAX_W, "{language:?}: {word:?} is {w}px of {}", shield_nav::LABEL_MAX_W);
         }
-        let header = plx_platform::i18n::msg::shield_nav_libraries();
+        let header = plx_os::i18n::msg::shield_nav_libraries();
         let w = ShippedMeasure.width_str(header, shield_nav::HEADER_SIZE, false);
         assert!(shield_nav::HEADER_X + w + shield_nav::HEADER_RULE_GAP < shield_nav::HEADER_RULE_END,
             "{language:?}: the header leaves room for its rule");
-        for pm in [false, true] {
-            let time = if pm { plx_platform::i18n::msg::shield_clock_pm("12", "23", "59") }
-                else { plx_platform::i18n::msg::shield_clock_am("12", "11", "59") };
+        // the widest faces the language's clock wears (the TV's 12 or 24 hour format, `fmt::clock_face`)
+        for minutes in [11 * 60 + 59, 12 * 60 + 59, 23 * 60 + 59] {
+            let time = plx_ui::fmt::clock_face(minutes * 60, 0).expect("a face");
             let w = ShippedMeasure.width_str(&time, shield_nav::CLOCK_SIZE, false);
             assert!(shield_nav::clock_rect(w).x > 1400.0,
                 "{language:?}: the widest clock reading stays a pill at the right edge ({w}px)");

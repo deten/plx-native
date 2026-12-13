@@ -1,14 +1,16 @@
 //! The focus caption (plan §1.9, boards Watchlist and TileStates): what the focused tile's band shows.
 //!
-//! **Under posters.** The band is the global Under posters setting's, the one the Library reads
-//! ([`policy`]): the Title switch (default Off) opens the title line, the Details picker the second,
+//! **Under posters.** The band follows the host's retained effective Under posters policy, as the Library does
+//! (`registry::captions::policy_for`): the Title switch (default Off) opens the title line, the Details picker the second,
 //! and the band is 0 / 80 / 112 px tall by what it will show (`Stack::caption_policy`); the lines are
 //! built by the one builder the poster screens share ([`crate::registry::captions::label`]). A Watchlist row
 //! carries a title, a year and a kind; the rest of what a caption words (genre, video, age rating and
 //! score, length, season and episode counts) is the MATCHED COPY's, as the guid lookup's row said it
 //! ([`ListingFacts`]), so a playable title reads like any poster and one with no copy falls to its year.
 //! An unplayable title's state sentence (below) REPLACES the details line whenever the setting shows
-//! one: with Details set to Nothing the sentence is dropped with the details line (and the band is not opened when the Title switch is Off).
+//! one, **and with no part ticked it still shows** (the tile says nothing in words, so the sentence is
+//! the tile's own: [`crate::registry::captions::label_with_states`]); the band opens for it
+//! (`registry::captions::status_policy`), a title with no state and no part having an empty second line.
 //!
 //! A playable title reads like any poster under the setting (its copy's year and length, genre, stream or age
 //! rating and score), and falls to its year when it has no copy. An unplayable title carries its state as
@@ -18,7 +20,7 @@
 //! the locale's own month-and-day tables (`LocaleContext::month_day`, W3), medium width, in the one
 //! phrase every page uses for it ("Coming 12 Mar", `fmt::coming_on`).
 use plx_data::watchlist::model::{Kind, TileState, WatchRow};
-use plx_platform::i18n::{msg, MonthWidth};
+use plx_os::i18n::{msg, MonthWidth};
 use plx_plex::plex::ListingFacts;
 use plx_ui::caption_policy::{CaptionFacts, CaptionPolicy};
 use plx_ui::cards::TileLabel;
@@ -46,7 +48,10 @@ pub fn state_sentence(state: TileState, release: Option<&str>) -> Option<String>
 
 /// The Under posters setting as the caption policy this page's band follows: the same value every
 /// poster shelf reads ([`crate::registry::captions::policy`]).
+#[cfg(test)]
 pub fn policy() -> CaptionPolicy { crate::registry::captions::policy() }
+
+// The page reserves its band with captions::status_policy of the same explicit frame policy.
 
 /// The focused tile's label under `policy`: `[title, details]` as the setting words them, the
 /// details line being the state sentence when the title has one. `copy` is what the matched copy's
@@ -62,6 +67,7 @@ pub fn label(row: &WatchRow, state: TileState, policy: &CaptionPolicy, copy: &Li
         genre: copy.genre.clone(),
         video_resolution: copy.video_resolution.clone(),
         hdr: copy.hdr,
+        dolby_vision: copy.dolby_vision,
         content_rating: copy.content_rating.clone(),
         audience_rating: copy.audience_rating,
         leaf_count: copy.leaf_count,
@@ -69,5 +75,5 @@ pub fn label(row: &WatchRow, state: TileState, policy: &CaptionPolicy, copy: &Li
         season_count: copy.season_count,
         ..Default::default()
     };
-    crate::registry::captions::label(policy, &facts, state_sentence(state, row.release.as_deref()), false)
+    crate::registry::captions::label_with_states(policy, &facts, state_sentence(state, row.release.as_deref()))
 }
