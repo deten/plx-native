@@ -4,6 +4,12 @@
 Only plx_ass_* leaves the resulting shared library. No firmware FreeType, FriBidi,
 HarfBuzz, libass, or platform font provider can affect its ABI or rendering.
 The same source pins and configuration build both the ARM library and host one.
+
+PLX_ASS_STAGE=DIR publishes the library into DIR instead of pkg/, stripped: the Tizen package's copy
+(mk/platform-tizen.mk, `tizen-libass`). Its ARM library is this same cross build (the Tizen armv7
+link uses the pinned webOS NDK); its x86_64 one, for the emulator, is the host build, linked by the
+build host's compiler exactly as the Tizen library is. The webOS goals never set it, so pkg/ stays
+theirs alone.
 """
 import fcntl
 import hashlib
@@ -100,29 +106,21 @@ def check_patch_set(pins, root=ROOT):
 def apply_patches(dep, source_dir, root=ROOT):
     """Apply the dependency's pinned patches to its extracted `source_dir`, then prove they took.
 
-    `git apply` is a strict plain-patch tool only when it does not discover a repository: `source_dir`
-    sits inside this work tree (gitignored), so without GIT_CEILING_DIRECTORIES git resolves the
-    patch paths against the enclosing repository and skips what that repository ignores. The ceiling
-    stops discovery at `source_dir`; GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE (set by a hook or a
-    wrapper) would defeat it, so they are removed. `patch(1)` is not used: it accepts fuzz.
-    The result hashes are checked independently of git, so a patch that silently skipped fails."""
+    Use a fresh Git directory outside the sources so neither the enclosing checkout nor any
+    repository in the archive supplies configuration. `patch(1)` is not used: it accepts fuzz.
+    The result hashes are checked independently of Git, so a patch that silently skipped fails."""
     source_dir = Path(source_dir).resolve()
     patches = patch_pins(dep, root)
     if not patches:
         return
-    if shutil.which('git') is None:
+    git = shutil.which('git')
+    if git is None:
         raise ValueError('git is required to apply the ' + dep['id'] + ' patches (see setup-environment)')
-    env = os.environ.copy()
-    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
-        env.pop(name, None)
-    env['GIT_CEILING_DIRECTORIES'] = str(source_dir.parent)
     for patch in patches:
         path = (root / patch['path']).resolve()
-        for check in (['--check'], []):
-            result = subprocess.run(['git', 'apply', *check, str(path)], cwd=source_dir, env=env,
-                                    capture_output=True, text=True)
-            if result.returncode != 0:
-                raise ValueError('libass patch does not apply: ' + patch['path'] + ': ' + result.stderr.strip())
+        result = deps.apply_source_patch(git, source_dir, path)
+        if result.returncode != 0:
+            raise ValueError('libass patch does not apply: ' + patch['path'] + ': ' + result.stderr.strip())
         for relative, expected in sorted(patch['result'].items()):
             target = source_dir / relative
             if not target.is_file() or digest(target) != expected:
@@ -142,7 +140,10 @@ def verify_library(path, darwin, readelf=None):
     else:
         dynamic = subprocess.check_output([readelf, '-d', str(path)], text=True)
         needed = re.findall(r'\(NEEDED\).*\[([^\]]+)\]', dynamic)
-        allowed = {'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libpthread.so.0', 'ld-linux.so.3'}
+        # librt: src/ass.c times its render phases with clock_gettime, which the build sysroot's glibc
+        # (2.12, the one this library links against, not the TV's) keeps there. Newer firmware (7.4 and
+        # later) provides the same clock_gettime@GLIBC_2.4 from libc.so.6.
+        allowed = {'libc.so.6', 'libm.so.6', 'libgcc_s.so.1', 'libpthread.so.0', 'librt.so.1', 'ld-linux.so.3'}
         symbols = subprocess.check_output([readelf, '--dyn-syms', '--wide', str(path)], text=True)
         names = []
         for line in symbols.splitlines():
@@ -327,14 +328,18 @@ def build_locked(host, darwin, target, prefix, work, sources):
         exports = work / 'exports.map'
         exports.write_text('{ global: plx_ass_*; local: *; };\n')
         command += ['-shared', '-Wl,-soname,' + name, '-Wl,--no-undefined',
-                    '-Wl,--exclude-libs,ALL', '-Wl,--version-script=' + str(exports)]
+                    '-Wl,--exclude-libs,ALL', '-Wl,--version-script=' + str(exports), '-lrt']
         if not host:
             # A stable identity for the shipped (stripped) library, so the `.debug` that
             # `make symbols-libs` extracts from the unstripped $prefix/lib copy can be paired with it.
             command += ['-Wl,--build-id=sha1']
     run([*command, '-o', output], env=env)
     verify_library(output, darwin, shutil.which('readelf') if host else str(cross) + 'readelf')
-    staged = ROOT / 'pkg' / name
+    stage_dir = Path(os.environ['PLX_ASS_STAGE']).resolve() if os.environ.get('PLX_ASS_STAGE') else ROOT / 'pkg'
+    if darwin and stage_dir != ROOT / 'pkg':
+        raise ValueError('PLX_ASS_STAGE stages the Tizen package copy, which needs a Linux build')
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = stage_dir / name
     candidate = staged.with_name(staged.name + '.' + str(os.getpid()) + '.new')
     sidecars = ['.link.map', '.link.trace', '.link.json'] if not host else []
     try:
@@ -346,6 +351,13 @@ def build_locked(host, darwin, target, prefix, work, sources):
         if not host:
             run([str(cross) + 'strip', '--strip-unneeded', candidate], env=env)
             run([sys.executable, ROOT / 'ci/stage-link-evidence.py', output, candidate, '--stripped'], env=env)
+        elif stage_dir != ROOT / 'pkg':
+            # The Tizen emulator package's copy: shipped, so stripped like the ARM one (the unstripped
+            # link output stays in the prefix).
+            strip = shutil.which('strip')
+            if not strip:
+                raise ValueError('strip (binutils) is required to stage the packaged host library')
+            run([strip, '--strip-unneeded', candidate], env=env)
         elif darwin:
             run(['codesign', '--force', '--sign', '-', candidate])
         # Publish the target last. A failed strip, signature or receipt must never
@@ -357,7 +369,7 @@ def build_locked(host, darwin, target, prefix, work, sources):
         candidate.unlink(missing_ok=True)
         for suffix in sidecars:
             Path(str(candidate) + suffix).unlink(missing_ok=True)
-    print('libass: ' + str(staged.relative_to(ROOT)), flush=True)
+    print('libass: ' + (str(staged.relative_to(ROOT)) if staged.is_relative_to(ROOT) else str(staged)), flush=True)
 
 
 if __name__ == '__main__':

@@ -15,33 +15,8 @@
 //! controls inside the cluster stand by what they draw, one gap apart. The row's MOTION (`header_capsules`, `header_pop`) lives on the screen, not in the
 //! row: a library switch replaces the whole row, and the pill must travel across it.
 use super::*;
-use plx_ui::hstack::{self, Align, HStack};
-use plx_ui::page_header::{self, HeaderFocus, HeaderItem, HeaderRow, PageHeader, PageHeaderSpec, Slot};
-use plx_ui::theme;
-use std::ffi::CString;
-
-/// The width the names `picks` (then, with `more_w`, the options after them) stand in, one
-/// [`page_header::GAP`] apart: the ui's own [`HStack::width`]. `PageHeader::layout` places the names
-/// with the same stack and the same gap, so what is packed here and where the names stand share the
-/// gap rule (not one construction: this takes measured widths, the layout takes spec items).
-fn names_w(widths: &[f32], picks: &[usize], more_w: Option<f32>) -> f32 {
-    let names: Vec<hstack::Item> = picks.iter().map(|&i| widths[i]).chain(more_w).map(hstack::Item::new).collect();
-    HStack::new(&names, page_header::GAP, Align::Leading(0.0)).width()
-}
-
-/// Which of `n` names show when the row cannot hold them all (`budget` is text edge to text edge
-/// for names plus options). Keep a stable prefix of favorites, reserving room for the options
-/// action. Choosing another library never reorders these shortcuts.
-pub(super) fn pack_names(widths: &[f32], _selected: usize, budget: f32, more_w: f32, cap: usize) -> Vec<usize> {
-    let mut picks = Vec::new();
-    for i in 0..widths.len().min(cap) {
-        let mut next = picks.clone();
-        next.push(i);
-        if names_w(widths, &next, Some(more_w)) > budget { break; }
-        picks = next;
-    }
-    picks
-}
+use plx_machine::machine::Measure;
+use plx_ui::page_header::{self, item, HeaderFocus, HeaderItem, HeaderRow, MoreOpener, NameSlot, NamesIn, PageHeader, PageHeaderSpec, Slot};
 
 /// What the read-out's filtered count was taken under: the library listing (the key `unfiltered`
 /// carries) and the filter terms in force. A count is only ever shown for the key it was counted under.
@@ -52,13 +27,11 @@ pub(super) struct FilterKey {
     unwatched: bool,
 }
 
-fn item(label: impl Into<String>) -> HeaderItem {
-    HeaderItem { label: label.into(), focusable: true, ..Default::default() }
-}
-
-/// A control that opens a page (Collections, Recommended): the row draws a chevron after it.
-fn place(label: impl Into<String>) -> HeaderItem {
-    HeaderItem { place: true, ..item(label) }
+/// A control that opens a page (Collections, Recommended): the row draws a chevron after it. `name`
+/// is its accessibility name (`header.collections`), a word and never its label, which is the
+/// language's.
+fn place(name: &'static str, label: impl Into<String>) -> HeaderItem {
+    HeaderItem { place: true, a11y: Some(name), ..item(label) }
 }
 
 /// The hairline between the places and the sort control. Not a stop.
@@ -66,9 +39,95 @@ fn divider() -> HeaderItem {
     HeaderItem { divider: true, ..Default::default() }
 }
 
+/// **The header's right cluster** as the screen's state says it, and in its widest case (every value
+/// at its longest), as pure data: the ONE builder of both, so a page that must show what the Library
+/// header would do (Settings' Library order preview) builds them through it and cannot drift from
+/// the real header. `sorts` are the labels of every sort the library offers and `sort` the one in
+/// force (the widest sizes the sort control's slot for the longest of them).
+pub(super) fn header_controls(
+    readout: Option<String>, collections: CollectionsControl, listing: Listing, sort: &str, sorts: &[&str], measure: &dyn Measure,
+) -> (Vec<HeaderItem>, Vec<HeaderItem>) {
+    use plx_os::i18n::msg;
+    let locale = plx_os::i18n::current();
+    let mut right = Vec::new();
+    let mut widest = Vec::new();
+    if let Some(readout) = readout {
+        let item = HeaderItem { label: readout, readout: true, ..Default::default() };
+        widest.push(item.clone());
+        right.push(item);
+    }
+    // The control is on the row only with its count: an unknown answer lays out as none (see
+    // [`CollectionsControl`]), so "Collections" is never drawn bare. The slot is the widest
+    // count the cluster's BUDGET allows for (THREE digits; a library whose count needs more
+    // widens only its own slot, here and in the widest case). It is no air inside the row: the
+    // control is placed by the text it draws, so the gap to "Recommended" is the row's one gap
+    // whatever the count is. The budget reserves it for EVERY answer, a library with none
+    // included: a cold cache reads Unknown for a round trip and then Hidden, and the names
+    // must not repack between the two (the room they pack into is measured once and never
+    // moves).
+    let slot_of = |count: u32| Some(locale.number(i64::from(count.max(999))));
+    let control = |value, slot| HeaderItem { value, value_slot: slot, ..place("collections", msg::library_header_collections()) };
+    match collections {
+        CollectionsControl::Count(count) => {
+            let slot = slot_of(count);
+            right.push(HeaderItem { selected_plate: listing == Listing::Collections,
+                ..control(Some(locale.number(i64::from(count))), slot.clone()) });
+            widest.push(control(slot.clone(), slot));
+        }
+        CollectionsControl::Unknown | CollectionsControl::Hidden => {
+            let slot = slot_of(0);
+            widest.push(control(slot.clone(), slot));
+        }
+    }
+    right.push(HeaderItem { selected_plate: listing == Listing::Recommended,
+        ..place("recommended", msg::library_header_recommended()) });
+    widest.push(place("recommended", msg::library_header_recommended()));
+    // The divider and the sort control draw what the criterion says, with no slot for it: the
+    // control ends at the row's edge and the places slide as the criterion's width changes. The
+    // widest criterion only sizes the room the library names may use.
+    right.push(divider());
+    widest.push(divider());
+    let longest = sorts.iter().copied().chain([sort])
+        .map(|label| (page_header::cluster_width(&[HeaderItem::sort_control("", label)], measure), label))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or("", |(_, label)| label).to_owned();
+    right.push(HeaderItem::sort_control(msg::library_header_sort_filter(), sort));
+    widest.push(HeaderItem::sort_control(msg::library_header_sort_filter(), longest));
+    (right, widest)
+}
+
+/// **Does a library header of `kind` reserve a slot for a visiting name?** Whenever the roster can
+/// need one: more than two favourites, or a library of the kind that is not a favourite (one visit
+/// to it must never shift or displace the shortcuts). The ONE decision, read from the directory by
+/// the real header and by every picture of it.
+pub(crate) fn visit_slot(directory: plx_data::stores::browse::DirectoryView<'_>, kind: SecKind, favourites: usize) -> bool {
+    favourites > 2 || directory.sections().iter().any(|section| section.kind == kind && !section.row.pinned)
+}
+
+/// **A picture of the Library header's names row for a library of `kind`** (Settings' Library order
+/// preview): the same assembly the real header runs ([`page_header::names_row`]) against the same
+/// controls at rest (no filter, the Collections answer not in, the grid on Title; the right cluster
+/// of a real library differs only by a read-out or a server sort longer than the shared table's),
+/// the same visit-slot decision ([`visit_slot`], from `directory`) and the same name fit
+/// ([`page_header::fit_name`], which the caller's `label_at` reads), differing only in what the
+/// picture is for: the ⋯ is drawn when it holds folded names ([`MoreOpener::WhenFolded`]).
+pub(crate) fn names_preview<K: Clone + PartialEq>(
+    pills: &[K], current: &K, kind: SecKind, directory: plx_data::stores::browse::DirectoryView<'_>, measure: &dyn Measure,
+    label_at: impl Fn(&K, f32) -> String,
+) -> page_header::NamesRow<K> {
+    // a page that cannot know the listing's sorts takes every sort the shared table knows as the
+    // candidates for the widest (a real library offers a subset plus the server's own)
+    let sorts: Vec<&str> = plx_data::sortfacts::SortFact::ALL.iter().map(|fact| fact.label()).collect();
+    let (right, widest) = header_controls(None, CollectionsControl::Unknown, Listing::All, plx_data::sortfacts::SortFact::Title.label(), &sorts, measure);
+    let names = NamesIn {
+        pills, current: Some(current), visit_slot: visit_slot(directory, kind, pills.len()), more: MoreOpener::WhenFolded, right, widest: &widest,
+    };
+    page_header::names_row(names, measure, label_at)
+}
+
 impl LibraryScreen {
-    /// Every focusable element of the header row in focus order: the library names, options, then
-    /// the controls (on the Collections page, the crumb's root, then Sort).
+    /// Every focusable element of the header row in focus order: favorite shortcuts, options, the
+    /// current visit when present, then the controls (on Collections, the crumb's root, then Sort).
     pub(super) fn header_elems(&self) -> Vec<u32> {
         self.header.row().map_or_else(Vec::new, |row| row.stops.iter().map(|(elem, _)| *elem).collect())
     }
@@ -87,7 +146,7 @@ impl LibraryScreen {
             Some(GridAction::Sort { key, .. }) => listing.sorts().iter().find(|sort| &sort.key == key),
             _ => listing.sorts().get(listing.sort_index()),
         };
-        sort.map_or(plx_platform::i18n::msg::browse_library_title(), |sort| sort.label())
+        sort.map_or(plx_os::i18n::msg::browse_library_title(), |sort| sort.label())
     }
 
     /// Is a genre or Unwatched filter in force (a queued edit included)? Only then does the row
@@ -160,63 +219,17 @@ impl LibraryScreen {
             if self.filter_key(cx).as_ref() != Some(held) { return None; }
             *matching
         };
-        let locale = plx_platform::i18n::current();
+        let locale = plx_os::i18n::current();
         let of_total = listing.library_type().count_label(self.kind, *total);
-        Some(plx_platform::i18n::msg::library_header_filtered_of(&locale.number(matching), &of_total))
+        Some(plx_os::i18n::msg::library_header_filtered_of(&locale.number(matching), &of_total))
     }
 
     /// The right cluster as it is now, and in its widest case (every value at its longest), which
     /// fixes the cluster's BUDGET so the room the library names may use does not change when a
     /// value does.
     pub(super) fn header_right<H: LibraryLike>(&self, cx: &Cx<'_, H>) -> (Vec<HeaderItem>, Vec<HeaderItem>) {
-        use plx_platform::i18n::msg;
-        let locale = plx_platform::i18n::current();
-        let mut right = Vec::new();
-        let mut widest = Vec::new();
-        if let Some(readout) = self.filtered_readout(cx) {
-            let item = HeaderItem { label: readout, readout: true, ..Default::default() };
-            widest.push(item.clone());
-            right.push(item);
-        }
-        // The control is on the row only with its count: an unknown answer lays out as none (see
-        // [`CollectionsControl`]), so "Collections" is never drawn bare. The slot is the widest
-        // count the cluster's BUDGET allows for (THREE digits; a library whose count needs more
-        // widens only its own slot, here and in the widest case). It is no air inside the row: the
-        // control is placed by the text it draws, so the gap to "Recommended" is the row's one gap
-        // whatever the count is. The budget reserves it for EVERY answer, a library with none
-        // included: a cold cache reads Unknown for a round trip and then Hidden, and the names
-        // must not repack between the two (the room they pack into is measured once and never
-        // moves).
-        let slot_of = |count: u32| Some(locale.number(i64::from(count.max(999))));
-        let control = |value, slot| HeaderItem { value, value_slot: slot, ..place(msg::library_header_collections()) };
-        match self.collections {
-            CollectionsControl::Count(count) => {
-                let slot = slot_of(count);
-                right.push(HeaderItem { selected_plate: self.listing == Listing::Collections,
-                    ..control(Some(locale.number(i64::from(count))), slot.clone()) });
-                widest.push(control(slot.clone(), slot));
-            }
-            CollectionsControl::Unknown | CollectionsControl::Hidden => {
-                let slot = slot_of(0);
-                widest.push(control(slot.clone(), slot));
-            }
-        }
-        right.push(HeaderItem { selected_plate: self.listing == Listing::Recommended,
-            ..place(msg::library_header_recommended()) });
-        widest.push(place(msg::library_header_recommended()));
-        // The divider and the sort control draw what the criterion says, with no slot for it: the
-        // control ends at the row's edge and the places slide as the criterion's width changes. The
-        // widest criterion only sizes the room the library names may use.
-        right.push(divider());
-        widest.push(divider());
-        let sort = self.sort_value(cx);
-        let longest = H::listing(cx).sorts().iter().map(|sort| sort.label()).chain([sort])
-            .map(|label| (page_header::cluster_width(&[HeaderItem::sort_control("", label)], cx.measure), label))
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .map_or("", |(_, label)| label).to_owned();
-        right.push(HeaderItem::sort_control(msg::library_header_sort_filter(), sort));
-        widest.push(HeaderItem::sort_control(msg::library_header_sort_filter(), longest));
-        (right, widest)
+        let sorts: Vec<&str> = H::listing(cx).sorts().iter().map(|sort| sort.label()).collect();
+        header_controls(self.filtered_readout(cx), self.collections, self.listing, self.sort_value(cx), &sorts, cx.measure)
     }
 
     /// A fingerprint of everything [`Self::refresh_header`] reads, cheap enough for every frame.
@@ -225,7 +238,7 @@ impl LibraryScreen {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         let listing = H::listing(cx);
         let directory = H::directory(cx);
-        (std::ptr::from_ref(plx_platform::i18n::current()) as usize).hash(&mut h);
+        (std::ptr::from_ref(plx_os::i18n::current()) as usize).hash(&mut h);
         self.view_section(cx).hash(&mut h);
         self.collections.hash(&mut h);
         self.listing.hash(&mut h);
@@ -235,6 +248,8 @@ impl LibraryScreen {
         for section in directory.sections() {
             (section.sid.map(|sid| sid.raw()), section.key, section.row.title.as_str(), section.row.pinned).hash(&mut h);
         }
+        // the order the pills are PRESENTED in is what a Library order moves: `sections` stays in table order
+        directory.presentation_order().hash(&mut h);
         for (id, source) in directory.sources() { (id.raw(), source.handle.as_str()).hash(&mut h); }
         (listing.id().map(|id| (id.epoch, id.section, id.query)), listing.sort_index(), listing.sort_desc(),
             listing.unwatched(), listing.genre().map(|genre| genre.id.as_str()), listing.total(),
@@ -284,6 +299,7 @@ impl LibraryScreen {
             // The same library's row changing fades what comes and goes; a row for ANOTHER library
             // is the new page's own, and shows nothing of the one left (see `HeaderSwap::begin_switch`).
             if of == self.header_of { self.header_swap.begin(old, &row); } else { self.header_swap.begin_switch(old, &row); }
+            row.reflow_selection(old, &mut self.header_capsules);
         }
         self.header_of = of;
         self.header.install(key, row);
@@ -293,65 +309,53 @@ impl LibraryScreen {
     fn names_header<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) -> HeaderRow {
         let (right, widest) = self.header_right(cx);
         let measure = cx.measure;
-        let budget = PageHeader::new(PageHeaderSpec { right: right.clone(), ..Default::default() }, &widest, measure)
-            .layout(SCR_W, measure).left_budget;
 
         self.libraries.clear();
         self.folded.clear();
-        let current = self.view_section(cx);
-        let mut left = Vec::new();
-        if let Some(current) = current {
-            let directory = H::directory(cx);
-            let mut all: Vec<(u32, usize)> = Vec::new();
-            for (index, section) in directory.favorite_sections_for(current).filter(|(_, section)| section.row.pinned) {
-                let Some(sid) = section.sid else { continue };
-                let elem = self.keys.register(
-                    LibraryIdentity::Library(LibrarySectionIdentity { sid, key: section.key }),
-                    LIBRARY_GROUP, all.len());
-                all.push((elem, index));
-            }
-            let more = HeaderItem { glyph: Some(plx_ui::icons::Icon::More), value_only: true,
-                ..item(plx_platform::i18n::msg::browse_library_libraries()) };
-            let more_w = page_header::cluster_width(&[more.clone()], measure);
-            // Reserve a current-library slot whenever the roster can require one. The same
-            // reservation applies while a favorite is selected, so a visit never shifts or
-            // displaces the favorite shortcuts. Shared measurement/elision bounds every label.
-            let visit_slot = all.len() > 2 || directory.sections().iter().any(|section|
-                section.kind == directory.sections()[current].kind && !section.row.pinned);
-            let slots = if visit_slot { 3.0 } else { 2.0 };
-            let name_budget = ((budget - more_w - slots * page_header::GAP) / slots).max(0.0);
-            let label = |name: &str, room| plx_machine::machine::elide_by(name, room, false, |text| {
-                CString::new(text).map_or(0.0, |c| measure.width(&c, theme::size::BODY, false))
-            });
-            let labels: Vec<String> = all.iter().map(|(_, section)| label(&self.library_label(*section, cx), name_budget)).collect();
-            let widths: Vec<f32> = labels.iter().map(|label|
-                page_header::cluster_width(&[item(label.as_str())], measure)).collect();
-            let reserve = if visit_slot { name_budget + page_header::GAP } else { 0.0 };
-            let picks = pack_names(&widths, 0, budget - reserve, more_w, layout::MAX_LIBRARY_PILLS);
-            let current_room = (budget - names_w(&widths, &picks, Some(more_w)) - page_header::GAP).max(0.0);
-            let current_label = label(&self.library_label(current, cx), current_room);
-            self.folded = all.iter().enumerate().filter(|(i, (_, section))|
-                !picks.contains(i) && *section != current)
-                .filter_map(|(_, (_, section))| u32::try_from(*section).ok()).collect();
-            for &pick in &picks {
-                left.push(HeaderItem { selected_plate: all[pick].1 == current, ..item(labels[pick].as_str()) });
-                self.libraries.push(all[pick]);
-            }
-            if !self.libraries.iter().any(|(_, index)| *index == current) {
-                if let Some(sid) = directory.sections()[current].sid {
-                    let elem = self.keys.register(LibraryIdentity::Library(LibrarySectionIdentity {
-                        sid, key: directory.sections()[current].key,
-                    }), LIBRARY_GROUP, self.libraries.len());
-                    left.push(HeaderItem { selected_plate: true, ..item(current_label) });
-                    self.libraries.push((elem, current));
+        let Some(current) = self.view_section(cx) else {
+            let page = PageHeader::new(PageHeaderSpec { right, ..Default::default() }, &widest, measure);
+            let layout = page.layout(SCR_W, measure);
+            return self.header_row(page, layout);
+        };
+        let directory = H::directory(cx);
+        let mut all: Vec<(u32, usize)> = Vec::new();
+        for (index, section) in directory.favorite_sections_for(current).filter(|(_, section)| section.row.pinned) {
+            let Some(sid) = section.sid else { continue };
+            let elem = self.keys.register(
+                LibraryIdentity::Library(LibrarySectionIdentity { sid, key: section.key }),
+                LIBRARY_GROUP, all.len());
+            all.push((elem, index));
+        }
+        let sections: Vec<usize> = all.iter().map(|(_, section)| *section).collect();
+        let on_view = directory.sections()[current].sid.map(|_| &current);
+        let names = NamesIn {
+            pills: &sections, current: on_view, visit_slot: visit_slot(directory, directory.sections()[current].kind, all.len()),
+            more: MoreOpener::Always, right, widest: &widest,
+        };
+        let row = page_header::names_row(names, measure, |section, room| {
+            let (title, owner) = self.library_name(*section, cx);
+            page_header::fit_name(title, owner, room, measure)
+        });
+        self.folded = row.folded.iter().filter_map(|section| u32::try_from(*section).ok()).collect();
+        for slot in &row.slots {
+            match slot {
+                // The menu belongs to the fixed shortcuts. Keep its opener in that same slot while
+                // the active visit comes and goes beside it.
+                NameSlot::More => self.libraries.push((MORE, usize::MAX)),
+                NameSlot::Pill(section) => {
+                    let elem = match all.iter().find(|(_, shortcut)| shortcut == section) {
+                        Some((elem, _)) => *elem,
+                        None => {
+                            let (sid, key) = (directory.sections()[*section].sid, directory.sections()[*section].key);
+                            let Some(sid) = sid else { continue };
+                            self.keys.register(LibraryIdentity::Library(LibrarySectionIdentity { sid, key }), LIBRARY_GROUP, self.libraries.len())
+                        }
+                    };
+                    self.libraries.push((elem, *section));
                 }
             }
-            left.push(more);
-            self.libraries.push((MORE, usize::MAX));
         }
-        let page = PageHeader::new(PageHeaderSpec { left, right, ..Default::default() }, &widest, measure);
-        let layout = page.layout(SCR_W, measure);
-        self.header_row(page, layout)
+        self.header_row(row.page, row.layout)
     }
 
     /// The built row: which element each focusable item of `layout` is. The names and options are
@@ -429,7 +433,7 @@ impl LibraryScreen {
         // the control's whole menu-open stretch, during which the engine's focus is on the menu's
         // rows and the row's motion HOLDS.
         let lifted = f.lifted.filter(|key| key.entry == self.entry).map(|key| key.elem);
-        row.draw_with(p, self.scroll.pos, &self.header_capsules, self.header_pop.scale_with(0, f.press.scale), lifted, &self.header_swap);
+        row.draw_with(p, self.scroll.pos, &self.header_capsules, self.header_pop.scale_with(0, f.press), lifted, &self.header_swap);
     }
 
     /// **The opener lift for a header control** (`Screen::redraw_focused`): `elem`, the control a
@@ -443,6 +447,6 @@ impl LibraryScreen {
     pub(super) fn draw_header_opener<H: LibraryLike>(&self, f: &DrawFrame<'_, '_, H>, elem: u32) {
         let Some(row) = self.header.row() else { return };
         let p = f.painter.alpha(f.page_alpha * self.page_fade.alpha() * self.handoff.clearance(layout::HEADER_Y - self.scroll.pos));
-        row.draw_opener_with(p, self.scroll.pos, self.header_pop.scale_with(0, f.press.scale), elem, &self.header_swap);
+        row.draw_opener_with(p, self.scroll.pos, self.header_pop.scale_with(0, f.press), elem, &self.header_swap);
     }
 }

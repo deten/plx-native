@@ -261,6 +261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed25519-compact"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -268,9 +274,9 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "encoding_rs"
-version = "0.8.42"
+version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
 dependencies = [
  "cfg-if",
  "core_detect",
@@ -760,7 +766,7 @@ dependencies = [
  "plx_gfx",
  "plx_machine",
  "plx_media",
- "plx_platform",
+ "plx_os",
  "plx_plex",
  "plx_telemetry",
  "plx_ui",
@@ -779,11 +785,13 @@ dependencies = [
 name = "plx_data"
 version = "0.0.0"
 dependencies = [
+ "ed25519-compact",
  "plx_base",
  "plx_data",
  "plx_machine",
  "plx_net",
- "plx_platform",
+ "plx_os",
+ "plx_playback_contract",
  "plx_plex",
  "plx_telemetry",
  "serde",
@@ -817,15 +825,27 @@ dependencies = [
  "libc",
  "plx_base",
  "plx_data",
- "plx_gfx",
  "plx_machine",
  "plx_media",
+ "plx_media_codecs",
  "plx_net",
- "plx_platform",
+ "plx_os",
+ "plx_play_feed",
+ "plx_playback_contract",
  "plx_plex",
  "plx_telemetry",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plx_media_codecs"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "plx_base",
+ "plx_media_codecs",
+ "plx_playback_contract",
 ]
 
 [[package]]
@@ -841,7 +861,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "plx_platform"
+name = "plx_os"
 version = "0.0.0"
 dependencies = [
  "icu_calendar",
@@ -858,6 +878,87 @@ dependencies = [
 ]
 
 [[package]]
+name = "plx_owp"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plx_platform_desktop"
+version = "0.0.0"
+dependencies = [
+ "plx_base",
+ "plx_media",
+ "plx_os",
+ "plxnative-modules",
+]
+
+[[package]]
+name = "plx_platform_tizen"
+version = "0.0.0"
+dependencies = [
+ "plx_base",
+ "plx_data",
+ "plx_media",
+ "plx_os",
+ "plx_playback_contract",
+ "plx_plex",
+ "plxnative-modules",
+ "serde_json",
+]
+
+[[package]]
+name = "plx_platform_webos"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "plx_base",
+ "plx_gfx",
+ "plx_os",
+ "plx_shell_sdl",
+ "plx_telemetry",
+ "plxnative-modules",
+ "serde_json",
+]
+
+[[package]]
+name = "plx_play_feed"
+version = "0.0.0"
+dependencies = [
+ "dolby_vision",
+ "libc",
+ "plx_base",
+ "plx_media_codecs",
+ "plx_net",
+ "plx_os",
+ "plx_playback_contract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plx_play_uri"
+version = "0.0.0"
+dependencies = [
+ "plx_base",
+ "plx_os",
+ "plx_play_uri",
+ "plx_playback_contract",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plx_playback_contract"
+version = "0.0.0"
+dependencies = [
+ "plx_base",
+ "serde",
+]
+
+[[package]]
 name = "plx_plex"
 version = "0.0.0"
 dependencies = [
@@ -865,7 +966,7 @@ dependencies = [
  "plx_base",
  "plx_machine",
  "plx_net",
- "plx_platform",
+ "plx_os",
  "serde",
  "serde_json",
 ]
@@ -882,7 +983,8 @@ dependencies = [
  "plx_machine",
  "plx_media",
  "plx_net",
- "plx_platform",
+ "plx_os",
+ "plx_play_feed",
  "plx_plex",
  "plx_screens",
  "plx_session",
@@ -899,12 +1001,19 @@ dependencies = [
  "plx_base",
  "plx_machine",
  "plx_net",
- "plx_platform",
+ "plx_os",
  "plx_plex",
  "plx_session",
  "plx_telemetry",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "plx_shell_sdl"
+version = "0.0.0"
+dependencies = [
+ "plx_base",
 ]
 
 [[package]]
@@ -914,7 +1023,7 @@ dependencies = [
  "libc",
  "plx_base",
  "plx_net",
- "plx_platform",
+ "plx_os",
  "plx_plex",
  "serde",
  "serde_json",
@@ -928,7 +1037,7 @@ dependencies = [
  "plx_base",
  "plx_gfx",
  "plx_machine",
- "plx_platform",
+ "plx_os",
  "qrcodegen",
  "serde",
  "serde_json",
@@ -936,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "plxnative-modules"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "image",
  "libc",
@@ -946,11 +1055,17 @@ dependencies = [
  "plx_gfx",
  "plx_machine",
  "plx_media",
+ "plx_media_codecs",
  "plx_net",
- "plx_platform",
+ "plx_os",
+ "plx_owp",
+ "plx_play_feed",
+ "plx_play_uri",
+ "plx_playback_contract",
  "plx_plex",
  "plx_screens",
  "plx_session",
+ "plx_shell_sdl",
  "plx_telemetry",
  "plx_ui",
  "serde",
@@ -1512,9 +1627,9 @@ dependencies = [
 
 [[package]]
 name = "xxhash-rust"
-version = "0.8.19"
+version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "550a2b930b62486a393c52d5c3b84bff264b28aa437ed64694d31e93b1757af7"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yasna"

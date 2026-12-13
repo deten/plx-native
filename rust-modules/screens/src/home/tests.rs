@@ -43,24 +43,36 @@ impl Host for TestHost {
     type Fx = AppFx;
     type Msg = super::super::registry::AppMsg;
     type Elem = u32;
-    type Views<'a> = HubsView<'a>;
+    type Views<'a> = (HubsView<'a>, Option<&'a plx_plex::plex::ClockFacts>, &'a crate::registry::ScreenInputs);
     type Init = super::super::family::NoInit;
     type Memory = PageMemory;
 }
 
+impl crate::registry::ScreenInputsLike for TestHost {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { cx.views.2 }
+}
+
 impl HomeLike for TestHost {
+    fn clock_facts<'a>(cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts> { cx.views.1 }
     fn hubs<'a>(cx: &Cx<'a, Self>) -> HubsView<'a> {
-        cx.views
+        cx.views.0
     }
 }
 
 fn cx<'a>(view: HubsView<'a>, focus: Option<FocusKey<u32>>) -> Cx<'a, TestHost> {
     static MEASURE: FixtureMeasure = FixtureMeasure;
+    let mut inputs = crate::registry::capture_fixture();
+    inputs.preferences = Some(plx_plex::plex::session::ProfilePrefs {
+        deck_press: Some(DECK_INPUT.with(|value| value.get())),
+        under_posters: Some(crate::registry::captions::fixture_setting()), ..Default::default()
+    });
+    let inputs = Box::leak(Box::new(inputs));
     Cx {
-        views: view,
+        views: (view, None, inputs),
         tick: Tick::default(),
         measure: &MEASURE,
         press: PressRead::default(),
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
         focus: FocusRead { current: focus , ..Default::default() },
         owner: InputOwner::Entry(focus.map_or(EntryId(7), |k| k.entry)),
     }
@@ -79,7 +91,20 @@ fn step(
     focus: Option<FocusKey<u32>>,
     event: &ScreenEvent<TestHost>,
 ) -> (Handled, Vec<Stamped<TestHost>>, bool) {
-    let context = cx(view, focus);
+    step_pressed(s, view, focus, PressRead::default(), event)
+}
+
+/// [`step`] with the press machine's read as `press` (the context a delivery runs with while a press
+/// stands somewhere).
+fn step_pressed(
+    s: &mut HomeScreen,
+    view: HubsView<'_>,
+    focus: Option<FocusKey<u32>>,
+    press: PressRead<u32>,
+    event: &ScreenEvent<TestHost>,
+) -> (Handled, Vec<Stamped<TestHost>>, bool) {
+    let mut context = cx(view, focus);
+    context.press = press;
     let mut out = Vec::new();
     let mut present = plx_machine::present::Present::new();
     let handled = {
@@ -91,6 +116,15 @@ fn step(
         Machine::<TestHost>::step(s, event, &context, &mut fx)
     };
     (handled, out, present.peek(0))
+}
+
+fn step_clock<'a>(s: &mut HomeScreen, view: HubsView<'a>, facts: &'a plx_plex::plex::ClockFacts) {
+    let mut context = cx(view, None);
+    context.views.1 = Some(facts);
+    let mut out = Vec::new();
+    let mut present = plx_machine::present::Present::new();
+    let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+    Machine::<TestHost>::step(s, &ScreenEvent::Tick(Tick::default()), &context, &mut fx);
 }
 
 /// Pop `key`'s card the way a deliberate move does: the move, then `frames` ticks with the card
@@ -155,6 +189,16 @@ fn has_home(out: &[Stamped<TestHost>], pred: impl Fn(&HomeReq) -> bool) -> bool 
     })
 }
 
+/// The typed plays the Live TV tunes ask for, in order.
+fn live_tunes(out: &[Stamped<TestHost>]) -> Vec<PlayIntent> {
+    out.iter()
+        .filter_map(|stamped| match &stamped.fx {
+            Fx::App(AppFx::Content(ContentReq::Play { play: play @ PlayIntent::Live { .. }, resume_ns: 0 })) => Some(play.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn every_tab_pill_round_trips_through_the_focus_packing() {
     let cases = [
@@ -164,11 +208,12 @@ fn every_tab_pill_round_trips_through_the_focus_packing() {
         (STRIP_SEARCH_ELEM, HomeReq::Tab(HomeTab::Search)),
         (STRIP_ACCOUNT_ELEM, HomeReq::Account),
         (STRIP_ACCOUNT_ELEM + 1, HomeReq::Tab(HomeTab::Watchlist)),
+        (STRIP_ACCOUNT_ELEM + 2, HomeReq::Tab(HomeTab::LiveTv)),
     ];
     for (elem, want) in cases {
         assert_eq!(HomeScreen::request_for_strip(elem), Some(want));
     }
-    assert_eq!(HomeScreen::request_for_strip(STRIP_ACCOUNT_ELEM + 2), None);
+    assert_eq!(HomeScreen::request_for_strip(STRIP_ACCOUNT_ELEM + 3), None);
     for page_key in [HERO_PLAY_ELEM, HERO_INFO_ELEM, FIRST_ITEM_ELEM] {
         assert_eq!(HomeScreen::request_for_strip(page_key), None);
     }
@@ -229,7 +274,7 @@ fn the_pager_is_not_a_focus_stop_and_the_rows_end_pages_instead() {
         Outcome::Edge(EdgeRule::Screen)
     );
     let before = s.carousel.clone();
-    assert!(s.flip(snapshot.view(), 1));
+    assert!(s.flip(snapshot.view(), 1, &PressRead::default()));
     assert_ne!(s.carousel, before);
     assert_eq!(engine.current(owner).unwrap().elem, HERO_INFO_ELEM);
 }
@@ -347,13 +392,13 @@ fn a_failed_home_stands_on_the_page_readout_lines() {
 /// reason having moved the action row.
 #[test]
 fn a_failed_home_names_a_wrong_clock_when_key_mode_cannot_help() {
-    use plx_net::net::keypin::{self, Blocked};
+    use plx_net::net::keypin::Blocked;
+    use plx_plex::plex::{ClockFacts, ServerId};
     use plx_ui::icons::Icon;
     let _guard = plx_base::testlock::serial();
     plx_plex::plex::grant::reset_for_test();
-    let key = keypin::key_of("home-clock.invalid", 32400);
-    let _scoped = keypin::Scoped::watch_machine("home-clock-machine", &key);
-    let _current = current_server_for_test("home-clock-machine");
+    let sid = ServerId::from_raw(77);
+    let facts = |reason| ClockFacts::scripted(7, sid, None, [(sid, "home-clock-machine".into(), reason)]);
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
     plx_data::pms::seed_for_test(&mut state, &adapter, 0, plx_data::pms::HubState::Failed);
@@ -362,18 +407,18 @@ fn a_failed_home_names_a_wrong_clock_when_key_mode_cannot_help() {
     let mut s = screen(view);
     let measure = FixtureMeasure;
 
-    step(&mut s, view, None, &ScreenEvent::Tick(Tick::default()));
+    step_clock(&mut s, view, &facts(None));
     let plain = status_overlay(view, &s.plaintext, &s.clock).unwrap();
     assert_eq!((plain.reason, plain.glyph, plain.action), (None, Some(Icon::ServerBadgeMinus), Some(c"Try again")));
     let plain_row = plain.action_frame_measured(&measure).unwrap();
     let plain_caption = plain.caption.to_owned();
 
-    keypin::strict_failure(&key, 60, Some(10));
+
     let before_tick = status_overlay(view, &s.plaintext, &s.clock).unwrap();
     assert_eq!(before_tick.reason, None, "the held fact does not change between ticks");
-    step(&mut s, view, None, &ScreenEvent::Tick(Tick::default()));
+    step_clock(&mut s, view, &facts(Some(Blocked::NoKey)));
     let overlay = status_overlay(view, &s.plaintext, &s.clock).unwrap();
-    assert_eq!(overlay.reason, Some(plx_platform::i18n::msg::browse_clock_no_key_c()));
+    assert_eq!(overlay.reason, Some(plx_os::i18n::msg::browse_clock_no_key_c()));
     assert_eq!((overlay.glyph, overlay.action), (Some(Icon::ClockBadgeAlert), Some(c"Try again")));
     assert_eq!(overlay.caption, plain_caption.as_c_str(), "the verdict is unchanged");
     let drawn = overlay.action_frame_measured(&measure).unwrap();
@@ -381,11 +426,10 @@ fn a_failed_home_names_a_wrong_clock_when_key_mode_cannot_help() {
     let hit = s.hero_button_rect(view, 0, &measure).unwrap();
     assert_eq!([hit.x, hit.y, hit.w, hit.h], [drawn.x, drawn.y, drawn.w, drawn.h], "the hit rect is the drawn pill");
 
-    keypin::key_changed(&key);
-    step(&mut s, view, None, &ScreenEvent::Tick(Tick::default()));
+    step_clock(&mut s, view, &facts(Some(Blocked::KeyChanged)));
     let overlay = status_overlay(view, &s.plaintext, &s.clock).unwrap();
     assert_eq!(s.clock.blocked(), Some(Blocked::KeyChanged));
-    assert_eq!(overlay.reason, Some(plx_platform::i18n::msg::browse_clock_key_changed_c()));
+    assert_eq!(overlay.reason, Some(plx_os::i18n::msg::browse_clock_key_changed_c()));
 
     // A read-out that has not failed takes no reason, whatever the fact says.
     for hub_state in [plx_data::pms::HubState::Loading, plx_data::pms::HubState::Ready] {
@@ -402,7 +446,7 @@ fn a_failed_home_names_a_wrong_clock_when_key_mode_cannot_help() {
         choice: plx_plex::plex::session::PlaintextChoice::Undecided,
     };
     plx_plex::plex::grant::offered(plx_plex::plex::grant::scope(), verdict.clone());
-    step(&mut s, view, None, &ScreenEvent::Tick(Tick::default()));
+    step_clock(&mut s, view, &facts(Some(Blocked::KeyChanged)));
     let overlay = status_overlay(view, &s.plaintext, &s.clock).unwrap();
     let offer = plx_session::auth::plaintext_copy(Some(&verdict), plx_session::auth::ReadoutSurface::SignedIn);
     assert_eq!(overlay.reason.and_then(|r| r.to_str().ok()), Some(offer.as_ref()));
@@ -412,30 +456,22 @@ fn a_failed_home_names_a_wrong_clock_when_key_mode_cannot_help() {
 
 /// Make `machine` the current server (the one a failed Home speaks about) for a test, and put the
 /// registry back when it ends.
-fn current_server_for_test(machine: &str) -> impl Drop {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            plx_plex::plex::reset_servers_for_test();
-        }
-    }
-    plx_plex::plex::reset_servers_for_test();
-    let sid = plx_plex::plex::register_pinned_with_client_id(machine, &plx_plex::plex::Origin::http("192.168.1.53", 32400),
-        "", None, "client", Default::default());
-    assert!(plx_plex::plex::set_current(sid) || plx_plex::plex::current_server() == sid, "the test server is current");
-    Reset
-}
+// Source identities in these tests are supplied as clock facts.
 
 /// **A fact about ANOTHER server does not colour a failed Home** (scenario B): Home asks
 /// `net::keypin::blocked_for` about the current server only.
 #[test]
 fn a_failed_home_ignores_a_clock_fact_about_another_server() {
-    use plx_net::net::keypin;
+    use plx_net::net::keypin::Blocked;
+    use plx_plex::plex::{ClockFacts, ServerId};
     let _guard = plx_base::testlock::serial();
     plx_plex::plex::grant::reset_for_test();
-    let elsewhere = keypin::key_of("home-elsewhere.invalid", 32400);
-    let _scoped = keypin::Scoped::watch_machine("home-elsewhere-machine", &elsewhere);
-    let _current = current_server_for_test("home-here-machine");
+    let here = ServerId::from_raw(78);
+    let other = ServerId::from_raw(79);
+    let facts = ClockFacts::scripted(8, here, None, [
+        (here, "home-here-machine".into(), None),
+        (other, "home-elsewhere-machine".into(), Some(Blocked::KeyChanged)),
+    ]);
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
     plx_data::pms::seed_for_test(&mut state, &adapter, 0, plx_data::pms::HubState::Failed);
@@ -443,9 +479,7 @@ fn a_failed_home_ignores_a_clock_fact_about_another_server() {
     let view = snapshot.view();
     let mut s = screen(view);
 
-    keypin::strict_failure(&elsewhere, 60, Some(10));
-    keypin::key_changed(&elsewhere);
-    step(&mut s, view, None, &ScreenEvent::Tick(Tick::default()));
+    step_clock(&mut s, view, &facts);
     assert_eq!(s.clock.blocked(), None);
     let overlay = status_overlay(view, &s.plaintext, &s.clock).unwrap();
     assert_eq!((overlay.reason, overlay.glyph), (None, Some(plx_ui::icons::Icon::ServerBadgeMinus)));
@@ -562,7 +596,7 @@ fn pointer_hit_column_matches_the_drawn_card_at_every_scroll() {
     for scroll in [0.0, 415.0, 830.0] {
         for col in 0..24 {
             assert_eq!(
-                col_at(card_x(col, scroll) + CARD_W * 0.5, scroll, 24),
+                col_at(card_x(&RowStyle::HOME, col, scroll) + CARD_W * 0.5, scroll, 24),
                 Some(col)
             );
         }
@@ -588,6 +622,10 @@ fn drawn_hero_geometry_follows_slide_and_the_captured_press_scale() {
             for press in [0.93, 1.0, 1.025] {
                 let mut context = cx(snapshot.view(), Some(key));
                 context.press.scale = press;
+                context.press.live = press != 1.0;
+                context.press.active = press != 1.0;
+                context.press.identity = 1;
+                context.press.owner = Some(key);
                 let base = s.hero_button_rect(snapshot.view(), 0, context.measure).unwrap();
                 let drawn = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
                 let target = Focusable::<TestHost>::place(&s, &key.elem, &context, At::SpringTarget).unwrap();
@@ -647,11 +685,12 @@ fn drawn_card_geometry_includes_press_but_its_rest_anchor_does_not() {
         context.press.scale = press;
         context.press.owner = Some(key);
         let placed = Focusable::<TestHost>::place(&s, &key.elem, &context, At::Drawn).unwrap();
-        assert!((placed.rect.w - CARD_W * pop_of(&s, snapshot.view(), Some(key), 0, 0) * press).abs() < 0.01);
-        assert!((placed.rest_rect.w - CARD_W * RowStyle::HOME.focus_scale).abs() < 0.01);
+        let w = s.row_style(0).w;
+        assert!((placed.rect.w - w * pop_of(&s, snapshot.view(), Some(key), 0, 0) * press).abs() < 0.01);
+        assert!((placed.rest_rect.w - w * s.row_style(0).focus_scale).abs() < 0.01);
         context.press = PressRead::default();
         let opener = s.focused_rect(Some(key), &context, At::Drawn).unwrap();
-        assert!((opener.w - CARD_W * pop_of(&s, snapshot.view(), Some(key), 0, 0)).abs() < 0.01);
+        assert!((opener.w - w * pop_of(&s, snapshot.view(), Some(key), 0, 0)).abs() < 0.01);
     }
 }
 
@@ -662,7 +701,7 @@ fn the_card_anchor_rect_tracks_the_drawn_card_through_scroll_and_snap() {
             let es = scroll * sp;
             for c in 0..8usize {
                 for &focus in &[1.0f32, RowStyle::HOME.focus_scale] {
-                    let base = Rect::new(card_x(c, es), 176.0 + CARD_DY, CARD_W, CARD_H);
+                    let base = Rect::new(card_x(&RowStyle::HOME, c, es), 176.0 + CARD_DY, CARD_W, CARD_H);
                     let r = base.scaled(focus);
                     // magnification is about the card's CENTRE — the anchor must not slide
                     assert!(
@@ -932,14 +971,15 @@ fn env_at(sp: f32) -> Env {
 /// **The ground is ONE flat colour only once the hero is culled** (`sp >= HERO_ART_CULL`); every
 /// earlier frame is the layered gradient. The tell is the corners the wash is handed
 /// (`draw_census::capture_grounds`): four equal codes are the flat colour, which the renderer
-/// clears; a lit wash's own four are the gradient. The ramp rects are the second tell, for the layered
-/// ramp that stays the only ramp drawer: on a host (no ink program: `gfx::wash_ink_ok`) the layered
-/// ground hands the ramp back and the two `rect`s `base_scrim_ramp` describes follow it, for as long
-/// as the hero is visible (`hero_a > 0.01`); the flat ground takes none, and has none to take. A
-/// hero SLIDE is the layered gradient up to the cull and flat from it, like any other frame.
+/// clears; a lit wash's own four are the gradient. The scrim cells are the second tell, for the
+/// layered scrim that stays the only scrim drawer on a host (no ink program: `gfx::wash_ink_ok`):
+/// the layered ground hands the scrim back and the cells of the scrim layer (`widgets::scrim_layer`,
+/// tag 26) follow it, for as long as the hero is visible (`hero_a > 0.01`); the flat ground takes
+/// none, and has none to take. The side and shelf fade share those cells.
 #[test]
 fn the_ground_goes_flat_only_once_the_hero_is_culled() {
     use plx_ui::draw_census;
+    use plx_ui::widgets::{cut_cells, SCRIM_CELL_H, SCRIM_CELL_W};
     let mut b = Backdrop::new();
     b.wash.jump([
         [0.30, 0.10, 0.10, 1.0],
@@ -949,46 +989,37 @@ fn the_ground_goes_flat_only_once_the_hero_is_culled() {
     ]);
     assert!(!b.wash.is_flat(theme::SURFACE_APP, AmbientWash::FLAT_EPS), "the premise: a lit wash");
     // The premise: no host test links GL, so there is no ink program and the layered ground hands
-    // the ramp back for the caller to draw as rects. (With one, a layered frame would carry the
-    // ramp in the wash and the ramp rects would not be a tell.)
+    // the scrim back for the caller to draw as its layer. (With one, a layered frame would carry
+    // the scrim in the wash and the scrim cells would not be a tell.)
     assert!(!plx_gfx::gfx::wash_ink_ok(), "a host build has no wash ink program");
-    // `(is the ground one colour, how many ramp rects follow it)` for one frame at `sp`.
+    let cells = cut_cells(Rect::FULL, SCRIM_CELL_W, SCRIM_CELL_H).count();
     let frame = |sp: f32, slide: Option<(f32, f32)>| {
         let env = env_at(sp);
-        let [y0, knee, ..] = base_scrim_ramp(env.hero_a);
-        let ramp = [Rect::new(0.0, y0, SCR_W, knee - y0), Rect::new(0.0, knee, SCR_W, SCR_H - knee)];
+        let shade = (env.hero_a > 0.01).then(|| home_shade(shelf_fade(SHELF_TOP, env.hero_a), env.hero_a));
         let mut drawn = Vec::new();
         let grounds = draw_census::capture_grounds(|| {
-            drawn = draw_census::capture(|| b.draw(Painter::recording(), &env, slide));
+            drawn = draw_census::capture(|| b.draw(Painter::recording(), &env, slide, shade, true));
         });
         let [ground] = grounds[..] else { panic!("sp {sp}: {} grounds, want one", grounds.len()) };
         let flat = ground[1..].iter().all(|c| *c == ground[0]);
-        (flat, ramp.into_iter().filter(|r| drawn.contains(&(1, *r))).count())
+        (flat, drawn.iter().filter(|(tag, _)| *tag == 26).count())
     };
-    // Pending texture (nothing resident: `tex` is 0), the dive in flight, and its last frame: the
-    // layered gradient. The ramp is laid over it as rects while the hero is visible (`hero_a` is
-    // 0 from `sp = 0.55`, so the dive's last frames have none).
-    for (sp, ramp_rects) in [(0.0, 2), (0.4, 2), (HERO_ART_CULL - 0.001, 0)] {
-        assert_eq!(frame(sp, None), (false, ramp_rects), "sp {sp}: the layered ground");
-    }
-    // A hero slide before the cull is the layered gradient too, with no ramp in the ground, so the
-    // ramp is drawn as its two rects.
-    assert_eq!(frame(0.0, Some((-SCR_W, 0.0))), (false, 2), "a slide stays layered");
-    assert_eq!(frame(HERO_ART_CULL - 0.001, Some((-SCR_W, 0.0))), (false, 0), "…to its last frame");
-    // Culled: ONE colour, no ramp to draw (a slide or held layer notwithstanding: no art is drawn).
-    for sp in [HERO_ART_CULL, 1.0] {
-        assert_eq!(frame(sp, None), (true, 0), "sp {sp}: the flat ground, and no ramp");
-        assert_eq!(frame(sp, Some((-SCR_W, 0.0))), (true, 0), "sp {sp}: a culled slide is flat too");
+    for slide in [None, Some((-SCR_W, 0.0))] {
+        for (sp, expected) in [(0.0, (false, cells)), (0.4, (false, cells)),
+            (HERO_ART_CULL - 0.001, (false, 0)), (HERO_ART_CULL, (true, 0)), (1.0, (true, 0))] {
+            assert_eq!(frame(sp, slide), expected, "sp {sp}, slide {slide:?}");
+        }
     }
 }
 
-/// **Home has no atmospheric ramp once the hero is culled** - the premise the flat ground rests on
-/// (`AmbientWash::draw_flat_ground` draws none). `Backdrop::draw` builds its ramp only while
-/// `hero_a > 0.01`, and `HomeScreen::env` fades the hero out by `sp = 0.55`, long before
-/// `HERO_ART_CULL`; a later fade end would lay a ramp over the flat ground here, so it fails this
+/// **Home has no scrim once the hero is culled** - the premise the flat ground rests on
+/// (`AmbientWash::draw_flat_ground` draws none). `Backdrop::draw` takes the hero's shade only while
+/// `hero_a > 0.01` (and `draw_page` builds none past it), and `HomeScreen::env` fades the hero out by
+/// `sp = 0.55`, long before
+/// `HERO_ART_CULL`; a later fade end would lay a scrim over the flat ground here, so it fails this
 /// test first rather than layering one unannounced.
 #[test]
-fn home_has_no_ramp_at_the_cull() {
+fn home_has_no_scrim_at_the_cull() {
     for sp in [HERO_ART_CULL, 1.0] {
         assert_eq!(env_at(sp).hero_a, 0.0, "sp {sp}: the hero has faded out");
     }
@@ -1027,10 +1058,10 @@ fn the_ground_is_skipped_only_when_opaque_art_covers_it() {
 
 #[test]
 fn the_home_hero_logo_never_reaches_the_top_bar() {
-    const META_H: f32 = 28.0 * 1.32;
-    let synopsis = plx_ui::hero_syn_h(plx_ui::HERO_SYN_MAXLINES);
+    // the tallest ladder Home draws: the title over a synopsis at its full line count
+    let block = plx_ui::hero_syn_h(theme::hero::HOME_SYNOPSIS_LINES);
     let band = hero_logo::band_h(LogoRung::Hero);
-    let top = plx_ui::landing_hero::hero_stack(band, META_H, Some(synopsis)).title.y;
+    let top = home_rows(band, Some(block)).title.y;
     assert!(top - (theme::logo::HERO_H_MAX - band) > plx_ui::widgets::TOP_BAR_BOTTOM);
 }
 
@@ -1043,7 +1074,7 @@ fn the_hero_logo_key_is_the_shows_for_an_episode() {
         ..Default::default()
     };
     assert_eq!(
-        hero_logo_rk(&ep),
+        hero_logo_source(&ep),
         "7",
         "an episode's hero wears the show's logotype"
     );
@@ -1053,7 +1084,7 @@ fn the_hero_logo_key_is_the_shows_for_an_episode() {
         ..Default::default()
     };
     assert_eq!(
-        hero_logo_rk(&orphan),
+        hero_logo_source(&orphan),
         "42",
         "…falling back to its own when the server sent no parent"
     );
@@ -1064,7 +1095,7 @@ fn the_hero_logo_key_is_the_shows_for_an_episode() {
         ..Default::default()
     };
     assert_eq!(
-        hero_logo_rk(&movie),
+        hero_logo_source(&movie),
         "42",
         "a movie is never keyed to a stray parent"
     );
@@ -1133,45 +1164,67 @@ fn top_band_bottom() -> f32 {
         "the chip capsule and the tab track are one band");
     chip.y + chip.h
 }
-fn heading_top(row: usize, focus_row: usize, scroll: f32) -> f32 {
-    let lift = if row == focus_row {
-        ui_cards::heading_lift_max(&RowStyle::HOME)
+/// The shelf column of a page of `rows` shelves: poster shelves all the way down, or (`deck_first`)
+/// with the Continue Watching deck of stills on top, which has a pitch of its own. PRODUCTION's
+/// own geometry (`ShelfColumn`), never a copy of it.
+fn column(rows: usize, deck_first: bool) -> ShelfColumn<impl Fn(usize) -> HomeRowKind> {
+    ShelfColumn {
+        rows,
+        policy: crate::registry::captions::policy(),
+        kind_of: move |i| if deck_first && i == 0 { HomeRowKind::Deck } else { HomeRowKind::Poster },
+    }
+}
+fn band_open_of(deck: bool) -> f32 { super::band_open_of(deck, crate::registry::captions::policy()) }
+fn band_h_of(deck: bool) -> f32 { super::band_h_of(deck, crate::registry::captions::policy()) }
+fn rest_scroll(row: usize, rows: usize) -> f32 {
+    column(rows, false).rest(row)
+}
+fn shelf_top_settled(row: usize, focus_row: usize, open: f32) -> f32 {
+    column(row + 1, false).top(row, Some(focus_row), open)
+}
+fn heading_top(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+    let live = if row == focus_row {
+        ui_cards::heading_lift_max(col.style(row))
     } else {
         0.0
     };
-    heading_y(
-        GRID_TOP_Y + shelf_top_settled(row, focus_row, band_open_of(false)) - scroll,
-        lift,
-    )
+    let lift = ui_cards::heading_lift_of(col.style(row), live);
+    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
-/// The heading's place on the page without the focus pop's lift: what the chrome's clearance rule
+/// The heading's place on the page without the focus pop's lift (a style's fixed rise stands in it): what the chrome's clearance rule
 /// judges it at (`draw_grid`).
-fn heading_place(row: usize, focus_row: usize, scroll: f32) -> f32 {
-    heading_y(GRID_TOP_Y + shelf_top_settled(row, focus_row, band_open_of(false)) - scroll, 0.0)
+fn heading_place(col: &ShelfColumn<impl Fn(usize) -> HomeRowKind>, row: usize, focus_row: usize, scroll: f32) -> f32 {
+    let lift = ui_cards::heading_lift_of(col.style(row), 0.0);
+    heading_y(GRID_TOP_Y + col.top(row, Some(focus_row), band_open_of((col.kind_of)(focus_row) == HomeRowKind::Deck)) - scroll, lift)
 }
 
 #[test]
 fn the_first_shelfs_raised_heading_settles_clear_of_the_profile_chip() {
-    assert!(heading_top(0, 0, rest_scroll(0, 5, band_open_of(false))) >= top_band_bottom());
+    let col = column(5, false);
+    assert!(heading_top(&col, 0, 0, col.rest(0)) >= top_band_bottom());
 }
 
 /// **At rest a heading is whole or it is gone, never half under the chrome**, for every focused
-/// shelf of every column height: the rest is ONE scroll per focused shelf (no history, and no
-/// Under posters band in it), a heading below the chrome is drawn whole, and any other is faded to
-/// nothing by where it stands (`scroll_chrome`'s clearance). The old check graded a heading against
-/// the band's BOTTOM edge only, so a heading standing in the band (54..130) under the chip passed.
+/// shelf of every column height, with and without the Continue Watching deck on top: the rest is
+/// ONE scroll per focused shelf (no history, and no Under posters band in it), a heading below the
+/// chrome is drawn whole, and any other is faded to nothing by where it stands (`scroll_chrome`'s
+/// clearance). The old check graded a heading against the band's BOTTOM edge only, so a heading
+/// standing in the band (54..130) under the chip passed.
 #[test]
 fn no_shelf_heading_settles_inside_the_shared_top_band() {
-    for rows in 1..=SWEEP_ROWS {
-        for focus_row in 0..rows {
-            let scroll = rest_scroll(focus_row, rows, band_open_of(false));
-            for row in 0..rows {
-                let place = heading_place(row, focus_row, scroll);
-                let clear = plx_ui::scroll_chrome::clearance_under_shown_chrome(place);
-                assert!(clear == 0.0 || clear == 1.0,
-                    "rows {rows}, focus {focus_row}: shelf {row}'s heading rests at {place}, {clear} clear of the chrome");
-                if clear == 1.0 {
-                    assert!(heading_top(row, focus_row, scroll) >= top_band_bottom(), "rows {rows}, focus {focus_row}: shelf {row}");
+    for deck_first in [false, true] {
+        for rows in 1..=SWEEP_ROWS {
+            let col = column(rows, deck_first);
+            for focus_row in 0..rows {
+                let scroll = col.rest(focus_row);
+                for row in 0..rows {
+                    let place = heading_place(&col, row, focus_row, scroll);
+                    let clear = plx_ui::scroll_chrome::clearance_under_shown_chrome(place);
+                    assert!(clear == 0.0 || clear == 1.0,
+                        "deck {deck_first}, rows {rows}, focus {focus_row}: shelf {row}'s heading rests at {place}, {clear} clear of the chrome");
+                    if clear == 1.0 {
+                        assert!(heading_top(&col, row, focus_row, scroll) >= top_band_bottom(), "deck {deck_first}, rows {rows}, focus {focus_row}: shelf {row}");
+                    }
                 }
             }
         }
@@ -1179,45 +1232,99 @@ fn no_shelf_heading_settles_inside_the_shared_top_band() {
 }
 
 /// The focused shelf's heading rests where the first shelf's does, at every focus the column's end
-/// does not hold lower, and the Under posters band is not in that rest.
+/// does not hold lower, and the Under posters band is not in that rest. With the deck of stills on
+/// top, the shelf under it is the one exception (it rests with the stills still above it, at the
+/// least scroll that keeps its focused block inside the bottom overscan edge).
 #[test]
 fn the_focused_shelfs_heading_rests_at_one_y_whatever_the_band() {
-    let rows = SWEEP_ROWS;
-    let at_top = heading_place(0, 0, rest_scroll(0, rows, band_open_of(false)));
-    for focus_row in 0..rows {
-        let scroll = rest_scroll(focus_row, rows, band_open_of(false));
-        if scroll < grid_max_scroll(rows, band_open_of(false)) {
-            assert_eq!(heading_place(focus_row, focus_row, scroll), at_top, "focus {focus_row}");
-        } else {
-            assert!(heading_place(focus_row, focus_row, scroll) >= at_top, "focus {focus_row}: the end holds it lower, never higher");
-        }
-    }
-}
-
-#[test]
-fn every_settled_row_keeps_its_focused_label_block_above_the_overscan_bottom() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails as Details};
-    // Every block the Under posters setting can draw: two lines, one line, nothing.
-    for (title, details) in [(true, Details::Genre), (false, Details::YearLength), (false, Details::None)] {
-        crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details, sort_value: false })));
-        let lines = crate::registry::captions::policy().max_lines();
-        crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(None));
-        let block = if lines == 0 { 0.0 } else { ui_cards::TileLabel::height(lines == 2) };
-        for rows in 1..=SWEEP_ROWS {
-            for focus_row in 0..rows {
-                let row_y = GRID_TOP_Y + shelf_top_settled(focus_row, focus_row, band_open_of(false)) - rest_scroll(focus_row, rows, band_open_of(false));
-                assert!(row_y + CARD_DY + CARD_H + block <= SCR_H - MARGIN_Y,
-                    "title {title}, {details:?}: row {focus_row} of {rows} ends its {lines}-line block at {}", row_y + CARD_DY + CARD_H + block);
+    for deck_first in [false, true] {
+        let col = column(SWEEP_ROWS, deck_first);
+        // The poster shelf's line; the stills' heading stands its style's rise above it, at every rest.
+        let line = GRID_TOP_Y - TITLE_DY;
+        assert_eq!(heading_place(&col, 0, 0, col.rest(0)) + col.style(0).heading_rise, line);
+        for focus_row in 0..SWEEP_ROWS {
+            let scroll = col.rest(focus_row);
+            let place = heading_place(&col, focus_row, focus_row, scroll) + col.style(focus_row).heading_rise;
+            if deck_first && focus_row == 1 {
+                assert_eq!((scroll, place > line), (col.block_overrun(1), true), "the shelf under the stills rests below the line, the stills above it");
+            } else if scroll < col.max_scroll() {
+                assert_eq!(place, line, "deck {deck_first}, focus {focus_row}");
+            } else {
+                assert!(place >= line, "deck {deck_first}, focus {focus_row}: the end holds it lower, never higher");
             }
         }
     }
 }
 
+/// The stills heading rests above the poster shelf's line and lifts when a nearby card takes
+/// focus. Both positions clear the navigation chrome.
+#[test]
+fn the_stills_heading_stands_its_rise_above_the_poster_line_and_clear_of_the_nav_pill() {
+    for rows in 1..=SWEEP_ROWS {
+        let col = column(rows, true);
+        let rest = col.rest(0);
+        let top = heading_place(&col, 0, 0, rest);
+        assert_eq!(top, GRID_TOP_Y - TITLE_DY - theme::STILL_HEADING_RISE - rest, "rows {rows}: the stills heading's rest");
+        assert_eq!(plx_ui::scroll_chrome::clearance_under_shown_chrome(heading_place(&col, 0, 0, rest)), 1.0,
+            "rows {rows}: the stills heading rests whole under the chrome, not faded");
+        assert!(top - top_band_bottom() >= theme::space::XS,
+            "rows {rows}: the stills heading rests at {top}, {} under the nav pill's bottom edge ({})", top - top_band_bottom(), top_band_bottom());
+        // Cards stay where they were: the heading-to-card distance is the rise more than a poster shelf's.
+        let card_top = GRID_TOP_Y + col.top(0, Some(0), band_open_of(true)) - rest + CARD_DY;
+        assert_eq!(GRID_TOP_Y + col.top(0, Some(0), band_open_of(true)) - rest, GRID_TOP_Y - rest, "the deck sits at the grid's top");
+        assert_eq!(card_top - top, CARD_DY + TITLE_DY + theme::STILL_HEADING_RISE, "rows {rows}: heading to card tops");
+        let focused_top = heading_top(&col, 0, 0, rest);
+        assert!(focused_top < top);
+        assert_eq!(plx_ui::scroll_chrome::clearance_under_shown_chrome(focused_top), 1.0);
+    }
+}
+
+#[test]
+fn every_settled_row_keeps_its_focused_label_block_above_the_overscan_bottom() {
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder as Details};
+    // Every block the Under posters setting can draw: two lines, one line, nothing.
+    for (title, details) in [(true, Details::Genre), (false, Details::YearLength), (false, Details::None)] {
+        crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: details.movie_parts(), show_details: details.show_parts(), sort_value: false })));
+        let lines = crate::registry::captions::policy().max_lines();
+        crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(None));
+        let block = if lines == 0 { 0.0 } else { ui_cards::TileLabel::height(lines == 2) };
+        for deck_first in [false, true] {
+            for rows in 1..=SWEEP_ROWS {
+                let col = column(rows, deck_first);
+                // The deck's own block is the status line and bar inside the still: nothing under it.
+                for focus_row in usize::from(deck_first)..rows {
+                    let row_y = GRID_TOP_Y + col.top(focus_row, Some(focus_row), band_open_of(false)) - col.rest(focus_row);
+                    assert!(row_y + CARD_DY + CARD_H + block <= SCR_H - MARGIN_Y,
+                        "deck {deck_first}, title {title}, {details:?}: row {focus_row} of {rows} ends its {lines}-line block at {}", row_y + CARD_DY + CARD_H + block);
+                }
+            }
+        }
+    }
+}
+
+/// The second shelf scrolls only far enough to keep the worst-case focused caption inside
+/// bottom overscan. The Continue Watching heading remains visible above it.
+#[test]
+fn the_poster_shelf_under_the_stills_ends_its_two_line_block_inside_the_bottom_overscan_edge() {
+    let two_lines = ui_cards::TileLabel::height(true);
+    for rows in 2..=SWEEP_ROWS {
+        let col = column(rows, true);
+        let at_zero = GRID_TOP_Y + col.top(1, Some(1), band_open_of(false));
+        let overrun = at_zero + CARD_DY + CARD_H + two_lines - (SCR_H - MARGIN_Y);
+        assert!(overrun > 0.0);
+        assert_eq!(col.rest(1), overrun, "rows {rows}: the shelf scrolls just what its block overruns");
+        let row_y = at_zero - col.rest(1);
+        let end = row_y + CARD_DY + CARD_H + two_lines;
+        assert_eq!(end, SCR_H - MARGIN_Y, "rows {rows}: the focused block ends on the bottom overscan edge");
+    }
+}
+
 #[test]
 fn the_grids_resting_top_is_the_highest_a_shelf_may_settle() {
-    assert_eq!(rest_scroll(0, 8, band_open_of(false)), 0.0);
-    assert_eq!(rest_scroll(3, 8, band_open_of(false)), shelf_top_settled(3, 3, band_open_of(false)));
-    assert!(heading_top(0, 0, 0.0) - top_band_bottom() >= theme::space::XS);
+    assert_eq!(rest_scroll(0, 8), 0.0);
+    assert_eq!(rest_scroll(3, 8), shelf_top_settled(3, 3, band_open_of(false)));
+    let col = column(8, false);
+    assert!(heading_top(&col, 0, 0, 0.0) - top_band_bottom() >= theme::space::XS);
 }
 
 /// **The page rests by the ENGINE's focus, not by what the picture still shows.** BACK (or Up) from a
@@ -1239,7 +1346,7 @@ fn the_page_rests_by_the_engines_focus_while_the_picture_still_shows_the_deep_sh
     let rows = s.rows.len();
     assert!(rows >= 3, "premise: the catalog has shelves below the first two ({rows})");
     let deep = rows - 1;
-    assert!(rest_scroll(deep, rows, band_open_of(false)) > 0.0, "premise: the last shelf rests the page below the first");
+    assert!(rest_scroll(deep, rows) > 0.0, "premise: the last shelf rests the page below the first");
     let card = FocusKey { entry: s.entry, elem: s.rows[deep].elems[0] };
     let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
     // the dive has reached the last shelf and the page rests there
@@ -1247,20 +1354,20 @@ fn the_page_rests_by_the_engines_focus_while_the_picture_still_shows_the_deep_sh
     s.snap_target = 1.0;
     step(&mut s, view, Some(card), &ScreenEvent::FocusMoved { from: Some(hero), to: card, by: By::Dir });
     tick(&mut s, card);
-    assert_eq!(s.grid.scroll_target, rest_scroll(deep, rows, band_open_of(false)), "a card's focus rests its own row");
+    assert_eq!(s.grid.scroll_target, rest_scroll(deep, rows), "a card's focus rests its own row");
 
     // the fold: the engine is on the billboard, and the picture is still on the shelves
     step(&mut s, view, Some(hero), &ScreenEvent::FocusMoved { from: Some(card), to: hero, by: By::Dir });
     tick(&mut s, hero);
     assert!(s.snap.pos > 0.5, "premise: the picture still shows the shelves ({})", s.snap.pos);
-    assert_eq!(s.grid.scroll_target, rest_scroll(0, rows, band_open_of(false)), "a billboard focus rests the first shelf at once");
+    assert_eq!(s.grid.scroll_target, rest_scroll(0, rows), "a billboard focus rests the first shelf at once");
 
     // a linked heading rests its row by the engine's focus as well
     let row = (1..rows).find(|row| s.rows[*row].link.is_some()).expect("premise: a collection shelf has a linked heading");
     let heading = heading_key(&s, row);
     step(&mut s, view, Some(heading), &ScreenEvent::FocusMoved { from: Some(hero), to: heading, by: By::Dir });
     tick(&mut s, heading);
-    assert_eq!(s.grid.scroll_target, rest_scroll(row, rows, band_open_of(false)), "a heading's focus rests its row");
+    assert_eq!(s.grid.scroll_target, rest_scroll(row, rows), "a heading's focus rests its row");
 }
 
 struct Run {
@@ -1398,6 +1505,155 @@ fn engine_links_hero_to_the_first_shelf_and_back() {
     assert_eq!(to.elem, s.rows[0].elems[0]);
 }
 
+/// The household's own server (slot 1) has five recent cards, a server shared with it (slot 2) older
+/// ones: `(rating key, last viewed)`, newest first.
+const OWN_DECK: [(&str, i64); 5] = [("o1", 5000), ("o2", 4990), ("o3", 4980), ("o4", 4970), ("o5", 4960)];
+const SHARED_DECK: [(&str, i64); 3] = [("s1", 1000), ("s2", 990), ("s3", 980)];
+
+/// The rating keys of the Continue Watching row's cards, left to right.
+fn deck_rks(s: &HomeScreen) -> Vec<&str> {
+    s.rows[0].cards.iter().map(|card| card.rk.as_str()).collect()
+}
+
+/// The servers answer in `order` (a slot and what it answers), each landing a publication the page
+/// projects (`sync_catalog`) before the next arrives. The page opens on the first, as it does when
+/// one server is slower than the other.
+fn cold_home_after<'a>(
+    state: &mut plx_data::pms::PmsState,
+    adapter: &std::sync::Arc<plx_data::pms::PmsAdapter>,
+    order: &[(u16, &[(&str, i64)])],
+) -> (HomeScreen, plx_data::pms::HubsSnapshot) {
+    let mut s = None;
+    let mut last = None;
+    for &(slot, cards) in order {
+        plx_data::pms::land_deck_lane_for_test(state, adapter, slot, cards);
+        let snapshot = plx_data::pms::hubs_snapshot(state);
+        match s.as_mut() {
+            None => s = Some(screen(snapshot.view())),
+            Some(s) => {
+                s.sync_catalog(&cx(snapshot.view(), None));
+                s.layout_grid();
+            }
+        }
+        last = Some(snapshot);
+    }
+    (s.expect("a server answered"), last.expect("a server answered"))
+}
+
+/// DOWN from the hero, through the engine and the page's own seat rule: the card it lands on.
+fn down_from_the_hero(s: &HomeScreen, view: HubsView<'_>) -> u32 {
+    let owner = InputOwner::Entry(s.entry);
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    let context = cx(view, Some(hero));
+    let mut engine = FocusEngine::new();
+    engine.set(owner, hero, Some(HERO_GROUP), By::Restore);
+    let mut links = Vec::new();
+    <HomeScreen as Screen<TestHost>>::links(s, &mut links);
+    let Outcome::Moved { to, .. } = engine.move_dir(owner, s, &links, Dir::Down, &context) else {
+        panic!("hero DOWN must move")
+    };
+    to.elem
+}
+
+/// **A cold Home opens its Continue Watching row on its newest card, whichever server answered
+/// first (#1395).** The shared server's older cards landed first and the household's own newer ones
+/// then joined a deck nobody had moved: they were held BEHIND the window (the row's offset 5, its
+/// first card the shared server's, the skeleton of an unloaded card before it), so DOWN from the hero
+/// reached "card 6" and five LEFTs the newest. The deck is the merge of both listings from its head.
+fn a_cold_deck_opens_on_its_newest_card(order: &[(u16, &[(&str, i64)])]) {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let (mut s, snapshot) = cold_home_after(&mut state, &adapter, order);
+    let view = snapshot.view();
+    assert_eq!(deck_rks(&s), ["o1", "o2", "o3", "o4", "o5", "s1", "s2", "s3"], "both servers' cards, by last viewed");
+    assert_eq!(s.hub(view, 0).map(|hub| hub.offset), Some(0), "nothing is held before a deck nobody moved");
+    let hero = Some(FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM });
+    for frame in 0..30 {
+        step(&mut s, view, hero, &ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_667 }));
+    }
+    assert_eq!(s.grid.shelves[0].scroll(), 0.0, "the row opens at its leading edge");
+    assert_eq!(down_from_the_hero(&s, view), s.rows[0].elems[0], "DOWN lands on the first card");
+}
+
+#[test]
+fn a_cold_deck_opens_on_its_newest_card_when_the_shared_server_answers_first() {
+    a_cold_deck_opens_on_its_newest_card(&[(2, &SHARED_DECK), (1, &OWN_DECK)]);
+}
+
+#[test]
+fn a_cold_deck_opens_on_its_newest_card_when_the_own_server_answers_first() {
+    a_cold_deck_opens_on_its_newest_card(&[(1, &OWN_DECK), (2, &SHARED_DECK)]);
+}
+
+#[test]
+fn a_cold_deck_opens_on_its_newest_card_when_a_refresh_re_joins_after_a_failed_reload() {
+    // a refresh whose reload failed re-answers a server whose cards are already on the page: it
+    // joins the deck the other server holds through `place`, as a first answer does (a reload that
+    // succeeds does not pass through `place`)
+    a_cold_deck_opens_on_its_newest_card(&[(2, &SHARED_DECK), (1, &OWN_DECK[1..]), (1, &OWN_DECK)]);
+}
+
+#[test]
+fn a_cold_deck_opens_on_its_newest_card_when_a_server_with_nothing_answers_in_between() {
+    // the shared server answers, then a server whose Continue Watching is empty, then the own one:
+    // the empty one holds no card the deck could have moved past
+    a_cold_deck_opens_on_its_newest_card(&[(2, &SHARED_DECK), (3, &[]), (1, &OWN_DECK)]);
+}
+
+#[test]
+fn a_single_server_deck_opens_on_its_first_card() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let (mut s, snapshot) = cold_home_after(&mut state, &adapter, &[(1, &OWN_DECK)]);
+    let view = snapshot.view();
+    assert_eq!(deck_rks(&s), ["o1", "o2", "o3", "o4", "o5"]);
+    assert_eq!(s.hub(view, 0).map(|hub| hub.offset), Some(0));
+    let hero = Some(FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM });
+    for frame in 0..30 {
+        step(&mut s, view, hero, &ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_667 }));
+    }
+    assert_eq!(s.grid.shelves[0].scroll(), 0.0);
+    assert_eq!(down_from_the_hero(&s, view), s.rows[0].elems[0]);
+}
+
+/// What the head rule must not change: a reader who has moved onto a card keeps it when the other
+/// server's newer cards then land in front of it. The pop follows the card to its new place; the
+/// row does not yank focus onto the new leading card. Three cards and five fit the bound together,
+/// so nothing overflows here; a full window at its head lets go of its oldest shown cards instead
+/// (`deck`'s own test).
+#[test]
+fn a_server_that_joins_in_front_keeps_the_reader_on_the_same_card_when_nothing_overflows() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let (mut s, snapshot) = cold_home_after(&mut state, &adapter, &[(2, &SHARED_DECK)]);
+    let view = snapshot.view();
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    let key = FocusKey { entry: s.entry, elem: s.rows[0].elems[0] };
+    assert_eq!(deck_rks(&s), ["s1", "s2", "s3"]);
+    pop_card(&mut s, view, key, 60);
+    assert!(pop_of(&s, view, Some(key), 0, 0) > 1.05, "the premise: the reader is on the first card");
+    plx_data::pms::land_deck_lane_for_test(&mut state, &adapter, 1, &OWN_DECK);
+    let landed = plx_data::pms::hubs_snapshot(&state);
+    let view = landed.view();
+    s.sync_catalog(&cx(view, Some(key)));
+    assert_eq!(s.rows[0].elems.iter().position(|&e| e == key.elem), Some(5), "the reader's card moved behind the five");
+    for frame in 0..40 {
+        step(&mut s, view, Some(key), &ScreenEvent::Tick(Tick { ms: 5_000 + frame * 16, dt_us: 16_667 }));
+    }
+    for col in 0..8 {
+        let pop = pop_of(&s, view, Some(key), 0, col);
+        if col == 5 {
+            assert!(pop > 1.05, "the pop follows the card the reader is on, {pop}");
+        } else {
+            assert!((pop - 1.0).abs() < 0.001, "column {col} is lifted, {pop}");
+        }
+    }
+}
+
 #[test]
 fn down_from_the_first_shelf_chooses_the_next_shelf_not_the_folded_hero() {
     let _guard = plx_base::testlock::serial();
@@ -1425,6 +1681,7 @@ fn down_from_the_first_shelf_chooses_the_next_shelf_not_the_folded_hero() {
         link: None,
         title: String::new(),
         cards: Vec::new(),
+        deck: Vec::new(),
         stale: false,
     });
     s.elem_at.insert(second_elem, (1, 0));
@@ -1558,6 +1815,307 @@ fn activation_across_the_snap_midpoint_is_not_a_canonical_collision() {
         "the same input activates different items, so these cannot be the same logical state");
 }
 
+// --- The hero/grid door: where a press LANDS --------------------------------------------------
+//
+// A human's quick OK after a Dir key across the door lands on what the picture still shows
+// (`visible_activation`); a by-id press names what it presses, so a scripted ARRIVAL clears that
+// remap and lands on exactly the named element. A by-id press of the element focus already rests
+// on cannot clear it, so that element is not loaded (`Focusable::a11y`) while the picture lags and
+// the dispatcher refuses the press as `unloaded`.
+
+/// A page with a poster shelf first, so the door exists (the Continue Watching row stands in view
+/// on the hero's page and has none), and three cards in it. The billboard shows the shelf's FIRST
+/// title, so the test's `card` and `next` are its second and third: a press that lands on the wrong
+/// side of the door acts on a different rating key.
+struct Door {
+    s: HomeScreen,
+    snapshot: plx_data::pms::HubsSnapshot,
+    hero: FocusKey<u32>,
+    card: FocusKey<u32>,
+    next: FocusKey<u32>,
+    hero_rk: String,
+    card_rk: String,
+    next_rk: String,
+}
+
+impl Door {
+    fn new() -> Self {
+        let mut state = plx_data::pms::PmsState::default();
+        let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+        plx_data::pms::seed_grid_for_test(&mut state, &adapter, 1, 3);
+        let snapshot = plx_data::pms::hubs_snapshot(&state);
+        let s = screen(snapshot.view());
+        let view = snapshot.view();
+        let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+        let card = FocusKey { entry: s.entry, elem: s.rows[0].elems[1] };
+        let next = FocusKey { entry: s.entry, elem: s.rows[0].elems[2] };
+        let hero_rk = s.selected_hero(view).expect("the page has a hero").item.rk.to_string();
+        let card_rk = s.item_at(view, 0, 1).expect("the second card").rk.to_string();
+        let next_rk = s.item_at(view, 0, 2).expect("the third card").rk.to_string();
+        assert!(hero_rk != card_rk && hero_rk != next_rk && card_rk != next_rk,
+            "premise: three different titles ({hero_rk}, {card_rk}, {next_rk})");
+        assert!(!s.holds_page(0), "premise: the first shelf is not the Continue Watching row, so the door exists");
+        Self { s, snapshot, hero, card, next, hero_rk, card_rk, next_rk }
+    }
+
+    fn view(&self) -> HubsView<'_> { self.snapshot.view() }
+
+    /// The page at rest on the shelves.
+    fn on_the_shelves(&mut self) {
+        self.s.snap.jump(1.0);
+        self.s.snap_target = 1.0;
+    }
+
+    fn moved(&mut self, from: FocusKey<u32>, to: FocusKey<u32>, by: By) {
+        let view = self.snapshot.view();
+        step(&mut self.s, view, Some(to), &ScreenEvent::FocusMoved { from: Some(from), to, by });
+    }
+
+    /// The press the focus `at` commits, as the requests it emitted: `(kind, rk)`.
+    fn press(&mut self, at: FocusKey<u32>) -> Vec<(&'static str, String)> {
+        let view = self.snapshot.view();
+        let (_, out, _) = step(&mut self.s, view, Some(at), &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
+        out.iter().filter_map(|stamped| match &stamped.fx {
+            Fx::App(AppFx::Home(HomeReq::Play { rk, .. })) => Some(("play", rk.to_string())),
+            Fx::App(AppFx::Home(HomeReq::Detail { rk, .. })) => Some(("detail", rk.to_string())),
+            _ => None,
+        }).collect()
+    }
+
+    /// `(loaded, subject)` the screen projects for `elem` while the engine's focus is `at`.
+    fn projection(&self, elem: u32, at: FocusKey<u32>) -> (bool, Option<String>) {
+        let a = Focusable::<TestHost>::a11y(&self.s, &elem, &cx(self.view(), Some(at))).expect("the element exists");
+        (a.loaded, a.subject.map(|s| s.into_owned()))
+    }
+
+    /// The dive passes its midpoint with focus on `at`: the picture catches up with the engine.
+    fn settle(&mut self, at: FocusKey<u32>) {
+        self.s.snap.jump(if self.s.snap_target >= 0.5 { 1.0 } else { 0.0 });
+        let view = self.snapshot.view();
+        step(&mut self.s, view, Some(at), &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 }));
+    }
+}
+
+/// A scripted arrival on a card from the hero's Play, then the press: the card's title opens. The
+/// picture is still on the hero (the dive has not run a frame), and a by-id press puts the move and
+/// the OK in ONE frame, so the remap a human's quick OK gets must not apply to it.
+#[test]
+fn a_scripted_arrival_on_a_card_across_the_door_presses_that_card() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card) = (d.hero, d.card);
+    d.moved(hero, card, By::Script);
+    assert!(d.s.snap.pos < 0.5, "premise: the picture is still on the hero");
+    assert_eq!(d.press(card), [("detail", d.card_rk.clone())], "the card's title opens, not the hero's");
+}
+
+/// **At 60 fps the dive is still short of its midpoint when the press machine's dip floor is over.** The
+/// machine holds an OK's release for at least its 90 ms floor (`MIN_DIP_MS`, `ui/src/dispatch/press.rs`:
+/// six 60 Hz frames, 100 ms) and commits `COMMIT_MS` (120 ms) after the release, about 200 ms after OK goes
+/// down. The page's snap spring (`K_SNAP`) has crossed only 41% of the door at 100 ms: its midpoint is
+/// 119 ms away. The test delivers the commit at that 100 ms point, earlier than the machine commits, so it
+/// holds the screen's rule while the picture is still on the far side: the remap a key's arrival would leave
+/// is live there, and the scripted press must not get it. (The simulator's Home draws at 11-15 fps and has
+/// crossed the midpoint by its second frame.)
+#[test]
+fn a_scripted_press_committing_after_the_dip_floor_at_60_fps_still_lands_on_its_card() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card) = (d.hero, d.card);
+    d.moved(hero, card, By::Script);
+    for frame in 0..6 {
+        let view = d.snapshot.view();
+        step(&mut d.s, view, Some(card), &ScreenEvent::Tick(Tick { ms: 16 * (frame + 1), dt_us: 16_667 }));
+    }
+    assert!(d.s.snap.pos > 0.3 && d.s.snap.pos < 0.5,
+        "premise: 100 ms in, the picture is still on the hero ({})", d.s.snap.pos);
+    assert_eq!(d.press(card), [("detail", d.card_rk.clone())], "the card's title opens, not the hero's");
+}
+
+/// The reverse: from a card with the page on the shelves, a scripted arrival on the hero's Play
+/// plays the hero's item, not the card the page came from.
+#[test]
+fn a_scripted_arrival_on_the_hero_across_the_door_presses_the_hero() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    d.on_the_shelves();
+    let (hero, card) = (d.hero, d.card);
+    d.moved(card, hero, By::Script);
+    assert!(d.s.snap.pos > 0.5, "premise: the picture is still on the shelves");
+    assert_eq!(d.press(hero), [("play", d.hero_rk.clone())], "the hero's item plays, not the card's");
+}
+
+/// A stale remap must not survive a scripted move that crosses no door: a Dir key across it sets
+/// the remap, the scripted move to the card's neighbour (same page) then presses THAT card.
+#[test]
+fn a_scripted_move_within_a_page_clears_the_remap_an_earlier_key_left() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card, next) = (d.hero, d.card, d.next);
+    d.moved(hero, card, By::Dir);
+    d.moved(card, next, By::Script);
+    assert!(d.s.snap.pos < 0.5, "premise: the picture is still on the hero");
+    assert_eq!(d.press(next), [("detail", d.next_rk.clone())]);
+}
+
+/// The human case is kept: a Dir key across the door and a quick OK activates what the picture
+/// still shows, the hero's Play, in both directions.
+#[test]
+fn a_key_across_the_door_and_a_quick_ok_still_lands_on_what_the_picture_shows() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card) = (d.hero, d.card);
+    d.moved(hero, card, By::Dir);
+    assert_eq!(d.press(card), [("play", d.hero_rk.clone())], "the picture still shows the hero");
+    d.on_the_shelves();
+    d.s.visible_activation = None;
+    d.moved(card, hero, By::Dir);
+    assert_eq!(d.press(hero), [("detail", d.card_rk.clone())], "the picture still shows the card");
+}
+
+/// A by-id press on the element the engine's focus ALREADY rests on emits no `FocusMoved`
+/// (`FocusEngine::set` answers `Nothing`), so the Script rule cannot clear the remap a key left: the
+/// `[Down, press:X]` batch. And an element with no subject (a linked heading) gives a subject check
+/// nothing to refuse by. So while the focused element's press would land on another element, it is NOT
+/// LOADED, and the dispatcher refuses any by-id press of it as `unloaded` (`ui/src/dispatch/by_id.rs`,
+/// pinned by `input_tests::a_refused_press_emits_no_key_and_a_subject_mismatch_presses_nothing`). Its
+/// `a11y` keeps its own subject; the state file lists none for an element that is not loaded.
+#[test]
+fn the_focused_element_is_not_pressable_while_its_press_would_land_elsewhere() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card, next) = (d.hero, d.card, d.next);
+    d.moved(hero, card, By::Dir);
+    assert_eq!(d.projection(card.elem, card), (false, Some(d.card_rk.clone())),
+        "the focused card's press lands on the hero: not loaded, and still its own title");
+    assert_eq!(d.projection(next.elem, card), (true, Some(d.next_rk.clone())),
+        "another card is pressed where it stands: a press moves focus to it first");
+    assert_eq!(d.projection(hero.elem, card), (true, Some(d.hero_rk.clone())), "the hero is not the focused one");
+    // the dive passes its midpoint: the picture catches up and the press lands on the card itself
+    d.settle(card);
+    assert_eq!(d.projection(card.elem, card), (true, Some(d.card_rk.clone())));
+    assert_eq!(d.press(card), [("detail", d.card_rk.clone())], "once settled the press acts on the named card");
+    // and the reverse door: from the card to the hero's Play, the picture still on the shelves
+    d.moved(card, hero, By::Dir);
+    assert_eq!(d.projection(hero.elem, hero), (false, Some(d.hero_rk.clone())),
+        "the hero's press would now open the card the picture still shows");
+    assert_eq!(d.projection(card.elem, hero), (true, Some(d.card_rk.clone())));
+    d.settle(hero);
+    assert_eq!(d.projection(hero.elem, hero), (true, Some(d.hero_rk.clone())));
+    assert_eq!(d.press(hero), [("play", d.hero_rk.clone())], "once settled the press acts on the hero's item");
+}
+
+/// How long the lag lasts at 60 fps: the frames between a Dir key across the door and the focused element
+/// being pressable again, which is the picture's snap crossing its midpoint (`K_SNAP`, critically
+/// damped: 8 frames, about 130 ms). Measured in both directions so the prose that quotes it has a test behind it.
+#[test]
+fn the_lag_a_key_leaves_lasts_about_eight_frames_at_60_fps_in_both_directions() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card) = (d.hero, d.card);
+    let frames_until_pressable = |d: &mut Door, at: FocusKey<u32>| -> u32 {
+        for frame in 1..=60u32 {
+            let view = d.snapshot.view();
+            step(&mut d.s, view, Some(at), &ScreenEvent::Tick(Tick { ms: frame * 17, dt_us: 16_667 }));
+            if d.projection(at.elem, at).0 { return frame; }
+        }
+        panic!("the picture never caught up");
+    };
+    d.moved(hero, card, By::Dir);
+    let down = frames_until_pressable(&mut d, card);
+    d.on_the_shelves(); // the page at rest there, as a key that comes later finds it
+    d.moved(card, hero, By::Dir);
+    let up = frames_until_pressable(&mut d, hero);
+    assert!((6..=10).contains(&down) && (6..=10).contains(&up), "hero to grid {down} frames, grid to hero {up}");
+}
+
+/// A Scripted arrival names what it presses and clears the remap, so the element it lands on is
+/// pressable at once (the round-5 rule, unchanged by the lag rule above).
+#[test]
+fn a_scripted_arrival_leaves_the_focused_element_pressable() {
+    let _guard = plx_base::testlock::serial();
+    let mut d = Door::new();
+    let (hero, card) = (d.hero, d.card);
+    d.moved(hero, card, By::Script);
+    assert_eq!(d.projection(card.elem, card), (true, Some(d.card_rk.clone())));
+}
+
+/// A home whose catalog is `rows` (seeded in order), for the linked-heading door tests below.
+fn heading_door(rows: &[(&'static str, &'static str, &'static str)]) -> (HomeScreen, plx_data::pms::HubsSnapshot) {
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 3, rows);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    s.carousel = Some((plx_plex::plex::ServerId::UNSET, "1".into()));
+    (s, snapshot)
+}
+
+/// Did the requests push a collection page (what OK on a linked heading does)?
+fn pushed_collection(out: &[Stamped<TestHost>]) -> bool {
+    out.iter().any(|stamped| matches!(&stamped.fx, Fx::App(AppFx::Content(ContentReq::Push(ContentArg::Collection(_))))))
+}
+
+/// **A linked heading has no subject, so the lag rule is what protects it.** A Down from the hero seats
+/// the linked heading under the billboard and the door's remap points at the hero's Play. A bare by-id
+/// press of the heading resolves (an element with no subject gives a subject check nothing to refuse
+/// by), moves no focus because it is already seated, and its OK arrives in the same frame: it would PLAY
+/// THE HERO. The heading is not loaded while the picture lags its focus, and the dispatcher refuses it.
+#[test]
+fn a_bare_press_of_a_linked_heading_is_refused_while_the_picture_lags_its_focus() {
+    let _guard = plx_base::testlock::serial();
+    let rows = [COLLECTION_ROWS[1], COLLECTION_ROWS[0]];
+    // the hazard, as a human's quick OK meets it: the OK the heading's press queues plays the hero
+    let (mut human, snapshot) = heading_door(&rows);
+    let hero = FocusKey { entry: human.entry, elem: HERO_PLAY_ELEM };
+    let heading = heading_key(&human, 0);
+    step(&mut human, snapshot.view(), Some(heading), &ScreenEvent::FocusMoved { from: Some(hero), to: heading, by: By::Dir });
+    let (_, out, _) = step(&mut human, snapshot.view(), Some(heading), &ScreenEvent::Activate(heading.elem));
+    assert!(has_home(&out, |r| matches!(r, HomeReq::Play { .. })), "premise: the remap lands the press on the hero");
+
+    // the by-id door: the heading is not pressable until the picture has caught up
+    let (mut s, snapshot) = heading_door(&rows);
+    let view = snapshot.view();
+    step(&mut s, view, Some(heading), &ScreenEvent::FocusMoved { from: Some(hero), to: heading, by: By::Dir });
+    let loaded = |s: &HomeScreen| Focusable::<TestHost>::a11y(s, &heading.elem, &cx(view, Some(heading))).unwrap().loaded;
+    let a = Focusable::<TestHost>::a11y(&s, &heading.elem, &cx(view, Some(heading))).unwrap();
+    assert!(!a.loaded && a.subject.is_none(), "unloaded, and a heading has no subject: {a:?}");
+    assert_eq!(Focusable::<TestHost>::a11y_find(&s, &a.path, &cx(view, Some(heading))), Some(heading.elem),
+        "the id still resolves: `focus:` is unaffected, and the refusal is the press's");
+    // the picture catches up: the press acts on the heading itself
+    s.snap.jump(1.0);
+    step(&mut s, view, Some(heading), &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 }));
+    assert!(loaded(&s));
+    let (_, out, _) = step(&mut s, view, Some(heading), &ScreenEvent::Activate(heading.elem));
+    assert!(pushed_collection(&out) && !has_home(&out, |r| matches!(r, HomeReq::Play { .. } | HomeReq::Detail { .. })),
+        "settled, the heading opens its collection and nothing else");
+}
+
+/// The variant from the Continue Watching row: a Down from a deck card to the linked heading under it, then
+/// a bare press of the heading, would RESUME THE CARD (the deck row stands in view on the hero's page, so
+/// the door lies between it and the heading).
+#[test]
+fn a_bare_press_of_a_heading_under_the_deck_is_refused_while_the_picture_lags_its_focus() {
+    let _guard = plx_base::testlock::serial();
+    let _press = deck_press_is(plx_media::route::DeckPress::Play);
+    let rows = [("home.continue", "", "Continue Watching"), COLLECTION_ROWS[1]];
+    let (mut human, snapshot) = heading_door(&rows);
+    let card = FocusKey { entry: human.entry, elem: human.rows[0].elems[0] };
+    let heading = heading_key(&human, 1);
+    step(&mut human, snapshot.view(), Some(heading), &ScreenEvent::FocusMoved { from: Some(card), to: heading, by: By::Dir });
+    let (_, out, _) = step(&mut human, snapshot.view(), Some(heading), &ScreenEvent::Activate(heading.elem));
+    assert!(has_home(&out, |r| matches!(r, HomeReq::Play { .. })), "premise: the remap resumes the deck card");
+
+    let (mut s, snapshot) = heading_door(&rows);
+    let view = snapshot.view();
+    step(&mut s, view, Some(heading), &ScreenEvent::FocusMoved { from: Some(card), to: heading, by: By::Dir });
+    let loaded = |s: &HomeScreen| Focusable::<TestHost>::a11y(s, &heading.elem, &cx(view, Some(heading))).unwrap().loaded;
+    assert!(!loaded(&s), "the heading's press would resume the card: not pressable");
+    s.snap.jump(1.0);
+    step(&mut s, view, Some(heading), &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 }));
+    assert!(loaded(&s));
+}
+
 #[test]
 fn the_home_census_covers_input_motion_and_current_projection() {
     let _guard = plx_base::testlock::serial();
@@ -1648,7 +2206,8 @@ fn restore_after_n_idle_ticks_at_the_hero_arrives_popped() {
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 3, plx_data::pms::HubState::Ready);
+    // a poster shelf first (the Continue Watching row is in view on the hero's page, so no door)
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 1, 3);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let view = snapshot.view();
     let full = RowStyle::HOME.focus_scale;
@@ -1676,7 +2235,8 @@ fn a_deliberate_dive_after_idle_ticks_at_the_hero_grows_from_rest() {
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 3, plx_data::pms::HubState::Ready);
+    // a poster shelf first (the Continue Watching row is in view on the hero's page, so no door)
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 1, 3);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let view = snapshot.view();
     let full = RowStyle::HOME.focus_scale;
@@ -1840,16 +2400,20 @@ fn visible_tick_emits_both_store_work_requests_after_the_step() {
     assert_eq!(work, vec![StoreWork::Hubs, StoreWork::BrowseDiscovery]);
 }
 
-/// Sets the Continue Watching setting for one test and puts the prior value back. The caller
-/// holds `testlock::serial()`, which `restore_deck_press` asserts.
-struct DeckPressGuard(plx_media::route::DeckPress);
+// Explicit fixture policy and a separate ambient negative-control value, restored together.
+// The caller holds `testlock::serial()`, which `restore_deck_press` asserts.
+thread_local! {
+    static DECK_INPUT: std::cell::Cell<plx_media::route::DeckPress> = const { std::cell::Cell::new(plx_media::route::DeckPress::Details) };
+}
+struct DeckPressGuard(plx_media::route::DeckPress, plx_media::route::DeckPress);
 impl Drop for DeckPressGuard {
     fn drop(&mut self) {
         plx_media::route::restore_deck_press(self.0);
+                DECK_INPUT.with(|value| value.set(self.1));
     }
 }
 fn deck_press_is(mode: plx_media::route::DeckPress) -> DeckPressGuard {
-    let prior = DeckPressGuard(plx_media::route::deck_press());
+    let prior = DeckPressGuard(plx_media::route::deck_press(), DECK_INPUT.with(|value| value.replace(mode)));
     plx_media::route::restore_deck_press(mode);
     prior
 }
@@ -1919,22 +2483,204 @@ fn continue_watching_commit_follows_the_setting_while_an_ordinary_shelf_opens_de
     assert!(has_home(&detail, |r| matches!(r, HomeReq::Detail { rk, .. } if rk == "1")));
 }
 
-/// The amber ▶ promises the press plays, so the deck's title line carries it in Play mode only.
 #[test]
-fn the_deck_title_carries_the_play_glyph_only_while_the_press_plays() {
-    use plx_media::route::DeckPress;
+fn ok_on_a_live_tv_channel_tunes_it_and_holding_it_opens_no_item_menu() {
     let _guard = plx_base::testlock::serial();
-    let titled = plx_ui::caption_policy::CaptionPolicy { title: true, ..Default::default() };
-    let item = PmsMovie { title: "Show".into(), ..Default::default() };
-    let deck_label = |is_deck: bool| crate::registry::captions::shelf_label(&titled, &item, is_deck);
-    {
-        let _press = deck_press_is(DeckPress::Play);
-        assert!(deck_label(true).glyph);
-        assert!(!deck_label(false).glyph, "a shelf that navigates never carries it");
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let channel = plx_data::livetv::Channel {
+        sid: plx_plex::plex::ServerId::UNSET,
+        dvr: "7".into(),
+        channel: "C101.242.ersatztv.org".into(),
+        vcn: "101".into(),
+        name: "Family Channel".into(),
+        thumb: String::new(),
+        airings: plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring::new("Family Show", 0, 0), Vec::new()),
+    };
+    plx_data::pms::seed_for_test(&mut state, &adapter, 0, plx_data::pms::HubState::Ready);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut live = plx_data::stores::livetv::LiveTvStore::default();
+    live.install_for_test(vec![channel]);
+    let lineup = live.view().for_test_with_recent_tiles(live.view().channels, live.view().tiles);
+    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_livetv_recent(), lineup.recent_tiles, lineup.revision());
+    let mut s = screen(view);
+    let st = s.row_style(0);
+    assert_eq!((st.w, st.h, st.gap), (plx_ui::cards::RowStyle::CHANNEL.w, plx_ui::cards::RowStyle::CHANNEL.h, plx_ui::cards::RowStyle::CHANNEL.gap));
+    assert_eq!(s.grid.shelves[0].band_h(), plx_ui::caption_policy::band_h(&crate::registry::captions::live_tv_policy()));
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    let card = first_card(&s);
+    let (_, ok, _) = step(&mut s, view, Some(card), &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
+    let sid = s.item_at(view, 0, 0).expect("the channel tile is item 0 of row 0").sid;
+    assert_eq!(
+        live_tunes(&ok),
+        [PlayIntent::Live {
+            sid,
+            dvr: "7".into(),
+            channel: "C101.242.ersatztv.org".into(),
+            title: "Family Channel".into(),
+        }]
+    );
+    assert!(!has_home(&ok, |_| true), "a channel's OK asks Home for nothing");
+    let (_, held, _) = step(&mut s, view, Some(card), &ScreenEvent::PressHold(plx_machine::machine::PressId(2)));
+    assert!(!has_home(&held, |r| matches!(r, HomeReq::ItemMenu { .. })), "a channel is no library item");
+}
+
+#[test]
+fn continue_watching_regression_hold_on_the_hero_page() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    assert!(s.holds_page(0));
+    assert_eq!(s.snap.pos, 0.0);
+    let card = first_card(&s);
+    let rk = s.item_at(view, 0, 0).unwrap().rk.clone();
+    let (_, out, _) = step(
+        &mut s,
+        view,
+        Some(card),
+        &ScreenEvent::PressHold(plx_machine::machine::PressId(1)),
+    );
+    assert!(has_home(&out, |r| matches!(r, HomeReq::ItemMenu { rk: key, .. } if *key == rk)));
+    assert!(!has_home(&out, |r| matches!(r, HomeReq::Play { .. } | HomeReq::Detail { .. })));
+}
+
+// Drive the production activation boundary with a particular host's retained publication.
+#[test]
+fn captured_caption_independent_hosts_keep_labels_bands_and_document_geometry_coherent() {
+    use plx_plex::plex::session::{ProfilePrefs, UnderPosters, UnderPostersLadder};
+    let _serial = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_ring_for_test(&mut state, &adapter, 4, 5, &|_| 0, (0, 3));
+    plx_data::pms::edit_test_item(&mut state, "0-0-0", &|item| { item.title = "Caption fixture".into(); item.year = 1995; });
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut a = screen(snapshot.view());
+    let mut b = screen(snapshot.view());
+    let off = UnderPosters { title: false, details: UnderPostersLadder::None.movie_parts(),
+        show_details: UnderPostersLadder::None.show_parts(), sort_value: false };
+    let on = UnderPosters { title: true, ..UnderPosters::DEFAULT };
+    let mut inputs = crate::registry::ScreenInputs::default();
+    let mut drive = |page: &mut HomeScreen, setting: UnderPosters| {
+        inputs.preferences = Some(ProfilePrefs { under_posters: Some(setting), ..Default::default() });
+        let mut context = cx(snapshot.view(), None);
+        context.views.2 = &inputs;
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        Machine::<TestHost>::step(page, &ScreenEvent::Tick(Tick::default()), &context,
+            &mut Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present));
+        page.layout_grid();
+    };
+    for (left, right) in [(off, on), (on, off)] {
+        drive(&mut a, left);
+        drive(&mut b, right);
+        for (page, setting) in [(&a, left), (&b, right)] {
+            let row = page.rows.iter().position(|r| r.identity != HomeHubIdentity::ContinueWatching).unwrap();
+            let policy = crate::registry::caption_policy_of(setting);
+            let expected = plx_ui::caption_policy::band_h(&policy);
+            assert_eq!(page.grid.shelves[row].band_h(), expected, "independent owner band");
+            let source = HomeCards { home: page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+            let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
+            assert_eq!(label.title.is_some(), setting.title, "label and band use the same capture");
+            let open = page.band_open_at(Some(row));
+            assert_eq!(open, ui_cards::band_open_for(expected));
+            assert_eq!(page.shelf_top(row + 1, Some(row), open) - page.shelf_top(row + 1, None, 0.0), open);
+        }
     }
-    let _press = deck_press_is(DeckPress::Details);
-    assert!(!deck_label(true).glyph);
-    assert!(!deck_label(false).glyph);
+}
+
+#[test]
+fn captured_caption_controlled_home_ignores_ambient_label_and_band_changes() {
+    use plx_plex::plex::session::{ProfilePrefs, UnderPosters, UnderPostersLadder};
+    let _serial = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_ring_for_test(&mut state, &adapter, 4, 5, &|_| 0, (0, 3));
+    plx_data::pms::edit_test_item(&mut state, "0-0-0", &|item| { item.title = "Caption fixture".into(); item.year = 1995; });
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut page = screen(snapshot.view());
+    let off = UnderPosters { title: false, details: UnderPostersLadder::None.movie_parts(),
+        show_details: UnderPostersLadder::None.show_parts(), sort_value: false };
+    let inputs = crate::registry::ScreenInputs { preferences: Some(ProfilePrefs { under_posters: Some(off), ..Default::default() }), ..Default::default() };
+    for ambient in [UnderPosters::DEFAULT, UnderPosters { title: true, ..UnderPosters::DEFAULT }] {
+        crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(Some(ambient)));
+        let mut context = cx(snapshot.view(), None);
+        context.views.2 = &inputs;
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        Machine::<TestHost>::step(&mut page, &ScreenEvent::Tick(Tick::default()), &context,
+            &mut Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present));
+        page.layout_grid();
+        let row = page.rows.iter().position(|r| r.identity != HomeHubIdentity::ContinueWatching).unwrap();
+        assert_eq!(page.grid.shelves[row].band_h(), 0.0, "controlled owner, not ambient policy");
+        let source = HomeCards { home: &page, view: snapshot.view(), live: None, wall: None, row, hover: Hover::Focus, paging: false };
+        let label = <HomeCards<'_, '_, '_> as CardSource<TestHost>>::label(&source, 0);
+        assert!(label.title.is_none() && label.caption.is_none());
+    }
+    crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(None));
+}
+
+fn captured_preference_commit(inputs: &crate::registry::ScreenInputs) -> bool {
+    let mut hubs = plx_data::stores::hubs::HubsStore::default();
+    hubs.seed_for_test(2, plx_data::pms::HubState::Ready);
+    let snapshot = hubs.snapshot();
+    let mut page = screen(snapshot.view());
+    let card = first_card(&page);
+    let mut context = cx(snapshot.view(), Some(card));
+    context.views.2 = inputs;
+    let mut out = Vec::new();
+    let mut present = plx_machine::present::Present::new();
+    page.activate(card.elem, &context, &mut Effects::new(&mut out,
+        plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present));
+    has_home(&out, |request| matches!(request, HomeReq::Play { .. }))
+}
+
+#[test]
+fn captured_preference_independent_hosts_follow_their_own_profile_and_live_publication() {
+    use plx_plex::plex::session::{CurrentProfile, DeckPress, ProfilePrefs, ProfilePrefsRecord, Session, UserRef};
+    let _serial = plx_base::testlock::serial();
+    let _ambient = deck_press_is(DeckPress::Details);
+    let mut stored = Session::default();
+    stored.prefs.profile_prefs = vec![
+        ProfilePrefsRecord { user: "play".into(), account: "account".into(),
+            prefs: ProfilePrefs { deck_press: Some(DeckPress::Play), ..Default::default() } },
+        ProfilePrefsRecord { user: "details".into(), account: "account".into(),
+            prefs: ProfilePrefs { deck_press: Some(DeckPress::Details), ..Default::default() } },
+    ];
+    let host = |who: &str| crate::registry::ScreenInputs {
+        session: std::sync::Arc::new(stored.clone()),
+        profile: std::sync::Arc::new(CurrentProfile { user: Some(UserRef { uuid: who.into(), ..Default::default() }),
+            generation: 1, stamp: "account".into() }), ..Default::default()
+    };
+    let mut a = host("play");
+    let b = host("details");
+    assert!(captured_preference_commit(&a), "host A's profile chooses Play independently of ambient Details");
+    assert!(!captured_preference_commit(&b));
+    a.profile = b.profile.clone();
+    assert!(!captured_preference_commit(&a), "a new owner publication is observed live, not latched at mount");
+    assert!(!captured_preference_commit(&b));
+}
+
+#[test]
+fn captured_preference_controlled_home_never_falls_back_to_ambient_play() {
+    let _serial = plx_base::testlock::serial();
+    let _ambient = deck_press_is(plx_media::route::DeckPress::Play);
+    assert!(!captured_preference_commit(&crate::registry::ScreenInputs::default()),
+        "controlled inputs explicitly choose the product default, not ambient Play");
+}
+
+#[test]
+fn continue_watching_regression_heading_moves_and_stays_clear_on_second_row() {
+    let col = column(3, true);
+    assert!(heading_top(&col, 0, 0, col.rest(0)) < heading_place(&col, 0, 0, col.rest(0)),
+        "the heading should rise when a nearby card takes focus");
+    let top = heading_top(&col, 0, 1, col.rest(1));
+    assert_eq!(plx_ui::scroll_chrome::clearance_under_shown_chrome(top), 1.0,
+        "Continue Watching heading at {top} should remain readable on the second row");
 }
 
 #[test]
@@ -1969,7 +2715,8 @@ fn a_partially_visible_focused_row_allows_hover_to_its_neighbors_only() {
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 2, plx_data::pms::HubState::Ready);
+    // a poster shelf first (the Continue Watching row is in view on the hero's page, so no door)
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 1, 2);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let mut s = screen(snapshot.view());
     s.snap.jump(1.0);
@@ -2024,7 +2771,9 @@ fn quick_down_then_ok_activates_the_hero_still_visible_before_the_snap_midpoint(
     let _press = deck_press_is(plx_media::route::DeckPress::Play);
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 2, plx_data::pms::HubState::Ready);
+    // the door is the shelf under the Continue Watching row (the row itself is in view on the hero's page)
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 2, &[
+        ("home.continue", "", "Continue Watching"), ("home.movies.recent", "/hubs/recent", "Recent")]);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     let mut s = screen(snapshot.view());
     s.carousel = Some((plx_plex::plex::ServerId::UNSET, "2".into()));
@@ -2032,7 +2781,7 @@ fn quick_down_then_ok_activates_the_hero_still_visible_before_the_snap_midpoint(
         entry: s.entry,
         elem: HERO_PLAY_ELEM,
     };
-    let card = first_card(&s);
+    let card = FocusKey { entry: s.entry, elem: s.rows[1].elems[0] };
     let move_event = ScreenEvent::FocusMoved {
         from: Some(hero),
         to: card,
@@ -2288,6 +3037,44 @@ fn addressed_item_menu_uses_the_current_owned_grid_item() {
     ));
 }
 
+/// **The item menu opens on a Continue Watching card while the page rests on the hero, and on no
+/// shelf card there.** The row stands in view on the hero's page ([`HomeScreen::holds_page`]), so
+/// focus lands on it with `snap.pos` at 0; the boot trigger's pre-check used to ask "is the page
+/// off the hero?" (`strip_reachable`), which is false for that row's whole stay, and the
+/// documentation scene of the menu never opened it. The pre-check and the command answer by the
+/// one rule ([`HomeScreen::item_menu_reachable`]), so a card the first would refuse is not one the
+/// second opens either.
+#[test]
+fn the_item_menu_is_reachable_on_the_deck_row_at_the_hero_page_and_on_a_shelf_only_on_the_grid_page() {
+    let _guard = plx_base::testlock::serial();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+
+    let mut deck = plx_data::pms::PmsState::default();
+    plx_data::pms::seed_continue_window_for_test(&mut deck, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&deck);
+    let mut s = screen(snapshot.view());
+    assert!(s.holds_page(0), "premise: the deck is the first row");
+    assert_eq!(s.snap.pos, 0.0, "premise: the page rests on the hero");
+    let card = first_card(&s);
+    assert!(s.item_menu_reachable(Some(card)), "a deck card is reachable with the page on the hero");
+    assert!(!s.item_menu_reachable(None), "no focus is no card");
+    let (_, out, _) = step(&mut s, snapshot.view(), Some(card), &ScreenEvent::App(AppMsg::Home(HomeCmd::ItemMenu)));
+    assert!(has_home(&out, |r| matches!(r, HomeReq::ItemMenu { .. })), "and the command the trigger queues is answered");
+
+    let mut shelf = plx_data::pms::PmsState::default();
+    plx_data::pms::seed_grid_for_test(&mut shelf, &adapter, 2, 3);
+    let snapshot = plx_data::pms::hubs_snapshot(&shelf);
+    let mut s = screen(snapshot.view());
+    assert!(!s.holds_page(0), "premise: a plain shelf is no deck");
+    let card = first_card(&s);
+    assert!(!s.item_menu_reachable(Some(card)), "a shelf card is off the screen while the page rests on the hero");
+    let (_, out, _) = step(&mut s, snapshot.view(), Some(card), &ScreenEvent::App(AppMsg::Home(HomeCmd::ItemMenu)));
+    assert!(!has_home(&out, |r| matches!(r, HomeReq::ItemMenu { .. })), "and its command is not answered");
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    assert!(s.item_menu_reachable(Some(card)), "the same card is reachable once the page is on the grid");
+}
+
 /// The item-menu opener asks the page for its focused card (`Screen::focused_card`) instead of
 /// downcasting to Home: a grid card names the item the seeded hubs put there (a Continue Watching
 /// press and its menu are account-affecting) and the rect the page places it at; the hero, which is
@@ -2405,9 +3192,8 @@ fn a_settled_hero_counting_down_lets_the_gate_close_and_still_flips() {
     let mut s = screen(view);
     let context = cx(view, None);
     let mut present = plx_machine::present::Present::new();
-    // `take` at tick_ms 0 throughout keeps the keepalive term out: this counts only what the
-    // screen itself asked for. The first take drains the fresh gate's first-frame `dirty`.
-    present.take(0);
+    // Simulated swaps at tick_ms 0 keep the keepalive term out of the screen's requests.
+    swap_requested_frame(&mut present);
     let mut asked_while_counting = 0u32;
     let mut flipped_at = None;
     // 10 s of 16 ms ticks: past HERO_AUTO_S, so the countdown expires exactly once.
@@ -2422,7 +3208,7 @@ fn a_settled_hero_counting_down_lets_the_gate_close_and_still_flips() {
             let tick = ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_000 });
             Machine::<TestHost>::step(&mut s, &tick, &context, &mut fx);
         }
-        let asked = present.take(0);
+        let asked = swap_requested_frame(&mut present);
         if s.outgoing.is_some() {
             flipped_at.get_or_insert(frame);
             assert!(asked, "the flip's slide is motion and must present");
@@ -2439,6 +3225,103 @@ fn a_settled_hero_counting_down_lets_the_gate_close_and_still_flips() {
         asked_while_counting, 0,
         "a settled hero asked for {asked_while_counting} presents while only counting down"
     );
+}
+
+/// Step `s` through `ticks` 16 ms frames with `focus` held, on one shared gate (`take` at tick ms 0
+/// keeps the keepalive term out: this counts only what the screen itself asks for). Returns the frame
+/// the hero first began a slide on (if it did) and how many frames before that asked to present.
+/// Admit and acknowledge only frames the test actually simulates presenting.
+fn swap_requested_frame(present: &mut plx_machine::present::Present) -> bool {
+    let asked = present.take(0);
+    if asked { present.acknowledge(0); }
+    asked
+}
+
+fn run_hero_frames(s: &mut HomeScreen, view: HubsView<'_>, focus: Option<FocusKey<u32>>, ticks: u32) -> (Option<u32>, u32) {
+    let context = cx(view, focus);
+    let mut present = plx_machine::present::Present::new();
+    swap_requested_frame(&mut present);
+    let (mut flipped_at, mut asked_before) = (None, 0u32);
+    for frame in 1..=ticks {
+        let mut out = Vec::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            let tick = ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_000 });
+            Machine::<TestHost>::step(s, &tick, &context, &mut fx);
+        }
+        let asked = swap_requested_frame(&mut present);
+        if s.outgoing.is_some() {
+            flipped_at.get_or_insert(frame);
+        } else if flipped_at.is_none() && asked {
+            asked_before += 1;
+        }
+    }
+    (flipped_at, asked_before)
+}
+
+/// **The hero auto-advances only while the page is the billboard's and focus is not on a shelf**
+/// (main's rule, kept exactly: the countdown ran while the page stood at the hero, and any focus on
+/// a row moved the page off it). Focus on the Continue Watching row no longer scrolls the page
+/// (`holds_page`), so the page's position alone says nothing about it: a row that holds focus holds
+/// the billboard still, the countdown rests at its full length (it restarts when focus returns to
+/// the hero), the hero does not rotate under a focused card, and a settled page presents nothing
+/// (the `home-idle` scene's gate, which the rotating hero's crossfade failed at ~58 fps every 8 s).
+#[test]
+fn the_hero_does_not_count_down_while_focus_is_on_the_continue_watching_row() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    assert!(view.hero_count() > 1, "premise: the auto-advance arms with more than one hero slot");
+    let mut s = screen(view);
+    assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching, "premise: the deck is the head row");
+    assert!(s.snap.pos < 0.05, "premise: the page rests at the hero");
+    let (selected, elem) = (s.carousel.clone(), s.rows[0].elems[0]);
+    let on_row = Some(FocusKey { entry: s.entry, elem });
+    s.hero_auto = 3.0; // part-way through a countdown the focus move must discard
+    let (flipped, asked) = run_hero_frames(&mut s, view, on_row, 1250);
+    assert_eq!(flipped, None, "the hero began a slide under a focused Continue Watching card");
+    assert_eq!(s.carousel, selected, "the billboard rotated under a focused card");
+    assert_eq!(s.hero_auto, HERO_AUTO_S, "the countdown rests at its full length while a row holds focus");
+    assert_eq!(asked, 0, "a settled page with focus on the row asked to present {asked} frames");
+    // the focused heading of the row holds it the same way
+    let heading = s.rows.iter().find(|row| row.link.is_some()).map(|row| FocusKey { entry: s.entry, elem: heading_elem(row.group) });
+    if let Some(heading) = heading {
+        let (flipped, _) = run_hero_frames(&mut s, view, Some(heading), 1250);
+        assert_eq!(flipped, None, "a focused row heading holds the billboard too");
+    }
+}
+
+/// And focus on the hero (or on nothing: the pointer parked, a fresh page) is unchanged: the countdown
+/// runs and ends in one flip after `HERO_AUTO_S`, whichever hero control holds focus; a row's hold is
+/// released when focus returns, and the countdown restarts from its full length.
+#[test]
+fn the_hero_counts_down_while_focus_is_on_the_hero_and_restarts_when_it_returns() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    assert!(view.hero_count() > 1);
+    for elem in [HERO_PLAY_ELEM, HERO_INFO_ELEM, HERO_WATCHLIST_ELEM] {
+        let mut s = screen(view);
+        let key = Some(FocusKey { entry: s.entry, elem });
+        let (flipped, asked) = run_hero_frames(&mut s, view, key, 625);
+        let flipped = flipped.unwrap_or_else(|| panic!("focus on hero control {elem}: the countdown must still end in a flip"));
+        assert!((flipped as f32 * 0.016 - HERO_AUTO_S).abs() < 0.05, "hero control {elem}: flipped after {flipped} ticks");
+        assert_eq!(asked, 0, "hero control {elem}: the countdown alone asked to present {asked} frames");
+    }
+    // a row held the billboard for a while; focus comes back to the hero: a FULL countdown, not the remainder
+    let mut s = screen(view);
+    let row = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    run_hero_frames(&mut s, view, row, 400);
+    let hero = Some(FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM });
+    let (flipped, _) = run_hero_frames(&mut s, view, hero, 625);
+    let flipped = flipped.expect("back on the hero the countdown runs");
+    assert!((flipped as f32 * 0.016 - HERO_AUTO_S).abs() < 0.05, "restarted at full length, flipped after {flipped} ticks");
 }
 
 #[test]
@@ -2499,6 +3382,175 @@ fn the_hero_countdown_restarts_when_the_last_modal_is_dismissed() {
         "the fresh countdown should have one ordinary tick consumed, got {}",
         s.hero_auto
     );
+}
+
+/// **Home comes back from a glass menu without damaging itself.** The BACK commit delivers
+/// `Uncover` then `Enter(Restored)` to the host page; page damage raised by either retakes the
+/// frozen host snapshot on the close's first frame (the page redrawn into it, the tab bar's blur
+/// re-sourced, the dim re-latched: 131% of a 60 Hz frame's GPU budget on the TV). What a covered
+/// Home can have missed is the catalog (`sync_catalog`'s generation) and the Under posters setting
+/// that Settings changes while it covers Home (noticed at the head of `step`). Both still damage,
+/// once; nothing else does, and a page that ARRIVES (`Enter(Fresh)`) still paints.
+///
+/// Red while `Uncover` and `Enter` damaged unconditionally.
+#[test]
+fn home_raises_no_damage_coming_back_from_under_a_cover_unless_what_it_draws_changed() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
+    let old = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(old.view());
+    // Typed PAGE damage, which is what retakes a frozen host snapshot (`step`'s third answer is
+    // `Present::peek`, and a new gate is dirty before anything happens to it).
+    let damage = |s: &mut HomeScreen, view: HubsView<'_>, event: ScreenEvent<TestHost>| {
+        let context = cx(view, None);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(s, &event, &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+
+    // a glass menu's close: Uncover, then Enter(Restored), over an unchanged page
+    assert!(!damage(&mut s, old.view(), ScreenEvent::Cover));
+    assert!(!damage(&mut s, old.view(), ScreenEvent::Uncover), "an unchanged page has nothing to redraw on Uncover");
+    assert!(!damage(&mut s, old.view(), ScreenEvent::Enter(Enter::Restored)), "...nor on Enter(Restored)");
+    assert!(!s.covered);
+
+    // the catalog landed while covered: Uncover still damages, and the Enter after it has nothing left
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 24, true);
+    let next = plx_data::pms::hubs_snapshot(&state);
+    assert_ne!(old.view().view_key(), next.view().view_key(), "premise: the catalog changed");
+    damage(&mut s, next.view(), ScreenEvent::Cover);
+    assert!(damage(&mut s, next.view(), ScreenEvent::Uncover), "a catalog that changed under the cover is redrawn");
+    assert!(!damage(&mut s, next.view(), ScreenEvent::Enter(Enter::Restored)));
+
+    // Settings changed Under posters while it covered Home: the caption policy is what the page draws
+    damage(&mut s, next.view(), ScreenEvent::Cover);
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder as Details};
+    let before = crate::registry::captions::policy();
+    crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| {
+        cell.set(Some(UnderPosters { title: false, details: Details::None.movie_parts(), show_details: Details::None.show_parts(), sort_value: false }));
+    });
+    let after = crate::registry::captions::policy();
+    let changed = before != after;
+    let damaged = damage(&mut s, next.view(), ScreenEvent::Uncover);
+    let again = damage(&mut s, next.view(), ScreenEvent::Enter(Enter::Restored));
+    crate::registry::captions::TEST_UNDER_POSTERS.with(|cell| cell.set(None));
+    assert!(changed, "premise: the setting resolved to a different policy");
+    assert!(damaged, "a caption policy that changed under the cover is redrawn");
+    assert!(!again, "...once");
+
+    // a page that ARRIVES paints, whatever it finds
+    assert!(damage(&mut s, next.view(), ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::ContainerGroup(GroupId(0)) })));
+}
+
+/// **Home, covered, notices that Settings changed what its Continue Watching deck promises.** The
+/// deck's tile draws the press's triangle only while a press plays, which is the Continue Watching
+/// setting Settings changes under a cover: a returning page raises no damage of its own, so `step`'s
+/// head compares it and answers with page damage, once.
+#[test]
+fn home_damages_the_page_when_the_continue_watching_setting_moved_under_a_cover() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    let mut uncover_under = |mode: plx_media::route::DeckPress| {
+        let _press = deck_press_is(mode);
+        let context = cx(snapshot.view(), None);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(&mut s, &ScreenEvent::Uncover, &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+    assert!(!uncover_under(plx_media::route::DeckPress::Details), "control: an unchanged setting damages nothing");
+    assert!(uncover_under(plx_media::route::DeckPress::Play), "the press moved from opening to playing");
+    assert!(!uncover_under(plx_media::route::DeckPress::Play), "...once");
+}
+
+/// **A focus that did not move damages nothing.** A modal's dismissal re-enters the covered page
+/// (`FocusEngine::enter`), which announces the key it already holds as `FocusMoved { from: Some(k),
+/// to: k, by: Restore }`: the page was only covered, so the focus the snapshot was drawn with is the
+/// focus it comes back to. Home raised `Input` page damage for it, and typed page damage is what
+/// retakes the host snapshot on the close's first frame (the account menu's BACK, with the chip
+/// focused: 14.9M GPU cycles against an 11.2M budget on the TV). A real move, and a restore that
+/// jumps the page to its saved place, still repaint.
+#[test]
+fn home_raises_no_damage_for_a_restore_onto_the_focus_it_already_holds() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let damage = |s: &mut HomeScreen, focus: Option<FocusKey<u32>>, event: ScreenEvent<TestHost>| {
+        let context = cx(view, focus);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(s, &event, &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    let card = FocusKey { entry: s.entry, elem: s.rows[0].elems[0] };
+
+    assert!(!damage(&mut s, Some(hero), ScreenEvent::FocusMoved { from: Some(hero), to: hero, by: By::Restore }),
+        "a restore onto the focus the page already holds moves nothing");
+    assert!(damage(&mut s, Some(card), ScreenEvent::FocusMoved { from: Some(hero), to: card, by: By::Dir }),
+        "a key that moves focus still repaints the page");
+    assert!(damage(&mut s, Some(hero), ScreenEvent::FocusMoved { from: None, to: hero, by: By::Restore }),
+        "a restore that lands focus where it was not still repaints");
+    // the dispatcher's `RestoreMemory` re-arms the saved-place jump on every dismissal's host page
+    s.restore_reveal = true;
+    assert!(!damage(&mut s, Some(hero), ScreenEvent::FocusMoved { from: Some(hero), to: hero, by: By::Restore }),
+        "a jump to the place the page already stands at moves nothing");
+    assert!(!s.restore_reveal, "premise: the jump was taken");
+    s.restore_reveal = true;
+    s.snap.jump(1.0);
+    assert!(damage(&mut s, Some(hero), ScreenEvent::FocusMoved { from: Some(hero), to: hero, by: By::Restore }),
+        "a jump that moves the page repaints it");
+}
+
+/// **A dismissal's `RestoreMemory` damages only a page it moves.** The dispatcher hands the host page
+/// its own memory back on every modal's close; a page that was only covered stands where it was
+/// frozen, so it repaints nothing (the account menu's BACK), while a body minted again lands at the
+/// remembered place and does.
+#[test]
+fn home_raises_damage_for_a_restored_memory_only_when_it_moves_the_page() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let damage = |s: &mut HomeScreen, memory: HomeMemory| {
+        let context = cx(view, None);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(s, &ScreenEvent::RestoreMemory(PageMemory::Home(memory)), &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+    let mut covered = screen(view);
+    covered.grid.scroll_y.jump(120.0);
+    covered.grid.scroll_target = 120.0;
+    let memory = memory_of(&covered);
+    assert!(!damage(&mut covered, memory.clone()), "a covered page handed its own memory stands where it was");
+    let mut remounted = screen(view);
+    assert!(damage(&mut remounted, memory), "a page minted again lands at the remembered place");
 }
 
 /// `HomeCmd::PinHero` — the screenshot pipeline's hero pin (`/tmp/plxnative-heropin=<n>`) —
@@ -2572,6 +3624,32 @@ fn a_failed_home_over_an_offered_server_asks_the_shared_question() {
     let from = Placed { rect: Rect::FULL, rest_rect: Rect::FULL, clip: Rect::FULL, index: None };
     assert_eq!(Focusable::<TestHost>::seat(&s, PLAINTEXT_GROUP, from, &context).elem, PLAINTEXT_CANCEL_ELEM,
         "seated on Not now");
+
+    // One question, one id set: Home answers the three accessibility hooks with the alert's own,
+    // so `alert.not_now` / `alert.connect` read the same wherever the question opens, and the page
+    // under it is no owner's while it is open.
+    let alert = &s.plaintext_alert;
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    Focusable::<TestHost>::a11y_elems(&s, PLAINTEXT_GROUP, &context, &mut ours);
+    assert!(alert.a11y_elems(PLAINTEXT_GROUP, &mut theirs), "the open alert owns its group's listing");
+    assert_eq!(ours, theirs);
+    assert_eq!(ours, [PLAINTEXT_CANCEL_ELEM, PLAINTEXT_CONNECT_ELEM]);
+    for key in ours {
+        let home = Focusable::<TestHost>::a11y(&s, &key, &context).expect("an answer projects");
+        let own = alert.a11y(key).flatten().expect("the alert projects its own answer");
+        assert_eq!(home, own);
+        assert_eq!(
+            Focusable::<TestHost>::a11y_find(&s, &own.path, &context),
+            alert.a11y_find(&own.path).flatten()
+        );
+        assert_eq!(Focusable::<TestHost>::a11y_find(&s, &own.path, &context), Some(key));
+    }
+    let hero_path = A11yPath::parse_relative("hero.play").unwrap();
+    assert!(Focusable::<TestHost>::a11y(&s, &HERO_PLAY_ELEM, &context).is_none());
+    assert_eq!(Focusable::<TestHost>::a11y_find(&s, &hero_path, &context), None);
+    let mut under = Vec::new();
+    Focusable::<TestHost>::a11y_elems(&s, HERO_GROUP, &context, &mut under);
+    assert!(under.is_empty(), "the page under the question lists nothing");
 
     let connect = Some(FocusKey { entry, elem: PLAINTEXT_CONNECT_ELEM });
     let (_, answered, _) = step(&mut s, view, connect, &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
@@ -2692,6 +3770,81 @@ fn up_from_any_collection_card_reaches_the_heading_and_down_returns_to_that_card
         panic!("UP from the heading must reach the shelf above");
     };
     assert!(s.rows[0].elems.contains(&to.elem));
+}
+
+#[test]
+fn down_from_a_collection_heading_recovers_a_pruned_slot() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    let target_row = 17;
+    let ids: Vec<_> = (0..48).map(|i| format!("test.home.{i}")).collect();
+    let mut rows: Vec<_> = ids.iter().map(|id| (id.as_str(), "", "Movie row")).collect();
+    rows[target_row] = COLLECTION_ROWS[1];
+
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 12, &rows);
+    assert!(plx_data::pms::hold_for_test(&mut state, 0, 7));
+    let first = plx_data::pms::hubs_snapshot(&state);
+    let mut home = screen(first.view());
+    on_grid(&mut home);
+    let owner = InputOwner::Entry(home.entry);
+    let mut engine = FocusEngine::new();
+    let heading = heading_key(&home, target_row);
+    let shelf_group = home.rows[target_row].group;
+    let heading_group = heading_group(shelf_group);
+    engine.set(owner, heading, Some(heading_group), By::Restore);
+    assert!(home.rows[target_row].placeholders);
+
+    let Outcome::Moved { to: slot, by: By::Dir, .. } =
+        move_from(&home, first.view(), &mut engine, Dir::Down)
+    else { panic!("Down must focus the released collection's first slot") };
+    assert_eq!(home.locate(slot.elem), Some(Located::Item(target_row, 0)));
+    let Outcome::Moved { to: slot, .. } =
+        move_from(&home, first.view(), &mut engine, Dir::Right)
+    else { panic!("Right must focus another slot in the released row") };
+    assert_eq!(home.locate(slot.elem), Some(Located::Item(target_row, 1)));
+    assert!(matches!(move_from(&home, first.view(), &mut engine, Dir::Up),
+        Outcome::Moved { to, .. } if to == heading));
+
+    // The first landing still knows which row and column the old slot named.
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 12, &rows);
+    let loaded = plx_data::pms::hubs_snapshot(&state);
+    home.sync_catalog(&Cx { focus: engine.read(owner), ..cx(loaded.view(), None) });
+    let recovered = home.rows[target_row].elems[1];
+    assert_ne!(slot.elem, recovered);
+    assert!(home.items.iter().any(|item| item.elem == slot.elem), "slot still has row/column history");
+    let mut before_sweep = FocusEngine::new();
+    before_sweep.restore_remembered(home.entry, &engine.remembered_for(home.entry));
+    before_sweep.set(owner, heading, Some(heading_group), By::Restore);
+    assert!(matches!(move_from(&home, loaded.view(), &mut before_sweep, Dir::Down),
+        Outcome::Moved { to, by: By::Dir, .. } if to.elem == recovered),
+        "a recoverable key keeps its original column before pruning");
+    // Enough keys leave on the next hold to sweep the old slot out of Home's registry.
+    assert!(plx_data::pms::hold_for_test(&mut state, 16, 26));
+    let settled = plx_data::pms::hubs_snapshot(&state);
+    home.sync_catalog(&Cx { focus: engine.read(owner), ..cx(settled.view(), None) });
+    assert_eq!(home.locate(slot.elem), None);
+    assert!(home.items.iter().all(|item| item.elem != slot.elem),
+        "the old slot has been pruned, including the information needed to recover its row");
+    assert_eq!(engine.read(owner).remembered(shelf_group), Some(slot.elem));
+    assert_eq!(home.locate(heading.elem), Some(Located::Heading(target_row)));
+    assert!(!home.rows[target_row].placeholders);
+
+    let Outcome::Moved { to, by: By::Dir, .. } =
+        move_from(&home, settled.view(), &mut engine, Dir::Down)
+    else { panic!("Down should enter the collection") };
+    assert_eq!(home.locate(to.elem), Some(Located::Item(target_row, 0)),
+        "the first directional move stays in the destination shelf");
+    assert_eq!(engine.read(owner).remembered(shelf_group), Some(to.elem),
+        "the move replaces the expired memory for the shelf");
+    let context = Cx { focus: engine.read(owner), ..cx(settled.view(), None) };
+    assert_eq!(engine.reconcile(owner, &home, &context), Outcome::Nothing,
+        "the following frame has no invalid cursor to repair");
+    assert!(matches!(move_from(&home, settled.view(), &mut engine, Dir::Up),
+        Outcome::Moved { to, .. } if to == heading));
+    assert!(matches!(move_from(&home, settled.view(), &mut engine, Dir::Down),
+        Outcome::Moved { to: next, by: By::Dir, .. } if next == to),
+        "re-entering uses the corrected remembered position");
 }
 
 #[test]
@@ -2847,7 +4000,9 @@ fn a_shelf_heading_on_screen_is_drawn_while_its_cards_are_still_below_the_edge()
     assert!(heading_y(s.grid.base_y(0), s.grid.lift(0)) < SCR_H - 20.0);
     assert!(drawn(&s), "the heading above an off-screen card row must still be drawn");
     // …and a shelf whose heading has not reached the edge yet is still culled.
-    s.grid.shelves[0].set_base_y(SCR_H + TITLE_DY + 4.0);
+    // (the Continue Watching row's heading stands its style's rise higher: its line is what reaches the edge)
+    let rise = s.grid.lift(0);
+    s.grid.shelves[0].set_base_y(SCR_H + TITLE_DY + rise + 4.0);
     assert!(!drawn(&s), "a shelf entirely below the screen draws nothing");
 }
 
@@ -2872,7 +4027,7 @@ struct HeroArtState {
 /// A poster source that answers READY only for what the test delivered, and records the rest.
 struct HeroArtSpy;
 impl plx_ui::tex::Source for HeroArtSpy {
-    fn probe(&self, _: u16, path: &str, _: i32, _: i32, _: bool) -> Option<plx_machine::machine::PosterKey> {
+    fn probe(&self, _: u16, path: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> Option<plx_machine::machine::PosterKey> {
         HERO_ART.with(|a| {
             let mut a = a.borrow_mut();
             a.probed.push(path.into());
@@ -2882,7 +4037,7 @@ impl plx_ui::tex::Source for HeroArtSpy {
                 .map(|i| plx_machine::machine::PosterKey(i as u32))
         })
     }
-    fn warm(&self, _: u16, path: &str, _: i32, _: i32, _: bool) -> plx_ui::tex::Warm {
+    fn warm(&self, _: u16, path: &str, _: i32, _: i32, _: bool, _: Option<plx_ui::art_fit::Derive>) -> plx_ui::tex::Warm {
         HERO_ART.with(|a| a.borrow_mut().warmed.push(path.into()));
         plx_ui::tex::Warm::Claimed
     }
@@ -2933,7 +4088,7 @@ fn deliver_hero_art(path: &str) {
     });
     plx_ui::tex::accept(plx_ui::tex::PosterReady {
         key: plx_machine::machine::PosterKey(key as u32),
-        result: Ok(plx_ui::tex::Decoded { w: 16, h: 9, rgba: vec![0; 16 * 9 * 4].into_boxed_slice() }),
+        result: Ok(plx_ui::tex::Decoded { w: 16, h: 9, rgba: vec![0; 16 * 9 * 4].into_boxed_slice(), backdrop: None, ink: None }),
     });
     let mut budget = plx_ui::frame::Budget::new();
     budget.begin_frame(0);
@@ -3153,10 +4308,10 @@ fn decorative_wash_and_hero_pop_do_not_hold_page_quiescence() {
     let mut saw_decor = false;
     let mut layout_moving_frames = 0;
     for i in 1..40u32 {
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         step(&mut s, snapshot.view(), Some(key), &ScreenEvent::Tick(Tick { ms: i * 16, dt_us: 16_667 }));
-        saw_decor |= plx_machine::idle::page_moving();
-        layout_moving_frames += usize::from(plx_machine::idle::page_layout_moving());
+        saw_decor |= plx_machine::motion::report::page_moving();
+        layout_moving_frames += usize::from(plx_machine::motion::report::page_layout_moving());
     }
     assert!(saw_decor, "the hero pop / wash dissolve must still report visible page motion");
     assert_eq!(layout_moving_frames, 0, "decorative springs must not count as page layout motion");
@@ -3201,7 +4356,7 @@ fn assert_shelves_laid_out(s: &HomeScreen) {
     for (row, shelf) in s.grid.shelves.iter().enumerate() {
         let want = top + flow - s.grid.scroll_y.pos * s.snap.pos;
         assert_eq!(shelf.base_y(), want, "row {row} is not where the layout puts it");
-        flow += ui_cards::ROW_PITCH_FIXED + shelf.under_band();
+        flow += style_of(&s.rows[row].identity).pitch_fixed() + shelf.under_band();
     }
 }
 
@@ -3224,7 +4379,7 @@ fn a_catalog_landing_on_an_event_is_laid_out_before_any_tick() {
     plx_data::pms::seed_grid_for_test(&mut state, &adapter, 5, 4);
     let wider = plx_data::pms::hubs_snapshot(&state);
     let ord = StoreId::Hubs.ord();
-    step(&mut s, wider.view(), None, &ScreenEvent::StoreChanged(ord, wider.view().generation));
+    step(&mut s, wider.view(), None, &ScreenEvent::StoreChanged(ord, wider.view().catalog_generation().raw()));
     assert_eq!(s.grid.shelves.len(), 5);
     assert_shelves_laid_out(&s);
 }
@@ -3656,19 +4811,31 @@ fn stable_keys_are_bounded_oldest_first() {
 const HINT_TICK_MS: u32 = 16;
 
 /// A Home seated on the grid with `rows` shelves, nothing focused yet.
-fn hint_home(view: HubsView<'_>) -> HomeScreen {
-    plx_ui::hold_hint::reset_learned_for_test();
-    plx_ui::hold_hint::reset_shown_for_test();
+struct HintHome {
+    screen: HomeScreen,
+    read: plx_machine::machine::HoldHintRead,
+}
+
+impl std::ops::Deref for HintHome {
+    type Target = HomeScreen;
+    fn deref(&self) -> &Self::Target { &self.screen }
+}
+
+impl std::ops::DerefMut for HintHome {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.screen }
+}
+
+fn hint_home(view: HubsView<'_>) -> HintHome {
     let mut s = screen(view);
     s.snap.jump(1.0);
     s.snap_target = 1.0;
-    s
+    HintHome { screen: s, read: Default::default() }
 }
 
 /// Tick `frames` times with `focus` and a card held `held_ms` (None = no press), from `ms0`;
 /// returns the next tick's clock.
 fn hint_ticks(
-    s: &mut HomeScreen,
+    s: &mut HintHome,
     view: HubsView<'_>,
     focus: Option<FocusKey<u32>>,
     held_ms: Option<u32>,
@@ -3682,9 +4849,16 @@ fn hint_ticks(
     let mut ms = ms0;
     for _ in 0..frames {
         ms += HINT_TICK_MS;
+        context.hold_hint = s.read;
         let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(9)), &mut present);
         let tick = ScreenEvent::Tick(Tick { ms, dt_us: HINT_TICK_MS * 1000 });
-        Machine::<TestHost>::step(s, &tick, &context, &mut fx);
+        Machine::<TestHost>::step(&mut s.screen, &tick, &context, &mut fx);
+        drop(fx);
+        for effect in out.drain(..) {
+            if let plx_machine::machine::Fx::HoldHint(event) = effect.fx {
+                s.read.apply(event);
+            }
+        }
     }
     ms
 }
@@ -3699,7 +4873,7 @@ fn second_card(s: &HomeScreen) -> FocusKey<u32> {
 
 /// Run `body` against a hint-ready Home over three ready shelves, holding the serial lock the
 /// shared stores and the idle gate need for the whole test.
-fn with_hint_home(body: impl FnOnce(HomeScreen, HubsView<'_>)) {
+fn with_hint_home(body: impl FnOnce(HintHome, HubsView<'_>)) {
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
@@ -3785,11 +4959,11 @@ fn the_hint_never_shows_while_the_page_is_still_gliding() {
 fn a_held_ok_fills_the_cap_from_the_press_clock_and_shows_the_hint_early() {
     with_hint_home(|mut s, view| {
         let card = Some(first_card(&s));
-        let half = plx_ui::press::LONG_MS / 2;
+        let half = plx_ui::dispatch::press::LONG_MS / 2;
         hint_ticks(&mut s, view, card, Some(half), 0, 30);
         assert!(s.hold_hint.visible(), "the hold shows it without waiting out the dwell");
         assert!((s.hold_hint.fill() - 0.5).abs() < 1e-6, "half of LONG_MS held is a half-filled cap");
-        let input = s.hint_input(&{ let mut c = cx(view, card); c.press.held_ms = Some(plx_ui::press::LONG_MS * 2); c }, false);
+        let input = s.hint_input(&{ let mut c = cx(view, card); c.press.held_ms = Some(plx_ui::dispatch::press::LONG_MS * 2); c }, false);
         assert_eq!(input.hold, Some(1.0), "the constructor clamps the fraction; no screen divides");
         // released early: the fill drains
         hint_ticks(&mut s, view, card, None, 0, hint_secs(0.4));
@@ -3803,13 +4977,13 @@ fn the_hint_is_retired_for_good_once_a_menu_has_been_opened() {
         let card = Some(first_card(&s));
         let ms = hint_ticks(&mut s, view, card, None, 0, hint_secs(5.0));
         assert!(s.hold_hint.visible());
-        plx_ui::hold_hint::mark_learned();
+        s.read.apply(plx_machine::machine::HoldHintEvent::Learned);
         let ms = hint_ticks(&mut s, view, card, None, ms, hint_secs(1.5));
         assert!(!s.hold_hint.visible(), "learned: a standing hint goes");
         let other = Some(second_card(&s));
         hint_ticks(&mut s, view, other, Some(100), ms, hint_secs(10.0));
         assert!(!s.hold_hint.visible(), "and neither dwell nor a hold brings it back");
-        plx_ui::hold_hint::reset_learned_for_test();
+
     });
 }
 
@@ -3820,18 +4994,19 @@ fn a_settled_hint_lets_the_gate_close() {
         let ms = hint_ticks(&mut s, view, card, None, 0, hint_secs(6.0));
         assert!(s.hold_hint.visible());
         // Home settled with the hint standing still: nothing in the tick may ask for a present.
-        let context = cx(view, card);
+        let mut context = cx(view, card);
+        context.hold_hint = s.read;
         let mut present = plx_machine::present::Present::new();
-        present.take(0);
+        swap_requested_frame(&mut present);
         let mut out = Vec::new();
         let mut asked = 0;
         for i in 1..=60u32 {
             {
                 let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(9)), &mut present);
                 let tick = ScreenEvent::Tick(Tick { ms: ms + i * HINT_TICK_MS, dt_us: HINT_TICK_MS * 1000 });
-                Machine::<TestHost>::step(&mut s, &tick, &context, &mut fx);
+                Machine::<TestHost>::step(&mut s.screen, &tick, &context, &mut fx);
             }
-            asked += u32::from(present.take(0));
+            asked += u32::from(swap_requested_frame(&mut present));
         }
         assert_eq!(asked, 0, "a hint at rest must not hold the loop at full rate");
     });
@@ -3849,7 +5024,7 @@ fn the_hint_does_not_stand_up_by_itself_while_the_screenshot_clocks_are_held() {
         assert!(!s.hold_hint.visible(), "pinned clocks: no self-appearing hint in a documentation figure");
         let ms = hint_ticks(&mut s, view, card, Some(100), ms, 30);
         assert!(!s.hold_hint.visible(), "a short click stays hidden even with pinned clocks");
-        hint_ticks(&mut s, view, card, Some(plx_ui::press::LONG_MS / 2), ms, 30);
+        hint_ticks(&mut s, view, card, Some(plx_ui::dispatch::press::LONG_MS / 2), ms, 30);
         assert!(s.hold_hint.visible(), "a deliberate hold is input and still shows it");
         plx_machine::motion::hold_phase_clocks(None);
     });
@@ -3946,7 +5121,7 @@ fn a_recent_page_keeps_the_focused_card_and_its_drawn_position() {
     let before = drawn_rect(&s, old.view(), Some(key), 0, 18);
     plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 24, true);
     let next = plx_data::pms::hubs_snapshot(&state);
-    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().generation));
+    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().catalog_generation().raw()));
     step(&mut s, next.view(), Some(key), &ScreenEvent::Tick(Tick { ms: 1600, dt_us: 16_667 }));
     assert_eq!(s.rows[0].elems[6], key.elem);
     assert_eq!(s.focused_item(Some(key), &cx(next.view(), Some(key))).unwrap().rk, "19");
@@ -4007,10 +5182,10 @@ fn a_tick_on_the_view_from_before_the_frames_landing_does_not_move_the_landed_wi
     // The ask names the window it was computed from, which is what lets the store refuse it
     // (`an_ask_computed_from_a_window_the_store_has_since_moved_is_refused`, in `plx_data`).
     let landed = plx_data::pms::hubs_snapshot(&state);
-    assert_eq!(asks, vec![(false, captured.view().generation)], "the captured window ends six cards past the focus");
-    assert_ne!(captured.view().generation, landed.view().generation);
+    assert_eq!(asks, vec![(false, captured.view().catalog_generation())], "the captured window ends six cards past the focus");
+    assert_ne!(captured.view().view_key(), landed.view().view_key());
     // the next frame captures the landed window: focus is ten cards into 24, and nothing is due
-    let _ = step(&mut s, landed.view(), focus, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), landed.view().generation));
+    let _ = step(&mut s, landed.view(), focus, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), landed.view().catalog_generation().raw()));
     assert_eq!(s.rows[0].elems.len(), 24);
     let again = step(&mut s, landed.view(), focus, &tick).1.into_iter().filter(|fx|
         matches!(fx.fx, Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Page { .. }))))).count();
@@ -4076,7 +5251,7 @@ fn returning_to_a_previous_recent_page_does_not_load_the_next_page_again() {
     pop_card(&mut s, old.view(), key, 90);
     plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 24, true);
     let next = plx_data::pms::hubs_snapshot(&state);
-    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().generation));
+    step(&mut s, next.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), next.view().catalog_generation().raw()));
     assert_eq!(s.rows[0].elems[17], key.elem);
     for frame in 0..90 {
         let (_, out, _) = step(&mut s, next.view(), Some(key),
@@ -4192,7 +5367,7 @@ fn a_row_whose_page_was_given_up_asks_again_on_the_next_focus_move_or_edge_press
 
 fn holds(out: &[Stamped<TestHost>]) -> Vec<(usize, usize)> {
     out.iter().filter_map(|fx| match &fx.fx {
-        Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo, hi }))) => Some((*lo, *hi)),
+        Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo, hi }))) => Some((lo.index(), hi.index())),
         _ => None,
     }).collect()
 }
@@ -4220,6 +5395,273 @@ fn the_screen_holds_the_rows_in_view_and_two_either_side_and_says_so_only_when_t
     let moved = holds(&step(&mut s, snapshot.view(), None, &tick).1);
     assert_eq!(moved.len(), 1, "a moved range is sent once");
     assert!(moved[0].0 > first[0].1, "and it is the rows now in view: {moved:?}");
+}
+
+#[test]
+fn home_pages_regular_and_continue_watching_shelves_when_livetv_with_shelf_has_nonzero_revision() {
+    let _guard = plx_base::testlock::serial();
+    let emitted_pages = |out: &[Stamped<TestHost>]| -> Vec<HubsCmd> {
+        out.iter().filter_map(|fx| match &fx.fx {
+            Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(cmd @ HubsCmd::Page { .. }))) => Some(cmd.clone()),
+            _ => None,
+        }).collect()
+    };
+
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let base_gen = snapshot.view().catalog_generation();
+
+    // Regular shelf with empty borrowed Live TV shelf and non-zero revision (exact production bug).
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &[], 3);
+    assert_ne!(view.view_key(), snapshot.view().view_key(), "premise: Live TV revision updates HubsView::view_key");
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1, "trailing edge of regular shelf emits one page request");
+    let HubsCmd::Page { seen, .. } = pages[0] else { unreachable!() };
+    assert_eq!(seen, base_gen, "regular shelf page must send the store's catalog generation, not the Live TV-shifted view generation");
+
+    // Regular shelf with non-empty borrowed Live TV shelf and non-zero revision.
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 5);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    let HubsCmd::Page { seen, .. } = pages[0] else { unreachable!() };
+    assert_eq!(seen, base_gen, "regular shelf page must ignore non-empty borrowed shelf revision too");
+
+    // Continue Watching end-to-end into controlled_work with a registered server 0.
+    plx_plex::plex::reset_servers_for_test();
+    let _sid = plx_plex::plex::register_for_test("own", "127.0.0.1", 32400, "synthetic", "t");
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let base_gen = snapshot.view().catalog_generation();
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &[], 2);
+    assert_ne!(view.view_key(), snapshot.view().view_key());
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let (_, out, _) = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 0 }));
+    let mut pages = emitted_pages(&out);
+    assert_eq!(pages.len(), 1);
+    let cmd = pages.remove(0);
+    let HubsCmd::Page { seen, .. } = cmd else { unreachable!() };
+    assert_eq!(seen, base_gen);
+    let mut launched = 0usize;
+    let _ = plx_data::pms::controlled_work(&mut state, &adapter, Some(cmd), 0.0, &mut |_| { launched += 1; true });
+    assert_eq!(launched, 1, "Continue Watching page request must pass the store's catalog_gen guard and launch");
+    let _ = plx_data::pms::run(&mut state, &adapter, HubsCmd::Reset);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn livetv_store_change_does_not_reset_pending_pms_shelf_page_request() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_667 });
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(0)).1), 1);
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(17)).1), 0);
+    step(&mut s, snapshot.view(), focus, &ScreenEvent::StoreChanged(StoreId::LiveTv.ord(), 1));
+    assert_eq!(page_requests(&step(&mut s, snapshot.view(), focus, &tick(34)).1), 0,
+        "Live TV notice must not reset pending PMS shelf page requests");
+}
+
+#[test]
+fn hold_band_uses_catalog_row_indices_when_borrowed_shelf_is_present() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 60, 12);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let view = snapshot.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    assert_eq!(s.rows.len(), 61);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.grid.scroll_y.pos = 20_000.0;
+    s.grid.scroll_target = 20_000.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[59].elems[0] });
+    let tick = ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 });
+    let got = holds(&step(&mut s, view, focus, &tick).1);
+    assert_eq!(got.len(), 1, "bottom scroll must emit a Hold band: {got:?}");
+    assert_eq!(got[0].1, 59, "Hold hi must use catalog row indices (0..59), excluding the borrowed Live TV shelf: {got:?}");
+
+    // When only a borrowed Live TV shelf is present (0 catalog rows), no HubsCmd::Hold should be emitted.
+    let empty = plx_data::pms::HubsSnapshot::empty_for_test();
+    let view = empty.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    assert!(holds(&step(&mut s, view, focus, &tick).1).is_empty(),
+        "a Home with only a borrowed Live TV shelf must not emit HubsCmd::Hold");
+}
+
+#[test]
+fn compensating_catalog_and_extra_revision_moves_still_reproject_home() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snap1 = plx_data::pms::hubs_snapshot(&state);
+    let view1 = snap1.view().with_shelf("live.tv.recent", "Recent channels", &[], 1);
+    let mut s = screen(view1);
+    let before_elems = s.rows[0].elems.clone();
+
+    // Advance catalog_gen by 1 while dropping extra_revision (previously `(G).wrapping_add(1) == G+1`).
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 12, 12, true);
+    let snap2 = plx_data::pms::hubs_snapshot(&state);
+    assert_ne!(snap2.view().catalog_generation(), snap1.view().catalog_generation());
+    assert!(s.sync_catalog_changed(&cx(snap2.view(), None)),
+        "compensating catalog_gen + extra_revision changes must still re-project");
+    assert_ne!(s.rows[0].elems, before_elems, "new window items must replace old elements");
+
+    // Same catalog_gen, extra toggles None -> Some(0).
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+    let with_zero = snap2.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 0);
+    assert!(s.sync_catalog_changed(&cx(with_zero, None)),
+        "attaching with_shelf at revision 0 must re-project when extra changes from None to Some(0)");
+    assert_eq!(s.rows.len(), 2);
+}
+
+#[test]
+fn hold_band_anchors_nearest_catalog_row_when_only_extra_shelf_visible_and_forgets_when_catalog_empty() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    let tiles = vec![Arc::new(PmsMovie {
+        sid: plx_plex::plex::ServerId::from_raw(0),
+        rk: "ch1".into(),
+        title: "Ch 1".into(),
+        ..Default::default()
+    })];
+
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 60, 12);
+    let snap = plx_data::pms::hubs_snapshot(&state);
+    let view = snap.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let mut s = screen(view);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.free = true;
+    s.layout_grid();
+    let delta = s.grid.shelves[59].base_y() + s.row_style(59).h + s.grid.shelves[59].under_band() + 10.0;
+    s.grid.scroll_y.pos += delta;
+    s.grid.scroll_target = s.grid.scroll_y.pos;
+    s.layout_grid();
+    assert!(s.grid.shelves[59].base_y() + s.row_style(59).h + s.grid.shelves[59].under_band() < 0.0,
+        "premise: all catalog rows are scrolled above the viewport");
+    assert!(s.grid.shelves[60].base_y() < plx_ui::consts::SCR_H,
+        "premise: only the trailing ExtraShelf is on screen");
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[60].elems[0] });
+    let got = holds(&step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })).1);
+    assert_eq!(got.len(), 1, "focused ExtraShelf must anchor a Hold band instead of defaulting to (0, 4): {got:?}");
+    assert_eq!(got[0].1, 59, "anchor must use nearest bottom catalog row 59: {got:?}");
+
+    // When catalog becomes temporarily empty while ExtraShelf remains, HoldBand is forgotten so
+    // returning to the exact same catalog re-emits Hold.
+    plx_data::pms::seed_grid_for_test(&mut state, &adapter, 2, 4);
+    let two = plx_data::pms::hubs_snapshot(&state);
+    let mut s2 = screen(two.view());
+    s2.snap.pos = 1.0;
+    s2.snap_target = 1.0;
+    s2.layout_grid();
+    let first = holds(&step(&mut s2, two.view(), None, &ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_667 })).1);
+    assert_eq!(first, vec![(0, 1)]);
+
+    let empty = plx_data::pms::HubsSnapshot::empty_for_test();
+    let empty_with_extra = empty.view().with_shelf("live.tv.recent", "Recent channels", &tiles, 2);
+    let _ = step(&mut s2, empty_with_extra, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), empty_with_extra.catalog_generation().raw()));
+    assert!(holds(&step(&mut s2, empty_with_extra, None, &ScreenEvent::Tick(Tick { ms: 33, dt_us: 16_667 })).1).is_empty());
+
+    let _ = step(&mut s2, two.view(), None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), two.view().catalog_generation().raw()));
+    s2.snap.pos = 1.0;
+    s2.snap_target = 1.0;
+    s2.layout_grid();
+    let restored = holds(&step(&mut s2, two.view(), None, &ScreenEvent::Tick(Tick { ms: 50, dt_us: 16_667 })).1);
+    assert_eq!(restored, vec![(0, 1)], "emptying catalog must forget HoldBand so restoring catalog re-emits Hold");
+}
+
+#[test]
+fn browse_store_change_reprojects_only_on_view_key_change_and_keeps_page_requests() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, 0, 12, true);
+    let snap = plx_data::pms::hubs_snapshot(&state);
+    let pinned = snap.view().with_shelf("live.tv.recent", "Recent channels", &[], 1);
+    let mut s = screen(pinned);
+    s.snap.pos = 1.0;
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[10] });
+    let tick = |ms| ScreenEvent::Tick(Tick { ms, dt_us: 16_667 });
+    assert_eq!(page_requests(&step(&mut s, pinned, focus, &tick(0)).1), 1);
+    assert_eq!(page_requests(&step(&mut s, pinned, focus, &tick(17)).1), 0);
+
+    let page_damage = |s: &mut HomeScreen, view: HubsView<'_>, event: &ScreenEvent<TestHost>| {
+        let context = cx(view, focus);
+        let mut out = Vec::new();
+        let mut present = plx_machine::present::Present::new();
+        {
+            let mut fx = Effects::new(&mut out, plx_machine::machine::MachineId::Instance(InstanceId(9)), &mut present);
+            Machine::<TestHost>::step(s, event, &context, &mut fx);
+        }
+        present.page_damaged()
+    };
+
+    // Unrelated Browse update (same view_key) neither invalidates nor re-projects.
+    let epoch_before = s.projection_epoch;
+    assert!(!page_damage(&mut s, pinned, &ScreenEvent::StoreChanged(StoreId::Browse.ord(), 1)),
+        "unchanged view_key on Browse StoreChanged must not raise damage");
+    assert_eq!(s.projection_epoch, epoch_before);
+
+    // Browse toggled live_tv_pinned off (view_key changed without Hubs changing): re-projects,
+    // raises Landing damage, and keeps pending PMS shelf page requests intact.
+    let unpinned = snap.view();
+    assert!(page_damage(&mut s, unpinned, &ScreenEvent::StoreChanged(StoreId::Browse.ord(), 2)),
+        "Browse toggling with_shelf must re-project and invalidate Home");
+    assert!(s.projection_epoch > epoch_before);
+    assert_eq!(page_requests(&step(&mut s, unpinned, focus, &tick(34)).1), 0,
+        "Browse notice must not reset pending PMS shelf page requests");
 }
 
 #[test]
@@ -4377,7 +5819,7 @@ fn a_held_right_over_a_sliding_window_never_moves_the_row_under_the_focus() {
                 offset += 12;
                 plx_data::pms::seed_recent_window_for_test(&mut state, &adapter, offset, 24, true);
                 snap = plx_data::pms::hubs_snapshot(&state);
-                step(&mut s, snap.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().generation));
+                step(&mut s, snap.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), snap.view().catalog_generation().raw()));
             }
             if key_due && !key_first { press!(); }
             let (_, out, _) = step(&mut s, snap.view(), Some(key), &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
@@ -4487,7 +5929,7 @@ fn no_landing_ever_leaves_the_focused_card_outside_the_window() {
             for fx in &out {
                 match &fx.fx {
                     Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Page { before, seen, .. }))) => {
-                        let current = plx_data::pms::hubs_snapshot(&state).view().generation;
+                        let current = plx_data::pms::hubs_snapshot(&state).view().catalog_generation();
                         if *seen == current && pending.is_none() {
                             pending = Some((frame + 1 + rng.below(300) as u32, *before));
                         }
@@ -4496,8 +5938,8 @@ fn no_landing_ever_leaves_the_focused_card_outside_the_window() {
                     _ => {}
                 }
             }
-            if latest.view().generation != captured.view().generation {
-                step(&mut s, latest.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), latest.view().generation));
+            if latest.view().view_key() != captured.view().view_key() {
+                step(&mut s, latest.view(), Some(key), &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), latest.view().catalog_generation().raw()));
                 // the engine reseats a focus whose element left the page; it must not have to
                 let seated = Focusable::<TestHost>::reconcile(&s, key, &cx(latest.view(), Some(key)));
                 assert_eq!(seated, key, "{at}: the landing took the focused card out of the window");
@@ -4666,6 +6108,32 @@ fn a_single_press_still_re_keys_the_wash_to_the_card_it_lands_on() {
     assert_eq!(corner_codes(&rig.s), card_ground(1), "a press with no repeat re-keys to its card");
 }
 
+/// **A run of quick taps is one move to the wash, as a held key is.** (Owner, v0.10.0 rc1: "why does
+/// the background colour flicker a little bit when I switch?", filmed walking the Recently Added
+/// shelf.) Every press is a Down and an Up, so none of them is ever a `Repeat`: the held-key rule
+/// never fired, and the wash re-keyed to each card the focus crossed, swinging between neighbouring
+/// posters' unrelated colours (blue, purple, green) a few frames apart. It now keys to the card focus
+/// DWELLS on ([`WASH_DWELL_MS`]), whichever way the focus got there.
+#[test]
+fn quick_taps_do_not_chase_every_card_with_the_wash() {
+    let _guard = plx_base::testlock::serial();
+    let (_state, snap) = washed_snapshot();
+    let view = snap.view();
+    let mut rig = WashRig::new(view);
+    let rest = AmbientWash::keyed(card_blur(0), PageGround::CARD_W);
+    let target = |s: &HomeScreen| s.backdrop.grid_target.map(|c| c.map(f32::to_bits));
+    assert_eq!(target(&rig.s), rest.map(|c| c.map(f32::to_bits)), "the premise: the wash rests on card 0");
+    for _ in 0..6 {
+        rig.key_edge(view, Edge::Down);
+        rig.right(view);
+        rig.key_edge(view, Edge::Up);
+        rig.frames(view, 8); // a tap every ~130 ms
+        assert_eq!(target(&rig.s), rest.map(|c| c.map(f32::to_bits)), "the wash was re-keyed to a card the focus was only crossing");
+    }
+    rig.frames(view, 240);
+    assert_eq!(corner_codes(&rig.s), card_ground(6), "…and it keys to the card the focus rests on");
+}
+
 #[test]
 fn a_settled_wash_records_the_same_bits_frame_after_frame() {
     let _guard = plx_base::testlock::serial();
@@ -4817,6 +6285,30 @@ fn a_continue_watching_card_that_leaves_fades_out_as_a_ghost_of_the_previous_sna
     assert!(s.ghost_cards.is_empty(), "the removed cards are let go once nothing fades");
 }
 
+/// **A card fading out of the Continue Watching row fades as the still it was**: its art is the
+/// deck's (`Art::Still`, opted in to the cover, composite and title walk with the keys of the
+/// removed card), not the poster the row stopped drawing, and it carries no poster bar of its own
+/// (a still's progress is in its footer).
+#[test]
+fn a_ghost_of_the_continue_watching_row_is_a_deck_still() {
+    let _guard = plx_base::testlock::serial();
+    let (mut state, mut s) = landing_home(6);
+    plx_data::pms::remove_test_item(&mut state, "2");
+    let after = plx_data::pms::hubs_snapshot(&state);
+    tick_n(&mut s, after.view(), None, 10, 2);
+    let ghosts = s.ghost_source(&s.grid.shelves[0]);
+    let i = (0..CardSource::<TestHost>::len(&ghosts)).find(|i| ghosts.item(*i).is_some_and(|m| m.rk == "2")).expect("the removed card is a ghost");
+    let keys = tile_facts::DeckKeys::of(ghosts.item(i).expect("a kept card"));
+    match CardSource::<TestHost>::art(&ghosts, i) {
+        Art::Still(Some(facts)) => {
+            let deck = facts.deck.expect("the ghost opts in to the deck's art walk");
+            assert_eq!((deck.cover, deck.card), (keys.cover.as_str(), keys.card.as_str()), "with the keys of the card it was");
+        }
+        _ => panic!("a Continue Watching ghost is a still"),
+    }
+    assert_eq!(CardSource::<TestHost>::progress(&ghosts, i), None, "a still's bar is in its footer");
+}
+
 /// A ghost is the card that was removed, not a position in some publication: a later generation
 /// that lands while it fades neither replaces it nor makes it show another card.
 #[test]
@@ -4841,19 +6333,21 @@ fn a_ghost_keeps_its_own_card_when_another_publication_lands_mid_fade() {
 #[test]
 fn a_continue_watching_card_that_arrives_fades_in() {
     let _guard = plx_base::testlock::serial();
-    let (mut state, mut s) = landing_home(5);
+    // Three stills and a fourth arriving: the deck's stills are 420 wide, so the fourth lands on
+    // screen (a sixth would arrive past the right edge, where there is nothing to fade in).
+    let (mut state, mut s) = landing_home(3);
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 6, plx_data::pms::HubState::Ready);
+    plx_data::pms::seed_for_test(&mut state, &adapter, 4, plx_data::pms::HubState::Ready);
     let after = plx_data::pms::hubs_snapshot(&state);
     tick_n(&mut s, after.view(), None, 10, 2);
-    assert_eq!(s.rows[0].elems.len(), 6);
+    assert_eq!(s.rows[0].elems.len(), 4);
     assert!(s.grid.shelves[0].landing_pending(), "the arrival is playing");
     tick_n(&mut s, after.view(), None, 20, 120);
     assert!(!s.grid.shelves[0].landing_pending());
 }
 
 #[test]
-fn a_dormant_home_adopts_a_landing_without_playing_it() {
+fn a_landing_on_the_continue_watching_row_plays_on_the_heros_page_where_the_row_is_in_view() {
     let _guard = plx_base::testlock::serial();
     let (mut state, mut s) = landing_home(6);
     s.snap.jump(0.0);
@@ -4861,8 +6355,8 @@ fn a_dormant_home_adopts_a_landing_without_playing_it() {
     plx_data::pms::remove_test_item(&mut state, "2");
     let after = plx_data::pms::hubs_snapshot(&state);
     tick_n(&mut s, after.view(), None, 10, 3);
-    assert!(!s.grid.shelves[0].landing_pending());
-    assert!(!s.grid.shelves[0].has_ghosts());
+    assert!(s.grid.shelves[0].landing_pending(), "the row stands whole under the billboard, so a card leaving it plays");
+    assert!(s.grid.shelves[0].has_ghosts());
 }
 
 #[test]
@@ -4962,7 +6456,10 @@ fn deck_home(items: usize) -> (plx_data::pms::PmsState, std::sync::Arc<plx_data:
 fn publish(state: &mut plx_data::pms::PmsState, adapter: &std::sync::Arc<plx_data::pms::PmsAdapter>,
     focused_hub: Option<usize>) -> bool {
     plx_data::pms::run(state, adapter, plx_data::stores::hubs::HubsCmd::Publish {
-        home_top_visible: true, focused_hub, press_live: false }).changed
+        home_top_visible: true,
+        focused_hub: focused_hub.map(plx_data::pms::CatalogRow::from_index_for_test),
+        press_live: false,
+    }).changed
 }
 
 #[test]
@@ -5153,7 +6650,7 @@ fn assert_element_map_is_the_rows(s: &HomeScreen, view: HubsView<'_>) {
         assert_eq!(projection.elems.len(), hub.items.len().min(MAX_ITEMS), "row {row} has a tile per card");
         for (col, item) in hub.items.iter().take(MAX_ITEMS).enumerate() {
             let item_ref = if item.rk.is_empty() {
-                ItemRef::Slot { generation: view.generation, ordinal: col as u32 }
+                ItemRef::Slot { generation: view.catalog_generation().raw(), ordinal: col as u32 }
             } else {
                 ItemRef::Item { sid: item.sid, rk: &item.rk }
             };
@@ -5402,6 +6899,12 @@ fn a_next_episode_that_jumps_to_column_zero_keeps_the_element_and_the_focus() {
 #[path = "hero_watchlist_tests.rs"]
 mod hero_watchlist;
 
+#[path = "hero_shade_tests.rs"]
+mod hero_shade;
+
+#[path = "hero_line_tests.rs"]
+mod hero_line;
+
 /// The billboard as it is on screen: how much of the page the hero art covers, from the
 /// selected art and any art held beneath it while the selection changes. `0` is the bare wash.
 fn billboard_cover(s: &HomeScreen) -> f32 {
@@ -5450,7 +6953,7 @@ fn home_resting_on(
 fn return_over(s: &mut HomeScreen, state: &plx_data::pms::PmsState, from: u32, frames: u32) -> Vec<(Option<String>, f32)> {
     let snapshot = plx_data::pms::hubs_snapshot(state);
     let view = snapshot.view();
-    let _ = step(s, view, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), view.generation));
+    let _ = step(s, view, None, &ScreenEvent::StoreChanged(StoreId::Hubs.ord(), view.catalog_generation().raw()));
     let _ = step(s, view, None, &ScreenEvent::Uncover);
     (from..from + frames)
         .map(|frame| {
@@ -5606,7 +7109,7 @@ fn an_unchanged_refetch_leaves_the_billboard_exactly_as_it_was() {
 /// ordinary shelf's is none, and the band the focused deck opens carries the rows below it down.
 #[test]
 fn home_hands_the_continue_watching_shelf_the_deck_policy_under_nothing() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder};
     use crate::registry::captions::TEST_UNDER_POSTERS;
     let _guard = plx_base::testlock::serial();
     let mut state = plx_data::pms::PmsState::default();
@@ -5614,11 +7117,12 @@ fn home_hands_the_continue_watching_shelf_the_deck_policy_under_nothing() {
     plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, true);
     let snapshot = plx_data::pms::hubs_snapshot(&state);
     for (title, tall) in [(false, plx_ui::caption_policy::BAND_ONE_LINE), (true, plx_ui::caption_policy::BAND_TWO_LINES)] {
-        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: UnderPostersDetails::None, sort_value: false })));
+        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: UnderPostersLadder::None.movie_parts(), show_details: UnderPostersLadder::None.show_parts(), sort_value: false })));
         let s = screen(snapshot.view());
         assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
-        assert_eq!(s.grid.shelves[0].band_h(), tall, "title {title}: the deck keeps its progress line's band");
-        assert_eq!(band_open_of(true), ui_cards::band_open_for(tall), "title {title}");
+        let _ = tall;
+        assert_eq!(s.grid.shelves[0].band_h(), 0.0, "title {title}: no label block hangs under the deck's stills");
+        assert_eq!(band_open_of(true), ui_cards::band_open_for(0.0), "title {title}: and no band opens for one");
         s.grid.shelves.iter().zip(&s.rows).filter(|(_, row)| row.identity != HomeHubIdentity::ContinueWatching)
             .for_each(|(shelf, _)| assert_eq!(shelf.band_h(), if title { plx_ui::caption_policy::BAND_ONE_LINE } else { 0.0 },
                 "title {title}: an ordinary shelf follows the setting"));
@@ -5632,11 +7136,11 @@ fn home_hands_the_continue_watching_shelf_the_deck_policy_under_nothing() {
 /// nothing, one line and two lines.
 #[test]
 fn home_opens_its_focused_shelf_band_by_the_policys_band_h() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder};
     use crate::registry::captions::TEST_UNDER_POSTERS;
-    for (title, details, tall) in [(false, UnderPostersDetails::None, 0.0), (false, UnderPostersDetails::Genre, 80.0),
-        (true, UnderPostersDetails::YearLength, 112.0)] {
-        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details, sort_value: false })));
+    for (title, details, tall) in [(false, UnderPostersLadder::None, 0.0), (false, UnderPostersLadder::Genre, 80.0),
+        (true, UnderPostersLadder::YearLength, 112.0)] {
+        TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: details.movie_parts(), show_details: details.show_parts(), sort_value: false })));
         let opened = shelf_top_settled(1, 0, band_open_of(false)) - shelf_top_settled(1, 1, band_open_of(false));
         let policy = crate::registry::captions::policy();
         TEST_UNDER_POSTERS.with(|cell| cell.set(None));
@@ -5655,14 +7159,14 @@ fn home_opens_its_focused_shelf_band_by_the_policys_band_h() {
 /// block, and the band the shelf reserves for it, follow it on the next layout.
 #[test]
 fn a_caption_input_that_changes_under_a_kept_row_reaches_the_drawn_block() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails as Details};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder as Details};
     use crate::registry::captions::TEST_UNDER_POSTERS;
     let _guard = plx_base::testlock::serial();
     let (rows, items) = (4usize, 5usize);
     let mut state = plx_data::pms::PmsState::default();
     let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
     plx_data::pms::seed_ring_for_test(&mut state, &adapter, rows, items, &|_| 0, (0, rows - 1));
-    let setting = |title, details| TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details, sort_value: false })));
+    let setting = |title: bool, details: Details| TEST_UNDER_POSTERS.with(|cell| cell.set(Some(UnderPosters { title, details: details.movie_parts(), show_details: details.show_parts(), sort_value: false })));
     // The block the shelf draws under card `col` of `row`, as the card source words it.
     let block = |s: &HomeScreen, state: &plx_data::pms::PmsState, row: usize, col: usize| {
         let snapshot = plx_data::pms::hubs_snapshot(state);
@@ -5705,6 +7209,7 @@ fn a_caption_input_that_changes_under_a_kept_row_reaches_the_drawn_block() {
     // The setting changes: no publication reaches the page, so no sync runs and no row is projected.
     let cost = s.cost;
     setting(false, Details::Video);
+    s.caption_policy = crate::registry::captions::policy();
     s.layout_grid();
     assert_eq!(s.cost.elem_at_writes, cost.elem_at_writes, "a setting is not a publication");
     let video = block(&s, &state, row, col);
@@ -5735,7 +7240,7 @@ fn the_edge_glide_moves_home_a_hover_does_not_and_a_click_rests_its_card() {
     let view = snapshot.view();
     let mut s = screen(view);
     let rows = s.rows.len();
-    assert!(rows >= 3 && rest_scroll(rows - 1, rows, band_open_of(false)) > 0.0, "premise: the shelves scroll");
+    assert!(rows >= 3 && rest_scroll(rows - 1, rows) > 0.0, "premise: the shelves scroll");
     let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
     let card = |s: &HomeScreen, row: usize| FocusKey { entry: s.entry, elem: s.rows[row].elems[0] };
     let tick = |s: &mut HomeScreen, focus: FocusKey<u32>| {
@@ -5757,7 +7262,7 @@ fn the_edge_glide_moves_home_a_hover_does_not_and_a_click_rests_its_card() {
     // a click brings the page to its card
     step(&mut s, view, Some(near), &input(InputKind::Click { x: 0.0, y: 0.0, hit: Some(near.elem) }));
     tick(&mut s, near);
-    assert_eq!(s.grid.scroll_target, rest_scroll(1, rows, band_open_of(false)), "a click rests its card's row");
+    assert_eq!(s.grid.scroll_target, rest_scroll(1, rows), "a click rests its card's row");
     // the glide up goes back through the shelves to the hero
     for _ in 0..400 { step(&mut s, view, Some(near), &input(InputKind::Wheel { dy: 0.05 })); }
     assert_eq!((s.grid.scroll_target, s.snap_target), (0.0, 0.0), "up through the shelves to the hero");
@@ -5765,51 +7270,7 @@ fn the_edge_glide_moves_home_a_hover_does_not_and_a_click_rests_its_card() {
     let deep = card(&s, rows - 1);
     step(&mut s, view, Some(deep), &ScreenEvent::FocusMoved { from: Some(near), to: deep, by: By::Dir });
     tick(&mut s, deep);
-    assert_eq!((s.grid.scroll_target, s.snap_target), (rest_scroll(rows - 1, rows, band_open_of(false)), 1.0));
-}
-
-/// **The shelf peeking under the hero is clickable, and its click brings it into view.** On the
-/// top of Home the first shelf's posters show at the bottom of the screen, but nothing could be
-/// clicked there until the page was scrolled (the shelves registered no stops
-/// while the hero was up). Now its cards are stops (hovering them takes no focus from the hero), a
-/// click on one scrolls the page down to it, and that click does not open it; once in view, a click
-/// opens it as usual.
-#[test]
-fn a_card_peeking_under_the_hero_is_clickable_and_its_click_brings_it_into_view() {
-    let _guard = plx_base::testlock::serial();
-    let mut state = plx_data::pms::PmsState::default();
-    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
-    plx_data::pms::seed_for_test(&mut state, &adapter, 2, plx_data::pms::HubState::Ready);
-    let snapshot = plx_data::pms::hubs_snapshot(&state);
-    let view = snapshot.view();
-    let mut s = screen(view);
-    s.layout_grid();
-    assert!(s.snap.pos < 0.5, "premise: the hero is up");
-    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
-    let card = first_card(&s);
-    let context = cx(view, Some(hero));
-    let mut frame = DrawFrame::new(&context, Painter::root());
-    s.record_stops(&mut frame, view);
-    let stops = frame.into_stops();
-    let stop = *stops.iter().find(|stop| stop.key == card).expect("the peeking card is a stop");
-    assert!(stop.rect.y < SCR_H && stop.rect.y + stop.rect.h > SCR_H, "premise: the card peeks, cut by the bottom: {:?}", stop.rect);
-    assert_eq!(stop.hover, Hover::OnlyIfFocused, "a hover there takes no focus from the hero");
-    let mut map = HitMap::new();
-    map.fill(stops);
-    map.swap();
-    let (x, y) = (stop.rect.cx(), (stop.rect.y + SCR_H) / 2.0);
-    let hit = map.resolve(Some(card.entry), PointerKind::Click, x, y, Some(hero));
-    assert_eq!((hit.focus, hit.activate), (Some(card), Some((card, Activate::Press))), "its visible part takes the click");
-    // the click as the dispatcher delivers it: focus by the pointer, then the click itself
-    step(&mut s, view, Some(card), &ScreenEvent::FocusMoved { from: Some(hero), to: card, by: By::Pointer });
-    step(&mut s, view, Some(card), &ScreenEvent::Input(InputEvent { at: Tick::default(),
-        source: plx_machine::machine::Source::Script, kind: InputKind::Click { x, y, hit: Some(card.elem) } }));
-    assert_eq!(s.snap_target, 1.0, "the click brings the page down to the shelf");
-    let commit = |s: &mut HomeScreen, id| step(s, view, Some(card), &ScreenEvent::PressCommit(plx_machine::machine::PressId(id))).1;
-    assert!(!has_home(&commit(&mut s, 1), |r| matches!(r, HomeReq::Detail { .. })), "that click does not open the card");
-    for i in 1..=90 { step(&mut s, view, Some(card), &ScreenEvent::Tick(Tick { ms: i * 16, dt_us: 16_667 })); }
-    assert!(s.snap.pos > 0.99, "the page has come down to the shelf: {}", s.snap.pos);
-    assert!(has_home(&commit(&mut s, 2), |r| matches!(r, HomeReq::Detail { .. })), "a click once it is in view opens it");
+    assert_eq!((s.grid.scroll_target, s.snap_target), (rest_scroll(rows - 1, rows), 1.0));
 }
 
 /// **The pointer's sideways glide moves the shelf under it, and the shelf stays there.** A shelf
@@ -5850,4 +7311,979 @@ fn the_sideways_glide_moves_the_shelf_under_the_pointer_and_a_click_brings_it_ba
     tick(&mut s, first);
     tick(&mut s, first);
     assert!(s.grid.shelves[0].scroll() < 1.0, "a click on its first card brings the shelf back to it: {}", s.grid.shelves[0].scroll());
+}
+
+// ---- The Continue Watching row of stills (the 2026-11 handoff, PR "Row") ------------------------
+
+/// **The Continue Watching row is a row of 420 x 236 stills** at the shared still radius, 40 apart
+/// (CW-13 v2: [`theme::STILL_GAP`], where the Detail strip keeps 28), with no label block under
+/// them: the footer is a line under each still ([`theme::STILL_FOOTER_DROP`]), and the shelf below it
+/// follows by the row's own pitch, which carries it.
+#[test]
+fn the_continue_watching_row_is_a_row_of_420_by_236_stills_under_no_label_block() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 3, &[
+        ("home.continue", "", "Continue Watching"), ("home.movies.recent", "/hubs/recent", "Recent")]);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    s.snap.jump(1.0);
+    s.layout_grid();
+    assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
+    assert!(s.rows.len() > 1, "premise: a poster shelf follows");
+    let style = s.row_style(0);
+    assert_eq!((style.w, style.h, style.gap, style.radius), (420.0, 236.0, 40.0, plx_ui::theme::STILL_RADIUS));
+    assert_eq!(plx_ui::theme::STILL_GAP, 40.0, "the board's gap");
+    assert_eq!(RowStyle::EPISODE.gap, 28.0, "the Detail strip keeps its 28");
+    let (a, b) = (drawn_rect(&s, view, None, 0, 0), drawn_rect(&s, view, None, 0, 1));
+    assert_eq!((a.w, a.h, b.x - a.x), (420.0, 236.0, 460.0), "420 x 236 tiles on a pitch of 460");
+    assert_eq!(s.grid.shelves[0].band_h(), 0.0, "no label block under the stills");
+    let below = s.grid.base_y(1) - s.grid.base_y(0);
+    assert_eq!(below, RowStyle::STILL.pitch_fixed() + ui_cards::LABEL_BAND_COLLAPSED,
+        "the poster shelf below follows by the stills' own pitch, not a poster row's");
+    assert!(below < ui_cards::ROW_PITCH_FIXED + ui_cards::LABEL_BAND_COLLAPSED);
+    assert_eq!(drawn_rect(&s, view, None, 1, 0).w, CARD_W, "poster shelves are unchanged");
+}
+
+/// **Only the Continue Watching deck opts in to the deck's art walk**, with the keys its projection
+/// built once beside its cards; a poster shelf builds none, and a card the projection did not build
+/// the keys for (another item at that place) draws the old chain.
+#[test]
+fn only_the_continue_watching_deck_opts_in_to_the_deck_art_walk() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 3, &[
+        ("home.continue", "", "Continue Watching"), ("home.movies.recent", "/hubs/recent", "Recent")]);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let s = screen(view);
+    assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
+    assert_eq!(s.rows[0].deck.len(), s.rows[0].cards.len(), "one key pair per card of the deck");
+    assert!(s.rows[0].deck.len() > 0 && s.rows[1].deck.is_empty(), "a poster shelf holds none");
+    for col in 0..s.rows[0].cards.len() {
+        let facts = s.cards(view, 0).facts(col).expect("a card");
+        assert!(facts.deck.is_some(), "deck card {col} opts in");
+        assert_eq!(facts.deck.map(|d| (d.cover.to_owned(), d.card.to_owned())),
+            Some((s.rows[0].deck[col].cover.clone(), s.rows[0].deck[col].card.clone())));
+        assert!(matches!(CardSource::<TestHost>::art(&s.cards(view, 0), col), Art::Still(Some(f)) if f.deck.is_some()));
+    }
+    let poster = s.cards(view, 1).facts(0).expect("a card");
+    assert!(poster.deck.is_none(), "a poster shelf's card never opts in");
+    // a projection older than the view: the card at that place is another item, so no keys
+    let mut stale = screen(view);
+    stale.rows[0].cards.swap(0, 1);
+    assert!(stale.cards(view, 0).facts(0).expect("a card").deck.is_none(), "never another title's cover");
+}
+
+/// **A focused still only pops (1.09, in place); the tiles beside it stand exactly where they rest**,
+/// at every point of the pop (owner, 2026-11: focusing a still must not change the spacing between
+/// tiles). At 1.09 a 420 px tile grows about 19 px a side, inside the 40 px gap (`STILL_GAP`), so
+/// nothing needs to step aside. The check runs along the pop's whole spring, not only at its end.
+#[test]
+fn a_focused_still_pops_in_place_and_every_other_tile_stands_at_its_rest_x() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_for_test(&mut state, &adapter, 4, plx_data::pms::HubState::Ready);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    s.snap.jump(1.0);
+    s.snap_target = 1.0;
+    s.layout_grid();
+    let key = FocusKey { entry: s.entry, elem: s.rows[0].elems[1] };
+    let rest: Vec<Rect> = (0..4).map(|c| drawn_rect(&s, view, None, 0, c)).collect();
+    let mut seen_mid_pop = false;
+    pop_card(&mut s, view, key, 0);
+    for frame in 0..120u32 {
+        step(&mut s, view, Some(key), &ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_667 }));
+        let popped: Vec<Rect> = (0..4).map(|c| drawn_rect(&s, view, Some(key), 0, c)).collect();
+        let pop = pop_of(&s, view, Some(key), 0, 1);
+        seen_mid_pop |= pop > 1.02 && pop < RowStyle::STILL.focus_scale - 0.02;
+        for c in [0, 2, 3] {
+            assert_eq!((popped[c].x, popped[c].y, popped[c].w), (rest[c].x, rest[c].y, rest[c].w), "frame {frame} (pop {pop}): tile {c} beside the focused still moved");
+        }
+    }
+    assert!(seen_mid_pop, "the premise: the pop was sampled part-way");
+    let popped: Vec<Rect> = (0..4).map(|c| drawn_rect(&s, view, Some(key), 0, c)).collect();
+    let scale = RowStyle::STILL.focus_scale;
+    assert!((popped[1].w - 420.0 * scale).abs() < 0.5 && (popped[1].cy() - rest[1].cy()).abs() < 0.01, "pops in place, no vertical lift");
+    let gap = popped[2].x - (popped[1].x + popped[1].w);
+    assert!(gap > 8.0, "the popped tile still stands clear of its neighbour: {gap}");
+}
+
+// ---- The page rests at the hero or the grid, never in between (the 2026-11 handoff, PR "Scroll") ----
+
+/// A Home with the Continue Watching row and two poster shelves, on the hero's page (`snap` 0).
+fn scroll_home() -> (plx_data::pms::PmsState, plx_data::pms::HubsSnapshot, HomeScreen) {
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 5, &[
+        ("home.continue", "", "Continue Watching"), ("home.movies.recent", "/hubs/recent", "Recent"),
+        ("home.movies.genre", "/hubs/genre", "Genre")]);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let mut s = screen(snapshot.view());
+    assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
+    s.snap.jump(0.0);
+    s.snap_target = 0.0;
+    s.layout_grid();
+    (state, snapshot, s)
+}
+
+fn card_key(s: &HomeScreen, row: usize, col: usize) -> FocusKey<u32> {
+    FocusKey { entry: s.entry, elem: s.rows[row].elems[col] }
+}
+
+fn moved(s: &mut HomeScreen, view: HubsView<'_>, from: Option<FocusKey<u32>>, to: FocusKey<u32>, by: By) {
+    step(s, view, Some(to), &ScreenEvent::FocusMoved { from, to, by });
+}
+
+/// **Focus coming onto the Continue Watching row never scrolls the page**: the row already stands
+/// whole at the hero's resting place, so Down from the billboard moves focus onto its first still
+/// and the page stays on the hero (`snap` 0, the rest scroll untouched), and the still pops there.
+#[test]
+fn focus_entering_the_continue_watching_row_leaves_the_page_where_it_is() {
+    let _guard = plx_base::testlock::serial();
+    let (_state, snapshot, mut s) = scroll_home();
+    let view = snapshot.view();
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    let first = card_key(&s, 0, 0);
+    let before = s.grid.scroll_target;
+    moved(&mut s, view, Some(hero), first, By::Dir);
+    tick_n(&mut s, view, Some(first), 0, 90);
+    assert_eq!(s.snap_target, 0.0, "the page stays on the hero");
+    assert!(s.snap.pos < 0.01, "and does not dive: {}", s.snap.pos);
+    assert_eq!(s.grid.scroll_target, before, "the rest scroll is untouched");
+    assert!(!s.free, "a key's move is not a pointer's");
+    assert!(pop_of(&s, view, Some(first), 0, 0) > 1.05, "the still pops where it stands: {}", pop_of(&s, view, Some(first), 0, 0));
+    assert!((drawn_rect(&s, view, Some(first), 0, 0).cy() - (PEEK_Y + CARD_DY + 118.0)).abs() < 0.5, "at the row's place under the billboard");
+    // sideways along the row is no door either
+    let second = card_key(&s, 0, 1);
+    moved(&mut s, view, Some(first), second, By::Dir);
+    assert_eq!((s.snap_target, s.grid.scroll_target), (0.0, before));
+}
+
+/// **Down from the row reaches the grid, Up from the shelf under it comes back and the page
+/// stays, and Up from the row reaches the hero.** The page rests at one of two places and moves
+/// only when a vertical move leaves the row.
+#[test]
+fn the_page_rests_at_the_hero_or_the_grid_and_moves_only_when_a_move_leaves_the_row() {
+    let _guard = plx_base::testlock::serial();
+    let (_state, snapshot, mut s) = scroll_home();
+    let view = snapshot.view();
+    let (still, poster, deep) = (card_key(&s, 0, 0), card_key(&s, 1, 0), card_key(&s, 2, 0));
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    moved(&mut s, view, Some(hero), still, By::Dir);
+    // Down: the next shelf takes focus and the page goes to the grid, the stills staying on top
+    moved(&mut s, view, Some(still), poster, By::Dir);
+    tick_n(&mut s, view, Some(poster), 0, 120);
+    assert_eq!(s.snap_target, 1.0, "Down reaches the grid");
+    assert!(s.snap.pos > 0.99);
+    // the stills stay the top row, the next shelf under them: it rests at the LEAST scroll that keeps
+    // its focused two-line label block inside the bottom overscan edge (the stills' footers make the
+    // row taller, so the block would otherwise cross it), not at the poster shelves' own line
+    let rest = s.column().block_overrun(1);
+    assert!(rest > 0.0 && rest < 60.0, "the premise: a small, real overrun ({rest})");
+    assert_eq!(s.grid.scroll_target, rest, "the stills stay the top row, the next shelf under them");
+    // Up from the shelf: back on the stills, and the page stays where it was
+    moved(&mut s, view, Some(poster), still, By::Dir);
+    tick_n(&mut s, view, Some(still), 120, 120);
+    assert_eq!((s.snap_target, s.grid.scroll_target), (1.0, 0.0), "the page stays on the grid");
+    assert!(s.snap.pos > 0.99, "no snap back to the hero when focus returns to the row");
+    // deeper shelves rest by the ordinary rule
+    moved(&mut s, view, Some(still), deep, By::Dir);
+    assert_eq!(s.grid.scroll_target, 0.0, "(the settle itself waits for the tick)");
+    tick_n(&mut s, view, Some(deep), 240, 2);
+    assert!(s.grid.scroll_target > 0.0, "the third row rests below the first two");
+    moved(&mut s, view, Some(deep), still, By::Dir);
+    tick_n(&mut s, view, Some(still), 242, 2);
+    assert_eq!(s.grid.scroll_target, 0.0);
+    // Up from the row: the hero's page
+    moved(&mut s, view, Some(still), hero, By::Dir);
+    tick_n(&mut s, view, Some(hero), 244, 120);
+    assert_eq!((s.snap_target, s.grid.scroll_target), (0.0, 0.0), "Up reaches the hero");
+    assert!(s.snap.pos < 0.01);
+}
+
+/// **Hover never moves the page**: a pointer taking a still on the hero's page changes focus, and
+/// neither the page's resting place nor its scroll; a click on a still leaves it where it is too.
+#[test]
+fn hovering_a_still_changes_focus_but_not_the_page() {
+    let _guard = plx_base::testlock::serial();
+    let (_state, snapshot, mut s) = scroll_home();
+    let view = snapshot.view();
+    let (a, b) = (card_key(&s, 0, 0), card_key(&s, 0, 2));
+    let hero = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    // the row's stills are hoverable on the hero's page, where a poster shelf is not
+    let context = cx(view, Some(hero));
+    let mut frame = DrawFrame::new(&context, Painter::root());
+    s.record_stops(&mut frame, view);
+    let stops = frame.into_stops();
+    let stop = stops.iter().find(|stop| stop.key == a).expect("a still is a stop");
+    assert_eq!(stop.hover, Hover::Focus, "the pointer takes a still on the hero's page");
+    assert!(stops.iter().filter(|stop| stop.key.elem != HERO_PLAY_ELEM && s.locate(stop.key.elem) .is_some_and(|l| matches!(l, Located::Item(row, _) if row > 0)))
+        .all(|stop| stop.hover == Hover::OnlyIfFocused), "a shelf under the row does not take it");
+    let before = (s.snap_target, s.grid.scroll_target);
+    moved(&mut s, view, Some(hero), a, By::Pointer);
+    moved(&mut s, view, Some(a), b, By::Pointer);
+    tick_n(&mut s, view, Some(b), 0, 60);
+    assert_eq!((s.snap_target, s.grid.scroll_target), before, "a hover scrolls nothing");
+    assert!(s.free, "the pointer holds the page where it is");
+    step(&mut s, view, Some(b), &ScreenEvent::Input(InputEvent { at: Tick::default(),
+        source: plx_machine::machine::Source::Script, kind: InputKind::Click { x: 700.0, y: 900.0, hit: Some(b.elem) } }));
+    assert_eq!(s.snap_target, 0.0, "a click on a still does not dive the page either");
+}
+
+/// **A hero backdrop that has finished dissolving in is drawn at ONE alpha for as long as it stays:
+/// the reveal spring lands on 1.0 (TV pong benches, 2026-11-09).** `Spring::step` parks a released
+/// spring one ulp off its target (here 0.9999998, velocity ~7.7e-7) and walks it the last ulp seconds
+/// later, so the art's tint alpha - an argument of the backdrop primitive the chrome glass keys its
+/// source on (`GLASSDIFF ... tex_uv ... arg=21 0.9999998>0.9999999`, frame 554 of `grid-pong`) -
+/// changed again long after the picture was up, and re-took the glass source for nothing. The page's
+/// wash lands its own springs (`AmbientWash::step`); the art layers did not.
+///
+/// The art arrives AFTER the first frame, as it does on the television (a resident one is placed at
+/// 1.0 by `bind`, which hides the bug), and the frames run at the TV's 16.667 ms.
+#[test]
+fn a_hero_backdrop_that_has_dissolved_in_is_drawn_at_one_exact_alpha_from_then_on() {
+    let _guard = plx_base::testlock::serial();
+    plx_ui::tex::install(&HeroArtSpy);
+    plx_ui::tex::reset_for_test(64 << 20);
+    HERO_ART.with(|a| *a.borrow_mut() = HeroArtState::default());
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    // The alphas of the backdrop-sized quads one frame of the page's ground draws.
+    let alphas = |s: &mut HomeScreen| {
+        let env = s.env(0.0);
+        plx_ui::draw_census::capture_tex(|| s.backdrop.draw(Painter::recording(), &env, None, None, true))
+            .into_iter()
+            .filter(|(_, r, a)| r.w >= SCR_W && *a > 0.01)
+            .map(|(_, _, a)| a)
+            .collect::<Vec<_>>()
+    };
+    let mut ms = 0u32;
+    let mut settled = Vec::new();
+    for frame in 0..700u32 {
+        if frame == 5 {
+            for h in 0..view.hero_count() {
+                deliver_hero_art(&view.hero(h).unwrap().item.art);
+            }
+        }
+        ms += 17;
+        let _ = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        if frame >= 200 {
+            settled.push(alphas(&mut s));
+        }
+    }
+    assert!(!settled[0].is_empty(), "the premise: the hero backdrop is drawn");
+    let first = &settled[0];
+    for (i, now) in settled.iter().enumerate() {
+        assert_eq!(
+            now, first,
+            "frame {}: the settled backdrop's drawn alpha moved ({first:?} -> {now:?}), which re-keys a glass over it",
+            200 + i
+        );
+    }
+    assert!(first.iter().all(|a| *a == 1.0), "a finished dissolve is drawn at exactly 1.0, not {first:?}");
+    assert_eq!((s.backdrop.art.pos, s.backdrop.art.vel), (1.0, 0.0), "the reveal spring landed");
+}
+
+#[test]
+fn live_tv_shelf_is_absent_when_there_are_no_channels() {
+    let state = plx_data::pms::PmsState::default();
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let live = plx_data::stores::livetv::LiveTvStore::default();
+    let lineup = live.view();
+    let view = snapshot.view().with_shelf(plx_data::livetv::LIVE_TV_HUB, plx_os::i18n::msg::browse_livetv_recent(), lineup.recent_tiles, lineup.revision());
+    assert_eq!(view.hub_count(), 0);
+    assert!(screen(view).rows.is_empty());
+}
+
+// ---- the backdrop's cached picture (`Backdrop::ground_key`, `Painter::cached_ground`) ----
+
+/// A backdrop that has settled: a lit wash on its targets, one resident hero picture fully revealed.
+fn settled_backdrop() -> Backdrop {
+    let mut b = Backdrop::new();
+    b.wash.jump([
+        [0.30, 0.10, 0.10, 1.0],
+        [0.10, 0.30, 0.10, 1.0],
+        [0.10, 0.10, 0.30, 1.0],
+        [0.25, 0.25, 0.05, 1.0],
+    ]);
+    b.tex = (7, 1280.0, 720.0);
+    b.art = Spring::at(1.0);
+    b
+}
+
+/// **The picture the backdrop paints has one name while nothing it draws changes, and every input the
+/// screen owns is part of the name.** A name that missed an input would serve the old picture after the
+/// input moved: the wash's colours, the photograph (which texture, how it is cropped) and how far the
+/// page has dived. How much of the photograph shows is not an input: a named layer is fully revealed
+/// (`a_resident_layer_short_of_full_reveal_has_no_name_even_with_no_velocity`). What only the renderer
+/// knows (a texture re-specified under the same name, the program switches) is mixed in by
+/// `gfx::region_ground_key`, not read here (its own tests).
+#[test]
+fn a_settled_backdrop_is_named_by_everything_it_draws() {
+    let _guard = plx_base::testlock::serial();
+    let env = env_at(0.0);
+    let name = |b: &Backdrop, env: &Env| b.ground_key(env, None, None, true);
+    let b = settled_backdrop();
+    let base = name(&b, &env).expect("a backdrop that has settled has a name");
+    assert_eq!(name(&b, &env), Some(base), "the same inputs, the same name, frame after frame");
+    assert_eq!(name(&settled_backdrop(), &env), Some(base), "and across two backdrops of one state");
+
+    let mut seen = vec![base];
+    let mut differs = |what: &str, key: Option<u64>| {
+        let key = key.unwrap_or_else(|| panic!("{what}: a settled backdrop has a name"));
+        assert!(!seen.contains(&key), "{what}: the name did not change");
+        seen.push(key);
+    };
+    // the wash: one channel of one corner is enough
+    let mut c = settled_backdrop();
+    c.wash.jump([[0.30, 0.10, 0.10, 1.0], [0.10, 0.30, 0.10, 1.0], [0.10, 0.10, 0.30, 1.0], [0.25, 0.25, 0.06, 1.0]]);
+    differs("a wash corner", name(&c, &env));
+    // the photograph: the texture and its size (the cover crop)
+    let mut c = settled_backdrop();
+    c.tex.0 = 8;
+    differs("another texture", name(&c, &env));
+    let mut c = settled_backdrop();
+    c.tex.2 = 721.0;
+    differs("a differently sized picture", name(&c, &env));
+    let mut c = settled_backdrop();
+    c.tex.1 = 1281.0;
+    differs("a differently sized picture (width)", name(&c, &env));
+    // the layer beneath a replaced hero
+    let mut c = settled_backdrop();
+    c.outgoing_tex = (9, 1280.0, 720.0);
+    c.outgoing_art = Spring::at(1.0);
+    differs("a held layer", name(&c, &env));
+    // the dive and the hero's own fade
+    differs("the dive", name(&settled_backdrop(), &env_at(0.1)));
+    differs("the hero's fade alone", name(&settled_backdrop(), &Env { hero_a: 0.5, ..env }));
+    // the shade over it: how far the hero has faded, by value. Home's shade is a whole screen-space
+    // vignette field (`SideShade::Vignette`), so it has no shelf, top fade or side of its own to
+    // place: the shelf ramp names its ink alone, and its two gains are `hero_a`'s.
+    let b = settled_backdrop();
+    let shaded = |tiles_top: f32, hero_a: f32| {
+        b.ground_key(&env, None, Some(home_shade(shelf_fade(tiles_top, hero_a), hero_a)), true)
+    };
+    let shade = shaded(SHELF_TOP, 1.0);
+    differs("a shade", shade);
+    assert_eq!(shaded(SHELF_TOP, 1.0), shade, "the same shade, the same name");
+    assert_eq!(
+        shaded(SHELF_TOP + 40.0, 1.0),
+        shade,
+        "Home's field covers the panel wherever the shelf stands, so moving the shelf under it is the same picture"
+    );
+    differs("a fainter shade", shaded(SHELF_TOP, 0.5));
+    // A joined field — a side shade with a shelf ramp, Detail's (`detail_shade`) — DOES name the
+    // shelf's geometry along with every other part of it: those are its uniforms.
+    let joined = |logo_progress: f32| {
+        let shade = plx_ui::landing_hero::detail_shade(1.0, 1.0, 1.0, logo_progress);
+        b.ground_key(&env, None, Some(shade), true)
+    };
+    let field = joined(0.5);
+    differs("a joined shade", field);
+    assert_eq!(joined(0.5), field, "the same field, the same name");
+    differs("a joined shade whose ramp and side have moved", joined(1.0));
+}
+
+/// **A backdrop that is moving has no name**, so it is drawn live and fills nothing: a name that moved
+/// on every frame of the reveal, a flip or the dive would fill the texture on every one of them.
+#[test]
+fn a_moving_backdrop_has_no_name_and_a_landed_one_has_it_again() {
+    let _guard = plx_base::testlock::serial();
+    let env = env_at(0.0);
+    let b = settled_backdrop();
+    assert!(b.ground_key(&env, None, None, true).is_some(), "the premise: settled, so named");
+    assert_eq!(b.ground_key(&env, Some((-SCR_W, SCR_W)), None, true), None, "a hero slide");
+    assert_eq!(b.ground_key(&env, None, None, false), None, "the dive's own spring has not landed");
+
+    let mut c = settled_backdrop();
+    c.art.vel = 0.5;
+    assert_eq!(c.ground_key(&env, None, None, true), None, "the photograph is still dissolving in");
+    let mut c = settled_backdrop();
+    c.outgoing_art.vel = 0.5;
+    assert!(c.ground_key(&env, None, None, true).is_some(), "a layer with no texture draws nothing: its spring says nothing");
+    c.outgoing_tex = (7, 16.0, 9.0);
+    assert_eq!(c.ground_key(&env, None, None, true), None, "the layer beneath a replaced hero is still dissolving");
+
+    // the wash eases toward another colour: unnamed for every frame of the ease, named once it lands
+    let mut c = settled_backdrop();
+    let to = [[0.10, 0.30, 0.10, 1.0]; 4];
+    let before = c.ground_key(&env, None, None, true);
+    let mut moving = 0;
+    for _ in 0..600 {
+        c.wash.step(to, AmbientWash::K, 1.0 / 60.0);
+        if c.ground_key(&env, None, None, true).is_none() {
+            moving += 1;
+        } else {
+            break;
+        }
+    }
+    assert!(moving > 5, "an ease takes frames, and none of them is named: {moving}");
+    let after = c.ground_key(&env, None, None, true).expect("the wash landed on its target");
+    assert_ne!(Some(after), before, "and the landed wash is another picture");
+    c.wash.step(to, AmbientWash::K, 1.0 / 60.0);
+    assert_eq!(c.ground_key(&env, None, None, true), Some(after), "which stays that picture");
+}
+
+/// **A layer that has a texture is named only once it has landed on full reveal, not merely once its
+/// spring is still.** `bind` leaves the reveal spring at velocity 0 whenever it `jump`s (a replacement,
+/// at the draw) and when art that was not resident arrives (the spring parked at 0.0): in both a
+/// resident layer stands at `pos < 1.0` with no velocity, one frame before `update` steps it. Named
+/// then, the picture would be filled into the texture for that one frame and filled again for the
+/// next, which is a full-screen fill wasted. `update` steps every resident layer toward 1.0 and lands
+/// it there, so a resident layer is at rest at exactly 1.0 and nowhere else.
+#[test]
+fn a_resident_layer_short_of_full_reveal_has_no_name_even_with_no_velocity() {
+    let _guard = plx_base::testlock::serial();
+    let env = env_at(0.0);
+    let held = |layer: u8, pos: f32| {
+        let mut b = settled_backdrop();
+        match layer {
+            0 => b.art = Spring::at(pos),
+            _ => {
+                b.outgoing_tex = (9, 1280.0, 720.0);
+                b.outgoing_art = Spring::at(pos);
+            }
+        }
+        b
+    };
+    for pos in [0.0, 0.5, 0.999] {
+        assert_eq!(held(0, pos).ground_key(&env, None, None, true), None, "art parked at {pos}");
+        assert_eq!(held(1, pos).ground_key(&env, None, None, true), None, "the held layer parked at {pos}");
+    }
+    assert!(held(0, 1.0).ground_key(&env, None, None, true).is_some(), "art landed on 1.0 is named");
+    assert!(held(1, 1.0).ground_key(&env, None, None, true).is_some(), "the held layer landed on 1.0 is named");
+    // A layer with no texture draws nothing, whatever its spring stands at.
+    let mut c = settled_backdrop();
+    c.outgoing_art = Spring::at(0.3);
+    assert!(c.ground_key(&env, None, None, true).is_some(), "no texture: the spring says nothing");
+
+    // What `update` does with a layer that has just arrived: it is unnamed for every frame of the
+    // dissolve and named once it has landed.
+    let mut c = held(0, 0.0);
+    let dt = 1.0 / 60.0;
+    let mut unnamed = 0;
+    for _ in 0..600 {
+        c.art.step(1.0, AmbientWash::K, dt);
+        c.art.land(1.0, dt);
+        if c.ground_key(&env, None, None, true).is_some() {
+            break;
+        }
+        unnamed += 1;
+    }
+    assert!(unnamed > 5, "a dissolve takes frames, and none of them is named: {unnamed}");
+    assert_eq!((c.art.pos, c.art.vel), (1.0, 0.0), "named only once landed");
+    assert!(c.ground_key(&env, None, None, true).is_some(), "and named from then on");
+}
+
+/// The same gap through the page: art that becomes resident between a frame's `Tick` and its draw is
+/// bound by `draw_page` with the reveal spring parked at 0, and that draw must not be named.
+#[test]
+fn art_that_arrives_at_the_draw_is_not_named_until_it_has_dissolved_in() {
+    let _guard = plx_base::testlock::serial();
+    plx_ui::tex::install(&HeroArtSpy);
+    plx_ui::tex::reset_for_test(64 << 20);
+    HERO_ART.with(|a| *a.borrow_mut() = HeroArtState::default());
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    let mut ms = 0u32;
+    for _ in 0..5 {
+        ms += 17;
+        let _ = step(&mut s, view, focus, &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+    }
+    assert_eq!(s.backdrop.tex.0, 0, "the premise: the hero's art is not resident yet");
+    for h in 0..view.hero_count() {
+        deliver_hero_art(&view.hero(h).unwrap().item.art);
+    }
+    // what `draw_page` does at the top of the frame
+    s.backdrop.bind(s.selected_hero(view), s.outgoing_hero(view), s.carousel.as_ref(), s.snap.pos);
+    assert_ne!(s.backdrop.tex.0, 0, "the premise: the art resolved to a texture at the draw");
+    assert_eq!(s.backdrop.art.vel, 0.0, "the premise: bind left the reveal spring with no velocity");
+    let env = s.env(0.0);
+    assert_eq!(
+        s.backdrop.ground_key(&env, s.slide_offsets(), s.backdrop_shade(&env), s.dive_rests()),
+        None,
+        "art that has just arrived is still to dissolve in: that frame is drawn live"
+    );
+}
+
+/// **Home's backdrop vignette fades in with the art's reveal spring instead of snapping on.**
+/// When `tex` is bound with `art` still at 0.0, `backdrop_shade` returns `None`; at mid-reveal it
+/// scales proportionally (taking the max of incoming and outgoing layers) up to full strength.
+#[test]
+fn home_backdrop_shade_fades_in_with_art_reveal() {
+    let mut s = HomeScreen::new(EntryId(1), InstanceId(1));
+    let env = s.env(0.0);
+    s.backdrop.tex = (42, 16.0, 9.0);
+    s.backdrop.outgoing_tex = (0, 0.0, 0.0);
+
+    s.backdrop.art = Spring::at(0.0);
+    assert!(
+        s.backdrop_shade(&env).is_none(),
+        "unrevealed art must not flash a full-strength vignette"
+    );
+
+    s.backdrop.art = Spring::at(0.5);
+    let mid = s.backdrop_shade(&env).expect("mid-reveal art carries a partial vignette");
+    s.backdrop.art = Spring::at(1.0);
+    let full = s.backdrop_shade(&env).expect("settled art carries the full vignette");
+    assert!(
+        mid.alpha(96.0, 600.0) > 0.0 && mid.alpha(96.0, 600.0) < full.alpha(96.0, 600.0),
+        "vignette should scale with art reveal ({} vs {})",
+        mid.alpha(96.0, 600.0),
+        full.alpha(96.0, 600.0)
+    );
+
+    // During a hero crossfade, the outgoing layer keeps the vignette alive proportionally.
+    s.backdrop.art = Spring::at(0.0);
+    s.backdrop.outgoing_tex = (7, 16.0, 9.0);
+    s.backdrop.outgoing_art = Spring::at(0.6);
+    let outgoing = s.backdrop_shade(&env).expect("outgoing layer keeps the vignette proportional");
+    assert!(
+        outgoing.alpha(96.0, 600.0) > mid.alpha(96.0, 600.0)
+            && outgoing.alpha(96.0, 600.0) < full.alpha(96.0, 600.0),
+        "outgoing reveal 0.6 sits between 0.5 and 1.0"
+    );
+}
+
+/// **What the backdrop asks of the renderer, end to end** (the draw through `Painter::cached_ground` to
+/// the renderer's door, `gfx::region_asks`; the host has no GL, so the ask is all there is to see): a
+/// settled backdrop asks for its region BY NAME, once per draw; one that is moving asks without a name,
+/// so it is drawn live; a page past the cull stands on a flat colour and asks for nothing, so the
+/// texture goes back; and a painter that carries a dip, a gain or a slide takes the picture live without
+/// asking (a cascaded ground is not a group).
+#[test]
+fn the_backdrop_asks_for_its_region_by_name_only_when_it_has_settled() {
+    let _guard = plx_base::testlock::serial();
+    let asks_of = |b: &Backdrop,
+                   env: &Env,
+                   p: Painter,
+                   slide: Option<(f32, f32)>,
+                   scrim: Option<plx_ui::widgets::WashScrim>,
+                   rests: bool| {
+        let before = plx_gfx::gfx::region_asks();
+        plx_ui::placeholder::declared(|| b.draw(p, env, slide, scrim, rests));
+        let after = plx_gfx::gfx::region_asks();
+        (after.0 - before.0, after.1 - before.1)
+    };
+    let b = settled_backdrop();
+    let env = env_at(0.0);
+    assert_eq!(asks_of(&b, &env, Painter::root(), None, None, true), (1, 0), "settled: one named ask");
+    assert_eq!(asks_of(&b, &env, Painter::root(), None, None, true), (1, 0), "and again the next frame");
+    assert_eq!(asks_of(&b, &env, Painter::root(), None, None, false), (0, 1), "the dive moving: asked for, not by name");
+    assert_eq!(asks_of(&b, &env, Painter::root(), Some((-SCR_W, SCR_W)), None, true), (0, 1), "a slide: not by name");
+    assert_eq!(asks_of(&b, &env_at(HERO_ART_CULL), Painter::root(), None, None, true), (0, 0), "flat: no ask");
+    assert_eq!(asks_of(&b, &env_at(1.0), Painter::root(), None, None, true), (0, 0), "grid: no ask");
+    assert_eq!(asks_of(&b, &env, Painter::root().alpha(0.5), None, None, true), (0, 0), "dipping: live, no ask");
+    assert_eq!(asks_of(&b, &env, Painter::root().rgb(0.5), None, None, true), (0, 0), "with a gain: live, no ask");
+    assert_eq!(asks_of(&b, &env, Painter::root().translate(40.0, 0.0), None, None, true), (0, 0), "translated: live");
+    // the shared shade is part of the picture the region holds, and does not change that it is asked for by name
+    let shade = Some(home_shade(shelf_fade(SHELF_TOP, env.hero_a), env.hero_a));
+    assert_eq!(asks_of(&b, &env, Painter::root(), None, shade, true), (1, 0), "shaded, settled: one named ask");
+    assert_eq!(asks_of(&b, &env, Painter::root(), Some((-SCR_W, SCR_W)), shade, true), (0, 1), "shaded, slid: not by name");
+}
+
+/// **Home stands parked at the hero while a Continue Watching card holds focus, and a focus move there
+/// does not change the backdrop's name** - which is the whole point: the shelf is redrawn over a backdrop
+/// served as one quad.
+#[test]
+fn a_focus_move_along_the_parked_hero_keeps_the_backdrops_name() {
+    let _guard = plx_base::testlock::serial();
+    plx_ui::tex::install(&HeroArtSpy);
+    plx_ui::tex::reset_for_test(64 << 20);
+    HERO_ART.with(|a| *a.borrow_mut() = HeroArtState::default());
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let card = |s: &HomeScreen, i: usize| FocusKey { entry: s.entry, elem: s.rows[0].elems[i] };
+    let mut focus = Some(card(&s, 0));
+    let name = |s: &HomeScreen| {
+        let env = s.env(0.0);
+        s.backdrop.ground_key(&env, s.slide_offsets(), s.backdrop_shade(&env), s.dive_rests())
+    };
+    let mut ms = 0u32;
+    let mut run = |s: &mut HomeScreen, focus: Option<FocusKey<u32>>, frames: u32| {
+        for _ in 0..frames {
+            ms += 17;
+            let _ = step(s, view, focus, &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        }
+    };
+    run(&mut s, focus, 5);
+    for h in 0..view.hero_count() {
+        deliver_hero_art(&view.hero(h).unwrap().item.art);
+    }
+    run(&mut s, focus, 400);
+    let parked = name(&s).expect("the page parked at the hero with its picture up has a name");
+    assert_eq!(s.snap.pos, 0.0, "the premise: the page stands at the hero");
+    for i in [1usize, 2, 1, 0, 1, 2, 3, 2] {
+        let to = Some(card(&s, i));
+        step(&mut s, view, to, &ScreenEvent::FocusMoved { from: focus, to: to.unwrap(), by: By::Dir });
+        focus = to;
+        for _ in 0..40 {
+            run(&mut s, focus, 1);
+            assert_eq!(name(&s), Some(parked), "card {i}: a focus move along the shelf leaves the backdrop as it was");
+        }
+    }
+    assert_eq!(s.snap.pos, 0.0, "the page stayed at the hero throughout");
+}
+
+/// **A return from the grid to the hero gives the backdrop its name back.** The dive is the one
+/// spring `Backdrop` does not own, and a bare `step` never parks it: it settles one ulp off its
+/// target with a velocity of about 1e-6 and stays at that fixed point (`Spring::land`), so a dive
+/// that was merely stepped would leave `dive_rests` false for the rest of the page's life and the
+/// parked hero would be shaded live ever after its first trip to the shelves.
+#[test]
+fn the_backdrop_has_its_name_back_after_a_trip_to_the_grid() {
+    let _guard = plx_base::testlock::serial();
+    plx_ui::tex::install(&HeroArtSpy);
+    plx_ui::tex::reset_for_test(64 << 20);
+    HERO_ART.with(|a| *a.borrow_mut() = HeroArtState::default());
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_continue_window_for_test(&mut state, &adapter, 12, false);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let focus = Some(FocusKey { entry: s.entry, elem: s.rows[0].elems[0] });
+    let name = |s: &HomeScreen| {
+        let env = s.env(0.0);
+        s.backdrop.ground_key(&env, s.slide_offsets(), s.backdrop_shade(&env), s.dive_rests())
+    };
+    let mut ms = 0u32;
+    let mut run = |s: &mut HomeScreen, frames: u32| {
+        for _ in 0..frames {
+            ms += 17;
+            let _ = step(s, view, focus, &ScreenEvent::Tick(Tick { ms, dt_us: 16_667 }));
+        }
+    };
+    run(&mut s, 5);
+    for h in 0..view.hero_count() {
+        deliver_hero_art(&view.hero(h).unwrap().item.art);
+    }
+    run(&mut s, 400);
+    let parked = name(&s).expect("the page parked at the hero with its picture up has a name");
+    s.snap_target = 1.0;
+    run(&mut s, 300);
+    assert!(s.snap.pos > 0.99, "the premise: the page dove to the shelves ({})", s.snap.pos);
+    assert_ne!(name(&s), Some(parked), "at the grid the backdrop is not the picture it was");
+    s.snap_target = 0.0;
+    run(&mut s, 900);
+    assert_eq!((s.snap.pos, s.snap.vel), (0.0, 0.0), "the dive has parked on the hero, position and velocity");
+    assert_eq!(name(&s), Some(parked), "back at the hero the backdrop is the picture it was, with its name");
+}
+
+// ---- A hero control's press plays the title it was armed on, whatever the carousel does in its dip ----
+
+/// What the press machine reads while a press stands on `elem` of `s`'s page: live, dipping, and the
+/// owner is the pressed element (`InputMachine::press_read`).
+fn press_on(s: &HomeScreen, elem: u32) -> PressRead<u32> {
+    PressRead {
+        scale: 0.97, identity: 1, live: true, active: true,
+        owner: Some(FocusKey { entry: s.entry, elem }), ..Default::default()
+    }
+}
+
+/// The read of a press that was CANCELLED (a direction key moved focus off its element, BACK, a
+/// declined hold): `live` is gone at the cancel while the spring-back is still on screen (`active`) and
+/// the owner is retained for it (`press::a_cancelled_press_stops_being_live_while_it_is_still_on_screen`).
+fn press_cancelled_on(s: &HomeScreen, elem: u32) -> PressRead<u32> {
+    PressRead { live: false, ..press_on(s, elem) }
+}
+
+fn hero_tick_16(frame: u32) -> ScreenEvent<TestHost> {
+    ScreenEvent::Tick(Tick { ms: frame * 16, dt_us: 16_667 })
+}
+
+/// Three heroes, Home parked at the hero with the countdown `left` seconds from turning the page.
+fn countdown_at(left: f32) -> (plx_data::pms::HubsSnapshot, HomeScreen) {
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_for_test(&mut state, &adapter, 3, plx_data::pms::HubState::Ready);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    assert!(snapshot.view().hero_count() > 1, "the auto-advance only arms with more than one hero slot");
+    let mut s = screen(snapshot.view());
+    s.hero_auto = left;
+    (snapshot, s)
+}
+
+fn shown_rk(s: &HomeScreen) -> String {
+    s.carousel.as_ref().map(|(_, rk)| rk.clone()).expect("the carousel shows a hero")
+}
+
+/// Ticks `s` with no press until the carousel turns (or `limit` frames pass) and says how many it took.
+fn frames_until_the_carousel_turns(
+    s: &mut HomeScreen, view: HubsView<'_>, focus: FocusKey<u32>, from: u32, limit: u32,
+) -> Option<u32> {
+    let before = shown_rk(s);
+    (1..=limit).find(|n| {
+        step(s, view, Some(focus), &hero_tick_16(from + n));
+        shown_rk(s) != before
+    })
+}
+
+/// **Review finding on PR #1442, round 7: the carousel can turn inside a hero press's dip.** A hero
+/// control is a `Control`: OK arms a press that commits about 200 ms after OK goes down (`MIN_DIP_MS` +
+/// `COMMIT_MS`), and the commit re-reads the title the billboard shows. Pressing the control that already has focus moves no focus,
+/// so nothing restarted the 8 s countdown; if it ran out inside the dip the page turned and a press
+/// accepted against one title (`press home.hero.play --rk X`, or a person's OK a moment before the turn)
+/// played the next page's. **Round 8:** a press on a hero control restarts the countdown, as a focus move
+/// does, every tick it stands; so the press plays the title it was armed on, and no turn is OWED when it
+/// settles (a turn owed during the dip fired on the first tick after Play or Info, often the person's
+/// return to Home): the next one comes a full interval after the press.
+#[test]
+fn a_hero_press_plays_the_title_it_was_armed_on_when_the_countdown_runs_out_inside_its_dip() {
+    let _guard = plx_base::testlock::serial();
+    for elem in [HERO_PLAY_ELEM, HERO_INFO_ELEM] {
+        // 0.05 s left: three 16.667 ms frames would run it out, inside the six press frames below
+        // (`the_carousel_turns_on_schedule_...` pins that this schedule turns the page at frame 3)
+        let (snapshot, mut s) = countdown_at(0.05);
+        let view = snapshot.view();
+        let armed_on = shown_rk(&s);
+        let focus = FocusKey { entry: s.entry, elem };
+        let press = press_on(&s, elem);
+        for frame in 1..=6 {
+            step_pressed(&mut s, view, Some(focus), press, &hero_tick_16(frame));
+            assert_eq!(shown_rk(&s), armed_on, "frame {frame}: the carousel turned under the press");
+            assert!(s.outgoing.is_none(), "frame {frame}: a page slide began under the press");
+            assert_eq!(s.hero_auto, HERO_AUTO_S, "frame {frame}: the press did not restart the countdown");
+        }
+        let (_, out, _) = step_pressed(&mut s, view, Some(focus), press,
+            &ScreenEvent::PressCommit(plx_machine::machine::PressId(1)));
+        let acted = if elem == HERO_PLAY_ELEM {
+            has_home(&out, |r| matches!(r, HomeReq::Play { rk, .. } if *rk == armed_on))
+        } else {
+            has_home(&out, |r| matches!(r, HomeReq::Detail { rk, .. } if *rk == armed_on))
+        };
+        assert!(acted, "elem {elem}: the press did not act on the title it was armed on ({armed_on}) among {} effects", out.len());
+        // The press settles (the spring-back is over: no press is live). Nothing is owed: the page
+        // does not turn on this tick or the next, only after a full interval from here.
+        let turned_after = frames_until_the_carousel_turns(&mut s, view, focus, 6, 600)
+            .expect("the carousel turns again once the press has settled");
+        assert!(turned_after > 400,
+            "elem {elem}: the page turned {turned_after} frames after the press settled; no turn is owed");
+        assert!(
+            (turned_after as f32 * 0.016_667 - HERO_AUTO_S).abs() < 0.05,
+            "elem {elem}: turned {turned_after} frames after the press, not a full {HERO_AUTO_S} s interval later"
+        );
+        assert!(s.outgoing.is_some(), "and it slides");
+    }
+}
+
+/// **The countdown is not stopped by anything else.** No press, a press on another page's element, a
+/// press on a shelf card, and a CANCELLED press (`live` is gone at the cancel while `active` and the
+/// owner stay for the spring-back) each leave the carousel turning on schedule: the hold reads `live`
+/// and the hero owner, not `active`, not the owner alone.
+#[test]
+fn the_carousel_turns_on_schedule_unless_a_press_stands_on_one_of_its_hero_controls() {
+    let _guard = plx_base::testlock::serial();
+    let reads: Vec<(&str, Box<dyn Fn(&HomeScreen) -> PressRead<u32>>)> = vec![
+        ("no press", Box::new(|_| PressRead::default())),
+        ("a cancelled hero press, still springing back", Box::new(|s| press_cancelled_on(s, HERO_PLAY_ELEM))),
+        ("a press on a card of a shelf", Box::new(|s| press_on(s, s.rows[0].elems[0]))),
+        ("a press on another page's hero control", Box::new(|s| PressRead {
+            owner: Some(FocusKey { entry: EntryId(s.entry.0 + 1), elem: HERO_PLAY_ELEM }), ..press_on(s, HERO_PLAY_ELEM)
+        })),
+    ];
+    for (what, read) in reads {
+        let (snapshot, mut s) = countdown_at(0.05);
+        let view = snapshot.view();
+        let before = shown_rk(&s);
+        let focus = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+        let press = read(&s);
+        for frame in 1..=2 {
+            step_pressed(&mut s, view, Some(focus), press, &hero_tick_16(frame));
+            assert_eq!(shown_rk(&s), before, "{what}: turned early, at frame {frame}");
+        }
+        step_pressed(&mut s, view, Some(focus), press, &hero_tick_16(3));
+        assert_ne!(shown_rk(&s), before, "{what}: the countdown ran out and the page did not turn");
+        assert!(s.outgoing.is_some(), "{what}: and it slides");
+    }
+}
+
+/// **A cancelled press releases the hold, and the countdown runs from where the restart left it.** The
+/// press restarts the countdown through its dip (the page does not turn, `hero_auto` rests at its full
+/// length), and the frame its read says it was cancelled the countdown is counting again from that full
+/// length: one tick off it, the page still the one shown, and the turn a full interval after the press.
+#[test]
+fn a_cancelled_hero_press_releases_the_carousel() {
+    let _guard = plx_base::testlock::serial();
+    let (snapshot, mut s) = countdown_at(0.05);
+    let view = snapshot.view();
+    let before = shown_rk(&s);
+    let focus = FocusKey { entry: s.entry, elem: HERO_PLAY_ELEM };
+    let held = press_on(&s, HERO_PLAY_ELEM);
+    for frame in 1..=5 {
+        step_pressed(&mut s, view, Some(focus), held, &hero_tick_16(frame));
+    }
+    assert_eq!(shown_rk(&s), before, "held through the dip");
+    assert_eq!(s.hero_auto, HERO_AUTO_S, "the premise: the press restarted the countdown");
+    let cancelled = press_cancelled_on(&s, HERO_PLAY_ELEM);
+    step_pressed(&mut s, view, Some(focus), cancelled, &hero_tick_16(6));
+    assert!(
+        (s.hero_auto - (HERO_AUTO_S - 0.016_667)).abs() < 1e-4,
+        "the cancel released the hold: the countdown ran one tick from its full length, got {}",
+        s.hero_auto
+    );
+    assert_eq!(shown_rk(&s), before, "no turn is owed for the dip the press held");
+    assert!(s.outgoing.is_none());
+    let turned_after = frames_until_the_carousel_turns(&mut s, view, focus, 6, 600)
+        .expect("the carousel turns once the countdown has run its length");
+    assert!(
+        ((turned_after + 1) as f32 * 0.016_667 - HERO_AUTO_S).abs() < 0.05,
+        "turned {turned_after} frames after the cancel tick, not a full interval after the press"
+    );
+}
+
+/// **The other two turns are refused while a hero press stands, and dropped, not kept.** Right at the
+/// hero's edge moves no focus (so it does not abandon the press) and `HomeCmd::Flip` is addressed to the
+/// page: both go through the one turn, which refuses (`Handled::No`) so neither can replace the title under
+/// a press. Nothing is queued: once the press has settled the page has not turned, and the caller sends
+/// the turn again. Both work as ever with no press.
+#[test]
+fn a_manual_turn_is_refused_while_a_hero_press_stands_and_not_applied_after() {
+    let _guard = plx_base::testlock::serial();
+    let (snapshot, mut s) = countdown_at(HERO_AUTO_S);
+    let view = snapshot.view();
+    let before = shown_rk(&s);
+    let focus = FocusKey { entry: s.entry, elem: HERO_INFO_ELEM };
+    let press = press_on(&s, HERO_INFO_ELEM);
+
+    let (handled, _, _) = step_pressed(&mut s, view, Some(focus), press, &hero_edge_right());
+    assert_eq!(handled, Handled::No, "the edge key is not taken while a press stands");
+    let (handled, _, _) = step_pressed(&mut s, view, Some(focus), press,
+        &ScreenEvent::App(AppMsg::Home(HomeCmd::Flip(1))));
+    assert_eq!(handled, Handled::No);
+    assert_eq!(shown_rk(&s), before, "neither turned the page under the press");
+    assert!(s.outgoing.is_none());
+    // the press settles: the refused turns are not owed
+    step(&mut s, view, Some(focus), &hero_tick_16(1));
+    assert_eq!(shown_rk(&s), before, "a refused turn is dropped, not applied when the press settles");
+    assert!(s.outgoing.is_none());
+
+    let (handled, _, _) = step(&mut s, view, Some(focus), &hero_edge_right());
+    assert_eq!(handled, Handled::Yes, "with no press the edge key turns the page as ever");
+    assert_ne!(shown_rk(&s), before);
+}
+
+/// The predicate itself, over the three hero slots: Play, Info and the bookmark disc are hero controls
+/// (`Located::Hero`), a shelf card and another page's element are not, and only a LIVE press counts.
+#[test]
+fn a_press_is_armed_on_the_hero_when_it_is_live_and_its_owner_is_one_of_this_pages_hero_controls() {
+    let _guard = plx_base::testlock::serial();
+    let (snapshot, s) = countdown_at(HERO_AUTO_S);
+    let _ = snapshot;
+    for elem in [HERO_PLAY_ELEM, HERO_INFO_ELEM, HERO_WATCHLIST_ELEM] {
+        assert!(s.hero_press_armed(&press_on(&s, elem)), "elem {elem}");
+        assert!(!s.hero_press_armed(&press_cancelled_on(&s, elem)), "a cancelled press on {elem}");
+    }
+    assert!(!s.hero_press_armed(&PressRead::default()));
+    assert!(!s.hero_press_armed(&press_on(&s, s.rows[0].elems[0])), "a shelf card");
+    assert!(!s.hero_press_armed(&PressRead { owner: None, ..press_on(&s, HERO_PLAY_ELEM) }), "no owner");
+}
+
+struct LiveTestHost;
+
+impl Host for LiveTestHost {
+    type Arg = TestArg;
+    type Fx = AppFx;
+    type Msg = super::super::registry::AppMsg;
+    type Elem = u32;
+    type Views<'a> = (
+        HubsView<'a>,
+        Option<plx_data::livetv::LiveTvView<'a>>,
+        Option<plx_ui::fmt::Wall>,
+        &'a crate::registry::ScreenInputs,
+    );
+    type Init = super::super::family::NoInit;
+    type Memory = PageMemory;
+}
+
+impl crate::registry::ScreenInputsLike for LiveTestHost {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { cx.views.3 }
+}
+
+impl HomeLike for LiveTestHost {
+    fn clock_facts<'a>(_cx: &Cx<'a, Self>) -> Option<&'a plx_plex::plex::ClockFacts> { None }
+    fn hubs<'a>(cx: &Cx<'a, Self>) -> HubsView<'a> { cx.views.0 }
+    fn home_livetv<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::livetv::LiveTvView<'a>> { cx.views.1 }
+    fn home_wall(cx: &Cx<'_, Self>) -> Option<plx_ui::fmt::Wall> { cx.views.2 }
+}
+
+#[test]
+fn recent_channels_row_draws_channel_plates_live_caption_and_places_at_bottom_by_default() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_for_test(&mut state, &adapter, 2, plx_data::pms::HubState::Ready);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let channel = plx_data::livetv::Channel {
+        sid: plx_plex::plex::ServerId::from_raw(1),
+        dvr: "7".into(),
+        channel: "C101".into(),
+        vcn: "101".into(),
+        name: "Family Channel".into(),
+        thumb: "/thumb/ch101".into(),
+        airings: plx_data::livetv::Airings::on_then(
+            plx_data::livetv::LiveAiring::new("Morning Show", 1_000, 4_600),
+            Vec::new(),
+        ),
+    };
+    let mut live = plx_data::stores::livetv::LiveTvStore::default();
+    live.install_for_test(vec![channel]);
+    let base = live.view();
+    let lineup = base.for_test_with_recent_tiles(base.channels, base.tiles);
+    let view = snapshot.view().with_shelf(
+        plx_data::livetv::LIVE_TV_HUB,
+        plx_os::i18n::msg::browse_livetv_recent(),
+        lineup.recent_tiles,
+        lineup.revision(),
+    );
+    let wall = plx_ui::fmt::Wall::from_secs(2_200, 0); // 20m started, 40m left
+    let inputs: &'static crate::registry::ScreenInputs = Box::leak(Box::new(crate::registry::capture_fixture()));
+    let live_cx: Cx<'_, LiveTestHost> = Cx {
+        views: (view, Some(lineup), Some(wall), inputs),
+        tick: Tick { ms: 16, dt_us: 16_000 },
+        measure: &FixtureMeasure,
+        press: PressRead::default(),
+        modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
+        focus: FocusRead::default(),
+        owner: InputOwner::Entry(EntryId(7)),
+    };
+    let mut s = HomeScreen::new(EntryId(7), InstanceId(9));
+    s.sync_catalog(&live_cx);
+    s.layout_grid();
+
+    let last = s.rows.len() - 1;
+    assert!(last >= 1 && is_live_hub(&s.rows[last].identity), "Recent channels sits at the bottom by default");
+    let st = s.row_style(last);
+    assert_eq!((st.w, st.h, st.gap), (plx_ui::cards::RowStyle::CHANNEL.w, plx_ui::cards::RowStyle::CHANNEL.h, plx_ui::cards::RowStyle::CHANNEL.gap));
+    assert_eq!((st.w, st.h), (250.0, 140.0));
+
+    let cards = s.cards_with(&live_cx, view, last);
+    assert!(matches!(CardSource::<LiveTestHost>::art(&cards, 0),
+        Art::Channel { sid: 1, logo: "/thumb/ch101", number: "101", name: "Family Channel" }));
+    assert_eq!(CardSource::<LiveTestHost>::progress(&cards, 0), None);
+    let label = CardSource::<LiveTestHost>::label(&cards, 0);
+    assert_eq!(label.title.as_deref(), Some(c"On now: Morning Show"));
+    let expected_line = plx_ui::fmt::airing_line(plx_ui::fmt::Airing::Tile, 1_000, 4_600, wall).unwrap();
+    assert_eq!(label.caption.as_ref().map(|s| s.to_str().unwrap()), Some(expected_line.as_str()));
 }

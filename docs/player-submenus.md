@@ -10,8 +10,12 @@ the Size / Position / Color pickers, nav keys, persistence, locks, the rebuild s
 state) and PR 3 (Other languages, the language pages, the image-subtitle badge) and PR 4 (the animated
 panel resize and page slide for Tracks and More, `ui::panel_motion`, plus the device frame-time
 scene) and PR 5 (More -> Quality on the shared `ui::page_stack::PageStack`, the `more-quality-osc`
-scene) are what this repository has. The replay anchors were re-recorded for PR 2 and again for PR 5
-because the overlay's state shape changed on purpose.
+scene) are what this repository has. (The Detail hosts' pages, the hero and tile `…` menus, Select Version
+and Audio & Subtitles (with the same Other languages drill-in as here), are on `PageStack` too, driven by `ui::menu::Menu` (one machine for the push, pop, slide, placement and stops)
+and so are the player's Tracks and More menus: there is no per-popover code left.) The replay anchors were re-recorded for PR 2 and again for PR 5
+because the overlay's state shape changed on purpose. The Style page has since gained a Font picker and a
+**Style editor** row that opens Settings' **Subtitle style** page (`screens::preferences::subtitle_style`),
+where every caption setting is stepped in a list panel over sample pictures.
 
 ## Behaviour
 
@@ -24,7 +28,18 @@ because the overlay's state shape changed on purpose.
   it is. **Other languages:** one row per
   language A-Z; a single-track language is a direct pick row, a multi-track one is a "French, 3
   tracks" drill-in. **Language page:** Full / SDH / Forced / Commentary ranked, identical ones
-  numbered. **Style:** Size, Position and Color drill into picker pages with checkmarks. When
+  numbered. **Style:** Size, Position, Color and Font drill into picker pages with checkmarks; a size or
+  position set between the named rungs in the editor reads its px ("40 px") on the Style page and adds
+  its own checked row at the foot of its picker. The last row, **Style editor**, is a button (no
+  chevron): OK closes the panel, pauses the playback (the page covers the picture) and opens Settings'
+  **Subtitle style** page (`TrackOk::OpenStyle`; `screens::player::overlay` asks the loop for
+  `SettingsPage::SubtitleStyle`). **A font that lacks the playing subtitle's letters says so**
+  (`text_style::falls_back`, from the subtitle's language): under the Style page's rows as a wrapped
+  note ("This font has no Arabic letters, so they are shown in Noto."), and under each such font in the
+  Font picker ("No Arabic letters, shown in Noto"). libass draws those letters in the bundled Noto faces,
+  so picking the font changes nothing for them. Inter's and Arimo's letters are known from their shipped
+  files; the set's own LG Display is read from the set's file at boot (`text_style::read_system_face`),
+  and nothing is said of it when that read fails. When
   the host can run a subtitle search, the root ends with a **Search subtitles** row: its page
   has a Language row (defaulted to the viewer's subtitle preference; a picker of 2-letter
   languages overrides it) and the agent's results; OK on a result downloads it, and once the
@@ -48,18 +63,33 @@ because the overlay's state shape changed on purpose.
 
 - Style follows Timing's availability: omitted while a transcode has no subtitle on (nothing to
   style); once the server draws the selected subtitle (`route::subtitle_presenter` = `ServerBurn`) both
-  stay, dim and inert, with a reason under Style: "Drawn by your server while it converts the audio."
+  stay, disabled, with a reason under Style: "Drawn by your server while it converts the audio."
   (`BurnReason::AudioConversion`: an embedded track on a remux the app cannot read beside the stream —
-  a relay or remote link, an unmeasured or over-30 Mbit/s Part, a failed reader — the app's own enhanced
+  a relay or remote link, a Part the link cannot carry twice, a Part whose rate nobody reported, a
+  failed reader — the app's own enhanced
   burn, or the plain Original-quality burn) or "Drawn by your server at this quality." (a burn outside that family, e.g. a
   quality-limited re-encode). An external sidecar over a remux is drawn by the app
   (`SubtitlePresenter::ClientOverRemux`): the video stays a copy, and Timing and Style are live with no reason.
-  So is an embedded track on a local-link remux of a Part of at most 30 Mbit/s: the side reader
-  (`player::subside`) reads the track from the film's own Part beside the stream, and a pick, a switch
+  So is an embedded track on a local-link remux whose measured link can carry the film and the
+  reader's second read (`route::decision::side_reader_inputs_admit`: 240 % of the Part's rate, or the
+  conservative 30 Mbit/s Part ceiling where nothing was measured): the side reader
+  (`plx_play_feed::side_reader`) reads the track from the film's own Part beside the stream, and a pick, a switch
   or Off changes nothing about the stream itself.
-- Per active renderer: image -> Size and Position dim and inert ("Image subtitles keep their own
-  size and position."); native ASS/SSA -> the same ("Styled subtitles keep ..."); Color stays live in
-  both, since the subtitle ink tints bitmaps and ASS.
+- Per active renderer: image -> Size, Position and Font disabled ("Image subtitles keep their
+  look; gray only dims."); native ASS/SSA -> the same ("Styled subtitles keep
+  ..."). Color stays pickable under every renderer: a gray tints any renderer's pixels
+  (`player_hud::subtitle_tint`); Yellow reaches a synthesized text track and the client's own drawn
+  text, and in an authored ASS/SSA script it replaces the pure-white primary of every style that has one
+  (`player::ass_ink`; the styled note says "white follows the color"), but never a picture subtitle.
+  **Where the pick cannot reach the active subtitle** (a picture, or an
+  ASS/SSA script with no pure-white-primary style) the Color picker shows the Yellow rung disabled
+  (the shared disabled row, grays live) and the reason as its note ("Image subtitles keep their look;
+  gray only dims." / "This subtitle sets its own colors; gray only dims."), instead of a checked Yellow
+  that does nothing; the stored pick stays checked and saved. The one fact is
+  `player::subtitle_takes_colour(ps, codec)`, read into the `SubSig` (so it refreshes live, an ASS
+  header arriving after the page opened included). It is a pure read of the session: the header's half
+  is a value of the readout that the app delivers once a tick (`player::deliver_subtitle_ink`), so the
+  menu reads no subtitle registry.
 - Auto-sync is offered only for a sidecar the app draws whose stream says `canAutoSync` and whose
   version says `hasVoiceActivity` (`metadata::Stream::can_auto_sync`), on a server known to have
   Plex Pass; under a server burn, for an embedded track and when the server cannot sync, there is
@@ -69,16 +99,18 @@ because the overlay's state shape changed on purpose.
   copy. Because the timing offset on screen was tuned against the copy being replaced, the flip
   clears it, live and in the item's remembered entry (`route::commit_subtitle_auto_sync`); any
   correction made after that composes with the copy drawn and is remembered as usual.
-- A dim row is focusable so the viewer can read why, and it is INERT at the form layer
-  (`FormTable::activate` answers `None` for OK and RIGHT alike), not by a guard in each caller.
+- A DISABLED row (`FormSection::disabled`, `Row::disabled`) is focusable so the viewer can read why,
+  is drawn soft with a ghost pill under focus, and is inert at the form layer (`FormTable::activate`
+  answers `None` for OK, RIGHT and a click alike), not by a guard in each caller. A merely `dim`
+  row still acts.
 
 ## Persistence and live preview
 
-One optimistic operation, no deferred publication: `route::select_subtitle_size/position(v)` on the
+One optimistic operation, no deferred publication: `route::select_subtitle_size/position/font(v)` on the
 main thread is `route::choose::<S>(v, How::Optimistic(..))`, the one write door: it stores the live
 cell, invalidates, and queues the durable write behind it, which never touches the cell again
-(`player::set_subtitle_tone` is the same call). Settings'
-Size/Position arms use the same call, so no completion can overwrite a newer live pick; durable
+(`player::set_subtitle_tone` is the same call). Settings' Subtitle style page writes through the same
+call (`PreferenceCmd::Choose`, only what changed), so no completion can overwrite a newer live pick; durable
 writes are FIFO on the worker, last submitted wins. A failed write is logged, never alerted over
 video, and claims nothing about the next boot. The live value survives BACK and dismissal (global
 state, not panel state).
@@ -87,11 +119,11 @@ state, not panel state).
 
 Each page declares rows with semantic ids, one alphabet for every page: `appkit::track_menu::TrackRow`
 (`Audio(i)`, `Boost`, `Loudness`, `SubOff`, `SubForcedOnly`, `Sub(i)`, `Timing`, `Style`, `AutoSync`, `OpenField(field)`,
-`Choice(field, rung)`, `OpenOther`, `OpenLang(lang)`). Selection and saved openers
+`Choice(field, rung)`, `StyleEditor`, `OpenOther`, `OpenLang(lang)`). Selection and saved openers
 are stored by id. `RowKey` is a hand-assigned family base plus a STABLE ordinal (the track's index
 in the item's list, never a list position): `0x0001_0000` Audio, `0x0002_0000` the DSP pair,
 `0x0003_0000` Off (`0x0003_0001` Forced only), `0x0004_0000` tracks, `0x0005_0000` Timing/Style/Auto-sync, `0x0006_0000` the Style
-page's drill-ins, `0x0007_0000` picker rungs (one 256-wide block per field), `0x0008_0000` the Other languages
+page's drill-ins (`0x0006_0100` its Style editor button), `0x0007_0000` picker rungs (one 256-wide block per field), `0x0008_0000` the Other languages
 drill-in and `0x0009_0000 +` a language's drill-in, which uses its slot on the Other page instead of
 a track index. `OpenLang` carries the language's `LangId`, the stream id of its first track in the
 FULL item list, not the currently offered members. Initial focus
@@ -115,13 +147,16 @@ re-recorded.
   the id the table was on, then fallback, then the old-order neighbour) and `restore` (a pop: reinstate saved scroll and selection). `set` stays Settings'
   snap-and-reset. They differ because "the page changed", "its data changed" and "a page came
   back" want different scroll and pill behaviour.
-- **Page stack** (`TrackMenuState::pages`, `TrackPage`): one `FormTable` serves the active page;
+- **Page stack** (`TrackMenuState::menu`, a `ui::menu::Menu`, which owns the `PageStack`; `TrackPage`): one `FormTable` serves the active page;
   a push saves the opener's `TrackRow` and the scroll, a pop restores both. To add a page: a
-  `TrackPage` variant (with a `title` and a stable `code`), its form in `page_form`, its explicit
-  `page_initial`, a Nav row whose `Dest` is the variant, and the `TrackRow`s it needs.
+  `TrackPage` variant (with a stable `code`), its `Page` (rows, title, explicit initial id) in
+  `TrackCore::build_page`, a Nav row whose `Dest` is the variant, and the `TrackRow`s it needs. The
+  track pages (Audio, Subtitles, Other languages, a language) are not built there but in
+  `appkit::track_rows`, which Detail's Audio & Subtitles picker builds from too (`TrackCx::Preplay`,
+  adapted with `Form::map`, which carries the language aliases): one place turns an item's tracks into rows.
 - **Form extensions**, reusable by Settings PRs 3-5 (`docs/settings-form.md`): a Nav row gets the
   chevron from its kind; Choice rows derive `checked` from a current-value predicate; an item can be
-  disabled (dim, focusable, inert).
+  disabled (`Row::disabled`: focusable, ghost pill under focus, inert).
 - **Title band** (`TableView::set_title`): "< TITLE" in the section-header caps caption, then a
   `DIV_H` divider gap, so it reads as the page's heading and not a caption glued to row one. The
   glyph is separated from the text by the check-column->label gap. It is part of `measured_height`,
@@ -140,7 +175,7 @@ re-recorded.
   animates only the panel rect and the two content layers' x offset and alpha under the clip stack.
   One panel background, no backdrop capture or transition textures. Key presses act on the logical
   state immediately (a push during a push retargets; push then pop mid-slide reverses).
-  Built as `ui::panel_motion::PanelMotion`, owned by `TrackMenuState` and `MoreMenuState`: the
+  Built as `ui::panel_motion::PanelMotion`, owned by `ui::menu::Menu` (the Tracks and More menus each hold a `Menu`; `PanelMotion::new` is `pub(crate)`, so no host builds one): the
   natural layout is cached against `TableView::layout_rev` (re-stamped by every content change) and
   only recomputed then; springs animate the panel's top and left edges (bottom and right stay
   anchored, so the card grows and shrinks away from the HUD); a push or pop hands the OUTGOING page's
@@ -227,7 +262,7 @@ not been measured on the TV. The menu-closed control on the same clip graded 25.
   from the playing item's UltraBlur corners, paid again on every open. That envelope has since been
   removed altogether: the player's menu dim is the flat neutral ink (`Scrim::over_video`), so there
   is nothing to latch. `navcommit` is ~6 ms, of which `tmnew` is under 1 ms. Then come the root
-  page's first strings, which the overlay's `prepare` queues on the mount frame (`warm_open`): the
+  page's first strings, which the overlay's `prepare` queues on the mount frame (`Menu::prepare`): the
   open frame measured 17.8-21.7 ms on the 2026-10-02 capture (below), the rest being `after_step`'s
   focus seat.
 - **Playback start.** The Play/ACB call and single Starfish `Feed()` calls block for 5–28 ms in

@@ -31,6 +31,20 @@ fn row_rect_steps_by_width_plus_gap_from_the_margin() {
     assert_eq!(r2.w, 90.0);
 }
 
+/// Home's row: Play, the disc and Info are one gap apart, the Play capsule's pop carries no air in
+/// the row (Detail's [`row_rect`] keeps it), and a control past the end lands one gap after the last.
+#[test]
+fn flat_row_spaces_every_control_one_gap_apart() {
+    let widths = [224.0, CD, CD];
+    let items = widths.map(Item::new);
+    let row = flat_row(&items);
+    let x = |i: usize| row.span(i).expect("a control").0;
+    assert_eq!(x(0), plx_ui::consts::MARGIN_X);
+    assert_eq!(x(1), x(0) + 224.0 + CGAP);
+    assert_eq!(x(2), x(1) + CD + CGAP);
+    assert!(x(1) < row_rect(&widths, 1, 668.0).x, "Detail's row spends the capsule's focus air first");
+}
+
 #[test]
 fn row_rect_past_the_end_lands_one_gap_after_the_last_control() {
     let widths = [200.0, 90.0];
@@ -130,14 +144,14 @@ fn proposal_play_capsule_keeps_its_minimum_and_grows_for_translations() {
 #[test]
 fn pdf_proposal_movie_facts_use_year_and_remaining_time() {
     let d = Detail { year: 2024, aired: "2024-03-09".into(), dur_ms: 112 * 60_000, resume_ms: 74 * 60_000, ..Default::default() };
-    assert_eq!(meta_facts(&d, None), ("2024".into(), Some(plx_platform::i18n::msg::browse_detail_minutes_left(38))));
+    assert_eq!(meta_facts(&d, None), ("2024".into(), Some(plx_os::i18n::msg::browse_detail_minutes_left(38))));
     let fresh = Detail { resume_ms: 0, ..d };
     assert_eq!(meta_facts(&fresh, None), ("2024".into(), Some(plx_ui::fmt::duration(112 * 60_000))));
 }
 
 #[test]
 fn pdf_proposal_episode_facts_use_a_named_month_and_validate_resume() {
-    let _locale = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+    let _locale = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
     assert_eq!(time_facts(2024, "2024-03-02", true, 48 * 60_000, 10 * 60_000),
         ("Mar 2, 2024".into(), Some("38 min left".into())));
     assert_eq!(time_facts(2024, "2024-02-30", true, 48 * 60_000, 49 * 60_000),

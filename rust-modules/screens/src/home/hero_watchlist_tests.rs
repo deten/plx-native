@@ -35,7 +35,8 @@ fn tick(s: &mut HomeScreen, view: HubsView<'_>, frames: u32) {
     }
 }
 
-/// Play, the disc, Info: the disc is second, a circle one gap after Play, and Info one gap after it.
+/// Play, the disc, Info: the disc is second, a circle one gap after Play, and Info one gap after it:
+/// every control one [`plx_ui::widgets::CONTROL_GAP`] apart.
 #[test]
 fn the_disc_is_second_in_the_row_when_the_hero_has_a_title() {
     let _guard = plx_base::testlock::serial();
@@ -47,9 +48,10 @@ fn the_disc_is_second_in_the_row_when_the_hero_has_a_title() {
     let disc = disc_rect(&s, view).expect("a movie hero with a guid draws the disc");
     let info = s.hero_button_rect(view, 1, m).unwrap();
     assert_eq!((disc.w, disc.h), (HERO_CTRL_D, HERO_CTRL_D));
-    let painted = play.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE);
-    assert!((disc.x - (painted.x + painted.w) - HERO_CTRL_GAP).abs() < 0.001);
-    assert_eq!(info.x, disc.x + disc.w + HERO_CTRL_GAP);
+    // Home's action row is flat (CW-13 v2): Play, the disc and Info are each exactly one gap after
+    // the control before, with no focus air in Play's slot (Detail's row keeps it).
+    assert_eq!(disc.x, play.x + play.w + plx_ui::widgets::CONTROL_GAP);
+    assert_eq!(info.x, disc.x + disc.w + plx_ui::widgets::CONTROL_GAP);
     assert_eq!(s.hero_len(view), 3);
     assert_eq!(s.hero_slots(view), ([0, 2, 1], 3));
     let mut groups = Vec::new();
@@ -129,6 +131,53 @@ fn an_episode_hero_adds_its_show() {
     assert_eq!(item_menu_act(&out), Some(Action::WatchlistAdd { hex: HEX_SHOW }));
 }
 
+/// Every hero control's `(id, subject)`, in row order.
+fn hero_subjects(s: &HomeScreen, view: HubsView<'_>) -> Vec<(String, Option<String>)> {
+    let c = cx(view, None);
+    let mut elems = Vec::new();
+    Focusable::<TestHost>::a11y_elems(s, HERO_GROUP, &c, &mut elems);
+    elems
+        .iter()
+        .map(|e| {
+            let a = Focusable::<TestHost>::a11y(s, e, &c).expect("a hero control projects");
+            (a.path.to_string(), a.subject.map(|t| t.into_owned()))
+        })
+        .collect()
+}
+
+/// **A hero control names the title it acts on.** The carousel advances by itself, so a bare
+/// `press home.hero.play` would play whatever is showing at that frame: Play, the disc and Info all carry
+/// the ratingKey of the hero item shown now (the one every activation reads), and it follows the carousel.
+#[test]
+fn every_hero_control_names_the_shown_hero_as_its_subject() {
+    let _guard = plx_base::testlock::serial();
+    let snapshot = seeded(true);
+    let view = snapshot.view();
+    let mut s = screen(view);
+    let shown = |s: &HomeScreen| hero_subjects(s, view);
+    let want = |rk: &str| {
+        ["hero.play", "hero.watchlist", "hero.info"].map(|id| (id.to_string(), Some(rk.to_string()))).to_vec()
+    };
+    assert_eq!(shown(&s), want("1"), "the first hero");
+    step(&mut s, view, None, &ScreenEvent::App(AppMsg::Home(HomeCmd::PinHero(1))));
+    tick(&mut s, view, 1);
+    assert_eq!(shown(&s), want("2"), "the subject follows the carousel");
+}
+
+/// The failure read-out's lone action acts on no title, so it names none (and a hero item with no
+/// ratingKey has none to name).
+#[test]
+fn the_failure_readouts_action_names_no_subject() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_for_test(&mut state, &adapter, 0, plx_data::pms::HubState::Failed);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    let s = screen(view);
+    assert_eq!(hero_subjects(&s, view), vec![("hero.action".to_string(), None)]);
+}
+
 /// The first answer for an already-listed title snaps the fill: nothing flips on open.
 #[test]
 fn an_already_listed_title_does_not_flip_on_open() {
@@ -158,7 +207,7 @@ fn rotating_the_hero_does_not_flip() {
     let mut s = screen(view);
     tick(&mut s, view, 1);
     s.set_watchlist(HEX_A, Membership::On);
-    assert!(s.flip(view, 1));
+    assert!(s.flip(view, 1, &plx_machine::machine::PressRead::default()));
     tick(&mut s, view, 1);
     assert_eq!(s.watchlist_hex(), Some(HEX_B));
     s.set_watchlist(HEX_B, Membership::Off);
@@ -242,7 +291,7 @@ fn a_vanished_disc_returns_focus_to_play() {
     let mixed = plx_data::pms::hubs_snapshot(&state);
     let mview = mixed.view();
     let mut m = screen(mview);
-    assert!(m.flip(mview, 1));
+    assert!(m.flip(mview, 1, &plx_machine::machine::PressRead::default()));
     let want = key(&m, HERO_WATCHLIST_ELEM);
     assert_eq!(Focusable::<TestHost>::reconcile(&m, want, &cx(mview, Some(want))).elem, HERO_PLAY_ELEM);
 }
@@ -256,7 +305,7 @@ fn hero_runs(s: &mut HomeScreen, view: HubsView<'_>, slot: Option<usize>) -> Vec
     let env = s.env(0.0);
     plx_gfx::text::capture_text_runs_for_test(|| {
         let focus = slot.map(Located::Hero);
-        s.draw_hero_actions(hero, &env, Painter::recording(), 0.0, true, 0.5, focus, &plx_ui::fixture::FixtureMeasure, 1.0);
+        s.draw_hero_actions(hero, &env, Painter::recording(), 0.0, true, 0.5, focus, &plx_ui::fixture::FixtureMeasure, Default::default());
     })
 }
 

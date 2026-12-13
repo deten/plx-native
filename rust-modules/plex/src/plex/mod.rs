@@ -16,7 +16,12 @@
 //! `session::install_or_drop_after_write`).
 #![allow(dead_code)]
 
+mod catalog_ids;
 mod client;
+mod media_delete;
+pub use catalog_ids::CatalogIds;
+pub use title_copies::{FoundBy, TitleCopies, TitleIdentity, TitleQuery, TITLE_FALLBACK_CHECKS, TITLE_SEARCH_LIMIT};
+pub use media_delete::DeleteResult;
 // WHICH client a slot holds, as a value a step is handed instead of reading the registry itself.
 mod client_keys;
 pub mod identity; // ONE X-Plex-* identity for both transports (plex.tv headers + PMS query)
@@ -33,19 +38,26 @@ mod servers;
 mod hubs;
 mod library;
 pub mod collections;
+/// Live TV reads: DVRs, their guide lineups and what is airing now. `docs/pms-api.md` §10.
+pub mod livetv;
 /// Agent-backed subtitle search & download. `docs/pms-api.md` §8 is the verified contract; the
 /// bundled OpenAPI spec is wrong about this endpoint and must not be read as authority for it.
 pub mod subtitles;
 /// The PMS server-sent-event notification feed: the SSE parser, the lenient `playing` models and
 /// the one-connection client. `docs/pms-api.md` §9; the data layer decides when to connect.
 pub mod notify;
+/// Outbound PMS Companion `/player/proxy/poll`, `/player/proxy/response`, and `/player/proxy/timeline` transport.
+pub mod companion_proxy;
 /// The one client-side hub-title override rule (issue #12): shared by Home's whole-catalog merge
 /// (`crate::pms`) and a library's own `/hubs/sections/{id}` shelves (`crate::browse::section_hubs`)
 /// so neither reimplements or drifts from the other's id table.
 pub mod hub_title;
 /// Whole-file text subtitles are bounded before transport allocation and parsing.
 pub const SIDECAR_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Theme music MP3 fetches are bounded before transport allocation and decoding.
+pub const THEME_MAX_BYTES: usize = 16 * 1024 * 1024;
 mod timeline;
+mod title_copies;
 mod queue_window;
 mod transcoder;
 
@@ -83,6 +95,7 @@ pub mod grant;
 // persisted answer — no store, no screen — so the household default, the recorded answer and the
 // never-empty floor are graded on the host rather than observed on a television.
 pub mod pins;
+pub mod library_order;
 
 // The plex.tv METADATA PROVIDER (`discover.provider.plex.tv`) — a third service, but one that
 // shares the account API's transport + identity headers exactly, so it only adds an
@@ -93,6 +106,10 @@ pub mod discover;
 // The plex.tv Watchlist (discover provider): `impl AccountClient`, contract frozen in watchlist.rs.
 pub mod watchlist;
 
+// The store keys of the two app-baked deck-card images (Plex's cover, our composite): pure
+// builders and parsers, so the screen that names a key and the worker that bakes it share one shape.
+pub mod artwork;
+
 // The hub fetch's backoff ladder and the advisory "re-discover this server's endpoint" request —
 // shared by `grant`'s upgrade retry here and by the data layer (`pms`, `stores`), which re-export
 // them under their historical names.
@@ -101,6 +118,8 @@ pub mod retry;
 // The re-exports are the public surface the call sites import.
 pub use hubs::{is_pageable_hub_key, SearchKind};
 pub use paging::PageReq;
+pub use account::companion_pubsub_url;
+pub use session::{companion_device_registration_credentials, companion_pubsub_credentials};
 pub use client::ArtFetch;
 pub use client::JsonDeadlineOutcome;
 // The one percent-encoder (RFC 3986 unreserved passthrough) — see its doc.
@@ -110,7 +129,7 @@ pub use client::urlenc_str;
 pub use client::{decode_ip, decode_link, encode_ip, encode_link};
 #[allow(unused_imports)]
 pub use client::{Client, IpVersion, StreamUrl};
-pub use client_keys::{ClientKey, ClientKeys, KeyedClients};
+pub use client_keys::{ClientFacts, ClientKey, ClientKeys, ClockFacts, KeyedClients};
 // `Client::find_by_guids`' vocabulary (library.rs stays private).
 pub use library::{GuidKind, GuidLookupError, GuidMatch, Oldest, SectionTotal, SidecarFile, GUIDS_PER_REQUEST};
 // WHERE a server is, as one value. `Origin` is what `register_origin`/`install` take and what a
@@ -122,15 +141,16 @@ pub use origin::{plex_direct_literal, url_host, CredentialPolicy, Origin, Resolv
 // singleton accessors, so every call site outside `plex/` reads unchanged; `client_for`,
 // `register`, `set_current` and `ServerId` are the multi-server additions.
 #[allow(unused_imports)]
+pub use client::TeardownTokenHold;
 pub use servers::{
     client, client_for, client_opt, commit_if_current, commit_reachability_if_current,
     count as server_count, current as current_server, describe as describe_server,
     describe_name as describe_server_name, facts as server_facts, id_space_exhausted, ids as server_ids, install,
-    facts_gen as server_facts_gen, is_household, owner_credit,
+    facts_gen as server_facts_gen, is_ephemeral as is_ephemeral_server, is_household, owner_credit,
     probe_result as server_probe_result, publish_probe_result, register,
-    roster_gen as server_roster_gen, same_item, set_current, Grant, GrantEvidence,
-    ServerFacts,
-    ServerId,
+    register_ephemeral_companion, retire_ephemeral as retire_ephemeral_server,
+    roster_gen as server_roster_gen, same_item, set_current, verify_companion_identity,
+    CompanionIdentityCheck, Grant, GrantEvidence, ServerFacts, ServerId,
 };
 // Sign-out. `pub` like the function itself: retiring the whole table is `auth::sign_out`'s
 // to call and nothing else's — a caller that merely wants to stop using a server wants
@@ -155,7 +175,7 @@ pub use servers::{
 // Only reached from `auth::register_observed_origin`'s `#[cfg(test)]` arm and from test files, so
 // a plain `cargo check --lib` (which builds no test code at all) sees no caller.
 #[allow(unused_imports)]
-pub use servers::register_pinned_with_client_id;
+pub use servers::{register_ephemeral_companion_with_client_id, register_pinned_with_client_id};
 
 /// Evidence from the authenticated admission request made when an identity winner is considered
 /// for primary. Reaching `/identity` proves the machine; this proves the exact per-(profile,
@@ -239,17 +259,18 @@ pub use servers::{
 // wire DTOs, so they are re-exported by name (route.rs names the row in `Plan`/`QueueInfo` — the
 // rest of `timeline` is reached through `Client`'s methods and needs none).
 #[allow(unused_imports)]
-pub use timeline::{queue_index_of, QueueRow};
+pub use timeline::{queue_index_of, PlayQueueResult, QueueRow};
 // DP_AUDIO_CODECS is defined in `devcaps`, which intersects it with the device's own codec
 // table, and re-exported here — normal routing and its profile read the same codec and channel
 // limits.
 // `DP_SUBTITLE_CODECS` / `is_dp_subtitle` are the subtitle twin: the profile's `subtitleCodec=`
 // list and route's MDE `subtitleStreamID` gate, so a selected PGS cannot be advertised in one
 // and omitted from the other.
-// `is_dp_audio_track_with` checks normal codec/channel eligibility, while `link_policy` constrains
+// `is_dp_audio_track_with` checks normal codec/channel eligibility for a direct play
+// (`is_session_audio_track_with` for what an encoder session copies), while `link_policy` constrains
 // the connection. Forced mode retains software feed limits and uses a separate PMS profile.
 #[allow(unused_imports)]
 pub use transcoder::{
     DP_AUDIO_CODECS, DP_SUBTITLE_CODECS, LinkPolicy, direct_play_video_codecs, is_dp_audio_track_with,
-    is_dp_subtitle, link_policy,
+    is_dp_subtitle, is_session_audio_track_with, link_policy,
 };

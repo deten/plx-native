@@ -6,9 +6,11 @@
 //! `appkit::hud_format::admit` (parse, invariants, the app's format range) and returns each result as the
 //! machine's own addressed event. The effects reach the worker in the order the store pushed them, so
 //! a `Delete` never overtakes the write it follows. Every answer wakes the frame loop
-//! (`idle::invalidate`), because an idle loop does not iterate on its own.
+//! through the documented worker scheduling door. UI damage is applied only when the
+//! owning HudPage ingests its changed HudList (`Effects::invalidate(Landing(Session))`);
+//! the worker never claims page/surface provenance.
 //!
-//! **The driver** ([`HudDriver`], owned by the Bridge) steps the store with the answers, executes the
+//! **The driver** ([`HudDriver`], owned by App's `HudRuntimeOwner` and lent to Bridge) steps the store with the answers, executes the
 //! effects it returns (`Selection` persists the profile's pick, `Notice` is kept for the Settings page) and
 //! decides what the player draws: the compiled package of the store's `resolved` selection, fitted with the
 //! television's own measurer and priced by the HUD cost model, and cached as one entry keyed by (package sha256, language)
@@ -67,8 +69,9 @@ use plx_data::hudpacks::{
     Unloadable, Verdict, WriteOutcome, BUILTIN_CLASSIC,
 };
 use plx_net::net::{RequestFailure, Resp};
+use plx_data::hudpacks::catalog;
 use plx_machine::machine::Measure;
-use plx_platform::i18n::LocaleContext;
+use plx_os::i18n::LocaleContext;
 
 // ---------------------------------------------------------------------------------------------
 // The runner: the store's effects as blocking IO on the storage worker
@@ -92,6 +95,20 @@ pub(crate) fn live_setup() -> Setup {
 /// One effect's blocking work. `None` is an effect with no answer (`Delete`).
 fn run_effect(effect: HudEffect, app_version: &str) -> Option<HudEvent> {
     match effect {
+        // The cache is verified again here, on the storage worker, with the same function a reply goes through.
+        HudEffect::Catalog(catalog::CatalogEffect::Read { tag, at }) => Some(HudEvent::Catalog(catalog::Event::Read {
+            tag, result: read_file(&at, catalog::CACHE_BYTE_LIMIT).and_then(|bytes| catalog::CacheRecord::decode(&bytes, &catalog::ACCEPTED_KEYS).map_err(|cause| {
+                plx_base::eventlog::log(&format!("hud: index cache refused cause={}", cause.cause()));
+                ReadError::Failed
+            })) })),
+        HudEffect::Catalog(catalog::CatalogEffect::Write { tag, at, record }) => Some(HudEvent::Catalog(catalog::Event::Written {
+            tag, outcome: write_file(&at, &record.encode()) })),
+        // The machine kept its cached index and counted the attempt; this is the one line saying why.
+        HudEffect::Catalog(catalog::CatalogEffect::Refused { cause }) => {
+            plx_base::eventlog::log(&format!("hud: index refused cause={}", cause.cause()));
+            None
+        }
+        HudEffect::Catalog(catalog::CatalogEffect::Get { .. }) | HudEffect::FetchRegistry { .. } => None,
         HudEffect::ScanDir { tag, at } => Some(HudEvent::Scanned { tag, result: scan_dir(&at) }),
         HudEffect::ReadFile { tag, at, max_bytes } => Some(HudEvent::Read { tag, result: read_file(&at, max_bytes) }),
         HudEffect::WriteFile { tag, at, bytes } => Some(HudEvent::Written { tag, outcome: write_file(&at, &bytes) }),
@@ -109,6 +126,14 @@ fn run_effect(effect: HudEffect, app_version: &str) -> Option<HudEvent> {
 
 /// The bounded public GET a fetch makes: `plx_net::net::https_get_public_bounded` live, a fake in a host test.
 type Get = fn(&str, usize) -> Result<Resp, RequestFailure>;
+
+/// Registry requests share the bounded public transport, with redirects disabled and no Plex identity.
+type CatalogGet = fn(&str, Option<&str>, usize) -> Result<Resp, RequestFailure>;
+fn catalog_get(url: &str, etag: Option<&str>, limit: usize) -> Result<Resp, RequestFailure> {
+    let headers = etag.map(|value| format!("If-None-Match: {value}")).into_iter().collect::<Vec<_>>();
+    plx_net::net::request_result_evidence(url, &headers, "GET", None, plx_net::net::API, false, Some(limit), None, false)
+}
+
 
 /// One fetch's blocking work: the body at `address`, or why there is none. A failure writes the one `hud:` line it is
 /// owed: the host (never the URL, whose query may carry a token) and a code, the HTTP status, `too_large`, or the
@@ -340,12 +365,12 @@ impl Executor {
         match self {
             Executor::Worker => {
                 let (reply, answer) = std::sync::mpsc::channel();
-                if !plx_base::task::spawn_small("hud-fetch", move || {
+                let _ = plx_base::task::spawn_small("hud-fetch", move || {
                     let _ = reply.send(job());
-                    plx_machine::idle::invalidate();
-                }) {
-                    plx_machine::idle::invalidate();
-                }
+                    plx_machine::present::wake_from_worker();
+                });
+                // Refusal drops the sender. The next runner poll consumes Disconnected
+                // as its addressed failure; no worker wake or UI damage is fabricated.
                 Slot::Waiting(answer)
             }
             #[cfg(test)]
@@ -361,7 +386,7 @@ impl Executor {
                 let (reply, answer) = std::sync::mpsc::channel();
                 let _ = submit_retained(move || {
                     let _ = reply.send(job());
-                    plx_machine::idle::invalidate();
+                    plx_machine::present::wake_from_worker();
                 });
                 Slot::Waiting(answer)
             }
@@ -371,16 +396,28 @@ impl Executor {
     }
 }
 
+enum CacheFailure { Read(u64), Write(u64) }
+impl CacheFailure {
+    fn event(self) -> HudEvent {
+        HudEvent::Catalog(match self {
+            Self::Read(tag) => catalog::Event::Read { tag, result: Err(ReadError::Failed) },
+            Self::Write(tag) => catalog::Event::Written { tag, outcome: WriteOutcome::Refused },
+        })
+    }
+}
+
 /// The IO effects of the store in flight, in the order they were started.
 pub(crate) struct HudRunner {
     exec: Executor,
     app_version: Arc<str>,
-    effects: VecDeque<Slot<Option<HudEvent>>>,
+    effects: VecDeque<(Option<CacheFailure>, Slot<Option<HudEvent>>)>,
     /// The fetches in flight, each on its own network thread and answered whenever it finishes, outside `effects`' order:
     /// a fetch that takes seconds must not hold back the listing a `Refresh` starts behind it. The store is busy for the
     /// whole of one, so there is one at most, plus any a `Refresh` displaced whose late answer the store drops.
     fetches: Vec<(Tag, Slot<HudEvent>)>,
     get: Get,
+    catalog_get: CatalogGet,
+    catalog_fetch: Option<(u64, Slot<HudEvent>)>,
 }
 
 impl HudRunner {
@@ -391,6 +428,8 @@ impl HudRunner {
             effects: VecDeque::new(),
             fetches: Vec::new(),
             get: plx_net::net::https_get_public_bounded,
+            catalog_get,
+            catalog_fetch: None,
         }
     }
 
@@ -406,6 +445,8 @@ impl HudRunner {
             effects: VecDeque::new(),
             fetches: Vec::new(),
             get: offline,
+            catalog_get: |_, _, _| Err(plx_net::net::RequestError::Transport.into()),
+            catalog_fetch: None,
         }
     }
 
@@ -418,7 +459,7 @@ impl HudRunner {
 
     /// Nothing is running.
     pub(crate) fn is_idle(&self) -> bool {
-        self.effects.is_empty() && self.fetches.is_empty()
+        self.effects.is_empty() && self.fetches.is_empty() && self.catalog_fetch.is_none()
     }
 
     /// Start the IO effects of `fx`, in order, and leave the ones that are not IO in `fx`.
@@ -429,6 +470,26 @@ impl HudRunner {
                 rest.push(effect);
                 continue;
             }
+            if let HudEffect::Catalog(catalog::CatalogEffect::Get { tag, etag }) = effect {
+                let get = self.catalog_get;
+                self.catalog_fetch = Some((tag, self.exec.run_net(move || {
+                    // The signature and the index are checked here, on the network lane, before the reply reaches the machine.
+                    let result = get(&format!("{}/{}", catalog::ORIGIN, catalog::SIGNED_FILE), etag.as_deref(), catalog::SIGNED_BYTE_LIMIT)
+                        .map(|r| catalog::Reply::http(r.status, r.etag, &r.body, &catalog::ACCEPTED_KEYS)).map_err(|_| ());
+                    HudEvent::Catalog(catalog::Event::Reply { tag, result })
+                })));
+                continue;
+            }
+            if let HudEffect::FetchRegistry { tag, package, max_bytes } = effect {
+                let get = self.catalog_get;
+                let slot = self.exec.run_net(move || {
+                    let result = get(&package.url, None, max_bytes).map_err(|_| FetchError::Unreachable)
+                        .and_then(|r| if r.status == 200 { Ok(r.body) } else { Err(FetchError::Unreachable) });
+                    HudEvent::Fetched { tag, result }
+                });
+                self.fetches.push((tag, slot));
+                continue;
+            }
             if let HudEffect::Fetch { tag, address, max_bytes } = effect {
                 let get = self.get;
                 let slot = self.exec.run_net(move || HudEvent::Fetched { tag, result: fetch(get, &address, max_bytes) });
@@ -436,7 +497,12 @@ impl HudRunner {
                 continue;
             }
             let version = Arc::clone(&self.app_version);
-            self.effects.push_back(self.exec.run(move || run_effect(effect, &version)));
+            let fallback = match &effect {
+                HudEffect::Catalog(catalog::CatalogEffect::Read { tag, .. }) => Some(CacheFailure::Read(*tag)),
+                HudEffect::Catalog(catalog::CatalogEffect::Write { tag, .. }) => Some(CacheFailure::Write(*tag)),
+                _ => None,
+            };
+            self.effects.push_back((fallback, self.exec.run(move || run_effect(effect, &version))));
         }
         *fx = rest;
     }
@@ -445,9 +511,15 @@ impl HudRunner {
     /// hears them in.
     fn ready(&mut self, out: &mut Vec<HudEvent>) {
         while let Some(front) = self.effects.front_mut() {
-            let Some(answer) = front.poll() else { break };
-            self.effects.pop_front();
-            out.extend(answer.flatten());
+            let Some(answer) = front.1.poll() else { break };
+            let (fallback, _) = self.effects.pop_front().expect("front exists");
+            out.extend(answer.flatten().or_else(|| fallback.map(CacheFailure::event)));
+        }
+        if let Some((tag, slot)) = &mut self.catalog_fetch {
+            if let Some(answer) = slot.poll() {
+                out.push(answer.unwrap_or(HudEvent::Catalog(catalog::Event::Reply { tag: *tag, result: Err(()) })));
+                self.catalog_fetch = None;
+            }
         }
         let mut at = 0;
         while at < self.fetches.len() {
@@ -615,6 +687,23 @@ impl HudDriver {
         Self::new(HudRunner::live(""))
     }
 
+    /// A started driver on an offline runner that runs each effect where it is started, with its files in `dir`: what a
+    /// Bridge test puts in place of [`off`](Self::off) to see the commands the Settings page sends reach the store.
+    #[cfg(test)]
+    pub(crate) fn started_in(dir: PathBuf, classic: LoadedHud, app_version: &str) -> Self {
+        Self::started_on_network(dir, classic, app_version, HudRunner::inline(app_version))
+    }
+
+    /// [`started_in`](Self::started_in) on `runner` (an inline runner with a fake network, `HudRunner::on_network`),
+    /// for a test that grades which address a fetch the page sent actually dialled.
+    #[cfg(test)]
+    pub(crate) fn started_on_network(dir: PathBuf, classic: LoadedHud, app_version: &str, runner: HudRunner) -> Self {
+        let mut driver = Self::new(runner);
+        driver.setup = Some(Setup { candidates: vec![Candidate { dir, volatile: false }], max_pack_bytes: MAX_ARTIFACT_BYTES });
+        driver.start(classic, app_version);
+        driver
+    }
+
     /// Begin: keep the compiled classic as what draws until a package lands.
     pub(crate) fn start(&mut self, classic: LoadedHud, app_version: &str) {
         self.shown = Some(Arc::clone(&classic.compiled));
@@ -645,6 +734,23 @@ impl HudDriver {
             return;
         }
         self.step(HudEvent::Refresh { setup: self.setup(), selected });
+        self.step(HudEvent::Catalog(catalog::Event::Load { candidates: self.setup().candidates }));
+    }
+
+    pub(crate) fn open_catalog(&mut self, now: u64) {
+        if self.started {
+            self.step(HudEvent::Catalog(catalog::Event::Open { candidates: self.setup().candidates, now }));
+        }
+    }
+
+    pub(crate) fn cancel_registry(&mut self, sha: Sha) {
+        if self.started { self.step(HudEvent::CancelRegistry { sha }); }
+    }
+
+    pub(crate) fn fetch_registry(&mut self, sha: Sha, app: &str, language: &str) {
+        if self.started {
+            self.step(HudEvent::FetchRegistry { sha, app: app.into(), language: language.into() });
+        }
     }
 
     /// The viewer picked a package (or the built-in).
@@ -1001,7 +1107,7 @@ mod tests {
     use plx_appkit::player_hud::loaded::load_classic;
     use plx_base::fontcov::advances::ShippedMeasure;
     use plx_data::hudpacks::{Refusal, Source};
-    use plx_platform::i18n::{LocaleContext, Preference};
+    use plx_os::i18n::{LocaleContext, Preference};
 
     const REFERENCE: &str = include_str!("../../../appkit/src/hud_format/fixtures/reference/hud.json");
     const MINIMAL: &str = include_str!("../../../appkit/src/hud_format/fixtures/minimal/hud.json");
@@ -1043,6 +1149,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn late_worker_results_stay_with_the_actual_hud_runtime_owner() {
+        let _serial = plx_base::testlock::serial();
+        let (mut first, mut first_publications) = crate::app::bridge::BridgeRetained::for_test(|| 0);
+        let (mut second, mut second_publications) = crate::app::bridge::BridgeRetained::for_test(|| 0);
+        let first_dir = Dir::new("owner-first");
+        let second_dir = Dir::new("owner-second");
+        first.hud.driver = driver(&first_dir);
+        second.hud.driver = driver(&second_dir);
+        first.hud.driver.refresh("first-choice".into());
+        second.hud.driver.refresh("second-choice".into());
+        settle(&mut first.hud.driver, &english());
+        settle(&mut second.hud.driver, &english());
+        first.hud.driver.fetch(plx_data::hudpacks::address::parse("https://example.org/old.hud").unwrap());
+        let tag = first.hud.driver.runner.fetches[0].0;
+        let (reply, answer) = std::sync::mpsc::channel();
+        first.hud.driver.runner.fetches[0].1 = Slot::Waiting(answer);
+        {
+            let turn = first.bridge(&mut first_publications);
+            turn.huds.refresh("new-choice".into());
+        }
+        assert!(matches!(first.hud.driver.take_notices().as_slice(), [Notice::NotWritten { sha: None }]),
+            "refresh terminates the displaced fetch exactly once before its late answer");
+        assert!(!first.hud.driver.runner.fetches.is_empty(), "dropping the loan preserves pending work");
+        let second_revision = second.hud.driver.revision();
+        reply.send(HudEvent::Fetched { tag, result: Err(FetchError::Unreachable) }).unwrap();
+        settle(&mut first.hud.driver, &english());
+        assert_eq!(first.hud.driver.store().selected(), "new-choice");
+        assert!(first.hud.driver.take_notices().is_empty(), "stale result is not a new operation's terminal");
+        assert!(first.hud.driver.runner.is_idle());
+        let revision = first.hud.driver.revision();
+        settle(&mut first.hud.driver, &english());
+        assert_eq!(first.hud.driver.revision(), revision, "terminal is consumed only once");
+        assert_eq!(second.bridge(&mut second_publications).huds.store().selected(), "second-choice");
+        assert_eq!(second.hud.driver.revision(), second_revision);
+        first.hud.driver.fetch(plx_data::hudpacks::address::parse("https://example.org/reset.hud").unwrap());
+        let tag = first.hud.driver.runner.fetches[0].0;
+        let (reply, answer) = std::sync::mpsc::channel();
+        first.hud.driver.runner.fetches[0].1 = Slot::Waiting(answer);
+        first.hud.driver = HudDriver::off();
+        assert!(reply.send(HudEvent::Fetched { tag, result: Err(FetchError::Unreachable) }).is_err(),
+            "reset of the actual owner retires its result channel");
+        assert_eq!(second.hud.driver.revision(), second_revision);
+    }
+
     /// The shipped regular and bold face as the host has them (`pkg/`): the driver's own pair is
     /// `plx_gfx::text::app_font_path`, the installed directory's, which a unit test has no copy of.
     fn pkg_faces() -> [PathBuf; 2] {
@@ -1054,7 +1205,7 @@ mod tests {
         let mut driver = HudDriver::new(HudRunner::inline(APP));
         driver.setup = Some(dir.setup());
         driver.faces = Some(pkg_faces());
-        let classic = load_classic(APP, plx_platform::i18n::english(), &ShippedMeasure);
+        let classic = load_classic(APP, plx_os::i18n::english(), &ShippedMeasure);
         driver.start(classic, APP);
         driver
     }
@@ -1194,7 +1345,7 @@ mod tests {
         let mut driver = HudDriver::new(HudRunner::inline(APP).on_network(network));
         driver.setup = Some(dir.setup());
         driver.faces = Some(pkg_faces());
-        driver.start(load_classic(APP, plx_platform::i18n::english(), &ShippedMeasure), APP);
+        driver.start(load_classic(APP, plx_os::i18n::english(), &ShippedMeasure), APP);
         driver
     }
 
@@ -1281,7 +1432,7 @@ mod tests {
         let mut runner = HudRunner::inline(APP);
         let (worker, answer) = std::sync::mpsc::channel::<HudEvent>();
         runner.fetches.push((tag, Slot::Waiting(answer)));
-        runner.effects.push_back(Slot::Done(Some(None)));
+        runner.effects.push_back((None, Slot::Done(Some(None))));
         let mut out = Vec::new();
         runner.ready(&mut out);
         assert!(runner.effects.is_empty() && out.is_empty(), "the queue behind a slow fetch still drains");

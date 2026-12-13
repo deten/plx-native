@@ -316,7 +316,7 @@ pub struct UsageContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_version: Option<String>,
     /// issue #74: the k5lp/k3lp `/dev/rtkmem` sandbox pre-flight — `ok` / `missing` / `n/a` — the
-    /// SAME closed enum [`plx_platform::tv::sandbox::context`] reports, never a free-text probe result.
+    /// SAME closed enum [`plx_os::tv::native_video::context`] reports, never a free-text probe result.
     /// Present on every event so a chassis's crash-at-start rate is queryable by sandbox rather
     /// than only discoverable from a single reported issue.
     #[serde(default = "rtkmem_default")]
@@ -378,8 +378,8 @@ impl UsageContext {
     }
 
     fn build(connection: Option<(Option<plx_plex::plex::probe::Location>, Option<plx_plex::plex::IpVersion>)>) -> Self {
-        let os = plx_platform::tv::device::info();
-        let hw = plx_platform::tv::device::device();
+        let os = plx_os::tv::device::info();
+        let hw = plx_os::tv::device::device();
         let connection = connection.map(|(link, ip)| {
             let connection = match link {
                 Some(plx_plex::plex::probe::Location::Local) => "local",
@@ -397,14 +397,14 @@ impl UsageContext {
         Self {
             app_version: dimension(crate::telemetry::app_version()),
             webos_release: dimension(&os.release),
-            webos_api: dimension(&os.api),
-            webos_codename: dimension(&os.codename),
+            webos_api: dimension(&os.webos.api),
+            webos_codename: dimension(&os.webos.codename),
             device_model: dimension(&hw.model),
             soc: dimension(&hw.board),
             hardware_revision: dimension(&hw.hw_revision),
             server_connection: connection.map(|(c, _)| c.to_string()),
             ip_version: connection.map(|(_, ip)| ip.to_string()),
-            rtkmem: plx_platform::tv::sandbox::context().into(),
+            rtkmem: plx_os::tv::native_video::context().into(),
             install: plx_base::paths::install_kind().into(),
         }
     }
@@ -730,7 +730,7 @@ pub const EVENT_SPECS: &[EventSpec] = &[
         fields: &[
             F { key: "playback_id", domain: PLAYBACK_ID },
             F { key: "mode", domain: MODE },
-            F { key: "kind", domain: "`decision_refused` / `playback_policy` / `no_video_transcode_target` / `no_video_track` / `media_source` / `playback_interrupted` / `tv_pipeline` / `original_rollback` / `jail_missing_rtkmem` / `load_timeout` / `release_timeout` / `resolve_failed` / `preview_not_direct` / `unspecified`" },
+            F { key: "kind", domain: "`decision_refused` / `playback_policy` / `no_video_transcode_target` / `no_video_track` / `media_source` / `playback_interrupted` / `tv_pipeline` / `original_rollback` / `jail_missing_rtkmem` / `load_timeout` / `release_timeout` / `resolve_failed` / `tuners_busy` / `preview_not_direct` / `no_qualified_backend` / `server_stopped` / `unspecified`" },
             F { key: "video", domain: "a codec name from a fixed table; anything else is `other`" },
             F { key: "audio", domain: "a codec name from a fixed table; anything else is `other`" },
             F { key: "pipeline_error", domain: "the TV pipeline's first error number as a class: `0` (none) / `100` / `200` / `601` / `other`" },
@@ -769,7 +769,7 @@ pub const EVENT_SPECS: &[EventSpec] = &[
 pub const CONTEXT_SPECS: &[F] = &[
     F {
         key: "app_version",
-        domain: "the PlxNative package version",
+        domain: "the Płyń package version",
     },
     F {
         key: "webos_release",

@@ -46,7 +46,7 @@
 use std::os::raw::c_int;
 
 use plx_data::pms::{PmsMovie, KIND_EPISODE, KIND_MOVIE, KIND_SEASON, KIND_SHOW};
-use plx_platform::i18n::{current, msg, MonthWidth};
+use plx_os::i18n::{current, msg, MonthWidth};
 use plx_ui::{cards::{SortValue, TileLabel}, fmt};
 
 /// The en dash a poster shows when it has no value for the sort.
@@ -141,7 +141,7 @@ fn value(item: &PmsMovie, key: &str, today: Option<[i32; 3]>) -> Option<SortValu
     // A show's or a season's own row has no length, progress or media: those are one episode's, or none.
     let container = matches!(item.kind, KIND_SHOW | KIND_SEASON);
     let facts = item.sort_info.as_ref();
-    let date = |stamp: Option<i64>| stamp.and_then(plx_platform::i18n::local_calendar_date).and_then(|date| date_value(date, today));
+    let date = |stamp: Option<i64>| stamp.and_then(plx_os::i18n::local_calendar_date).and_then(|date| date_value(date, today));
     // Never played: the row carries its sort facts and nothing on it says the item was ever started or
     // watched (a watched row whose count was cleared for the read-back is not this: it reads as the
     // dash until the count lands). Empty values that mean something say it; the dash is for data the
@@ -257,7 +257,7 @@ fn civil_days([year, month, day]: [i32; 3]) -> i64 {
 mod tests {
     use super::*;
     use plx_data::pms::SortInfo;
-    use plx_platform::i18n::{language_on_this_thread_for_test, Language, Preference, SHIPPED};
+    use plx_os::i18n::{language_on_this_thread_for_test, Language, Preference, SHIPPED};
 
     const TODAY: [i32; 3] = [2026, 10, 30];
     const ALL_KEYS: [&str; 13] = ["originallyAvailableAt", "rating", "audienceRating", "userRating", "contentRating",
@@ -267,7 +267,7 @@ mod tests {
     /// read as text rather than through the compiled catalogue: a plain string, or the object of plural
     /// forms. English wraps its entry (`{"value": .., "description": ..}`); the other languages do not.
     fn catalogue_entry(file: &str, key: &str) -> serde_json::Value {
-        let tag = plx_platform::i18n::current().language().tag();
+        let tag = plx_os::i18n::current().language().tag();
         let path = format!("{}/../../locales/{tag}/{file}.json", env!("CARGO_MANIFEST_DIR"));
         let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let catalogue: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -282,7 +282,7 @@ mod tests {
         let form = match entry {
             serde_json::Value::String(text) => text,
             forms => {
-                let category = format!("{:?}", plx_platform::i18n::current().plural(i64::from(count))).to_lowercase();
+                let category = format!("{:?}", plx_os::i18n::current().plural(i64::from(count))).to_lowercase();
                 forms.get(&category).or_else(|| forms.get("other")).and_then(|form| form.as_str())
                     .unwrap_or_else(|| panic!("no {category} or other form in {forms}"))
             }
@@ -305,14 +305,72 @@ mod tests {
                 let drawn = line(n);
                 assert_eq!(drawn, catalogue_phrase(&entry, n), "{preference:?} {n}");
                 assert!(drawn.starts_with(&format!("{n}\u{a0}")) && !drawn.contains(' '), "{preference:?} {n}: {drawn:?}");
-                categories.insert(format!("{:?}", plx_platform::i18n::current().plural(i64::from(n))));
+                categories.insert(format!("{:?}", plx_os::i18n::current().plural(i64::from(n))));
             }
-            // The counts are not all one category, and a language that declares `few` meets it.
-            assert!(categories.len() >= 2, "{preference:?}: {categories:?}");
-            let language = plx_platform::i18n::current().language();
+            // `many` in Spanish, Catalan, French, Italian and Portuguese is the millions alone. A line is
+            // never drawn for a million (and would be grouped, `1,000,000`), so the million is asked of
+            // the language's rule only, which is the rule every drawn count above follows.
+            categories.insert(format!("{:?}", plx_os::i18n::current().plural(1_000_000)));
+            let language = plx_os::i18n::current().language();
             let declared = Language::PLURALS.iter().find(|(l, _)| *l == language).expect("declared plurals").1;
-            if declared.contains(&"few") { assert!(categories.contains("Few") && categories.contains("Many"), "{preference:?}: {categories:?}"); }
+            assert_counts_meet_every_declared_category(&format!("{preference:?}"), &categories, declared);
         }
+    }
+
+    /// The counts reach only plural categories the language declares in `languages.json`, and every
+    /// declared category but `other` at least once. `other` is exempt because some languages reach it
+    /// with fractions alone (Belarusian, Russian and Polish whole numbers are one, few or many), and a
+    /// catalogue entry always carries it anyway. One rule for every plural system (one/other,
+    /// one/many/other where `many` is the millions, one/few/many/other, one/few/other, one/two/few/other,
+    /// and `other` alone for a language with no cardinal distinction, Chinese), never a guess that
+    /// one category implies another (#1463).
+    fn assert_counts_meet_every_declared_category(language: &str, categories: &std::collections::BTreeSet<String>,
+        declared: &[&str]) {
+        let reached: std::collections::BTreeSet<String> = categories.iter().map(|c| c.to_lowercase()).collect();
+        let declared: std::collections::BTreeSet<String> = declared.iter().map(|c| c.to_string()).collect();
+        // A language whose whole cardinal system is `other` (Chinese) reaches exactly that one
+        // category; every other system must show at least two, or one rule is being applied to all
+        // of them and a pinned form would go unnoticed.
+        if declared.len() == 1 && declared.contains("other") {
+            assert_eq!(reached.len(), 1, "{language}: only `other` is declared, but the counts reached {reached:?}");
+        } else {
+            assert!(reached.len() >= 2, "{language}: the counts are all one category: {reached:?}");
+        }
+        let undeclared: Vec<_> = reached.difference(&declared).collect();
+        assert!(undeclared.is_empty(), "{language}: the counts reach undeclared categories {undeclared:?}");
+        let unreached: Vec<_> = declared.iter().filter(|c| *c != "other" && !reached.contains(*c)).collect();
+        assert!(unreached.is_empty(), "{language}: the counts never reach the declared categories {unreached:?}");
+    }
+
+    /// #1463: Croatian (and Serbian, Bosnian) has `few` without `many`; the rule held only for be/ru/pl.
+    #[test]
+    fn a_language_with_few_but_no_many_meets_the_rule() {
+        let set = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert_counts_meet_every_declared_category("hr", &set(&["One", "Few", "Other"]), &["one", "few", "other"]);
+        assert_counts_meet_every_declared_category("sl", &set(&["One", "Two", "Few", "Other"]), &["one", "two", "few", "other"]);
+        assert_counts_meet_every_declared_category("ru", &set(&["One", "Few", "Many"]), &["one", "few", "many", "other"]);
+    }
+
+    /// Chinese declares `other` alone: one reached category is the correct answer there, and a
+    /// second one would mean the locale's rule is not Chinese's.
+    #[test]
+    fn a_language_with_only_other_meets_the_rule() {
+        let set = |cs: &[&str]| cs.iter().map(|c| c.to_string()).collect::<std::collections::BTreeSet<_>>();
+        assert_counts_meet_every_declared_category("zh", &set(&["Other"]), &["other"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "only `other` is declared")]
+    fn a_second_category_where_only_other_is_declared_fails() {
+        let set: std::collections::BTreeSet<String> = ["One", "Other"].iter().map(|c| c.to_string()).collect();
+        assert_counts_meet_every_declared_category("zh", &set, &["other"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "never reach the declared categories")]
+    fn a_declared_category_the_counts_never_reach_fails() {
+        let set: std::collections::BTreeSet<String> = ["One", "Other"].iter().map(|c| c.to_string()).collect();
+        assert_counts_meet_every_declared_category("es", &set, &["one", "many", "other"]);
     }
 
     fn movie() -> PmsMovie {
@@ -580,7 +638,7 @@ mod tests {
         // The day turning over rebuilds the same stamp's label: Today, then Yesterday, then a date.
         let m = movie();
         let on_day = |today: [i32; 3]| read(&m, "addedAt", Some(today)).text;
-        let day = plx_platform::i18n::local_calendar_date(1_793_275_200).unwrap();
+        let day = plx_os::i18n::local_calendar_date(1_793_275_200).unwrap();
         let next = |d: [i32; 3], by: i32| [d[0], d[1], d[2] + by];
         assert_eq!(on_day(day), "Today");
         assert_eq!(on_day(next(day, 1)), "Yesterday");
@@ -881,7 +939,7 @@ fn review_preserves_main_rating_marks() {
 fn review_timestamp_dates_follow_timezone() {
     // Each timezone gets a fresh process: libc's timezone state is not changed under other tests.
     if let Ok(expected) = std::env::var("PLX_SORT_DATE_TEST_DAY") {
-        let _locale = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+        let _locale = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
         let stamp = 1_793_233_800; // 2026-10-29 00:30 UTC
         let item = PmsMovie { added_at: Some(stamp),
             sort_info: Some(plx_data::pms::SortInfo { last_viewed_at: Some(stamp), ..Default::default() }),

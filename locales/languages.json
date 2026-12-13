@@ -2,6 +2,7 @@
   {"tag": "en", "native_name": "English",    "region": "en-US", "script": "Latn", "plurals": ["one", "other"],                "row": 1},
   {"tag": "es", "native_name": "Español",    "region": "es-ES", "script": "Latn", "plurals": ["one", "many", "other"],        "row": 2},
   {"tag": "be", "native_name": "Беларуская", "region": "be-BY", "script": "Cyrl", "plurals": ["one", "few", "many", "other"], "row": 3},
+  {"tag": "ca", "native_name": "Català", "region": "ca-ES", "script": "Latn", "plurals": ["one", "many", "other"], "row": 4},
   {"tag": "fr", "native_name": "Français",   "region": "fr-FR", "script": "Latn", "plurals": ["one", "many", "other"],        "row": 5},
   {"tag": "it", "native_name": "Italiano",   "region": "it-IT", "script": "Latn", "plurals": ["one", "many", "other"],        "row": 6},
   {"tag": "pt", "native_name": "Português", "region": "pt-PT", "script": "Latn", "plurals": ["one", "many", "other"], "excluded_regions": ["BR"], "row": 7},
@@ -9,5 +10,8 @@
   {"tag": "hu", "native_name": "Magyar",     "region": "hu-HU", "script": "Latn", "plurals": ["one", "other"],                "row": 9},
   {"tag": "ru", "native_name": "Русский",    "region": "ru-RU", "script": "Cyrl", "plurals": ["one", "few", "many", "other"], "row": 10},
   {"tag": "pl", "native_name": "Polski",      "region": "pl-PL", "script": "Latn", "plurals": ["one", "few", "many", "other"], "row": 11},
-  {"tag": "nl", "native_name": "Nederlands", "region": "nl-NL", "script": "Latn", "plurals": ["one", "other"],                "row": 12}
+  {"tag": "nl", "native_name": "Nederlands", "region": "nl-NL", "script": "Latn", "plurals": ["one", "other"],                "row": 12},
+  {"tag": "hr", "native_name": "Hrvatski", "region": "hr-HR", "script": "Latn", "plurals": ["one", "few", "other"],           "row": 13},
+  {"tag": "sq", "native_name": "Shqip",      "region": "sq-AL", "script": "Latn", "plurals": ["one", "other"],                "row": 14},
+  {"tag": "zh", "native_name": "简体中文",   "region": "zh-CN", "script": "Hans", "plurals": ["other"],                       "excluded_regions": ["TW", "HK", "MO"], "row": 15}
 ]

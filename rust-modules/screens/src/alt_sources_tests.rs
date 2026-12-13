@@ -21,14 +21,40 @@ fn test_store() -> &'static mut plx_data::stores::metadata::MetadataStore {
     TEST_METADATA.with(|cell| unsafe { &mut *cell.get() })
 }
 
-/// D3 test helper: `metadata::alt_install`/`alt_restamp_owners` are private now, reached only
-/// through `MetadataStore::run` — these wrap that so the call sites below read exactly as they
-/// did before the visibility change.
+/// TEST ONLY: capture the registry facts at each fixture command, as the host does before a step.
 fn alt_install(sid: ServerId, rk: &str, copies: Vec<AltCopy>) -> bool {
-    test_store().run(MetadataCmd::AltInstall { sid, rk: rk.to_string(), copies })
+    test_store().run_with_keys(MetadataCmd::AltInstall { sid, rk: rk.to_string(), copies },
+        &plx_data::pms::registry_keys_for_test())
 }
 fn alt_restamp_owners() -> bool {
-    test_store().run(MetadataCmd::AltRestampOwners)
+    test_store().run_with_keys(MetadataCmd::AltRestampOwners, &plx_data::pms::registry_keys_for_test())
+}
+
+#[test]
+fn alt_fixture_uses_captured_server_facts() {
+    struct Cleanup;
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            test_store().run(MetadataCmd::Clear);
+            plx_plex::plex::reset_servers_for_test();
+        }
+    }
+    let _guard = plx_base::testlock::serial();
+    let _cleanup = Cleanup;
+    plx_plex::plex::reset_servers_for_test();
+    let server = plx_plex::plex::register_for_test("alt-capture", "127.0.0.1", 1, "t", "cid");
+    plx_plex::plex::describe_server(server, "Server", "captured", plx_plex::plex::GrantEvidence::outside());
+    let keys = plx_data::pms::registry_keys_for_test();
+    plx_plex::plex::describe_server(server, "Server", "current", plx_plex::plex::GrantEvidence::outside());
+    assert!(test_store().run_with_keys(MetadataCmd::AltInstall {
+        sid: server, rk: "4".into(), copies: vec![copy(server.raw(), "Movies", "stale", "4", "1080")],
+    }, &keys));
+    assert_eq!(test_store().view().alt_copies(server, "4")[0].owner.as_deref(), Some("captured"));
+    assert!(alt_restamp_owners());
+    assert_eq!(test_store().view().alt_copies(server, "4")[0].owner.as_deref(), Some("current"));
+    plx_plex::plex::describe_server(server, "Server", "latest", plx_plex::plex::GrantEvidence::outside());
+    assert!(alt_install(server, "4", vec![copy(server.raw(), "Movies", "stale", "4", "1080")]));
+    assert_eq!(test_store().view().alt_copies(server, "4")[0].owner.as_deref(), Some("latest"));
 }
 
 fn sid(n: u16) -> ServerId {
@@ -82,7 +108,7 @@ fn panel(host_sid: ServerId, rk: &str) -> AltSourcesScreen {
 
 /// The one section the screen draws for `list`, built through the same [`form_for`].
 fn section_for(list: &[AltRow]) -> plx_ui::table::Section {
-    let mut t = FormTable::<AltId, Action, std::convert::Infallible>::new(plx_ui::table_screen::BAND_BASE);
+    let mut t = plx_ui::form::FormTable::<AltId, Action, std::convert::Infallible>::new(plx_ui::table_screen::BAND_BASE);
     t.set(form_for(list, sid(0), "0"), None);
     t.table.sections.remove(0)
 }
@@ -90,7 +116,7 @@ fn section_for(list: &[AltRow]) -> plx_ui::table::Section {
 /// What the panel would DRAW — the materialised table, not `rows(alt_copies(..))`. The pure path
 /// passes without the rebuild and proves nothing about what is on screen.
 fn drawn(p: &AltSourcesScreen) -> Vec<String> {
-    p.form.table.sections[0]
+    p.form().table.sections[0]
         .rows
         .iter()
         .map(|r| r.detail.clone())
@@ -474,7 +500,7 @@ fn a_re_described_source_restamps_the_credit_on_an_open_page() {
     alt_restamp_owners();
     assert!(p.refresh(test_store().view()), "the correction reached the drawn table");
     assert_eq!(
-        p.form.table.n_rows(),
+        p.form().table.n_rows(),
         2,
         "the open panel is rebuilt, not emptied or duplicated"
     );
@@ -733,7 +759,7 @@ fn the_panel_hangs_off_its_button_and_stays_on_screen() {
         plx_data::stores::metadata::MetadataStore::default().view(),
     );
     let measure = plx_ui::fixture::FixtureMeasure;
-    let want = under_or_above(low, p.form.table.measured_width(&measure), p.form.table.measured_height());
+    let want = under_or_above(low, p.form().table.measured_width(&measure), p.form().table.measured_height());
     let got = p.frame(&measure);
     assert_eq!((got.x, got.y, got.w, got.h), (want.x, want.y, want.w, want.h));
 }
@@ -809,7 +835,7 @@ fn a_reset_hides_the_menu_at_once_while_back_fades_it() {
 // observable behaviour they pin (row navigation order, which copy a commit opens, BACK closes
 // the panel) is exactly what the removed raw-input tests pinned before the rewrite, verified by
 // hand against both trees during the conversion.
-mod focus_and_hit {
+pub(crate) mod focus_and_hit {
     use super::*;
     use crate::registry::{AppFx, AppMsg, PageMemory};
     use plx_machine::machine::{
@@ -862,6 +888,7 @@ mod focus_and_hit {
             measure: &plx_ui::fixture::FixtureMeasure,
             focus: FocusRead { current: focus, ..Default::default() },
             press: PressRead::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             owner: InputOwner::Entry(EntryId(5)),
         }
     }
@@ -886,8 +913,8 @@ mod focus_and_hit {
             here,
             "4",
         );
-        p.form.table.compact = false;
-        p.form.set(form_for(&p.rows, here, "4"), None);
+        let held = p.rows.clone();
+        p.menu.step(Event::ReplaceRoot { slide: None }, &mut |page| page.is_none().then(|| Page::root(form_for(&held, here, "4"))));
         (p, here, there)
     }
 
@@ -904,9 +931,9 @@ mod focus_and_hit {
         );
     }
 
-    /// **One `Column` group of two `Bare` rows**, matching the two rows the panel built, with
-    /// `EdgeRule::Stop` on every side (there is nowhere else on this standalone surface to hand a
-    /// direction off to).
+    /// **One `Column` group of two `Bare` rows**, matching the two rows the panel built: UP and DOWN
+    /// stop at the ends, LEFT and RIGHT are re-delivered to the screen (the menu's, which swallows
+    /// them: a one-page menu has no page to pop and no row to enter).
     #[test]
     fn groups_is_one_column_sized_to_the_row_count() {
         let (p, ..) = two_row_panel();
@@ -918,7 +945,34 @@ mod focus_and_hit {
         assert_eq!(g.len, 2);
         assert!(matches!(g.kind, plx_ui::screen::GroupKind::Column));
         assert!(matches!(g.elem, plx_ui::screen::ElemKind::Bare));
-        assert!(g.edge.iter().all(|e| matches!(e, plx_ui::screen::EdgeRule::Stop)));
+        assert!(matches!(g.edge[..2], [plx_ui::screen::EdgeRule::Stop, plx_ui::screen::EdgeRule::Stop]));
+        assert!(matches!(g.edge[2..], [plx_ui::screen::EdgeRule::Screen, plx_ui::screen::EdgeRule::Screen]));
+    }
+
+    /// The *Also available* panel over two servers' rows, run through the id conformance
+    /// (`AppArg::AltSources`; the coverage table calls this).
+    pub(crate) fn alt_sources_conforms() -> plx_ui::a11y::Namespaces {
+        let (p, ..) = two_row_panel();
+        vec![plx_ui::a11y::conform::<HostFixture, _>(&p, &fixture_cx(None))]
+    }
+
+    /// **Every row has an id, `row.<n>` in table order, and the id finds the row again**; the label
+    /// is the row's own text.
+    #[test]
+    fn every_row_answers_an_id_in_table_order() {
+        let (p, ..) = two_row_panel();
+        let cx = fixture_cx(None);
+        plx_ui::a11y::conform::<HostFixture, _>(&p, &cx);
+        for n in 0..2u32 {
+            let path = plx_ui::a11y::A11yPath::parse_relative(&format!("row.{n}")).expect("a well-formed path");
+            assert_eq!(Focusable::<HostFixture>::a11y_find(&p, &path, &cx), Some(n), "row.{n} is table row {n}");
+            let a = Focusable::<HostFixture>::a11y(&p, &n, &cx).expect("the row projects");
+            assert_eq!(a.path, path);
+            assert_eq!(a.role, plx_ui::a11y::Role::Row);
+            assert_eq!(a.label.as_deref(), Some(p.rows[n as usize].label.as_str()), "the label is the row's text");
+        }
+        let past = plx_ui::a11y::A11yPath::parse_relative("row.2").expect("a well-formed path");
+        assert_eq!(Focusable::<HostFixture>::a11y_find(&p, &past, &cx), None, "no third row");
     }
 
     /// **`neighbour` walks the table's own rows, and stops at either end** — the same order
@@ -954,7 +1008,7 @@ mod focus_and_hit {
     fn place_matches_the_tables_own_row_geometry() {
         let (p, ..) = two_row_panel();
         let cx = fixture_cx(None);
-        let want = p.form.table.row_frame(p.frame(&plx_ui::fixture::FixtureMeasure), 1).expect("row 1 is drawn");
+        let want = p.form().table.row_frame(p.frame(&plx_ui::fixture::FixtureMeasure), 1).expect("row 1 is drawn");
         let placed = Focusable::<HostFixture>::place(&p, &1, &cx, At::Drawn).expect("row 1 places");
         assert_eq!(
             (placed.rect.x, placed.rect.y, placed.rect.w, placed.rect.h),
@@ -979,7 +1033,7 @@ mod focus_and_hit {
             by: plx_ui::screen::By::Dir,
         };
         assert_eq!(Machine::step(&mut p, &ev, &cx, &mut fx), Handled::Yes);
-        assert_eq!(p.form.table.sel, 1);
+        assert_eq!(p.form().table.sel, 1);
     }
 
     /// **`Activate` on the row you are NOT standing on navigates to it**, exactly what OK/click
@@ -1036,6 +1090,28 @@ mod focus_and_hit {
         )));
     }
 
+    /// **LEFT and RIGHT at the root are inert**: the engine re-delivers them (`EdgeRule::Screen`), the
+    /// screen answers them (an unhandled one is a dead press) and neither closes the panel; BACK alone does.
+    #[test]
+    fn left_and_right_never_close_the_panel() {
+        for key in [Key::Left, Key::Right] {
+            for edge in [Edge::Down, Edge::Up] {
+                let (mut p, ..) = two_row_panel();
+                let cx = fixture_cx(Some(FocusKey { entry: p.entry, elem: 0 }));
+                let mut buf = Vec::new();
+                let mut present = plx_machine::present::Present::default();
+                let mut fx = plx_machine::machine::Effects::new(&mut buf, plx_machine::machine::MachineId::Input, &mut present);
+                let ev = ScreenEvent::Input(InputEvent {
+                    at: Tick::default(),
+                    source: Source::Script,
+                    kind: InputKind::Key { key, sym: 0, wcode: 0, edge, at_edge: true },
+                });
+                assert_eq!(Machine::step(&mut p, &ev, &cx, &mut fx), Handled::Yes, "{key:?} {edge:?} is answered");
+                assert!(buf.is_empty(), "{key:?} {edge:?} closes nothing and reports nothing");
+            }
+        }
+    }
+
     #[test]
     fn back_dismisses_the_panel() {
         let (mut p, ..) = two_row_panel();
@@ -1059,7 +1135,7 @@ mod focus_and_hit {
 /// judged is the "This account" sub-line and the runtime read-out, at the shared [`MENU_MAX_W`] cap.
 #[test]
 fn every_app_owned_run_fits_the_panel_in_every_language() {
-    use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+    use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
     let mut list = Vec::new();
     for (i, dur_ms) in [0_i64, 60_000, 7_020_000, 360_000_000].into_iter().enumerate() {
         let mut own = copy(i as u16, "Movies", "", &format!("{i}"), "4k");
@@ -1080,10 +1156,8 @@ fn every_app_owned_run_fits_the_panel_in_every_language() {
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let mut table = plx_ui::table::TableView::new();
-        table.compact = false;
         table.set_sections(vec![section_for(&built)], 0, false);
         let mut capped = plx_ui::table::TableView::new();
-        capped.compact = false;
         capped.set_sections(vec![section_for(&short_built)], 0, false);
         out.extend(capped.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
         out.extend(table.app_fit_failures(MENU_MAX_W, language.tag()));

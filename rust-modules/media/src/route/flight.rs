@@ -80,6 +80,8 @@
 //! — or `OriginalTrial(Preparing(serial))` when the transaction is an Original trial's).
 
 use super::decision::*;
+use super::server_selection::{FlightSelection, PutTrail, ServerSelection};
+use plx_plex::plex::ServerId;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Who owns the flight that is outstanding.
@@ -209,6 +211,9 @@ impl RetranscodeClaimResult {
 pub(super) enum ClaimWork {
     /// One `/decision` attempt for this contract ([`try_retranscode`]).
     Encode(plx_plex::plex::EncodeContract),
+    /// A refusal conversion carries the requested facet identity through the worker. Its
+    /// output codecs or changing URL cannot mint another finite recovery offer.
+    EncodeRecovery(plx_plex::plex::EncodeContract, super::backend_policy::OfferId),
     /// A recovery back to the Original ([`run_original_recovery`]).
     RecoverOriginal(Box<OriginalRecoveryPlan>),
     /// A transcode rebuilt at an offset ([`run_rebase`]): an adaptive refresh, or a seek.
@@ -226,6 +231,10 @@ pub(super) struct RetranscodeClaimLanding {
     pub(super) pending_seek: i64,
     pub(super) user_target: i64,
     pub(super) result: RetranscodeClaimResult,
+    /// What the worker's selection PUTs left the server holding, with what it held before: the
+    /// landing settles it ([`FlightSelection::settle`]) once it knows whether the claim was accepted.
+    /// `None` for a flight that cannot PUT (a rebuild) or one nothing was captured for.
+    pub(super) selection: Option<FlightSelection>,
 }
 
 pub(super) static RETRANSCODE_CLAIM_SLOT: std::sync::Mutex<Option<RetranscodeClaimLanding>> =
@@ -283,6 +292,7 @@ fn run_retranscode_claim_worker(
     inputs: Option<&RetranscodeClaimInputs>,
     work: ClaimWork,
     fallback: RetranscodeFallback,
+    puts: &mut PutTrail,
 ) -> RetranscodeClaimResult {
     // A rebuild carries everything it needs in its plan; the other kinds are built only by
     // `plan_claim_flight`, which captures the retranscode inputs whenever an encode may run.
@@ -295,7 +305,7 @@ fn run_retranscode_claim_worker(
     }
     // The automatic fallback carries its own inputs in its plan, like a rebuild.
     if let ClaimWork::AutoHls(plan) = work {
-        return match run_auto_hls(off, &plan) {
+        return match run_auto_hls(off, &plan, puts) {
             AutoHlsOutcome::Refused => RetranscodeClaimResult::Rejected(AUTO_HLS_REJECTED),
             outcome => RetranscodeClaimResult::AutoHls(Box::new(AutoHlsLanding { plan: *plan, outcome })),
         };
@@ -305,23 +315,28 @@ fn run_retranscode_claim_worker(
     // fallback ([`plan_claim_flight`]), so a recovery with neither (the no-Plex fixture has no
     // client to capture them from) flies without them.
     let claim_inputs = || inputs.expect("an encode, or a recovery owing a rebuild, is dispatched with its claim inputs");
+    let recovery_recipe = match &work {
+        ClaimWork::EncodeRecovery(_, id) => Some(*id),
+        _ => None,
+    };
     match work {
         ClaimWork::Rebase(_) | ClaimWork::AutoHls(_) => unreachable!("handled above"),
-        ClaimWork::Encode(primary_contract) => {
+        ClaimWork::Encode(primary_contract) | ClaimWork::EncodeRecovery(primary_contract, _) => {
             let inputs = claim_inputs();
-            select_streams_for_encode(off, inputs);
-            if let RetranscodeWorkerOutcome::Applied(applied) = try_retranscode(off, inputs, primary_contract) {
+            puts.note(select_streams_for_encode(off, inputs));
+            if let RetranscodeWorkerOutcome::Applied(mut applied) = try_retranscode(off, inputs, primary_contract) {
+                applied.recovery_offer = recovery_recipe;
                 return RetranscodeClaimResult::Retranscode(applied);
             }
         }
         ClaimWork::RecoverOriginal(plan) => {
-            if let Some(net) = run_original_recovery(off, &plan) {
+            if let Some(net) = run_original_recovery(off, &plan, puts) {
                 return RetranscodeClaimResult::OriginalRecovery(Box::new(OriginalRecoveryLanding { plan: *plan, net }));
             }
             // The recovery's own selection PUT named the candidate's track; a rebuild owed to a
             // displaced pick names the session's, so it sends its own, once, like any other claim.
             if matches!(fallback, RetranscodeFallback::Retranscode(_)) {
-                select_streams_for_encode(off, claim_inputs());
+                puts.note(select_streams_for_encode(off, claim_inputs()));
             }
         }
     }
@@ -413,7 +428,10 @@ fn spawn_flight_worker(
     if take_fault(Fault::SpawnRefusal) {
         return false;
     }
+    let selection_of = selection_context(inputs.as_ref(), &work);
     plx_base::task::spawn_off_frame("retransc-claim", move |off| {
+        // Outside the unwind guard: a worker that panics after its PUT still reports it.
+        let mut puts = PutTrail::default();
         // catch_unwind OUTSIDE the mailbox write, like the resolve worker: a panicking attempt must
         // still land (as a `Rejected`) or `ControlPhase::Applying` waits forever for a mailbox
         // entry that will now never arrive.
@@ -422,11 +440,27 @@ fn spawn_flight_worker(
             if take_fault(Fault::WorkerPanic) {
                 panic!("forced retranscode worker panic (test)");
             }
-            run_retranscode_claim_worker(off, inputs.as_ref(), work, fallback)
+            run_retranscode_claim_worker(off, inputs.as_ref(), work, fallback, &mut puts)
         }))
         .unwrap_or(RetranscodeClaimResult::Rejected(RETRANSCODE_WORKER_PANICKED));
-        post_claim_landing(RetranscodeClaimLanding { owner, pending_seek, user_target, result });
+        let selection = selection_of.map(|(sid, before)| FlightSelection { sid, before, sent: puts.sent() });
+        post_claim_landing(RetranscodeClaimLanding { owner, pending_seek, user_target, result, selection });
     })
+}
+
+/// The server a flight's selection PUTs go to and the selection that server held when the claim was
+/// made (captured on the main thread beside the claim's other inputs), or `None` for work that sends
+/// no PUT.
+fn selection_context(
+    inputs: Option<&RetranscodeClaimInputs>,
+    work: &ClaimWork,
+) -> Option<(ServerId, Option<ServerSelection>)> {
+    match work {
+        ClaimWork::RecoverOriginal(plan) => Some((plan.sid, plan.server_before)),
+        ClaimWork::AutoHls(plan) => plan.selection_context(),
+        ClaimWork::Rebase(_) => None,
+        ClaimWork::Encode(_) | ClaimWork::EncodeRecovery(..) => inputs.map(|i| (i.sid, i.server_before)),
+    }
 }
 
 /// Discard whatever landing is sitting in the mailbox without applying it, stopping the encoder
@@ -470,10 +504,12 @@ pub(super) fn stop_encoder_session(client: &'static plx_plex::plex::Client, sess
     if session.is_empty() {
         return;
     }
+    let _token_hold = client.hold_token_for_teardown();
     plx_base::task::spawn_small_or_inline(
         "retransc-stop",
         const { &plx_base::task::BlockingLabel::new("encoder stop (worker thread refused)") },
         move || {
+            let _token_hold = _token_hold;
             let _ = client.transcode_stop(&session);
         },
     );
@@ -543,7 +579,7 @@ pub enum SeekVerdict {
 /// Drained once a frame by the pump, before it tries to claim a fresh action (a claim stays
 /// `Applying` — see `claim_route_action` — and a seek stays `Preparing`, for as long as this
 /// mailbox is empty, so nothing else can race either). `newer_seek_waiting` is the pump's one read
-/// of `TX.seek_to_ns`: a tap that arrived during a seek's flight sits there untouched, and the
+/// of the readout's pending seek: a tap that arrived during a seek's flight sits there untouched, and the
 /// landing it outdates is discarded rather than installed (the viewer asked for somewhere else
 /// since).
 ///
@@ -562,10 +598,10 @@ pub fn take_ready_flight(ps: &mut PlaybackSession, newer_seek_waiting: bool) -> 
         return None;
     }
     end_flight(serial);
-    let RetranscodeClaimLanding { owner, pending_seek, user_target, result } = landing;
+    let RetranscodeClaimLanding { owner, pending_seek, user_target, result, selection } = landing;
     match owner {
         FlightOwner::Claim(action) => {
-            let (action, tail) = install_claim_landing(ps, action, result);
+            let (action, tail) = install_claim_landing(ps, action, result, selection);
             Some(ReadyFlight::Claim { action, tail, pending_seek, user_target })
         }
         FlightOwner::Start(ticket) => {
@@ -642,7 +678,7 @@ pub fn take_ready_recovery_flight(ps: &mut PlaybackSession) -> Option<RecoveryLa
     }
     let resume = resume_flight_is(serial);
     end_flight(serial);
-    let RetranscodeClaimLanding { owner, user_target, result, .. } = landing;
+    let RetranscodeClaimLanding { owner, user_target, result, selection, .. } = landing;
     let FlightOwner::Recovery(ticket) = owner else {
         unreachable!("take_claim_landing_for(true) only takes a recovery's landing");
     };
@@ -650,7 +686,11 @@ pub fn take_ready_recovery_flight(ps: &mut PlaybackSession) -> Option<RecoveryLa
         RetranscodeClaimResult::Retranscode(applied) => Some(applied.lanes),
         _ => None,
     };
-    Some(RecoveryLanding { offset_ns: user_target, verdict: install_recovery_landing(ps, ticket, resume, result), lanes })
+    let verdict = install_recovery_landing(ps, ticket, resume, result);
+    if let Some(selection) = selection {
+        selection.settle(ps, verdict == RecoveryVerdict::Install);
+    }
+    Some(RecoveryLanding { offset_ns: user_target, verdict, lanes })
 }
 
 /// A recovery's landing, applied. Every way out leaves the reducer out of `Preparing(serial)`:
@@ -674,6 +714,11 @@ fn install_recovery_landing(
             // `install_rebase` settles the start transaction itself on every refusal.
             match install_rebase(ps, plan, outcome) {
                 Some(installed) => {
+                    let _ = ps.qualify_installed_feed_offer(if rollback {
+                        CandidatePurpose::RollbackExisting
+                    } else {
+                        CandidatePurpose::ReopenCurrent
+                    });
                     if rollback {
                         note_original_rolled_back_onto(&installed);
                         crate::player::report::note_delivery_requested_for(
@@ -700,6 +745,7 @@ fn install_recovery_landing(
                 release_rebase_start(owner, ticket);
                 return RecoveryVerdict::Refused;
             };
+            let _ = ps.qualify_installed_feed_offer(CandidatePurpose::NewCandidate);
             // Nothing is playing, so the Original it replaced has nothing left to feed: stop it
             // now, not after a reload that keeps it on screen.
             installed.retire_replaced();
@@ -722,6 +768,11 @@ fn install_recovery_landing(
                 return RecoveryVerdict::Refused;
             }
             install_retranscode_outcome(ps, &applied);
+            let _ = if let Some(id) = applied.recovery_offer {
+                ps.qualify_resolved_feed_offer(id, CandidatePurpose::NewCandidate)
+            } else {
+                ps.qualify_installed_feed_offer(CandidatePurpose::NewCandidate)
+            };
             // The attempt now lacks the facet the pipeline refused: the Original candidate the ABR
             // climb would return to is graded against it again, so the climb does not propose the
             // refused audio's direct play or the refused video raster.
@@ -789,6 +840,7 @@ fn install_claim_landing(
     ps: &mut PlaybackSession,
     mut action: ClaimedRouteAction,
     result: RetranscodeClaimResult,
+    selection: Option<FlightSelection>,
 ) -> (ClaimedRouteAction, ClaimTail) {
     let tail = match result {
         RetranscodeClaimResult::Retranscode(applied) => {
@@ -818,7 +870,13 @@ fn install_claim_landing(
             // install refuses a landing the route moved past, and stops what it registered; the
             // rebuild a displaced pick would be owed is not tried against a route that has moved.
             match install_original_recovery(ps, plan, net) {
-                Some(reload) => ClaimTail::Original(reload),
+                Some(reload) => {
+                    // The server accepted the recovery, so the picks this claim carried stand: an
+                    // Original trial settles through its own `PendingOriginal`, never through
+                    // `finish_route_action`, which is where every other accepted claim writes them.
+                    settle_claim_memos(ps, action.serial(), true);
+                    ClaimTail::Original(reload)
+                }
                 None => ClaimTail::Rejected(ENHANCEMENT_REJECTED),
             }
         }
@@ -853,13 +911,22 @@ fn install_claim_landing(
             }
         }
         RetranscodeClaimResult::NativeAudio { ordinal, codec } => {
-            // `stage_native_audio` moves `ps.stream_acodec`; it touches no other projection field
-            // (the desired audio index and cues live outside it).
-            advance_claim_snapshot(&mut action, |p| p.stream_acodec = codec.clone());
-            crate::player::stage_native_audio(ps, ordinal, &codec);
-            ClaimTail::NativeAudio
+            if !ps.backends().feed {
+                ClaimTail::Rejected("native audio requires Feed")
+            } else {
+                // `stage_native_audio` moves `ps.stream_acodec`; it touches no other projection field
+                // (the desired audio index and cues live outside it).
+                advance_claim_snapshot(&mut action, |p| p.stream_acodec = codec.clone());
+                crate::player::route_fx::stage_native_audio(ps, ordinal, &codec);
+                ClaimTail::NativeAudio
+            }
         }
         RetranscodeClaimResult::Rejected(reason) => ClaimTail::Rejected(reason),
     };
+    // The PUTs the worker sent stand or are undone with the claim: the landing is this flight's
+    // current one (the drain checked), so nothing superseded it.
+    if let Some(selection) = selection {
+        selection.settle(ps, !matches!(tail, ClaimTail::Rejected(_)));
+    }
     (action, tail)
 }

@@ -145,7 +145,7 @@ mod through_build_stream {
     /// comes back beside the requests the server saw and what the event log gained.
     ///
     /// **The log it returns is this resolve's alone.** A host test run resolves the event log to the
-    /// bare `/tmp/plxnative-events.log` (only `hostsim` can steer it), one file for the whole machine:
+    /// bare `/tmp/plxnative-events.log` (only `sim` can steer it), one file for the whole machine:
     /// every test binary of this `make check`, and of the other run beside it or another checkout's,
     /// appends to it, and `serial()` is one process's lock. Slicing "what the file gained" off that
     /// file therefore also returned a second run's `track-memory: applied subtitle (track 55001)` (the
@@ -620,7 +620,7 @@ fn q_top_b_a_fixed_rung_burns_the_remembered_subtitle() {
 }
 
 /// **The log a resolve returns is that resolve's alone.** The event log of a host test run is one file
-/// for the whole machine (`/tmp/plxnative-events.log`; only `hostsim` can steer it), and a second
+/// for the whole machine (`/tmp/plxnative-events.log`; only `sim` can steer it), and a second
 /// `make check`, another checkout or another lane appends to it from its own process while this one
 /// resolves, in the same fixtures' words: `q_top_b_a_fixed_rung_burns_the_remembered_subtitle` read
 /// three `track 55001` lines for its one resolve. `serial()` is one process's lock, so it cannot keep
@@ -948,7 +948,10 @@ fn request(sid: ServerId, preview: bool) -> PlaybackRequest {
         title: "Episode".into(),
         ctx: String::new(),
         preview,
+        live: None,
         version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
     }
 }
 
@@ -1090,6 +1093,14 @@ fn sign_in_and_seat(session: &session::TempSession, user: &str) {
     seed_memory_for_test::<TrackMemoryEntry>(&session::peek());
 }
 
+/// A pick the route applies without asking the server for a conversion (an E-AC3 track on a direct
+/// play the feed can carry), so [`commit_audio_pick`] writes the memory at the commit. A pick that
+/// rides a server rebuild is remembered when its claim is accepted; `decision_refused_pick_tests`
+/// grades that timing.
+fn playable_audio(sid: i64, ordinal: i32) -> CarriedAudio {
+    CarriedAudio { codec: "eac3".into(), channels: 6, ..CarriedAudio::named(sid, ordinal) }
+}
+
 /// Land a playback of `kind` / `show_rk` on a registered server (machine [`MACHINE`]). The plan names
 /// no Part, so a commit sends no selection PUT.
 fn land_playing(ps: &mut PlaybackSession, kind: &str, show_rk: &str) -> ServerId {
@@ -1120,7 +1131,7 @@ fn a_menu_pick_is_remembered_for_the_show_and_each_half_keeps_the_other() {
     land_playing(&mut ps, "episode", SHOW);
     assert_eq!(remembered(""), None, "setup: nothing is remembered yet");
 
-    assert!(commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3())));
+    assert!(commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3())));
     assert_eq!(remembered(""), Some(TrackMemoryEntry::new(MACHINE, SHOW, Some(japanese_eac3()), None)));
 
     commit_subtitle_pick(&mut ps, 0, 55001, true, Some(english_track()));
@@ -1131,7 +1142,7 @@ fn a_menu_pick_is_remembered_for_the_show_and_each_half_keeps_the_other() {
     );
 
     let spanish = AudioMemo { lang: "spa".into(), ..japanese_eac3() };
-    assert!(commit_audio_pick(&mut ps, CarriedAudio::named(36016, 2), Some(spanish.clone())));
+    assert!(commit_audio_pick(&mut ps, playable_audio(36016, 2), Some(spanish.clone())));
     assert_eq!(
         remembered(""),
         Some(TrackMemoryEntry::new(MACHINE, SHOW, Some(spanish), Some(english_track()))),
@@ -1149,7 +1160,7 @@ fn a_commit_that_carries_no_memo_remembers_nothing() {
     sign_in_and_seat(&session, "");
     land_playing(&mut ps, "episode", SHOW);
 
-    assert!(commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), None), "the route still took the pick");
+    assert!(commit_audio_pick(&mut ps, playable_audio(36015, 1), None), "the route still took the pick");
     commit_subtitle_pick(&mut ps, 0, 55001, true, None);
     assert_eq!(cur_audio_sid(&ps), 36015, "setup: the picks stood");
     assert_eq!(remembered_anything(""), Vec::<TrackMemoryEntry>::new());
@@ -1288,12 +1299,12 @@ fn only_an_episode_of_a_known_show_is_remembered() {
     sign_in_and_seat(&session, "");
     for (kind, show_rk) in [("movie", SHOW), ("episode", ""), ("track", SHOW), ("", SHOW)] {
         land_playing(&mut ps, kind, show_rk);
-        commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3()));
+        commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3()));
         commit_subtitle_pick(&mut ps, 0, 55001, true, Some(english_track()));
         assert_eq!(remembered_anything(""), Vec::<TrackMemoryEntry>::new(), "{kind:?}/{show_rk:?} wrote nothing");
     }
     land_playing(&mut ps, "episode", SHOW);
-    commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3()));
+    commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3()));
     assert_eq!(remembered_anything("").len(), 1, "control: an episode of a known show is remembered");
     tidy_write(&mut ps);
 }
@@ -1310,7 +1321,7 @@ fn a_pick_made_while_unseated_writes_nothing() {
     session.watching("");
     land_playing(&mut ps, "episode", SHOW);
 
-    assert!(commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3())), "the route took the pick");
+    assert!(commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3())), "the route took the pick");
     commit_subtitle_pick(&mut ps, 0, 55001, true, Some(english_track()));
     plx_base::storage_worker::drain_for_test();
     assert_eq!(filed(""), Vec::<TrackMemoryEntry>::new(), "the file got nothing");
@@ -1329,7 +1340,7 @@ fn a_second_profile_on_the_same_server_has_its_own_memory() {
     let session = session::TempSession::new("track-memory-profiles");
     sign_in_and_seat(&session, "");
     land_playing(&mut ps, "episode", SHOW);
-    commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3()));
+    commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3()));
     let owners = TrackMemoryEntry::new(MACHINE, SHOW, Some(japanese_eac3()), None);
     assert_eq!(remembered(""), Some(owners.clone()), "setup: the owner remembered a pick");
 
@@ -1338,7 +1349,7 @@ fn a_second_profile_on_the_same_server_has_its_own_memory() {
     assert_eq!(remembered_anything("kid"), Vec::<TrackMemoryEntry>::new());
 
     let spanish = AudioMemo { lang: "spa".into(), ..japanese_eac3() };
-    commit_audio_pick(&mut ps, CarriedAudio::named(36016, 2), Some(spanish.clone()));
+    commit_audio_pick(&mut ps, playable_audio(36016, 2), Some(spanish.clone()));
     assert_eq!(remembered("kid"), Some(TrackMemoryEntry::new(MACHINE, SHOW, Some(spanish), None)));
 
     seat(&session, "");
@@ -1359,7 +1370,7 @@ fn the_pick_reaches_the_file_only_through_the_guarded_door() {
     land_playing(&mut ps, "episode", SHOW);
 
     let parked = Parked::new();
-    commit_audio_pick(&mut ps, CarriedAudio::named(36015, 1), Some(japanese_eac3()));
+    commit_audio_pick(&mut ps, playable_audio(36015, 1), Some(japanese_eac3()));
     assert_eq!(filed(""), Vec::<TrackMemoryEntry>::new(), "setup: the write is queued behind the parked worker, not applied in line");
     parked.release();
     plx_base::storage_worker::drain_for_test();
@@ -1408,9 +1419,9 @@ fn a_pick_on_one_episode_is_what_the_next_episode_resolves_to() {
     let view = store.view();
     // A viewer's launch of `rk`, in the order `request_play_inner` does it: the outgoing item's live
     // selection is cleared, then the env is built (reading the memory off the mirror).
-    let resolve_episode = |ps: &PlaybackSession, rk: &str, part: &str, audio: Vec<plx_data::metadata::Stream>,
+    let resolve_episode = |ps: &mut PlaybackSession, rk: &str, part: &str, audio: Vec<plx_data::metadata::Stream>,
                            subs: Vec<plx_data::metadata::Stream>, mode: DirectPlayMode| {
-        reset_track_selection(sid, rk, None);
+        reset_track_selection(ps, sid, rk, None);
         let launch = PlaybackRequest { rk: rk.into(), part: part.into(), ..request(sid, false) };
         let mut env = request_env(ps, view, &launch, None);
         env.direct_play_mode = mode;
@@ -1424,7 +1435,7 @@ fn a_pick_on_one_episode_is_what_the_next_episode_resolves_to() {
 
     let e1_audio = audio_pair();
     let e1_subs = two_subs();
-    let e1 = resolve_episode(&ps, "rk-e1", "/library/parts/36013/1/file.mkv", e1_audio.clone(), e1_subs.clone(), DirectPlayMode::Auto);
+    let e1 = resolve_episode(&mut ps, "rk-e1", "/library/parts/36013/1/file.mkv", e1_audio.clone(), e1_subs.clone(), DirectPlayMode::Auto);
     assert_eq!((e1.audio.as_ref().map(|a| a.sid), e1.sub_sid), (Some(36014), 55002), "E1 starts on the server's own selection");
     apply_plan(&mut ps, e1, "rk-e1");
 
@@ -1440,7 +1451,7 @@ fn a_pick_on_one_episode_is_what_the_next_episode_resolves_to() {
         stream(46015, 2, "jpn", "eac3", 6),
     ];
     let e2_subs = vec![srt(65001, 3, "eng", false, false), srt(65002, 4, "spa", false, true)];
-    let e2 = resolve_episode(&ps, "rk-e2", "/library/parts/46013/1/file.mkv", e2_audio, e2_subs, DirectPlayMode::Disabled);
+    let e2 = resolve_episode(&mut ps, "rk-e2", "/library/parts/46013/1/file.mkv", e2_audio, e2_subs, DirectPlayMode::Disabled);
     let requests = rx.recv_timeout(std::time::Duration::from_secs(15)).expect("PMS never saw both resolves");
     server.join().unwrap();
 
@@ -1707,7 +1718,7 @@ fn a_forced_only_landing_holds_the_mode_and_a_retry_carries_it() {
 
     // The retry names the stream by id; the mode rides it through the same `RetryContext`.
     let retry = current_retry_context(&ps, 0);
-    assert_eq!((retry.selection.map(|s| s.1), retry.sub_mode), (Some(55003), SubMode::ForcedOnly));
+    assert_eq!((retry.selection.map(|s| s.sub_sid), retry.sub_mode), (Some(55003), SubMode::ForcedOnly));
     let sid = cur_sid(&ps);
     let env = env_of(&ps, &request(sid, false), Some(retry));
     assert_eq!((env.subtitle_override, env.sub_mode), (Some(55003), SubMode::ForcedOnly));
@@ -2020,7 +2031,7 @@ fn mp4_forced_found_after_names_arrive() {
     assert!(ps.track_ctx.as_ref().is_some_and(|c| c.rematch.is_none()), "(and it is spent: it asks once per landing)");
 
     land_mp4_forced_only(&mut ps);
-    publish_container_names(&["", "Forced"]);
+    publish_container_names(&mut ps, &["", "Forced"]);
     rematch_subtitle_with_names(&mut ps);
     assert_eq!(cur_sub_sid(&ps), 55003, "the track the name reveals is now the one shown");
     assert_eq!(cur_sub_mode(&ps), SubMode::ForcedOnly);
@@ -2031,7 +2042,6 @@ fn mp4_forced_found_after_names_arrive() {
     set_subtitle(&mut ps, 0);
     rematch_subtitle_with_names(&mut ps);
     assert_eq!(cur_sub_sid(&ps), 0, "the re-match does not run a second time");
-    publish_container_names(&[]);
     tidy_write(&mut ps);
 }
 
@@ -2050,7 +2060,7 @@ fn the_names_rematch_returns_what_it_committed() {
     assert_eq!(rematch_subtitle_with_names(&mut ps), None, "no names yet: nothing found, nothing committed");
 
     land_mp4_forced_only(&mut ps);
-    publish_container_names(&["", "Forced"]);
+    publish_container_names(&mut ps, &["", "Forced"]);
     assert_eq!(rematch_subtitle_with_names(&mut ps), Some(55003), "the track the name reveals");
     assert_eq!(rematch_subtitle_with_names(&mut ps), None, "once per landing: the next frame commits nothing");
 
@@ -2069,10 +2079,9 @@ fn the_names_rematch_returns_what_it_committed() {
     .0;
     plx_plex::plex::register_for_test(MACHINE, "127.0.0.1", 32401, "tok", "cid-tm");
     assert_eq!(shown, 55003, "setup: the flag drew the forced track");
-    publish_container_names(&["", "Director's Commentary"]);
+    publish_container_names(&mut ps, &["", "Director's Commentary"]);
     assert_eq!(rematch_subtitle_with_names(&mut ps), Some(0), "the names say it is a commentary: nothing is shown");
     assert_eq!((cur_sub_sid(&ps), cur_sub_mode(&ps)), (0, SubMode::ForcedOnly));
-    publish_container_names(&[]);
     tidy_write(&mut ps);
 }
 
@@ -2089,7 +2098,7 @@ fn a_pick_before_the_first_frame_ends_the_names_rematch() {
 
     land_mp4_forced_only(&mut ps);
     commit_subtitle_pick(&mut ps, -1, 0, false, Some(SubtitleMemo::Off));
-    publish_container_names(&["", "Forced"]);
+    publish_container_names(&mut ps, &["", "Forced"]);
     rematch_subtitle_with_names(&mut ps);
     assert_eq!((cur_sub_sid(&ps), cur_sub_mode(&ps)), (0, SubMode::Off), "the viewer's Off stands");
 
@@ -2097,7 +2106,6 @@ fn a_pick_before_the_first_frame_ends_the_names_rematch() {
     commit_subtitle_pick(&mut ps, 0, 55001, true, Some(english_track()));
     rematch_subtitle_with_names(&mut ps);
     assert_eq!((cur_sub_sid(&ps), cur_sub_mode(&ps)), (55001, SubMode::Track), "and so does a picked track");
-    publish_container_names(&[]);
     tidy_write(&mut ps);
 }
 
@@ -2179,12 +2187,11 @@ fn the_names_rematch_never_replaces_a_remembered_sidecar() {
     let session = session::TempSession::new("track-memory-names-sidecar");
     sign_in_and_seat(&session, "");
     land_with_remembered_sidecar(&mut ps);
-    publish_container_names(&["", ""]);
+    publish_container_names(&mut ps, &["", ""]);
     assert_eq!(rematch_subtitle_with_names(&mut ps), None, "nothing to re-match: the sidecar is the best match");
     assert_eq!(cur_sub_sid(&ps), 55009, "the remembered sidecar stays");
     assert!(ps.cur_sub_sidecar && ps.cur_sub_client_drawable, "and it is still the one the app draws itself");
     assert!(ps.track_ctx.as_ref().is_some_and(|c| c.rematch.is_none()), "(and the re-match is spent)");
-    publish_container_names(&[]);
     crate::player::sidecar::reset();
     tidy_write(&mut ps);
 }

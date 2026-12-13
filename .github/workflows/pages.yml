@@ -13,6 +13,7 @@ on:
       - "docs/install-and-verify.md"
       - "docs/troubleshooting.md"
       - "docs/nightly-builds.md"
+      - "docs/samsung-nightly.md"
       - "ci/nightly.py"
       - "tools/render-doc-page.py"
       - "tools/requirements-docs.txt"
@@ -59,7 +60,7 @@ jobs:
           mkdir -p _site/icons
           mkdir -p _site/docs/screenshots
           mkdir -p _site/fonts
-          mkdir -p _site/nightly
+          mkdir -p _site/nightly/samsung
           mkdir -p _site/ci
           mkdir -p _site/install
           mkdir -p _site/troubleshooting
@@ -125,6 +126,8 @@ jobs:
           cp site/icons/favicon-48.png _site/icons/favicon-48.png
           cp site/icons/apple-touch-icon.png _site/icons/apple-touch-icon.png
           cp site/icons/brand-mark.png _site/icons/brand-mark.png
+          cp site/icons/plyn-wordmark.webp _site/icons/plyn-wordmark.webp
+          cp site/icons/plyn-wordmark.png _site/icons/plyn-wordmark.png
           cp site/icons/support_me_on_kofi_dark.png _site/icons/support_me_on_kofi_dark.png
 
           cp docs/screenshots/home.jpg _site/docs/screenshots/home.jpg
@@ -144,6 +147,7 @@ jobs:
           # The nightly guide lives at /nightly/ beside the files the Homebrew Channel repository
           # serves from the same directory (staged below).
           python3 tools/render-doc-page.py docs/nightly-builds.md > _site/nightly/index.html
+          python3 tools/render-doc-page.py docs/samsung-nightly.md > _site/nightly/samsung/index.html
 
           # Pages serves everything with a 10-minute browser cache, so a visitor right after a
           # deploy could get the new HTML with the old stylesheet/script, or the other way round.
@@ -151,8 +155,8 @@ jobs:
           # styles.css and site.js. (The asset check below ignores the query string.)
           v="${GITHUB_SHA::8}"
           sed -i -E "s#(styles\.css|site\.js)\"#\1?v=${v}\"#g" \
-            _site/index.html _site/credits.html _site/install/index.html _site/troubleshooting/index.html _site/nightly/index.html _site/404.html
-          grep -c "?v=${v}" _site/index.html _site/credits.html _site/install/index.html _site/troubleshooting/index.html _site/nightly/index.html _site/404.html
+            _site/index.html _site/credits.html _site/install/index.html _site/troubleshooting/index.html _site/nightly/index.html _site/nightly/samsung/index.html _site/404.html
+          grep -c "?v=${v}" _site/index.html _site/credits.html _site/install/index.html _site/troubleshooting/index.html _site/nightly/index.html _site/nightly/samsung/index.html _site/404.html
 
       - name: Stage nightly/latest.json
         # `{"available": false}` when no nightly has ever published — the site has to build before
@@ -166,7 +170,7 @@ jobs:
 
       - name: Stage the nightly Homebrew Channel repository
         # `repo.json`, the newest nightly's manifest and its description page — what a user's
-        # Homebrew Channel fetches after adding `https://plxnative.com/nightly/repo.json`. An empty
+        # Homebrew Channel fetches after adding `https://plyn.tv/nightly/repo.json`. An empty
         # index when there is no nightly with a manifest yet, so the site still builds. A manifest
         # that disagrees with its own release (id, hash, dated version) FAILS this step on purpose:
         # serving it would break installs on televisions, where the hash is checked and nothing

@@ -10,18 +10,20 @@ import pathlib
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import tempfile
 import time
 import unittest
 import urllib.parse
 import urllib.request
+import zlib
 
 from mock_pms import (
     ENHANCEMENT_AAC_51_RK, ENHANCEMENT_AC3_2CH_RK, ENHANCEMENT_DEFAULT_SRT_RK,
     ENHANCEMENT_DV_P8_RK, ENHANCEMENT_EXTERNAL_SRT_RK, EXTRA_MEDIA_RK_BASE, PLEX_DIRECT_HASH,
     CAPTION_EDGE_RK_BASE, RESUME_ON_DECK_SHOW_RK, RESUME_PLAIN_SHOW_RK,
-    CatalogLibrary, Library, MockPms, demo_cache_dir, plaintext_only_lan_resources, serve,
+    CatalogLibrary, Library, MockPms, add_cw_art_fixture, demo_cache_dir, plaintext_only_lan_resources, serve,
 )
 
 
@@ -1200,6 +1202,168 @@ class DoviAndExtraMedia(unittest.TestCase):
                 server.server_close()
 
 
+@unittest.skipUnless(
+    HAS_FFMPEG_AND_FFPROBE,
+    "needs ffmpeg+ffprobe; the host CI runner has neither -- the stream wire is the ffprobe record's",
+)
+class ExtraMediaAudioSelection(unittest.TestCase):
+    """`--extra-media-audio N`: the shape PMS reports when the profile's audio language picks a
+    track other than the file's default one (`selected` on stream N, the file's `default` flag left
+    as the file wrote it), which the app's `audio_intents` honours as the server's own pick."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.clip = pathlib.Path(cls.tmp.name) / "two-audio.mp4"
+        # Two audio streams, the FIRST the file's default (as `pipe_uri_carrier_720p24_2a.mp4` is).
+        subprocess.check_call([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=24:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "libx264", "-c:a", "aac",
+            "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=ger",
+            "-disposition:a:0", "default", "-disposition:a:1", "0", "-t", "1", str(cls.clip)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def audio(self, lib):
+        streams = lib.items[EXTRA_MEDIA_RK_BASE]["Media"][0]["Part"][0]["Stream"]
+        return [s for s in streams if s["streamType"] == 2]
+
+    def test_without_the_flag_the_files_default_stream_is_the_selected_one(self):
+        audio = self.audio(Library(movies=0, extra_media=[self.clip]))
+        self.assertEqual([(s["languageCode"], s["default"], s["selected"]) for s in audio],
+                         [("eng", True, True), ("ger", False, False)])
+
+    def test_the_flag_selects_the_nth_audio_stream_and_only_that_one(self):
+        audio = self.audio(Library(movies=0, extra_media=[self.clip], extra_media_audio=2))
+        self.assertEqual([(s["languageCode"], s["default"], s["selected"]) for s in audio],
+                         [("eng", True, False), ("ger", False, True)],
+                         "PMS reports one selected audio stream, and the file's default flag is untouched")
+
+    def test_the_flag_names_the_default_stream_too(self):
+        audio = self.audio(Library(movies=0, extra_media=[self.clip], extra_media_audio=1))
+        self.assertEqual([(s["languageCode"], s["default"], s["selected"]) for s in audio],
+                         [("eng", True, True), ("ger", False, False)])
+
+    def test_the_selected_stream_is_what_the_wire_answers(self):
+        server, pms = serve(0, movies=0, extra_media=[self.clip], extra_media_audio=2)
+        try:
+            meta = get(pms, f"/library/metadata/{EXTRA_MEDIA_RK_BASE}")["Metadata"][0]
+            streams = meta["Media"][0]["Part"][0]["Stream"]
+            self.assertEqual([s["selected"] for s in streams if s["streamType"] == 2], [False, True])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_an_ordinal_the_file_cannot_satisfy_is_refused_at_startup(self):
+        for bad in (0, -1, 3):
+            with self.subTest(n=bad), self.assertRaises(ValueError) as why:
+                Library(movies=0, extra_media=[self.clip], extra_media_audio=bad)
+            self.assertIn("--extra-media-audio", str(why.exception))
+        with self.assertRaises(ValueError) as why:
+            Library(movies=0, extra_media_audio=2)
+        self.assertIn("--extra-media", str(why.exception))
+
+
+
+@unittest.skipUnless(HAS_FFMPEG_AND_FFPROBE, "no ffmpeg/ffprobe")
+class ExtraMediaVideoOnly(unittest.TestCase):
+    """`--extra-media-video-only`: a file with no audio stream is served (the Tizen emulator has no audio
+    device, so its playback runs use video-only media); without the flag the same file is refused."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.clip = pathlib.Path(cls.tmp.name) / "silent.mp4"
+        subprocess.check_call([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=24:duration=1",
+            "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-t", "1", str(cls.clip)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_a_file_without_audio_is_refused_unless_the_flag_says_so(self):
+        with self.assertRaises(ValueError) as why:
+            Library(movies=0, extra_media=[self.clip])
+        self.assertIn("needs video and audio", str(why.exception))
+
+    def test_the_flag_serves_it_with_no_audio_stream_and_no_audio_fields(self):
+        lib = Library(movies=0, extra_media=[self.clip], extra_media_video_only=True)
+        media = lib.items[EXTRA_MEDIA_RK_BASE]["Media"][0]
+        self.assertEqual([s["streamType"] for s in media["Part"][0]["Stream"]], [1])
+        self.assertNotIn("audioCodec", media)
+        self.assertNotIn("audioChannels", media)
+        self.assertEqual(media["container"], "mp4")
+
+    def test_the_flag_needs_extra_media(self):
+        with self.assertRaises(ValueError) as why:
+            Library(movies=0, extra_media_video_only=True)
+        self.assertIn("--extra-media", str(why.exception))
+
+    def test_the_bytes_are_served_with_ranges(self):
+        server, pms = serve(0, movies=0, extra_media=[self.clip], extra_media_video_only=True)
+        try:
+            key = get(pms, f"/library/metadata/{EXTRA_MEDIA_RK_BASE}")["Metadata"][0]["Media"][0]["Part"][0]["key"]
+            req = urllib.request.Request(f"http://127.0.0.1:{server.server_address[1]}{key}",
+                                         headers={"Range": "bytes=0-7"})
+            with urllib.request.urlopen(req) as answer:
+                self.assertEqual(answer.status, 206)
+                self.assertEqual(len(answer.read()), 8)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+@unittest.skipUnless(HAS_FFMPEG_AND_FFPROBE, "no ffmpeg/ffprobe")
+class ExtraMediaSubtitle(unittest.TestCase):
+    """`--extra-media-subtitle N`: the Nth subtitle stream of an `--extra-media` file is the server-selected
+    one (`selected` on it alone), the file's `default` flag untouched: the shape PMS reports when a profile's
+    subtitle preference picks an embedded track, which the app reads as `server-selected subtitle: ...`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = pathlib.Path(cls.tmp.name)
+        for n, text in enumerate(("1\n00:00:00,000 --> 00:00:01,000\nA\n", "1\n00:00:00,000 --> 00:00:01,000\nB\n")):
+            (root / f"s{n}.srt").write_text(text, encoding="utf-8")
+        cls.clip = root / "two-subs.mkv"
+        subprocess.check_call([
+            "ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=size=64x64:rate=24:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-i", str(root / "s0.srt"), "-i", str(root / "s1.srt"),
+            "-map", "0:v", "-map", "1:a", "-map", "2", "-map", "3", "-c:v", "libx264", "-c:a", "aac", "-c:s", "srt",
+            "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=deu",
+            "-disposition:s:0", "0", "-disposition:s:1", "0", "-t", "1", str(cls.clip)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def subs(self, lib):
+        streams = lib.items[EXTRA_MEDIA_RK_BASE]["Media"][0]["Part"][0]["Stream"]
+        return [(s["languageCode"], s["selected"]) for s in streams if s["streamType"] == 3]
+
+    def test_without_the_flag_no_subtitle_is_selected(self):
+        self.assertEqual(self.subs(Library(movies=0, extra_media=[self.clip])), [("eng", False), ("deu", False)])
+
+    def test_the_flag_selects_the_nth_subtitle_and_only_that_one(self):
+        for n, want in ((1, [("eng", True), ("deu", False)]), (2, [("eng", False), ("deu", True)])):
+            with self.subTest(n=n):
+                self.assertEqual(self.subs(Library(movies=0, extra_media=[self.clip], extra_media_subtitle=n)), want)
+
+    def test_an_ordinal_the_file_cannot_satisfy_is_refused_at_startup(self):
+        for bad in (0, -1, 3):
+            with self.subTest(n=bad), self.assertRaises(ValueError):
+                Library(movies=0, extra_media=[self.clip], extra_media_subtitle=bad)
+
+    def test_it_needs_extra_media(self):
+        with self.assertRaises(ValueError):
+            Library(movies=0, extra_media_subtitle=1)
+
 class PartFaults(unittest.TestCase):
     """`--cut-part-after` and `--part-range-answers-200`: opt-in faults on media part bytes, for
     reproducing a direct-play body cut (and a server that ignores Range) against the mock."""
@@ -1516,6 +1680,7 @@ class Enhancement266(unittest.TestCase):
         self.assertEqual(json.loads(body), {
             "refuse_enhancements": True, "ignore_enhancements": False, "refuse_conversions": False,
             "plex_pass": True, "viewer_intro_skip": True, "viewer_credits_skip": True,
+            "allow_media_deletion": False, "refuse_media_deletion": False, "fail_media_deletion": False,
             "subtitle_auto_sync": False, "refuse_subtitle_auto_sync": False})
         self.assertIs(pms.refuse_enhancements, True)
         self.assertIs(pms.ignore_enhancements, False)
@@ -1751,6 +1916,74 @@ class CatalogDetailFields(unittest.TestCase):
         for job in ("Director", "Writer", "Role"):
             self.assertEqual(ep[job], show[job], job)
         self.assertEqual([c["tag"] for c in ep["Role"]], ["A Voice"])
+
+
+@unittest.skipUnless(HAS_DEMO_CACHE, "no derived demo cache (make demo-library) or no ffmpeg/ffprobe")
+class CatalogImageLists(unittest.TestCase):
+    """The demo library's rows carry a PMS-shaped `Image[]`, as a modern PMS sends one with every
+    row. Without it the app reads a row as an older server's and asks the LEGACY
+    `/library/metadata/<rk>/clearLogo` for every title, which this library answers with a 404 for
+    each title in the catalog's `logo_none_approved` (Metropolis, in the Continue Watching deck);
+    the frame dump of the site film fails closed on a failed art request, so the film's render
+    died at its fifth frame on exactly that."""
+    KINDS = ("movie", "show", "season", "episode")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.lib = CatalogLibrary(CATALOG)
+        cls.pms = MockPms(cls.lib)
+        cls.catalog = json.loads(CATALOG.read_text())
+
+    def rows(self):
+        return [it for it in self.lib.items.values() if it["type"] in self.KINDS]
+
+    def title_rk(self, it):
+        """The rating key of the TITLE a row's logo belongs to: a season's or an episode's is its show's."""
+        return {"season": it.get("parentRatingKey"), "episode": it.get("grandparentRatingKey")}.get(
+            it["type"], it["ratingKey"])
+
+    def has_logo(self, it):
+        slug = next(s for s, rk in self.lib.by_slug.items() if str(rk) == str(self.title_rk(it)))
+        rec = next(r for r in self.catalog["movies"] + self.catalog["shows"] if r["id"] == slug)
+        return "logo" in rec
+
+    def test_every_row_carries_the_background_and_a_logo_only_where_its_title_has_one(self):
+        for it in self.rows():
+            with self.subTest(rk=it["ratingKey"], title=it["title"]):
+                images = {i["type"]: i["url"] for i in it["Image"]}
+                self.assertIn("coverPoster", images)
+                self.assertIn("background", images)
+                title = self.title_rk(it)
+                if self.has_logo(it):
+                    self.assertEqual(images["clearLogo"], f"/library/metadata/{title}/clearLogo/{self.lib.now}",
+                                     "a STAMPED path naming the title's key, the show's for a season or an episode")
+                else:
+                    self.assertNotIn("clearLogo", images, "a title without a logo says so by listing none")
+                self.assertEqual("snapshot" in images, it["type"] == "episode")
+
+    def test_the_deck_has_a_list_on_every_row_and_metropolis_lists_no_logo(self):
+        deck = self.lib.continue_watching()
+        self.assertGreater(len(deck), 1)
+        for it in deck:
+            self.assertIn("Image", it, f"{it['title']}: a row with no list gets the legacy logo lookup")
+        metropolis = next(it for it in deck if it["title"] == "Metropolis")
+        self.assertIn("metropolis", self.catalog["logo_none_approved"])
+        self.assertEqual({i["type"] for i in metropolis["Image"]}, {"coverPoster", "background"})
+
+    def test_every_image_a_list_names_is_served(self):
+        for it in self.rows():
+            for image in it["Image"]:
+                with self.subTest(rk=it["ratingKey"], type=image["type"]):
+                    status, content_type, data = self.pms.handle("GET", image["url"])
+                    self.assertEqual(status, 200, image["url"])
+                    self.assertTrue(content_type.startswith("image/") and data)
+
+    def test_the_stamped_logo_is_the_logo_the_unstamped_path_served(self):
+        rk = self.lib.by_slug["sintel"]
+        stamped = self.lib.image(f"/library/metadata/{rk}/clearLogo/{self.lib.now}", 600, 240)
+        self.assertIsNotNone(stamped)
+        self.assertEqual(stamped, self.lib.image(f"/library/metadata/{rk}/clearLogo", 600, 240),
+                         "the logo the film and the stills draw is the same bytes under either path")
 
 
 class DetailFixtures(unittest.TestCase):
@@ -2025,6 +2258,291 @@ class BifStills(unittest.TestCase):
         self.assertIsNone(lib.image("/library/parts/7459/indexes/sd/0", "320", "180"))
 
 
+def png_info(data):
+    """(width, height, colour type) of a PNG, after checking its signature."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", data[:8]
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height, data[25]
+
+
+def png_alphas(data):
+    """The alpha byte of every pixel of an RGBA PNG (filter 0 rows, as the mock writes them)."""
+    width, height, ctype = png_info(data)
+    assert ctype == 6, ctype
+    idat, at = b"", 8
+    while at < len(data):
+        size, tag = struct.unpack(">I4s", data[at:at + 8])
+        if tag == b"IDAT":
+            idat += data[at + 8:at + 8 + size]
+        at += 12 + size
+    raw = zlib.decompress(idat)
+    stride = 1 + width * 4
+    return [raw[y * stride + 1 + x * 4 + 3] for y in range(height) for x in range(width)]
+
+
+def transcode(pms, url, width, height):
+    quoted = urllib.parse.quote(url, safe="")
+    return pms.handle("GET", f"/photo/:/transcode?width={width}&height={height}&minSize=1&url={quoted}")
+
+
+def discover_record(pms, hx):
+    """The Discover stand-in's metadata record of catalog id `hx`."""
+    status, ctype, data = pms.handle("GET", f"/library/metadata/{hx}", b"", {})
+    assert (status, ctype) == (200, "application/json"), (hx, status)
+    return json.loads(data)["MediaContainer"]["Metadata"][0]
+
+
+class CwArtFixture(unittest.TestCase):
+    """`--cw-art-fixture`: the Continue Watching items of the 420x236 card's art paths. Off by default,
+    and then no generated byte moves."""
+
+    CATALOG_ID = re.compile(r"plex://(movie|show)/[0-9a-f]{24}")
+    NAMES = ["North Ridge", "Lumen Drift", "The Quiet Harbour", "Brass Hours", "Tin Lighthouse"]
+
+    def make(self, role="primary"):
+        pms = MockPms(Library(seed=1, movies=12, shows=3, seasons=1, episodes=2))
+        add_cw_art_fixture(pms, role)
+        return pms
+
+    def deck(self, pms):
+        hub = get(pms, "/hubs/continueWatching?count=12")["Hub"][0]
+        return {row.get("grandparentTitle") or row["title"]: row for row in hub["Metadata"]}
+
+    def test_off_by_default_and_the_generated_library_does_not_move(self):
+        plain, fixture = MockPms(Library(seed=1, movies=12, shows=3, seasons=1, episodes=2)), self.make()
+        self.assertEqual(plain.lib.cw_art, {})
+        self.assertNotIn("cw_art", plain.lib.__dict__)
+        self.assertNotIn("cw_extra", plain.lib.__dict__)
+        self.assertEqual([r for r in fixture.lib.continue_watching() if int(r["ratingKey"]) < 940000],
+                         plain.lib.continue_watching())
+        for rk, item in plain.lib.items.items():
+            self.assertEqual(item, fixture.lib.items[rk], rk)
+        self.assertEqual(len(plain.discover.catalog), 16)
+
+    def test_the_five_cards_carry_the_owners_labels_and_head_the_deck(self):
+        pms = self.make()
+        rows = pms.lib.continue_watching()[:5]
+        self.assertEqual([r.get("grandparentTitle") or r["title"] for r in rows], self.NAMES)
+
+        def left(row):
+            return (row["duration"] - row.get("viewOffset", 0)) // 60_000
+
+        deck = self.deck(pms)
+        north = deck["North Ridge"]
+        self.assertEqual((north["parentIndex"], north["index"], left(north)), (2, 4, 38))
+        self.assertEqual(round(100 * north["viewOffset"] / north["duration"]), 60)
+        lumen = deck["Lumen Drift"]
+        self.assertEqual((lumen["type"], left(lumen)), ("movie", 72))  # 1h 12m
+        self.assertEqual(round(100 * lumen["viewOffset"] / lumen["duration"]), 35)
+        harbour = deck["The Quiet Harbour"]
+        self.assertEqual((harbour["parentIndex"], harbour["index"], left(harbour)), (1, 7, 41))
+        brass = deck["Brass Hours"]  # on deck: a new episode, no resume point
+        self.assertEqual((brass["parentIndex"], brass["index"]), (2, 1))
+        self.assertNotIn("viewOffset", brass)
+        self.assertEqual(deck["Tin Lighthouse"]["type"], "movie")
+
+    def test_the_section_hubs_list_them_in_their_own_sections(self):
+        pms = self.make()
+        shows = get(pms, "/hubs/sections/2")["Hub"][0]["Metadata"]
+        movies = get(pms, "/hubs/sections/1")["Hub"][0]["Metadata"]
+        self.assertEqual([r["grandparentTitle"] for r in shows[:3]], ["North Ridge", "The Quiet Harbour", "Brass Hours"])
+        self.assertEqual([r["title"] for r in movies[:2]], ["Lumen Drift", "Tin Lighthouse"])
+
+    def test_catalog_ids_sit_on_the_dedicated_items_only(self):
+        pms = self.make()
+        deck = self.deck(pms)
+        self.assertRegex(deck["Lumen Drift"]["guid"], self.CATALOG_ID)
+        episodes = ("North Ridge", "The Quiet Harbour", "Brass Hours")
+        for name in episodes:
+            # An episode's own guid is no catalog id; its show's is, and is the cover's key.
+            self.assertTrue(deck[name]["guid"].startswith("plex://episode/"), name)
+            self.assertRegex(deck[name]["grandparentGuid"], self.CATALOG_ID)
+            show = get(pms, f"/library/metadata/{deck[name]['grandparentRatingKey']}")["Metadata"][0]
+            self.assertEqual(show["guid"], deck[name]["grandparentGuid"])
+        self.assertEqual(len({deck[n]["grandparentGuid"] for n in episodes}), 3)
+        tin = deck["Tin Lighthouse"]  # the guid-less item
+        self.assertEqual(tin["guid"][:8], "local://")
+        self.assertNotRegex(tin["guid"], self.CATALOG_ID)
+        # Everything else keeps the guid it had: no generated item gained a 24-hex id from the fixture.
+        plain = MockPms(Library(seed=1, movies=12, shows=3, seasons=1, episodes=2))
+        for rk, item in plain.lib.items.items():
+            self.assertEqual(item.get("guid"), pms.lib.items[rk].get("guid"), rk)
+
+    def test_a_fixture_title_is_watchlist_eligible_and_a_blanket_bind_leaves_it(self):
+        pms = self.make()
+        deck = self.deck(pms)
+        guid = deck["Lumen Drift"]["guid"]
+        found = pms.handle("GET", "/library/all?type=1&guid=" + urllib.parse.quote(guid, safe=""), b"", {})
+        self.assertEqual([r["title"] for r in json.loads(found[2])["MediaContainer"]["Metadata"]], ["Lumen Drift"])
+        pms.discover.configure({"guids": "all"}, pms.lib)
+        pms.discover.configure({"episode_shows": "catalog"}, pms.lib)
+        after = self.deck(pms)
+        self.assertEqual(after["Lumen Drift"]["guid"], guid)
+        self.assertEqual(after["Tin Lighthouse"]["guid"], deck["Tin Lighthouse"]["guid"])
+        for name in ("North Ridge", "The Quiet Harbour", "Brass Hours"):
+            self.assertEqual(after[name]["grandparentGuid"], deck[name]["grandparentGuid"])
+
+    def test_the_pms_image_list_names_the_art_each_item_has(self):
+        deck = self.deck(self.make())
+
+        def kinds(row):
+            return {i["type"]: i["url"] for i in row["Image"]}
+
+        north = kinds(deck["North Ridge"])
+        self.assertEqual(set(north), {"coverPoster", "background", "clearLogo", "snapshot"})
+        # An episode names its SHOW's background and clearLogo (the episode's own is the still).
+        self.assertIn(f"/library/metadata/{deck['North Ridge']['grandparentRatingKey']}/clearLogo/", north["clearLogo"])
+        self.assertIn(f"/library/metadata/{deck['North Ridge']['ratingKey']}/", north["snapshot"])
+        self.assertEqual(north["background"], deck["North Ridge"]["art"])
+        lumen = kinds(deck["Lumen Drift"])
+        self.assertEqual(set(lumen), {"coverPoster", "background", "clearLogo", "snapshot"})
+        self.assertRegex(lumen["clearLogo"], r"^/library/metadata/940101/clearLogo/\d+$")  # stamped
+        self.assertNotIn("clearLogo", kinds(deck["Brass Hours"]))  # the title-in-type item has none
+        self.assertIn("clearLogo", kinds(deck["The Quiet Harbour"]))  # the composite item has one
+        self.assertIn("clearLogo", kinds(deck["Tin Lighthouse"]))
+
+    def test_the_art_is_synthetic_png_scaled_like_the_photo_transcoder(self):
+        pms = self.make()
+        deck = self.deck(pms)
+        for name in ("Lumen Drift", "Tin Lighthouse"):
+            status, ctype, data = transcode(pms, deck[name]["art"], 420, 236)
+            self.assertEqual((status, ctype, png_info(data)), (200, "image/png", (420, 236, 2)), name)
+        # A clearLogo asked at 600x240 comes back covering the box at its own 5:1: 1200x240, PNG-alpha.
+        logo_path = {i["type"]: i["url"] for i in deck["Lumen Drift"]["Image"]}["clearLogo"]
+        status, ctype, data = transcode(pms, logo_path, 600, 240)
+        self.assertEqual((status, ctype, png_info(data)), (200, "image/png", (1200, 240, 6)))
+        alphas = png_alphas(data)
+        self.assertEqual(alphas[0], 0)  # transparent corner
+        self.assertIn(255, alphas)  # and an opaque mark
+        # The same bytes direct, by the item's own path.
+        self.assertEqual(pms.handle("GET", logo_path + "?width=600&height=240")[2], data)
+        # A 16:9 snapshot and a 2:3 poster.
+        snap = {i["type"]: i["url"] for i in deck["North Ridge"]["Image"]}["snapshot"]
+        self.assertEqual(png_info(transcode(pms, snap, 420, 236)[2])[:2], (420, 236))
+        self.assertEqual(png_info(transcode(pms, deck["Lumen Drift"]["thumb"], 250, 375)[2])[:2], (250, 375))
+        # Two titles do not share art.
+        self.assertNotEqual(transcode(pms, deck["Lumen Drift"]["art"], 420, 236)[2],
+                            transcode(pms, deck["Tin Lighthouse"]["art"], 420, 236)[2])
+
+    def test_a_title_without_a_clearlogo_answers_404_for_it_direct_and_through_the_transcoder(self):
+        pms = self.make()
+        brass = self.deck(pms)["Brass Hours"]
+        logo = f"/library/metadata/{brass['grandparentRatingKey']}/clearLogo/1700000003"
+        self.assertEqual(pms.handle("GET", logo)[0], 404)
+        self.assertEqual(transcode(pms, logo, 600, 240)[0], 404)
+        # Its background and poster are there.
+        self.assertEqual(transcode(pms, brass["art"], 420, 236)[0], 200)
+        self.assertEqual(transcode(pms, brass["grandparentThumb"], 250, 375)[0], 200)
+
+    def test_a_cover_is_a_gradient_and_its_title_wordmark_and_no_stray_strip_above_it(self):
+        """The fixture's cover once also carried a thin light strip near its top-left corner: on a
+        card it read as a UI element (a dash at the corner of the first Continue Watching tile) that
+        the owner's boards do not have. The title is baked into the lower part; nothing above it is
+        lighter than the gradient can be."""
+        pms = self.make()
+        deck = self.deck(pms)
+        hx = deck["North Ridge"]["grandparentGuid"].rsplit("/", 1)[1]
+        pms.discover.art_base = "http://127.0.0.1:41999"
+        data = pms.handle("GET", f"/_mock/art/{hx}/coverArt.png?width=420&height=236")[2]
+        w, h, channels = png_info(data)
+        self.assertEqual((w, h, channels), (420, 236, 2))
+        idat, at = b"", 8
+        while at < len(data):
+            n, tag = struct.unpack(">I4s", data[at:at + 8])
+            if tag == b"IDAT":
+                idat += data[at + 8:at + 8 + n]
+            at += 12 + n
+        raw = zlib.decompress(idat)
+        stride = 1 + w * 3
+        rows = [raw[y * stride + 1:(y + 1) * stride] for y in range(h)]  # filter 0 rows, RGB
+        top = max(max(row) for row in rows[: h * 2 // 5])
+        self.assertLess(top, 200, "a near-white pixel above the title wordmark: a stray strip on the cover")
+
+    def test_discover_answers_a_cover_for_the_cover_title_at_an_absolute_url_the_mock_serves(self):
+        pms = self.make()
+        pms.discover.art_base = "http://127.0.0.1:41999"
+        deck = self.deck(pms)
+        hx = deck["North Ridge"]["grandparentGuid"].rsplit("/", 1)[1]
+        covers = [i for i in discover_record(pms, hx)["Image"] if i["type"] == "coverArt"]
+        self.assertEqual(len(covers), 1)
+        url = covers[0]["url"]
+        self.assertEqual(url, f"http://127.0.0.1:41999/_mock/art/{hx}/coverArt.png")
+        # The photo transcoder takes it as `url=`, and resolves it to a 16:9 PNG at the box asked.
+        status, ctype, data = transcode(pms, url, 420, 236)
+        self.assertEqual((status, ctype, png_info(data)), (200, "image/png", (420, 236, 2)))
+        # It is also fetchable directly, the same bytes; and it differs from the same title's background.
+        self.assertEqual(pms.handle("GET", f"/_mock/art/{hx}/coverArt.png?width=420&height=236")[2], data)
+        self.assertNotEqual(transcode(pms, deck["North Ridge"]["art"], 420, 236)[2], data)
+        # The film's record carries one too, under its own catalog id.
+        lumen = deck["Lumen Drift"]["guid"].rsplit("/", 1)[1]
+        self.assertTrue(any(i["type"] == "coverArt" for i in discover_record(pms, lumen)["Image"]))
+
+    def test_discover_answers_no_cover_in_two_shapes_and_none_for_the_guidless_item(self):
+        pms = self.make()
+        deck = self.deck(pms)
+        harbour = deck["The Quiet Harbour"]["grandparentGuid"].rsplit("/", 1)[1]
+        record = discover_record(pms, harbour)
+        self.assertTrue(record["Image"])  # a body with an Image[]...
+        self.assertNotIn("coverArt", [i["type"] for i in record["Image"]])  # ...and no cover in it
+        self.assertEqual(pms.handle("GET", f"/_mock/art/{harbour}/coverArt.png")[0], 404)
+        brass = deck["Brass Hours"]["grandparentGuid"].rsplit("/", 1)[1]
+        self.assertNotIn("Image", discover_record(pms, brass))  # a body with no Image key at all
+        self.assertEqual(transcode(pms, f"http://127.0.0.1:1/_mock/art/{brass}/coverArt.png", 420, 236)[0], 404)
+        # Tin Lighthouse has no catalog id, so there is nothing to read.
+        self.assertIsNone(pms.discover.by_hex(deck["Tin Lighthouse"]["guid"].rsplit("/", 1)[1]))
+        self.assertEqual(pms.handle("GET", "/_mock/art/" + "0" * 24 + "/coverArt.png")[0], 404)
+
+    def test_the_twin_server_holds_only_the_shared_title_under_its_own_rating_key(self):
+        twin = self.make("twin")
+        rows = [r for r in twin.lib.continue_watching() if int(r["ratingKey"]) >= 940000]
+        self.assertEqual([r["title"] for r in rows], ["Lumen Drift"])
+        mine = self.deck(self.make())["Lumen Drift"]
+        self.assertEqual(mine["guid"], rows[0]["guid"])
+        self.assertNotEqual(mine["ratingKey"], rows[0]["ratingKey"])
+        self.assertEqual(rows[0]["ratingKey"], "949001")
+        self.assertEqual(transcode(twin, rows[0]["art"], 420, 236)[0], 200)
+
+    def test_one_signed_in_account_lists_both_servers_over_the_real_http_handler(self):
+        twin_server, twin = serve(0, seed=2, movies=0, shows=1, seasons=1, episodes=1, cw_art_fixture="twin")
+        server, pms = serve(0, seed=1, movies=4, shows=1, seasons=1, episodes=1, cw_art_fixture="primary",
+                            cw_art_twin=[twin_server.server_address[1]])
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            with urllib.request.urlopen(base + "/api/v2/resources", timeout=5) as response:
+                resources = json.load(response)
+            self.assertEqual([r["clientIdentifier"] for r in resources], [pms.lib.machine, twin.lib.machine])
+            self.assertNotEqual(pms.lib.machine, twin.lib.machine)
+            self.assertEqual(resources[1]["connections"][0]["port"], twin_server.server_address[1])
+            # The cover's url names the primary's own listener, and it answers over HTTP.
+            hx = self.deck(pms)["North Ridge"]["grandparentGuid"].rsplit("/", 1)[1]
+            with urllib.request.urlopen(base + f"/library/metadata/{hx}", timeout=5) as response:
+                url = json.load(response)["MediaContainer"]["Metadata"][0]["Image"][0]["url"]
+            self.assertTrue(url.startswith(base + "/_mock/art/"), url)
+            with urllib.request.urlopen(url, timeout=5) as response:
+                self.assertEqual(png_info(response.read())[:2], (1280, 720))
+            # A twin that is not there leaves one server.
+            twin_server.shutdown()
+            twin_server.server_close()
+            with urllib.request.urlopen(base + "/api/v2/resources", timeout=5) as response:
+                self.assertEqual(len(json.load(response)), 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    @unittest.skipUnless(HAS_DEMO_CACHE, "no derived demo cache (make demo-library) or no ffmpeg/ffprobe")
+    def test_the_demo_catalog_takes_the_fixture_too_and_keeps_its_own_guids(self):
+        plain = MockPms(CatalogLibrary(CATALOG))
+        pms = MockPms(CatalogLibrary(CATALOG))
+        add_cw_art_fixture(pms)
+        deck = self.deck(pms)
+        self.assertEqual(list(deck)[:5], self.NAMES)
+        self.assertRegex(deck["Lumen Drift"]["guid"], self.CATALOG_ID)
+        for rk, item in plain.lib.items.items():
+            self.assertEqual(item["guid"], pms.lib.items[rk]["guid"], rk)
+            self.assertNotRegex(item["guid"], self.CATALOG_ID)
+        self.assertEqual(transcode(pms, deck["Lumen Drift"]["art"], 420, 236)[0], 200)
+
+
 class PmsAudioVocabulary(unittest.TestCase):
     """The mock speaks PMS's codec names, not FFmpeg's: DTS is `dca` on the wire."""
 
@@ -2038,6 +2556,55 @@ class PmsAudioVocabulary(unittest.TestCase):
         media = Library(movies=1)._media(__import__("random").Random(1), 5, 50, 1000, acodec="dts")[0]
         self.assertEqual(media["audioCodec"], "dca")
         self.assertEqual(media["Part"][0]["Stream"][1]["codec"], "dca")
+
+
+class MediaDeletionTests(unittest.TestCase):
+    def setUp(self):
+        self.pms = MockPms(Library(movies=3, shows=2, seasons=2, episodes=3, multi_version=True))
+        self.pms.allow_media_deletion = True
+
+    def delete(self, key):
+        return self.pms.handle("DELETE", f"/library/metadata/{key}")[0]
+
+    def item(self, kind):
+        return next((k, v) for k, v in self.pms.lib.items.items() if v["type"] == kind)
+
+    def test_delete_movie_removes_all_versions_and_keeps_other_movies(self):
+        key, movie = self.item("movie")
+        controls = {k for k, v in self.pms.lib.items.items() if v["type"] == "movie" and k != key}
+        self.assertEqual(self.delete(key), 200)
+        self.assertNotIn(key, self.pms.lib.items)
+        self.assertTrue(controls <= self.pms.lib.items.keys())
+        self.assertEqual(self.delete(key), 404)
+        self.assertEqual(len(self.pms.writes), 1)
+
+    def test_delete_episode_keeps_its_siblings(self):
+        key, episode = self.item("episode")
+        siblings = {k for k, v in self.pms.lib.items.items() if v.get("parentRatingKey") == episode["parentRatingKey"] and k != key}
+        self.assertEqual(self.delete(key), 200)
+        self.assertNotIn(key, self.pms.lib.items)
+        self.assertTrue(siblings <= self.pms.lib.items.keys())
+
+    def test_delete_season_and_show_are_scoped_to_their_descendants(self):
+        for kind in ("season", "show"):
+            with self.subTest(kind=kind):
+                self.setUp()
+                key, item = self.item(kind)
+                before = dict(self.pms.lib.items)
+                self.assertEqual(self.delete(key), 200)
+                self.assertNotIn(key, self.pms.lib.items)
+                for other, row in before.items():
+                    descendant = row.get("parentRatingKey") == item["ratingKey"] or (kind == "show" and row.get("grandparentRatingKey") == item["ratingKey"])
+                    self.assertEqual(other in self.pms.lib.items, other != key and not descendant)
+
+    def test_permission_and_server_failures_preserve_media(self):
+        key, _ = self.item("movie")
+        for setting, status in (("refuse_media_deletion", 403), ("fail_media_deletion", 503)):
+            setattr(self.pms, setting, True)
+            self.assertEqual(self.delete(key), status)
+            self.assertIn(key, self.pms.lib.items)
+            setattr(self.pms, setting, False)
+        self.assertEqual(self.pms.writes, [])
 
 
 if __name__ == "__main__":

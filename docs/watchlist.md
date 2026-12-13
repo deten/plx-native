@@ -26,6 +26,10 @@ catalog id name the same film in two unrelated id spaces; the only join between 
 Layers: `data` names `plx_plex` and below, never `net` or `media`; screens never name a sibling
 screen or the app; the application owns the pulse and the routes (`docs/module-layers.md`).
 
+Holding OK on a title in the full Filmography table opens a single **Add to Watchlist** action.
+The menu captures the credit's Discover catalog ID, so it also works without a library copy.
+Adding an already listed title is idempotent. A credit without a valid catalog ID offers no menu.
+
 ## Wire facts (redacted: no ids, tokens or addresses)
 
 Measured with a restricted managed profile's own token; nothing was written to a household account
@@ -113,7 +117,8 @@ would, unless it carries the owner's `PLX_WATCHLIST_LIVE_OWNER=1` prefix.
 A Watchlist row is a Discover guid. To play it, the app asks each Reachable server whether it holds
 that guid: `Client::find_by_guids(kind, guids)` issues one
 `GET /library/all?type=T&guid=a,b,c` per chunk of at most **40** guids per server per kind (`T` 1 for a
-movie, 2 for a show). Only the primary `plex://` guid matches (`imdb://` and `tmdb://` answer 0), the
+movie, 2 for a show). The server matches the primary guid by prefix, a legacy agent's included
+([pms-api.md](pms-api.md)), and `imdb://` and `tmdb://` answer 0; this lookup sends only `plex://` guids. The
 guids are percent-encoded individually and joined with a literal comma (a repeated `guid=` param keeps
 only the last), and a guid the server lacks is silently absent. An error is "could not ask" and is
 never read as "absent". See `docs/pms-api.md` for the request.
@@ -125,7 +130,7 @@ copy a tile opens is chosen current server first, then owned, then shared, Reach
 **The other direction.** A `PmsMovie` carries `guid` and `show_guid` (an episode's `grandparentGuid`, a season's `parentGuid`: the server sends a season no `grandparentGuid`),
 each decoded once to `[u8; 12]`. The Detail and Home hero discs and the hold-menu rows use them to name the catalog
 id. `resolve_catalog_hex(known, fetch)` (`plex/models.rs`) is the helper for a row that lacks one: it
-fetches `client.metadata(rk or show_rk).guid` only when the id is not already known. A hold-menu card
+fetches `client.metadata_background(rk or show_rk).guid` only when the id is not already known. A hold-menu card
 whose row carries no guid asks for it (`WatchlistStore::want_hex`, a worker reading the item's own
 server record, an episode's SHOW record): the menu being opened omits the row, the next one offers it
 once the record named a portable id (tests in `app/watchlist_press_tests.rs`). The Detail disc reads
@@ -171,8 +176,9 @@ this id lives on another service with another token). `IntentLedger`:
 outline when off the list, filled when on; the fill rises from the bottom with a 3 px ribbon drop on a
 flip, not on the first answer). It exists only for an item whose guid is `plex://movie|show/<hex>`
 (`HeroSet::watchlist`).
-The **Home hero** carries the same disc, second after Play/Resume and before Info (Play, disc, Info, with
-`HERO_CTRL_GAP` = `CONTROL_GAP`, 20 px, between controls; the 12 px `HERO_ICON_GAP` is inside the Play pill). It is present when the hero row stands for a title
+The **Home hero** carries the same disc, second after Play/Resume and before Info (Play, disc, Info, laid out by
+`hero_layout::flat_row` with one `CONTROL_GAP`, 20 px, between controls (the billboard's pager follows Info in the same row, 40 px after it: the gap and the dots group's own 20 px margin);
+the 12 px `HERO_ICON_GAP` is inside the Play pill). It is present when the hero row stands for a title
 (`PmsMovie::watchlist_subject`: a movie or show itself, a season or episode its SHOW, "Add Show"
 semantics) with a known id. The application feeds it the membership of the title the hero shows
 (`HomeScreen::watchlist_hex` / `set_watchlist`, `app::watchlist::catalog_feed`); it flips only on a real
@@ -191,9 +197,11 @@ open. The plan's `{hex}` keying for all three is not implemented; the owner has 
 the difference. The Remove row's wording is `Remove Show...` for an episode (plan 1.8), not the
 brief's `Remove Show from Watchlist`.
 
-**plex.tv unreachable.** The page shows the full-screen read-out with Retry (a populated list is never
-blanked). Detail, Home hero and catalog controls draw the outline face when membership is unknown, the item-menu
-row is omitted when there is no face to offer, and a press flips then reverts. Reproduce with
+**plex.tv unreachable.** With no list landed, the page shows the full-screen read-out with Retry. A list that
+has landed, populated or empty, is never blanked: an empty Watchlist keeps its empty read-out and its item-menu
+rows. Detail, Home hero and catalog controls draw the outline face when membership is unknown.
+Membership-aware menus omit the Watchlist row without a face. Filmography offers its idempotent
+Add action whenever the credit has a valid catalog ID. A refused press flips then reverts. Reproduce with
 `/tmp/plxnative-nowan` or the failing-closure tests.
 
 **The count (Q7, decided: option D; reshaped onto the Library's header row).** The page header is the
@@ -224,13 +232,13 @@ panel is as wide as its longest label or as the control's focused pill, whicheve
 **The grid and its captions follow the Library.** Six columns of 250 x 375 posters from x 96, 285
 apart (the last column ends on the row's right text edge, x 1771), the first row at y 244, a focused
 row below the first resting at y 244 too. The caption under a poster is the global Under posters setting (Settings >
-Libraries; `plx_ui::caption_policy`): the Title switch (default off) and the Details picker, and only
+Libraries; `plx_ui::caption_policy`): the Title switch (default off) and the Movie / TV show details pickers (each a set of up to four ticked parts, shown in a fixed order), and only
 the focused row opens its band (0 / 80 / 112 px). A Watchlist row itself carries a title, a year and a
 kind; the rest of what a caption words is the matched copy's, as the guid lookup's row said it
 (`ListingFacts`, `app/watchlist.rs`), so a playable title reads like any poster ("2001 · 1h 40m",
 "Drama", "4K · HDR", "PG-13 · 7.8", "2019 · 3 seasons") and a title with no copy falls to its year (or,
 under a picker the row has nothing for, to its kind). An unplayable title's state sentence ("Coming soon", "Not on your servers", "Server
-offline") takes the details line whatever the picker shows, except Nothing, which shows no line at all.
+offline") takes the details line whatever the pickers show, an empty set included (the status words are the tile's own; the band opens one line for them under an empty set, and an available title with no ticked part has an empty second line there).
 A focused row below the first rests with its posters at the first row's y, 244 (`GridSpec::resting`,
 `poster_grid::rest_scroll`: the Library's rule, one function for both pages), and the last rows of a
 long list rest lower because the document's end holds them. So the first scrolled rest is a whole row
@@ -257,10 +265,12 @@ loaded yet (a matched copy whose facts have not arrived) leaves the wash on its 
 the flat surface is for a page that has no key and for a title that has none.
 
 **The menus' glass (DS6).** The Sort & Filter panel and the hold menu are glass on frozen ground
-(`ui::popover_glass`): the panel's body shows the modal dim's latched field and its rim refracts the
-host snapshot taken once when the hold menu opened (the Sort & Filter panel's is retaken once when the
-reflow a click started has stopped, below), with the frame's dim applied to both. Nothing behind
-the hold menu is re-rendered or re-blurred while it opens, stands or closes, and the page under it
+(`ui::popover_glass`): the panel's body is a frost of the page (one blur of the host snapshot with the
+modal dim baked in, built once per snapshot; the modal dim's latched field is the fallback body) and
+its rim refracts the host snapshot taken once when the hold menu opened, with the frame's dim applied
+to the rim's snapshot at composite. The Sort & Filter panel's snapshot is retaken once when the
+reflow a click started has stopped (below), and its frost is rebuilt once after that retake. Nothing
+behind the hold menu is re-rendered while it opens, stands or closes, and the page under it
 does not move until it has let go (the Remove landing above). **The Sort & Filter menu shows each
 click**: its value reaches the grid at once and the cards reflow under the open panel (a card that
 changes slot in its row slides, one that changes row crossfades, the longest mover on top, a new
@@ -322,8 +332,10 @@ What the PMS notification feed (`docs/pms-api.md` section 9) does and does not c
   `filters=playing,timeline`; a finished movie or show create or delete (`TimelineEntry` state 5 with no `metadataState`, and
   state 9, which is UNVERIFIED: no delete has been captured) owes the Watchlist one re-match of that server (`stores::notify_map`, plan §1.11 B(a)):
   a delete of the item a tile is matched to asks again about that guid, a create asks again about the
-  titles of that kind the server was not seen to hold (40 guids to a request). It is made at most once
-  per quiet-refetch spacing per server and kind, only once the list has loaded and only when a re-read
+  titles of that kind the server was not seen to hold (40 guids to a request). It is made once the
+  server's feed has gone quiet (no library entry for 10 s, or 60 s since the oldest unspent one, so a
+  scan that never stops still refreshes about once a minute; #1458), at most once per quiet-refetch
+  spacing per server and kind, only once the list has loaded and only when a re-read
   is allowed, and the tile flips when the answer lands, with the page open or not. A feed that came back
   after a gap re-asks the server's titles whole. The `timeline` frame shape was captured from an owned server
   (`docs/pms-api.md` section 9, with the measured frame rates); this path is tested against frames

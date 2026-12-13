@@ -15,8 +15,9 @@
 //! A-Z; a multi-track language there drills in again to [`TrackPage::Language`], its tracks
 //! ranked); and a headerless section holds Timing and Style. That
 //! grouping is a pure DATA model, `metadata::sub_layout` (host-tested without a
-//! `PlaybackSession`/`MetadataView` fixture); this module only turns it into `TableView` sections
-//! ([`table_form`]) and answers focus/OK by the focused row's [`TrackRow`] identity. "Yours" is
+//! `PlaybackSession`/`MetadataView` fixture); `appkit::track_rows` turns it into the
+//! page's rows (the same builders Detail's Audio & Subtitles pages use), this module builds the facts of the playback
+//! they read and answers focus/OK by the focused row's [`TrackRow`] identity. "Yours" is
 //! the pref language (if the play resolved under one), the playing audio's language, and the
 //! current subtitle's own language, in that order (`route::cur_sub_pref_lang`, carried in by
 //! `screens::player::overlay`).
@@ -58,27 +59,42 @@
 //! pick in either tab commits its descriptor with the track ([`TrackCommit`]'s `memo`), which the
 //! app's `commit_track` hands to `route::commit_audio_pick`, and for the two subtitle arms to
 //! `route::commit_subtitle_and_sidecar` / `commit_forced_only_and_sidecar` (the pick commit plus its
-//! sidecar select or deselect); the `*_pick` commits write it to
-//! the show's track memory when the route accepted the pick, and the next episode's plan reads it
-//! back. When the memory chose a subtitle for this play and the route can show none of it (a copy
+//! sidecar select or deselect); the `*_pick` commits write a natively or in-place applied pick to
+//! the show's track memory at once, a pick that rides a server rebuild when its claim is accepted
+//! (and not when the server refuses it, #1522), and the next episode's plan reads it back. When the memory chose a subtitle for this play and the route can show none of it (a copy
 //! remux the app cannot draw), Off is on screen, so the first group closes with one inert
-//! reason ([`table_form`]'s `memory_note`, `route::cur_memory_note`), absent everywhere else.
+//! reason ([`track_rows::SubtitleRoute::memory_note`], `route::cur_memory_note`), absent everywhere else.
 //!
 //! **Style is a drill-in, and the Subtitles tab is a page stack** (`docs/player-submenus.md`). The
-//! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose Size, Position and Color rows
+//! Style row is a [`RowKind::Nav`] onto [`TrackPage::Style`], whose Size, Position, Color and Font rows
 //! each read out their current value and push a picker page ([`TrackPage::Picker`]) of
-//! [`RowKind::Choice`] rows with the current rung checked. A push remembers the opener's id and the
+//! [`RowKind::Choice`] rows with the current rung checked: the named sizes, the three named positions,
+//! the colours and the fonts. A size or position set on Settings' subtitle style page that is none of
+//! the named ones is one more rung, its px, checked. Under them the Style editor row (a
+//! [`RowKind::Button`], [`TrackOk::OpenStyle`]) hands the viewer to that page, for a value between the
+//! rungs and the aspect-ratio previews. A push remembers the opener's id and the
 //! scroll ([`page_stack::Saved`]); a pop ([`TrackMenuState::pop`], LEFT or BACK, or a click on the title band,
 //! whose pointer-only stop is [`TITLE_KEY`]) restores both, so focus returns to the row that opened
 //! the page by id. OK or RIGHT on a Nav row pushes ([`TrackMenuState::on_right`]); LEFT on the root
 //! is still the tab switch and BACK on the root dismisses. Every page opens on an explicit id
-//! ([`TrackMenuState::page_initial`]). A picker pick commits live and leaves the panel and page
+//! (a [`Page`]'s `initial`, [`TrackCore::build_page`]). A picker pick commits live and leaves the panel and page
 //! open ([`TrackOk::Commit`]'s `keep_open`), so a run of picks is felt at once.
 //!
 //! **What Style can reach depends on the active renderer** ([`SubRenderer`]): only the client's
-//! plain-text caption follows Size and Position, so under an image (PGS/VobSub) or native ASS/SSA
-//! subtitle those two rows are dim, focusable and inert, with a separate note each. Color stays
-//! live under every renderer: the subtitle ink tints bitmaps and ASS alike. Size and Position are
+//! plain-text caption follows Size, Position and Font, so under an image (PGS/VobSub) or native ASS/SSA
+//! subtitle those three rows are dim, focusable and inert, with a separate note each. Color stays
+//! pickable under every renderer: a gray tints any of them (the bitmap tint,
+//! `player_hud::subtitle_tint`); Yellow is the colour of a synthesized text header and of the
+//! client's own drawn text, and in an authored ASS/SSA script it replaces the pure-white primary of
+//! every style that has one (`plx_media::player::ass_ink`). Whether the pick's colours reach the
+//! active subtitle is ONE media fact, `plx_media::player::subtitle_takes_colour` (a picture: never;
+//! text: always; ASS/SSA: when the header that reaches libass has a white-primary style), a pure read of
+//! the session (the header's half is a value of its readout that the app delivers once a tick,
+//! `player::deliver_subtitle_ink`: the menu reads no subtitle registry), taken into
+//! [`SubSig`] and [`TrackMenuState::takes_colour`]. Where it is false the Color picker shows the Yellow
+//! rung DISABLED (the shared disabled row: dim, focusable, inert; the grays stay live), with the reason
+//! as the page's note and on the Style page ("gray only dims"), and a stored Yellow pick stays the
+//! checked rung and the saved preference: the menu never rewrites the pick. Size and Position are
 //! persisted by `route::select_subtitle_size` / `select_subtitle_position` and Color by
 //! `player::set_subtitle_tone`: all three are one call into the one write door (`route::choose`,
 //! `How::Optimistic`: live value first, the durable write second, never republished).
@@ -100,24 +116,18 @@
 //! offered list) pops to the root ([`TrackMenuState::pages_hold`]); a language page that drops to a
 //! single track stays open, and popping it lands on that track's direct row.
 use plx_data::metadata;
-use plx_data::metadata::sub_layout::{self, LangId, OtherLang, RowBadge, RowTarget, SubHeader, SubModel, SubRow, SubTrack};
-use plx_data::metadata::track_label;
-use plx_plex::plex::session::{SubtitlePosition, SubtitleSize, SubtitleTone};
-use plx_ui::frame::Budget;
+use plx_data::metadata::sub_layout::{self, LangId, OtherLang, RowTarget, SubModel, SubRow};
+use plx_plex::plex::session::{SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
+use plx_ui::a11y::{A11y, A11yPath};
 use plx_ui::geom::IndexElem;
-use plx_machine::machine::{Canon, Cx, EntryId, FocusKey, GroupId, Host, Measure};
-use plx_ui::popover::Popover;
-use plx_ui::screen::{At, Dir, DrawFrame, Focusable, GroupSpec, Part, Placed, Step};
-use plx_ui::form::{Activation, Form, FormId, FormSection, FormTable, RowKey, RowKind};
-use plx_ui::page_stack::{
-    self, popover_group_of, popover_groups, popover_neighbour, popover_place,
-    popover_register_stops, popover_seat, PageStack, PopoverPanel,
-};
-use plx_ui::panel_motion::PanelMotion;
-use plx_ui::table::{Badge, Row, Section, TableView};
+use plx_machine::machine::{Canon, GroupId};
+use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
+use plx_ui::menu::{Class, Event, Host, Menu, Motion, Out, Page, Shade, Stack, State};
+use crate::track_rows::{self, AudioMark, AudioRoute, Dsp, SubState, SubtitleRoute, TrackCx, TrackPageOf};
+use plx_ui::page_stack::{popover_a11y, popover_a11y_elems, TITLE_KEY};
+use plx_ui::table::{Badge, Row};
 use plx_ui::table_screen::BAND_BASE;
-use plx_ui::theme;
-use plx_ui::{Painter, Rect};
+use plx_ui::Rect;
 use std::os::raw::c_int;
 
 
@@ -163,7 +173,11 @@ pub enum TrackRow {
     /// Style page: the drill-in to one field's picker ([`TrackPage::Picker`]); reads out the
     /// field's current value.
     OpenField(StyleField),
-    /// A picker page's choice: the field and the rung's index on that field's ladder.
+    /// Style page: the Style editor button, under the fields: opens Settings' subtitle style page
+    /// ([`TrackOk::OpenStyle`]).
+    StyleEditor,
+    /// A picker page's choice: the field and the rung's index on that field's ladder
+    /// ([`StyleField::rungs`]); one past the last is the current value when it is none of the rungs.
     Choice(StyleField, usize),
     /// The Search for subtitles drill-in on the Subtitles root ([`TrackPage::Search`]). Present only
     /// when the host offers a search ([`TrackMenuState::set_search`]).
@@ -203,39 +217,54 @@ pub enum StyleField {
     Size,
     Position,
     Color,
+    Font,
 }
 
 impl StyleField {
-    pub const ALL: [StyleField; 3] = [StyleField::Size, StyleField::Position, StyleField::Color];
+    pub const ALL: [StyleField; 4] = [StyleField::Size, StyleField::Position, StyleField::Color, StyleField::Font];
 
     fn ordinal(self) -> u32 {
         self as u32
     }
 
+    /// The field's name in the menu's accessibility ids ([`TrackRow::a11y_path`]).
+    fn a11y_name(self) -> &'static str {
+        match self {
+            Self::Size => "size",
+            Self::Position => "position",
+            Self::Color => "color",
+            Self::Font => "font",
+        }
+    }
+
     fn label(self) -> &'static str {
-        use plx_platform::i18n::msg;
+        use plx_os::i18n::msg;
         match self {
             Self::Size => msg::widgets_tracks_style_size(),
             Self::Position => msg::widgets_tracks_style_position(),
             Self::Color => msg::widgets_tracks_color(),
+            Self::Font => msg::widgets_tracks_style_font(),
         }
     }
 
-    /// How many rungs this field's ladder has.
+    /// How many named rungs this field's picker lists: the five named sizes, the three named
+    /// positions, every colour and every font.
     fn rungs(self) -> usize {
         match self {
             Self::Size => SubtitleSize::LADDER.len(),
-            Self::Position => SubtitlePosition::LADDER.len(),
+            Self::Position => SubtitlePosition::PRESETS.len(),
             Self::Color => SubtitleTone::LADDER.len(),
+            Self::Font => SubtitleFont::LADDER.len(),
         }
     }
 
-    /// The localized name of rung `i` of this field's ladder.
-    fn rung_label(self, i: usize) -> &'static str {
+    /// The localized name of named rung `i` of this field.
+    fn rung_label(self, i: usize) -> String {
         match self {
             Self::Size => subtitle_size_label(SubtitleSize::from_index(i as u8)),
-            Self::Position => subtitle_position_label(SubtitlePosition::from_index(i as u8)),
-            Self::Color => tone_label(SubtitleTone::from_index(i as u8)),
+            Self::Position => subtitle_position_label(SubtitlePosition::PRESETS.get(i).copied().unwrap_or_default()),
+            Self::Color => subtitle_tone_label(SubtitleTone::from_index(i as u8)).into(),
+            Self::Font => subtitle_font_label(SubtitleFont::from_index(i as u8)).into(),
         }
     }
 }
@@ -244,7 +273,8 @@ impl StyleField {
 /// page stack, not a value of this type (`docs/player-submenus.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrackPage {
-    /// Size, Position and Color, each a drill-in showing its current value.
+    /// Size, Position, Color and Font, each a drill-in showing its current value, then the Style editor
+    /// row ([`TrackRow::StyleEditor`]), which opens Settings' subtitle style page.
     Style,
     /// One field's picker: a checked [`TrackRow::Choice`] per rung.
     Picker(StyleField),
@@ -261,21 +291,6 @@ pub enum TrackPage {
 }
 
 impl TrackPage {
-    /// The title band's text; a language page is titled by its language (`other` is the page
-    /// model, [`TrackMenuState::other`]).
-    fn title(self, other: &[OtherLang]) -> String {
-        match self {
-            Self::Style => plx_platform::i18n::msg::widgets_tracks_style().to_string(),
-            Self::Picker(field) => field.label().to_string(),
-            Self::OtherLanguages => plx_platform::i18n::msg::widgets_tracks_other_languages().to_string(),
-            Self::Language(stream) => {
-                other.iter().find(|o| o.id.stream == stream).map(|o| o.name.clone()).unwrap_or_default()
-            }
-            Self::Search => plx_platform::i18n::msg::widgets_tracks_search_open().to_string(),
-            Self::SearchLanguage => plx_platform::i18n::msg::widgets_tracks_search_language().to_string(),
-        }
-    }
-
     /// A stable small number for the replay canon. Never reordered: recordings hash it.
     fn code(self) -> u32 {
         match self {
@@ -310,6 +325,7 @@ impl FormId for TrackRow {
             TrackRow::Style => 0x0005_0001,
             TrackRow::AutoSync => 0x0005_0002,
             TrackRow::OpenField(f) => 0x0006_0000 + f.ordinal(),
+            TrackRow::StyleEditor => 0x0006_0100,
             TrackRow::Choice(f, i) => rung(f, i),
             TrackRow::OpenOther => 0x0008_0000,
             TrackRow::OpenLang(lang) => 0x0009_0000 + (lang.slot as u32).min(0xFFFF),
@@ -319,6 +335,68 @@ impl FormId for TrackRow {
             TrackRow::SearchHit(i) => 0x000C_0000 + (i as u32).min(0xFFFF),
             TrackRow::LangChoice(i) => 0x000D_0000 + (i as u32).min(0xFFFF),
         })
+    }
+}
+
+impl TrackRow {
+    /// **Does a press of this row WRITE to the playing title on the server?** A track pick selects the part's streams on
+    /// the PMS (`route`'s `select_streams`, `PUT /library/parts/{id}`: the transcoder encodes the SELECTED audio and burns
+    /// the SELECTED subtitle) and a search result installs its subtitle on the item (`PUT /library/metadata/{rk}/subtitles`),
+    /// so the overlay screen names the title playing on those rows (the harness's `press ... --rk`). Every other row
+    /// opens a page, picks a local setting (Style, Timing, Auto-sync, the search language) or reconfigures the live stream (Boost
+    /// dialog, Normalize loudness) and writes nothing of the title's. An exhaustive match, so a new row cannot compile
+    /// without the decision.
+    pub fn writes_title(&self) -> bool {
+        match *self {
+            TrackRow::Audio(_) | TrackRow::SubOff | TrackRow::SubForcedOnly | TrackRow::Sub(_) | TrackRow::SearchHit(_) => true,
+            TrackRow::Boost
+            | TrackRow::Loudness
+            | TrackRow::Timing
+            | TrackRow::Style
+            | TrackRow::AutoSync
+            | TrackRow::OpenOther
+            | TrackRow::OpenLang(_)
+            | TrackRow::OpenField(_)
+            | TrackRow::StyleEditor
+            | TrackRow::Choice(..)
+            | TrackRow::OpenSearch
+            | TrackRow::SearchLang
+            | TrackRow::SearchRetry
+            | TrackRow::LangChoice(_) => false,
+        }
+    }
+
+    /// **The row's name in the menu's accessibility ids** (`plx_ui::a11y`), relative to the menu:
+    /// what the row IS, and the index it already carries when it is one of a list (`audio.<i>`,
+    /// `sub.<i>`, `hit.<i>`, `lang.<slot>`, `language.<i>`). A singleton is its word: `boost`,
+    /// `loudness`, `off`, `forced`, `timing`, `style`, `auto_sync`, `other`, `search`, `search_language`, `retry`.
+    /// The Style page's drill-ins are `field.<size|position|color|font>`, its editor button
+    /// `style_editor`, and a picker's rungs `<field>.<rung>`. A page shows one of these sets at a time, so no two rows of a view share
+    /// an id. An exhaustive match, so a new row cannot compile without a name, as it cannot without
+    /// a focus key ([`FormId::key`]).
+    fn a11y_path(&self) -> A11yPath {
+        let path = A11yPath::new();
+        match *self {
+            TrackRow::Audio(i) => path.name("audio").index(i),
+            TrackRow::Boost => path.name("boost"),
+            TrackRow::Loudness => path.name("loudness"),
+            TrackRow::SubOff => path.name("off"),
+            TrackRow::SubForcedOnly => path.name("forced"),
+            TrackRow::Sub(i) => path.name("sub").index(i),
+            TrackRow::Timing => path.name("timing"),
+            TrackRow::Style => path.name("style"),
+            TrackRow::AutoSync => path.name("auto_sync"),
+            TrackRow::OpenField(field) => path.name("field").name(field.a11y_name()),
+            TrackRow::StyleEditor => path.name("style_editor"),
+            TrackRow::Choice(field, i) => path.name(field.a11y_name()).index(i),
+            TrackRow::OpenOther => path.name("other"),
+            TrackRow::OpenLang(lang) => path.name("lang").index(lang.slot),
+            TrackRow::OpenSearch => path.name("search"),
+            TrackRow::SearchLang => path.name("search_language"),
+            TrackRow::SearchRetry => path.name("retry"),
+            TrackRow::SearchHit(i) => path.name("hit").index(i),
+            TrackRow::LangChoice(i) => path.name("language").index(i),
+        }
     }
 }
 
@@ -341,48 +419,14 @@ type EnhState = (
 /// every page and never flips under a viewer who pushes one. A server-length list (audio dubs,
 /// subtitle tracks) may be taller and scrolls inside the panel. Classic's room above its row is
 /// 710, which this stays under, so classic always opens upward. `pub(crate)` because the HUD lint
-/// places this menu with it (`hud_format::lint_menus`, M2), through [`place_panel`].
+/// places this menu with it (`hud_format::lint_menus`, M2), through [`plx_ui::popover::anchor_panel`].
 pub(crate) const NEED_H: f32 = 600.0;
-
-/// **The one call of the shared placer for this menu**: a panel of `size` beside `anchor`, on the side
-/// [`NEED_H`] decides, `PLAYER_MENU_GAP` away, inside `SAFE`. The live panel ([`table_natural`]), the
-/// overscan audit ([`overscan_rects`]) and the HUD lint (`hud_format::lint_menus`) all place through
-/// it, so none can drift from another.
-pub(crate) fn place_panel(anchor: Rect, size: (f32, f32)) -> plx_ui::popover::Anchored {
-    plx_ui::popover::anchor_panel(
-        anchor,
-        size,
-        NEED_H,
-        theme::layout::PLAYER_MENU_GAP,
-        plx_ui::popover::Placement::PLAYER_MENU,
-    )
-}
-
-/// **A tab root's natural panel**, placed beside `anchor` — the layout of `table` as the panel would
-/// hug it. Each tab hugs its own rows (shared menu rule); the edge the opener's segment ends at is
-/// fixed, so switching tabs moves only the far edge.
-///
-/// The panel grows away from the opener and its height is capped at the room on that side, so a
-/// long list (an item with many audio dubs) SCROLLS inside the panel instead of the panel itself
-/// spilling over the opener or past the safe frame.
-fn table_natural(
-    table: &TableView,
-    anchor: Rect,
-    measure: &dyn plx_machine::machine::Measure,
-) -> plx_ui::popover::Anchored {
-    let pw = table.menu_panel_width(measure);
-    // A note row wraps, so its line count depends on the width: it is resolved HERE, against the
-    // same `measure` and `pw` the panel is sized with, so no caller (`update`, hit-testing,
-    // `draw`) can read the count a rebuild left stale. Idempotent and a few short strings.
-    table.fit_notes(pw, measure);
-    let ph = table.measured_height().max(160.0);
-    place_panel(anchor, (pw, ph))
-}
 
 /// The renderer the ACTIVE subtitle is drawn by — what decides whether the caption's Size and
 /// Position can reach it. Only the client's plain-text caption draw follows them
 /// (`appkit::player_hud::draw_subtitle_message`); an image subtitle keeps its own bitmap geometry and
 /// native ASS/SSA its authored layout. The subtitle INK tints all three, so Color is always live.
+/// (Whether the pick's COLOUR reaches a styled one is [`plx_media::player::ass_ink`]'s rule.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubRenderer {
     Text,
@@ -401,12 +445,16 @@ impl SubRenderer {
         }
     }
 
-    /// The note under the Style rows, when Size and Position cannot reach this renderer.
-    fn note(self) -> Option<&'static str> {
+    /// The note under the Style rows, when Size and Position cannot reach this renderer. A styled
+    /// subtitle says which of its colours the pick reaches: `takes_colour` is the media fact
+    /// (`plx_media::player::subtitle_takes_colour`), so its white text follows the pick or none of it does.
+    fn note(self, takes_colour: bool) -> Option<&'static str> {
+        use plx_os::i18n::msg;
         match self {
             Self::Text => None,
-            Self::Image => Some(plx_platform::i18n::msg::widgets_tracks_style_image_note()),
-            Self::Styled => Some(plx_platform::i18n::msg::widgets_tracks_style_styled_note()),
+            Self::Image => Some(msg::widgets_tracks_style_image_note()),
+            Self::Styled if takes_colour => Some(msg::widgets_tracks_style_styled_note()),
+            Self::Styled => Some(msg::widgets_tracks_style_fixed_note()),
         }
     }
 }
@@ -422,6 +470,10 @@ struct SubSig {
     subs: Vec<(i64, bool)>,
     active: c_int,
     renderer: SubRenderer,
+    /// Whether the Color pick's colours reach the active subtitle
+    /// (`plx_media::player::subtitle_takes_colour`): read once here, so the Color picker's dimmed rungs
+    /// follow it on a live poll (an ASS sidecar's header arrives after the pick).
+    takes_colour: bool,
     transcoding: bool,
     /// who draws the subtitle: what Timing and Style are gated and explained by
     presenter: plx_media::route::SubtitlePresenter,
@@ -437,6 +489,10 @@ struct SubSig {
     /// The selected sidecar's auto-sync state (`player::sidecar::auto_sync_status`): whether the
     /// Auto-sync row is offered, where it stands and the note under it.
     auto_sync: Option<plx_media::player::sidecar::AutoSyncStatus>,
+    /// The active subtitle's language, its tag and the name the track list reads (`None` with no
+    /// subtitle on): the Style page says beside a font that lacks its letters
+    /// ([`plx_media::player::text_style::falls_back`]).
+    lang: Option<(String, String)>,
 }
 
 impl SubSig {
@@ -458,12 +514,48 @@ impl SubSig {
 }
 
 /// The menu's whole state, owned by the container that mounts this panel — the modal PHASE and the
-/// appear spring belong to `ui::containers::modal::ModalStack` now, not to this struct; `draw` takes
-/// the appear fraction as a parameter instead of stepping its own [`Popover`].
+/// appear spring belong to `ui::containers::modal::ModalStack` now, not to this struct. The form, the stack of pages, the
+/// card and its motion are the one menu component's ([`plx_ui::menu::Menu`], `Host::Video`: flat over the picture); what
+/// stays here is what only this menu knows, the playback read-outs its pages are built from ([`TrackCore`], reached by
+/// `Deref`).
 pub struct TrackMenuState {
+    /// What the pages are built from; apart from the menu so the page builder borrows it while the menu steps.
+    core: TrackCore,
+    /// The rows of the page showing, the stack of pages and the card's motion: both tabs' rows declared once each as a
+    /// [`TrackForm`] and resolved by [`TrackRow`] identity — [`Self::on_ok`] reads back what the focused row IS from its id
+    /// rather than from a position (and so cannot disagree with what was drawn, the way a fresh call to [`visible_subs`]
+    /// could once a transcode starts). Whichever tab is built owns the table; a tab switch replaces it whole
+    /// ([`Self::rebuild`]).
+    menu: Menu<TrackPage, TrackRow, ()>,
+    /// The owner token of the background queue this menu parked ([`plx_gfx::text::park_prewarm_as_background`]).
+    /// [`Drop`] clears the queue only while it is still this menu's: a dismissed menu lives on
+    /// through its fade-out (`ModalStack`'s `Closing`), and a Tracks menu reopened inside that
+    /// fade has parked its own queue by the time the old one drops.
+    background_owner: Option<u64>,
+}
+
+impl std::ops::Deref for TrackMenuState {
+    type Target = TrackCore;
+    fn deref(&self) -> &TrackCore {
+        &self.core
+    }
+}
+
+impl std::ops::DerefMut for TrackMenuState {
+    fn deref_mut(&mut self) -> &mut TrackCore {
+        &mut self.core
+    }
+}
+
+/// **What the track menu's pages are built from**: the playback read-outs, the Subtitles model and the search, apart
+/// from the menu component's own state so a page builder ([`TrackCore::build`]) borrows it while the menu steps.
+pub struct TrackCore {
     tab: c_int, // 0=Audio, 1=Subtitles
     active_audio: c_int, // index into the playing item's audio list
     active_sub: c_int, // -1 = Off, else index into the playing item's subs list
+    /// A pick the route has not reported yet: the live poll keeps showing `active_sub` and
+    /// `forced_only` until the session agrees, instead of redrawing the pre-pick check.
+    awaiting: bool,
     /// Forced only is the mode ([`plx_media::route::cur_sub_mode`]). `active_sub` is then the
     /// forced track it drew (or -1 when none matched) and is NOT what the root checks: the
     /// checkmark sits on the Forced only row alone ([`Self::checked_sub`]).
@@ -472,17 +564,15 @@ pub struct TrackMenuState {
     /// ([`plx_media::route::forced_only_lang`]) as of the last open or poll. `on_ok` has no
     /// session, so a pick matches and remembers by this copy; its own Forced only pick moves it.
     forced_lang: String,
-    /// Both tabs' rows, declared once each as a [`TrackForm`] and resolved by [`TrackRow`]
-    /// identity — [`Self::on_ok`] reads back what the focused row IS from its id rather than from a
-    /// position (and so cannot disagree with what was drawn, the way a fresh call to
-    /// [`visible_subs`] could once a transcode starts). Whichever tab is built owns the table; a
-    /// tab switch replaces it whole ([`Self::rebuild`]).
-    form: TrackTable,
     /// The timing offset (ms) the Timing row reads out — seeded from the player on open. Kept
     /// locally (rather than re-reading the player's atomic on every draw) so the Timing capsule's
     /// eventual hand-off starts from what THIS panel showed, not from a commit the loop has not
     /// yet performed.
     offset_ms: i64,
+    /// The Auto-sync switch's state as this panel last flipped it, `None` until OK on the row: what
+    /// the row reads while the loop has not yet selected the sidecar again under the new preference
+    /// ([`Self::auto_sync_shown`]), so a run of presses inside one open counts from what was drawn.
+    auto_sync_flip: Option<bool>,
     /// The caption tone the Color rows read out and check — seeded from the player on open, same
     /// reasoning as [`Self::offset_ms`]: what this panel last drew must not depend on the global
     /// the loop has not yet written (`TrackCommit::SubtitleTone` is dispatched to the loop, not
@@ -492,12 +582,19 @@ pub struct TrackMenuState {
     size: SubtitleSize,
     /// The caption position the Position rows read out and check.
     position: SubtitlePosition,
-    /// The pages pushed above the Subtitles root, outermost first (empty = the root). Each entry
-    /// carries the opener and scroll of the page beneath it.
-    pages: PageStack<TrackPage, TrackRow>,
+    /// The caption typeface the Font rows read out and check.
+    font: SubtitleFont,
+    /// What the television's own face draws, as the host captured it
+    /// (`plx_media::player::text_style::system_face_letters`): what the font note says of LG Display.
+    /// `None` says nothing of that face.
+    system_face: Option<plx_media::player::text_style::Drawn>,
     /// The renderer of the ACTIVE subtitle, captured when the root is (re)built — what the Style
     /// page's Size and Position lock reads.
     renderer: SubRenderer,
+    /// Whether the Color pick's colours reach the ACTIVE subtitle, captured with [`Self::renderer`]
+    /// (the media fact `plx_media::player::subtitle_takes_colour`): the Color picker dims the rungs
+    /// that would not.
+    takes_colour: bool,
     /// What the Subtitles root was last built from; a live poll rebuilds when it moves.
     sub_sig: Option<SubSig>,
     /// The Other languages page's model — one entry per language, as of the last root build or
@@ -542,17 +639,9 @@ pub struct TrackMenuState {
     /// reading `table.sel` back — the moment they reappear. Reading `table.sel` at that point
     /// instead would be wrong: while the rows are gone `table.sel` sits on whatever the fallback
     /// (or the ENGINE's own raw index clamp while the row count was smaller — see
-    /// [`TrackMenuPart::reconcile`]) landed on, which names an unrelated track once the enhancement
+    /// [`Menu::reconcile`]) landed on, which names an unrelated track once the enhancement
     /// rows are back. `None` once consumed, or when nothing needs remembering.
     sticky_audio_target: Option<TrackRow>,
-    /// The card's resize and the page slide ([`plx_ui::panel_motion`]): the layout target is
-    /// cached there, the top/left edges spring to it, and a push or pop slides the two pages.
-    motion: PanelMotion,
-    /// The owner token of the background queue this menu parked ([`plx_gfx::text::park_prewarm_as_background`]).
-    /// [`Drop`] clears the queue only while it is still this menu's: a dismissed menu lives on
-    /// through its fade-out (`ModalStack`'s `Closing`), and a Tracks menu reopened inside that
-    /// fade has parked its own queue by the time the old one drops.
-    background_owner: Option<u64>,
     /// The subtitle search for the playing item, as the host last published it
     /// ([`Self::set_search`]); `None` when the host offers no search, which also hides the root's
     /// Search row. The panel never performs the search: it reads this and answers
@@ -569,13 +658,6 @@ pub struct TrackMenuState {
     /// without the item in hand. A copy, refreshed wherever the subs list is re-read, so a
     /// subtitle that lands (or is replaced) while the page is up marks its hit at once.
     item_sidecars: Vec<metadata::Stream>,
-    /// The opener's rect, handed in when the menu opened ([`Self::with_anchor`]) and never read
-    /// from anywhere again: a stand-in taking the HUD row, or a language change, cannot move an
-    /// open panel.
-    anchor: Rect,
-    /// The side of [`Self::anchor`] the panel took, as of the last placement: where its rise
-    /// comes from.
-    side: std::cell::Cell<plx_ui::popover::Side>,
 }
 
 /// **What the track menu DECIDED**, for the loop to perform (spec §2.2).
@@ -592,7 +674,7 @@ pub struct TrackMenuState {
 /// (`route::memo_of_audio` / `memo_of_subtitle`, the matchers' own predicates), so the loop can
 /// write the show's track memory without ever seeing the item's streams. `None` is a commit that
 /// is not the viewer's choice (a harness setup, or a subtitle OK on the row already checked) and
-/// remembers nothing; the pick commits write only when the route accepted it.
+/// remembers nothing; a pick is written when the route applied it, or, for a rebuild, when the server accepted it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackCommit {
     /// The frozen `CarriedAudio` snapshot for the picked row (issue #266), built via
@@ -646,11 +728,58 @@ pub enum TrackCommit {
     /// The caption's vertical position, picked on the Style > Position page
     /// (`route::select_subtitle_position`).
     SubtitlePosition(SubtitlePosition),
+    /// The caption's typeface, picked on the Style > Font page (`route::select_subtitle_font`).
+    SubtitleFont(SubtitleFont),
     /// The caption's timing offset in ms (`player::set_subtitle_offset`) — produced by the Timing
     /// capsule overlay (plan §4), not by this panel: the Timing ROW here only opens that capsule
     /// ([`TrackOk::OpenTiming`]). The variant stays here because `TrackCommit` is the one
     /// player-state-commit type every subtitle control produces, capsule included.
     SubtitleOffset(i64),
+}
+
+impl TrackCommit {
+    /// Build an un-memorized audio track commit from a Plex stream id on `item`.
+    /// Returns `None` when `sid <= 0` or no audio stream on `item` matches `sid`.
+    pub fn audio_for_stream_id(item: &metadata::PlayingItem, sid: i64) -> Option<Self> {
+        if sid <= 0 {
+            return None;
+        }
+        let idx = item.audio.iter().position(|stream| stream.id == sid)?;
+        let ordinal = metadata::audio_ordinal(&item.audio, idx);
+        Some(Self::Audio {
+            carried: plx_media::route::CarriedAudio::from_stream(&item.audio[idx], ordinal),
+            memo: None,
+        })
+    }
+
+    /// Build an un-memorized subtitle track commit from a Plex stream id on `item`.
+    /// `sid == 0` disables subtitles (`render_ordinal: -1`, `stream_id: 0`, no sidecar).
+    /// Returns `None` when `sid < 0` or a positive `sid` is absent from `item.subs`.
+    pub fn subtitle_for_stream_id(item: &metadata::PlayingItem, sid: i64) -> Option<Self> {
+        if sid < 0 {
+            return None;
+        }
+        if sid == 0 {
+            return Some(Self::Subtitle {
+                render_ordinal: -1,
+                stream_id: 0,
+                sidecar_key: None,
+                sidecar_codec: String::new(),
+                sidecar_auto_sync: false,
+                memo: None,
+            });
+        }
+        let idx = item.subs.iter().position(|stream| stream.id == sid)?;
+        let stream = &item.subs[idx];
+        Some(Self::Subtitle {
+            render_ordinal: metadata::sub_render_ordinal(&item.subs, idx),
+            stream_id: sid,
+            sidecar_key: stream.sidecar_renderable().then(|| stream.key.clone()),
+            sidecar_codec: stream.codec.clone(),
+            sidecar_auto_sync: stream.sidecar_renderable() && stream.can_auto_sync,
+            memo: None,
+        })
+    }
 }
 
 /// **The whole outcome of OK on the focused row**, one level up from [`TrackCommit`] — what to
@@ -678,6 +807,13 @@ pub enum TrackOk {
     /// A subtitle-search command for the screen to send to the store. The panel stays open: a
     /// search or a download is watched, not fired and forgotten.
     Search(plx_data::subsearch::SubSearchCmd),
+    /// The Style page's Style editor row: open Settings' subtitle style page, where every caption
+    /// setting is set over a sample frame (`screens::player::overlay` closes the panel, pauses and asks
+    /// the loop for the page).
+    OpenStyle,
+    /// LEFT at a root, or RIGHT on a row that opens no page: a key the menu has no meaning for, which this panel
+    /// spends on its tab switch ([`TrackMenuState::focus_tab`], the host's: it knows which key it was).
+    Edge,
 }
 
 impl Drop for TrackMenuState {
@@ -690,160 +826,11 @@ impl Drop for TrackMenuState {
     }
 }
 
-impl TrackMenuState {
-    /// Build the menu focused on `tab` (0=Audio, 1=Subtitles) — the on-screen audio/subs icons
-    /// pick a specific tab this way; the plain open path passes 0. `yours` is "your languages" in
-    /// preference order (pref, playing audio, current subtitle) — see [`Self::yours`].
-    pub fn new(
-        ps: &plx_media::route::PlaybackSession,
-        meta: metadata::MetadataView<'_>,
-        tab: c_int,
-        yours: Vec<String>,
-    ) -> Self {
-        Self::new_with(ps, meta, tab, yours, false)
-    }
-
-    /// [`Self::new`], with the Subtitles root offering *Search subtitles* from its FIRST build when
-    /// `offer_search` — the host can run the search. Offering it later, from a tick, would rebuild
-    /// the root under a live panel; a closing panel's refresh is what kept a fading Tracks surface
-    /// alive past its hand-off (`tracks_to_timing_hands_off_without_stacking_a_second_surface`).
-    pub fn new_with(
-        ps: &plx_media::route::PlaybackSession,
-        meta: metadata::MetadataView<'_>,
-        tab: c_int,
-        yours: Vec<String>,
-        offer_search: bool,
-    ) -> Self {
-        let mut s = TrackMenuState {
-            tab,
-            active_audio: 0,
-            active_sub: -1,
-            forced_only: false,
-            forced_lang: String::new(),
-            form: TrackTable::new(BAND_BASE),
-            offset_ms: plx_media::player::subtitle_offset_ms(),
-            tone: plx_media::player::subtitle_tone(),
-            size: plx_media::route::subtitle_size(),
-            position: plx_media::route::subtitle_position(),
-            pages: PageStack::new(),
-            renderer: SubRenderer::Text,
-            sub_sig: None,
-            other: Vec::new(),
-            root_tracks: Vec::new(),
-            yours,
-            enhance_shown: None,
-            enhance_route: None,
-            enhance_disabled: None,
-            enhance_subtitle_effect: plx_media::route::SubtitleEffect::None,
-            sticky_audio_target: None,
-            motion: PanelMotion::new(),
-            background_owner: None,
-            search: offer_search.then(|| plx_data::subsearch::SubSearchSnapshot::idle(0)),
-            search_watching: false,
-            item_sidecars: Vec::new(),
-            anchor: crate::player_hud::classic::ctrl_row_hit_rect(),
-            side: std::cell::Cell::new(plx_ui::popover::Side::Above),
-        };
-        s.form.table.min_panel_w = theme::layout::PLAYER_MENU_MIN_W;
-        s.sync_item(ps, meta);
-        s.rebuild(ps, meta, tab, false);
-        s
-    }
-
-    /// Open beside `anchor`, the rect of the control (widened to the end of its segment) that
-    /// opened the menu, as the player screen hands it over. Without it the menu opens where classic
-    /// does: the control row's rect, whose right edge is `CTRL_RIGHT`. Called once, on the
-    /// freshly built menu and before its first frame: the placement is cached against the table's
-    /// layout, and the anchor is latched for the menu's whole life.
-    pub fn with_anchor(mut self, anchor: Rect) -> Self {
-        self.anchor = anchor;
-        self
-    }
-
-    /// The anchor the menu was opened with ([`Self::with_anchor`]).
-    pub fn anchor(&self) -> Rect {
-        self.anchor
-    }
-
-    /// The highlighted row, for the focus probe (`crate::focusprobe`) — a READ of the cursor the
-    /// key ladder moves, and the reason it exists: `app.rs`'s UP/DOWN arm for this panel changes
-    /// nothing else, so without this the fingerprint records the panel opening and closing and
-    /// nothing between.
-    pub fn sel(&self) -> i32 {
-        self.form.table.sel
-    }
-
-    /// **The replay canon** of this panel: the tab, the page path (each pushed page and the row
-    /// that opened it) and the selected row's [`RowKey`] — not its index, which moves when a row
-    /// is added above it. `screens::player::overlay` writes this in place of the bare row index, so
-    /// a replay tells Subtitles from Audio, the root from a Style page, and two return stacks
-    /// apart.
-    pub fn canon(&self, c: &mut Canon) {
-        c.u32(self.tab as u32);
-        self.pages.canon(c, TrackPage::code, |r| r.key().0);
-        c.u32(self.form.key_at(self.form.table.sel.max(0) as usize).map_or(u32::MAX, |k| k.0));
-    }
-
-    /// What the `submenuosc` trigger needs to choose its next key: the tab (0 Audio, 1 Subtitles),
-    /// how many pages are pushed above the root, and whether the root offers Other languages.
-    pub fn osc_probe(&self) -> (c_int, usize, bool) {
-        (self.tab, self.pages.len(), self.form.index_of(&TrackRow::OpenOther).is_some())
-    }
-
-    /// The pages pushed above the Subtitles root, outermost first, for tests and probes.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn page_path(&self) -> Vec<TrackPage> {
-        self.pages.iter().map(|s| s.page).collect()
-    }
-
+impl TrackCore {
     /// Was the Subtitles root last built with the server drawing the subtitle (what locks Timing and Style)?
     #[cfg(any(test, feature = "test-support"))]
     pub fn server_burn_built(&self) -> bool {
         self.sub_sig.as_ref().is_some_and(|sig| sig.server_burn().is_some())
-    }
-
-    /// The highlighted row's id (`None` on a note or an empty list).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn selected_id(&self) -> Option<TrackRow> {
-        self.form.selected_id().copied()
-    }
-
-    /// The focusable rows at the current tab, in drawn order, by identity — for a test that needs
-    /// to name a row without duplicating this layout by hand (`screens::player::overlay_tests`'s
-    /// Timing hand-off test).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn ids(&self) -> Vec<TrackRow> {
-        (0..self.form.table.n_rows() as usize).filter_map(|i| self.form.id_at(i).copied()).collect()
-    }
-
-    /// Every focusable row's focus element, in drawn order.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn keys(&self) -> Vec<u32> {
-        self.ids().iter().map(|id| id.key().0).collect()
-    }
-
-    /// The focus element (a row's [`RowKey`] number) of the row `id` names, if this tab has it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn key_of(&self, id: TrackRow) -> Option<u32> {
-        self.form.index_of(&id).map(|_| id.key().0)
-    }
-
-    /// Move focus onto the row `id` names (a test's, or the `submenuosc` trigger's, way of
-    /// pressing DOWN to it); `false` when this tab has no such row.
-    pub fn focus_id(&mut self, id: TrackRow) -> bool {
-        self.focus_key(id.key().0);
-        self.form.selected_id() == Some(&id)
-    }
-
-    /// **Write back the engine's own focus cursor** (restructure phase 12): the Column group
-    /// [`TrackMenuPart`] answers is the source of geometry, but the ENGINE owns the current
-    /// element (§7.3 step 5) — the owner's `step` is the only place that mutates in response to a
-    /// `FocusMoved`, and this is `screens::player::overlay::PlayerOverlayScreen::step`'s write.
-    /// The element is a row's [`RowKey`] number; a key this tab does not know moves nothing.
-    pub fn focus_key(&mut self, elem: u32) {
-        if let Some(i) = self.form.index_of_key(RowKey(elem)) {
-            self.form.table.sel = i as i32;
-        }
     }
 
     /// index into the playing item's audio list of the chosen audio track
@@ -859,10 +846,29 @@ impl TrackMenuState {
     pub fn forced_only(&self) -> bool {
         self.forced_only
     }
-    /// The track the track rows check: the active one, or none while Forced only holds the
-    /// checkmark. Every row that checks a track reads this, never `active_sub` directly.
-    fn checked_sub(&self) -> c_int {
-        if self.forced_only { -1 } else { self.active_sub }
+    /// **The subtitle as the pages read it** ([`SubState`]): Forced only while the mode holds (`readout` is its
+    /// read-out, `Some` iff it does), else the active track, or Off. The one conversion of the panel's own
+    /// `active_sub` / `forced_only` into what [`crate::track_rows`] checks rows by.
+    fn sub_state<'a>(&self, readout: Option<&'a str>) -> SubState<'a> {
+        let drawn = usize::try_from(self.active_sub).ok();
+        match (readout, drawn) {
+            (Some(readout), drawn) => SubState::ForcedOnly { readout, drawn },
+            (None, Some(i)) => SubState::Track(i),
+            (None, None) => SubState::Off,
+        }
+    }
+
+    /// Forced only's read-out as the last root build made it, for a page pushed over that root (it checks no row
+    /// by the words, only by the mode). `None` off the mode.
+    fn mode_readout(&self) -> Option<&str> {
+        self.forced_only.then(|| self.sub_sig.as_ref().and_then(|sig| sig.forced_only.as_deref()).unwrap_or_default())
+    }
+
+    /// **The context every page reads** ([`TrackCx::Playing`]): what is checked, the audio track and the subtitle
+    /// (`readout`: Forced only's read-out while it is the mode, see [`Self::sub_state`]). What only the Audio or the
+    /// Subtitles page reads is built where that page is ([`Self::audio_page_for`], [`Self::sub_root_page`]).
+    fn cx<'a>(&self, readout: Option<&'a str>) -> TrackCx<'a> {
+        TrackCx::Playing { audio: usize::try_from(self.active_audio).ok(), sub: self.sub_state(readout) }
     }
     /// Plex stream id of the chosen audio track (for &audioStreamID), or 0
     pub fn audio_stream_id(&self, meta: metadata::MetadataView<'_>) -> i64 {
@@ -925,6 +931,7 @@ impl TrackMenuState {
         let (audio, sub) = Self::derive_active(ps, meta);
         self.active_audio = audio;
         self.active_sub = sub;
+        self.awaiting = false;
         self.forced_only = Self::derive_forced_only(ps);
         self.forced_lang = plx_media::route::forced_only_lang(ps).to_string();
         self.read_item_sidecars(meta);
@@ -966,94 +973,6 @@ impl TrackMenuState {
             tracks(meta).map(|t| t.subs.iter().filter(|s| s.external).cloned().collect()).unwrap_or_default();
     }
 
-    /// The Subtitles tab's half of the live poll `Self::update` runs every tick, mirroring the
-    /// Audio tab's own `enh_state` poll just above it. Issue #309's field report: a subtitle pick
-    /// that reroutes the play to (or away from) the enhancement's own Burn lands `active_sub`
-    /// at once (`Self::on_ok`'s own optimistic write), but the server-burn lock (`server_burn_built`) can only become true
-    /// once the Burn's `/decision` round trip actually answers (`route::decision::request_retranscode`
-    /// on a `route::flight` worker, a real network call) — seconds later. A panel that stays open across that window (the
-    /// diagnostic `screens::player::overlay::pick_track_row` trigger deliberately does, "so a
-    /// capture can show the picked track") was built and never touched again, so its drawn
-    /// checkmark and its Style/Timing dim state both kept whatever `Self::layout` baked at open,
-    /// disagreeing with the route by the time a capture actually looked at it. `rebuild`'s own
-    /// subtitle arm always re-homes the cursor onto the checked row — correct for an open or a tab
-    /// switch, wrong for a background poll that must not steal focus from wherever the viewer's
-    /// cursor actually is (the exact focus-desync class `refresh_audio`'s doc names)
-    /// — so this refreshes the form, which restores the current row by [`TrackRow`] in the
-    /// freshly built list instead of snapping to the active track, the same fix `refresh_audio` applies for the Audio
-    /// tab's own poll.
-    ///
-    /// **It rebuilds on a [`SubSig`] change**, not on the two values it once compared: the subs
-    /// list, the active index, the renderer kind, transcoding, and the enhancement route and
-    /// subtitle effect. On the root that is a refresh in place. ON A SUB-PAGE the page is refreshed in
-    /// place too (focus kept by id) and popped to the root only when its availability no longer
-    /// holds ([`SubSig::page_availability`]: the renderer, or whether Style is shown / locked), so a
-    /// Style page never outlives the renderer or the lock its Size and Position rows were built for
-    /// while a track list or enhancement change it does not read leaves it alone.
-    fn poll_subtitle_state(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
-        let live_sub = Self::derive_active_sub(ps, meta);
-        let live_forced = Self::derive_forced_only(ps);
-        let live_lang = plx_media::route::forced_only_lang(ps);
-        if self.forced_lang != live_lang {
-            self.forced_lang = live_lang.to_string();
-        }
-        let sig = self.sub_sig_for(ps, meta, live_sub, Self::forced_readout(ps, meta, live_sub, live_forced));
-        if self.sub_sig.as_ref() == Some(&sig) {
-            return;
-        }
-        self.active_sub = live_sub;
-        self.forced_only = live_forced;
-        self.read_item_sidecars(meta);
-        let Some(first) = self.pages.first().copied() else {
-            let form = self.layout(ps, meta);
-            // not the viewer's row any more (its track left the offered list): the checked row
-            self.form.refresh_with(form, None, Some(&self.active_sub_id()));
-            return;
-        };
-        // the pages' own data is read BEFORE judging them: a language whose entry is gone is as
-        // unavailable as a changed renderer
-        self.other = self.sub_model(ps, meta, true).other;
-        let availability_moved =
-            self.sub_sig.as_ref().is_some_and(|built| built.page_availability() != sig.page_availability());
-        if availability_moved || !self.pages_hold() {
-            // The page was opened on a root that no longer holds (the renderer changed under
-            // Size/Position, a burn landed or left, the language it lists left the offered list):
-            // pop to the root, restoring the opener and scroll the stack saved at its first push.
-            self.pages.clear();
-            let form = self.layout(ps, meta);
-            self.form.restore(form, Some(&first.return_id), first.scroll);
-            self.form.table.set_title(None);
-            self.motion.cancel_slide();
-        } else {
-            // The page still holds: remember what the root is now built from (the pop back
-            // rebuilds it) and refresh this page in place, focus kept by id.
-            self.sub_sig = Some(sig);
-            if let Some(page) = self.pages.top() {
-                let form = self.page_form(page);
-                // a language can change shape under the viewer (one track <-> several): the row
-                // they were on follows it to its new one
-                let prefer = (page == TrackPage::OtherLanguages)
-                    .then(|| self.form.selected_id().map(|id| self.other_row_for(*id)))
-                    .flatten();
-                self.form.refresh_with(form, prefer.as_ref(), None);
-            }
-        }
-    }
-
-    /// Does every pushed page still have what it lists? An Other languages page needs a language
-    /// to list; a language page needs ITS language (the same [`LangId`], whatever its tracks'
-    /// positions are now) still offered, with however many tracks it has left.
-    fn pages_hold(&self) -> bool {
-        self.pages.iter().all(|saved| match saved.page {
-            TrackPage::OtherLanguages => !self.other.is_empty(),
-            TrackPage::Language(stream) => self.other_lang(stream).is_some(),
-            TrackPage::Style | TrackPage::Picker(_) => true,
-            // its listing is the search's, not the item's: the download's own stream landing must
-            // not pop the page the viewer is watching it on
-            TrackPage::Search | TrackPage::SearchLanguage => self.search.is_some(),
-        })
-    }
-
     /// The Subtitles root's rebuild signature for `active`, read fresh off the route and the
     /// item. [`Self::layout`] stores the same value it builds from.
     fn sub_sig_for(
@@ -1068,14 +987,15 @@ impl TrackMenuState {
         let subs = item
             .map(|t| t.subs.iter().enumerate().map(|(i, s)| (s.id, offered.contains(&i))).collect())
             .unwrap_or_default();
-        let renderer = item
-            .and_then(|t| t.subs.get(usize::try_from(active).ok()?))
-            .map_or(SubRenderer::Text, |s| SubRenderer::of_codec(&s.codec));
+        let active_sub = item.and_then(|t| t.subs.get(usize::try_from(active).ok()?));
+        let renderer = active_sub.map_or(SubRenderer::Text, |s| SubRenderer::of_codec(&s.codec));
+        let takes_colour = active_sub.map_or(true, |s| plx_media::player::subtitle_takes_colour(ps, &s.codec));
         let (_, enhancement, _, effect) = Self::enh_state(ps);
         SubSig {
             subs,
             active,
             renderer,
+            takes_colour,
             transcoding: plx_media::route::is_transcoding(ps),
             presenter: plx_media::route::subtitle_presenter(ps),
             enhancement,
@@ -1083,6 +1003,7 @@ impl TrackMenuState {
             memory_note: plx_media::route::cur_memory_note(ps),
             forced_only,
             auto_sync: plx_media::player::sidecar::auto_sync_status(),
+            lang: active_sub.map(|s| (s.lang_code.clone(), s.lang.clone())),
         }
     }
 
@@ -1101,64 +1022,7 @@ impl TrackMenuState {
             TrackRow::Sub(i) => self.other.iter().find(|o| o.tracks.iter().any(|t| t.i == i)),
             _ => None,
         };
-        lang.map_or(id, Self::other_lang_row)
-    }
-
-    /// A language's row on the Other languages page: the pick row of its only track, or its
-    /// drill-in.
-    fn other_lang_row(o: &OtherLang) -> TrackRow {
-        match o.tracks.as_slice() {
-            [t] => TrackRow::Sub(t.i),
-            _ => TrackRow::OpenLang(o.id),
-        }
-    }
-
-    /// The Subtitles ROOT's row carrying the checkmark: Forced only while it is the mode, else the
-    /// active track, or Off — or, when the active track is not listed on the root at all (its
-    /// language is not "yours": a codeless or unrecognised-language track, or one a live change
-    /// moved), the Other languages row that stands for it.
-    fn active_sub_id(&self) -> TrackRow {
-        if self.forced_only {
-            return TrackRow::SubForcedOnly;
-        }
-        match self.active_sub {
-            i if i >= 0 && self.other.iter().any(|o| o.tracks.iter().any(|t| t.i == i as usize)) => TrackRow::OpenOther,
-            i if i >= 0 => TrackRow::Sub(i as usize),
-            _ => TrackRow::SubOff,
-        }
-    }
-
-    /// Focus an ABSOLUTE table row — the /tmp/plxnative-menupick trigger's contract ("row N"), the
-    /// one dev-only entry that speaks positions (the named targets below do not). The interactive
-    /// path always moves relatively; this exists because the initial focus is the ACTIVE row
-    /// (derived from playback state), so a relative walk from it would land elsewhere.
-    pub fn focus_row(&mut self, row: c_int) {
-        for _ in 0..64 {
-            if self.form.table.sel == row {
-                break;
-            }
-            let before = self.form.table.sel;
-            self.form.table.move_sel(if self.form.table.sel < row { 1 } else { -1 });
-            if self.form.table.sel == before {
-                break; // clamped at an end — row out of range
-            }
-        }
-    }
-
-    /// Resolve a NAMED Audio-tab target (`"boost"`/`"loudness"`) to its absolute table row, for
-    /// the `/tmp/plxnative-menupick` trigger's named form — an alternative to a row number hand-
-    /// derived from the item's track count, which is exactly the issue #266 PR4 bug: this harness
-    /// once hardcoded the Normalize Loudness row from a WRONG assumed track count. Reading it back
-    /// through the form, the same identities [`Self::on_ok`] dispatches on, means the name
-    /// is correct however many tracks the item actually has. `None` when `name` is unrecognized,
-    /// or recognized but not currently built (the DSP toggle rows are not offered right now).
-    pub fn row_for_audio_target(&self, name: &str) -> Option<c_int> {
-        let target = match name {
-            "boost" => TrackRow::Boost,
-            "loudness" => TrackRow::Loudness,
-            _ => return None,
-        };
-        self.form.index_of(&target).map(|i| i as c_int)
+        lang.map_or(id, track_rows::other_lang_row)
     }
 
     /// Resolve a NAMED Subtitles-tab target to a TRACK, for the `/tmp/plxnative-menupick` trigger:
@@ -1173,116 +1037,6 @@ impl TrackMenuState {
     pub fn sub_track_for_target(&self, name: &str) -> Option<usize> {
         let n: usize = name.strip_prefix("track:")?.trim().parse().ok()?;
         self.root_tracks.iter().copied().chain(self.other.iter().flat_map(|o| o.tracks.iter().map(|t| t.i))).nth(n)
-    }
-
-    /// Show `tab` (0=Audio, 1=Subtitles) on a menu that is ALREADY open — the second disc pressed
-    /// while the first one's tab is showing. Same body as the LEFT/RIGHT arm below, which is why
-    /// that arm calls this rather than repeating it.
-    pub fn focus_tab(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, tab: c_int) {
-        if tab != self.tab {
-            self.tab = tab;
-            self.rebuild(ps, meta, tab, false); // swap the whole list → snap the pill, no long glide
-        }
-    }
-
-    /// commit the focused row as the active track for its tab — dismissing the panel afterward is
-    /// the container's job now, not this method's; the answer says whether it should. The row is
-    /// read back by its [`TrackRow`] (never by position), and a row the form declared DISABLED (the
-    /// dim Timing/Style under a live burn, a Size/Position row the renderer cannot reach) is inert
-    /// at the form layer.
-    pub fn on_ok(&mut self, meta: metadata::MetadataView<'_>) -> TrackOk {
-        let tab = self.tab;
-        let sel = self.form.table.sel;
-        let focused = self.form.selected_id().copied();
-        if tab == 0 {
-            // The two Plex Pass DSP rows (issue #266), after the audio tracks — see
-            // `Self::audio_form`, which declares them beside the tracks, so a track pick below is
-            // never mistaken for one of these by position arithmetic.
-            return match focused {
-                // A `Disabled` pair is drawn dim, reading Off, and OK on it is a no-op — same
-                // "focusable but inert" shape `TrackRow::Timing` already uses while subtitles are
-                // Off. (The footnote under the pair is an inert slot: no key, never focused.)
-                Some(TrackRow::Boost | TrackRow::Loudness) if self.enhance_disabled.is_some() => {
-                    TrackOk::Inert
-                }
-                target @ (Some(TrackRow::Boost) | Some(TrackRow::Loudness)) => {
-                    let mut a = self.enhance_shown.unwrap_or(plx_plex::plex::AudioEnhancements::NONE);
-                    if target == Some(TrackRow::Boost) {
-                        a.boost_dialog = !a.boost_dialog;
-                    } else {
-                        a.normalize_loudness = !a.normalize_loudness;
-                    }
-                    self.enhance_shown = Some(a);
-                    if let Some(row) = self.form.table.row_mut(sel) {
-                        row.toggle = Some(if target == Some(TrackRow::Boost) {
-                            a.boost_dialog
-                        } else {
-                            a.normalize_loudness
-                        });
-                    }
-                    plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
-                        feature: plx_telemetry::diag::schema::Feature::AudioEnhancement,
-                    });
-                    TrackOk::Commit { commit: TrackCommit::AudioEnhancement(a), keep_open: true }
-                }
-                Some(TrackRow::Audio(i)) => {
-                    let pick = i as c_int;
-                    let changed = self.active_audio != pick;
-                    self.active_audio = pick;
-                    if changed {
-                        // the menu only reports the pick — native-switch vs re-transcode is
-                        // route's policy. The demuxer-facing index is the CONTAINER ordinal
-                        // (audio_ordinal), not the row.
-                        if let Some(s) = tracks(meta).and_then(|t| t.audio.get(i)) {
-                            let ord = tracks(meta)
-                                .map(|t| metadata::audio_ordinal(&t.audio, i))
-                                .unwrap_or(pick);
-                            plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
-                                feature: plx_telemetry::diag::schema::Feature::AudioTrack,
-                            });
-                            return TrackOk::Commit {
-                                commit: TrackCommit::Audio {
-                                    carried: plx_media::route::CarriedAudio::from_stream(s, ord),
-                                    memo: tracks(meta).and_then(|t| plx_media::route::memo_of_audio(&t.audio, i)),
-                                },
-                                keep_open: false,
-                            };
-                        }
-                    }
-                    TrackOk::Dismiss
-                }
-                _ => TrackOk::Dismiss,
-            };
-        }
-
-        let Some(id) = focused else { return TrackOk::Inert };
-        match self.form.activate(sel.max(0) as usize) {
-            // M7 follow-up: while the live route is actually burning a subtitle into the picture,
-            // Timing and Style are declared disabled (`Self::layout`) — the text is already in
-            // the pixels — and so are Size/Position under an image or styled subtitle: OK on any
-            // of them is a no-op.
-            None => return TrackOk::Inert,
-            Some(Activation::Push(dest)) => {
-                self.push(dest);
-                return TrackOk::Navigated;
-            }
-            Some(Activation::Action(())) => {}
-        }
-        match id {
-            TrackRow::Choice(field, rung) => self.pick_style(field, rung),
-            // Read LIVE, not from the form: a pick in this same open (`active_sub` written below,
-            // no rebuild) must make the next OK on Timing open the capsule.
-            TrackRow::Timing if self.active_sub >= 0 => TrackOk::OpenTiming,
-            TrackRow::Timing => TrackOk::Inert, // dim and inert while subtitles are Off
-            TrackRow::AutoSync => self.toggle_auto_sync(),
-            TrackRow::SubOff => self.commit_sub(-1, meta),
-            TrackRow::SubForcedOnly => self.commit_forced_only(meta),
-            TrackRow::Sub(i) => self.commit_sub(i as c_int, meta),
-            TrackRow::SearchHit(i) => self.search_download(i),
-            TrackRow::SearchRetry => TrackOk::Search(plx_data::subsearch::SubSearchCmd::Retry),
-            TrackRow::LangChoice(i) => self.pick_search_language(i),
-            _ => TrackOk::Inert,
-        }
     }
 
     /// Commit the subtitle track at `i` in the item's list as the active one, exactly as OK on its
@@ -1305,6 +1059,7 @@ impl TrackMenuState {
         let changed = plx_media::route::subtitle_pick_changed(self.active_sub, new_sub, self.forced_only);
         self.active_sub = new_sub;
         self.forced_only = false;
+        self.awaiting = true;
         // the client renderer takes the EMBEDDED-subtitle ordinal (what the demuxer
         // enumerates); an external pick has no demux ordinal — it is drawn by the sidecar
         // renderer on direct play, or burned
@@ -1349,16 +1104,27 @@ impl TrackMenuState {
     /// stays, as for the Audio tab's toggles; the Timing row reads 0 from here, because the commit
     /// clears an offset tuned against the other copy of the file (`route::commit_subtitle_auto_sync`).
     fn toggle_auto_sync(&mut self) -> TrackOk {
-        let on = !plx_media::player::subtitle_auto_sync().is_on();
-        let sel = self.form.table.sel;
-        if let Some(row) = self.form.table.row_mut(sel) {
-            row.toggle = Some(on);
-        }
+        let on = self.auto_sync_shown().is_none_or(|s| s == plx_media::player::sidecar::AutoSyncStatus::Off);
+        self.auto_sync_flip = Some(on);
         self.offset_ms = 0;
         TrackOk::Commit {
             commit: TrackCommit::SubtitleAutoSync(plx_plex::plex::session::SubtitleAutoSync::of(on)),
             keep_open: true,
         }
+    }
+
+    /// The Auto-sync switch as this panel shows it: the selected sidecar's state
+    /// (`player::sidecar::auto_sync_status`), with this panel's own last flip standing in while the
+    /// sidecar has not been selected again under it (the loop performs the commit after OK answers).
+    fn auto_sync_shown(&self) -> Option<plx_media::player::sidecar::AutoSyncStatus> {
+        use plx_media::player::sidecar::AutoSyncStatus;
+        let live = plx_media::player::sidecar::auto_sync_status()?;
+        Some(match self.auto_sync_flip {
+            Some(on) if on != (live != AutoSyncStatus::Off) => {
+                if on { AutoSyncStatus::Pending } else { AutoSyncStatus::Off }
+            }
+            _ => live,
+        })
     }
 
     /// **OK on Forced only**: match the forced track for the audio that plays, commit it (or
@@ -1395,6 +1161,7 @@ impl TrackMenuState {
             .to_string();
         self.active_sub = drawn.map_or(-1, |(i, ..)| i as c_int);
         self.forced_only = true;
+        self.awaiting = true;
         if changed {
             self.forced_lang = lang.clone();
             plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
@@ -1412,93 +1179,26 @@ impl TrackMenuState {
         }
     }
 
-    /// A Style picker's pick: the field's new rung, committed live, the panel and page staying so a
-    /// run of picks is felt at once. The page's checkmark moves by refreshing it in place (scroll
-    /// and focus kept). The already-checked rung is inert: nothing changes, nothing is written.
-    fn pick_style(&mut self, field: StyleField, rung: usize) -> TrackOk {
-        let commit = match field {
-            StyleField::Size => {
-                let size = SubtitleSize::from_index(rung as u8);
-                if size == self.size {
-                    return TrackOk::Inert;
-                }
-                self.size = size;
-                TrackCommit::SubtitleSize(size)
-            }
-            StyleField::Position => {
-                let position = SubtitlePosition::from_index(rung as u8);
-                if position == self.position {
-                    return TrackOk::Inert;
-                }
-                self.position = position;
-                TrackCommit::SubtitlePosition(position)
-            }
-            StyleField::Color => {
-                let tone = SubtitleTone::from_index(rung as u8);
-                if tone == self.tone {
-                    return TrackOk::Inert;
-                }
-                self.tone = tone;
-                TrackCommit::SubtitleTone(tone)
-            }
-        };
-        if let Some(page) = self.pages.top() {
-            let form = self.page_form(page);
-            self.form.refresh(form);
-        }
-        TrackOk::Commit { commit, keep_open: true }
-    }
-
-    /// The rung of `field` the panel currently reads out and checks.
+    /// The rung of `field` the panel currently reads out and checks: one past the named rungs
+    /// ([`StyleField::rungs`]) for a size or position set on Settings' subtitle style page that is
+    /// none of them.
     fn current_rung(&self, field: StyleField) -> usize {
-        let rung = match field {
-            StyleField::Size => self.size.index(),
-            StyleField::Position => self.position.index(),
-            StyleField::Color => self.tone.index(),
-        };
-        rung as usize
-    }
-
-    /// The form of a pushed page, from the panel's own read-outs.
-    fn page_form(&self, page: TrackPage) -> TrackForm {
-        match page {
-            TrackPage::Style => self.style_form(),
-            TrackPage::Picker(field) => self.picker_form(field),
-            TrackPage::OtherLanguages => self.other_form(),
-            TrackPage::Language(stream) => self.language_form(stream),
-            TrackPage::Search => self.search_form(),
-            TrackPage::SearchLanguage => self.search_language_form(),
+        match field {
+            StyleField::Size => SubtitleSize::LADDER.iter().position(|s| *s == self.size).unwrap_or(field.rungs()),
+            StyleField::Position => SubtitlePosition::PRESETS.iter().position(|p| *p == self.position).unwrap_or(field.rungs()),
+            StyleField::Color => self.tone.index() as usize,
+            StyleField::Font => self.font.index() as usize,
         }
     }
 
-    /// The Other languages page: one row per language, A-Z. A single-track language is a direct
-    /// pick row (checked when it is the active track); a multi-track one is a drill-in reading out
-    /// its track count, or — when the active track is inside it — a check and that variant.
-    fn other_form(&self) -> TrackForm {
-        let active = self.checked_sub();
-        let sec = self.other.iter().fold(FormSection::new(""), |sec, lang| match lang.tracks.as_slice() {
-            [t] => sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), flat_row(t, active)),
-            tracks => {
-                let current = tracks.iter().find(|t| active >= 0 && t.i == active as usize);
-                let value = match current {
-                    Some(t) => in_lang_label(t),
-                    None => plx_platform::i18n::msg::widgets_tracks_count(tracks.len() as i64),
-                };
-                let row = Row::new(lang.name.clone()).value(value).checked(current.is_some());
-                sec.item(TrackRow::OpenLang(lang.id), RowKind::Nav(TrackPage::Language(lang.id.stream)), (), row)
-            }
-        });
-        Form::new().section(sec)
-    }
-
-    /// A language page: its tracks ranked full < SDH < forced < commentary, a pick row each.
-    fn language_form(&self, stream: i64) -> TrackForm {
-        let active = self.checked_sub();
-        let tracks = self.other_lang(stream).map(|o| o.tracks.as_slice()).unwrap_or_default();
-        let sec = tracks.iter().fold(FormSection::new(""), |sec, t| {
-            sec.item(TrackRow::Sub(t.i), RowKind::Choice, (), in_lang_row(t, active))
-        });
-        Form::new().section(sec)
+    /// What the Style page reads out for `field`, and a picker's label for the current value when it
+    /// is none of the named rungs: its px.
+    fn current_label(&self, field: StyleField) -> String {
+        match field {
+            StyleField::Size => subtitle_size_label(self.size),
+            StyleField::Position => subtitle_position_label(self.position),
+            StyleField::Color | StyleField::Font => field.rung_label(self.current_rung(field)),
+        }
     }
 
     /// The hits of the search on screen, or none.
@@ -1512,7 +1212,7 @@ impl TrackMenuState {
     /// failure is ever drawn as an alarm (`ui/src/CLAUDE.md`: failure read-outs are never red).
     fn search_form(&self) -> TrackForm {
         use plx_data::subsearch::{DownloadPhase, SearchFailure, SearchStatus};
-        use plx_platform::i18n::msg;
+        use plx_os::i18n::msg;
         let Some(s) = self.search.as_ref() else { return Form::new() };
         let busy = s.download.busy();
         let lang = if s.lang.is_empty() { String::new() } else { plx_plex::plex::languages::label(&s.lang).to_string() };
@@ -1615,65 +1315,6 @@ impl TrackMenuState {
         self.item_sidecars.iter().any(|s| s.is_sidecar_release(&h.title, &h.language_code))
     }
 
-    /// OK on a language: back to the Search page, searching in it. The panel's copy of the search
-    /// reads "searching" at once, so the old language's results never sit under the new one's name
-    /// while the store is still asking.
-    fn pick_search_language(&mut self, i: usize) -> TrackOk {
-        let Some(lang) = search_languages().get(i).map(|l| l.code) else { return TrackOk::Inert };
-        let Some(s) = self.search.as_mut() else { return TrackOk::Inert };
-        if s.lang == lang {
-            return TrackOk::Inert;
-        }
-        s.lang = lang.to_string();
-        s.hits.clear();
-        s.failure = None;
-        s.status = plx_data::subsearch::SearchStatus::Searching;
-        self.pop_to_page();
-        TrackOk::Search(plx_data::subsearch::SubSearchCmd::SetLanguage(lang.to_string()))
-    }
-
-    /// Pop the top page onto the PAGE beneath it (never onto the root, which needs the session to
-    /// rebuild). `false`, leaving the stack as it was, when the root is beneath.
-    fn pop_to_page(&mut self) -> bool {
-        let Some(saved) = self.pages.pop() else { return false };
-        let Some(page) = self.pages.top() else {
-            self.pages.push(saved.page, saved.return_id, saved.scroll);
-            return false;
-        };
-        let leaving = page_stack::leave_page(&mut self.form);
-        self.motion.begin_slide(leaving, -1.0);
-        let form = self.page_form(page);
-        self.form.restore(form, Some(&saved.return_id), saved.scroll);
-        self.form.table.set_title(Some(self.page_title(page)));
-        true
-    }
-
-    /// **Publish the subtitle search to the panel**, from the screen, once a frame. Whether the
-    /// search is OFFERED is fixed when the panel is built ([`Self::new_with`]); a panel built
-    /// without the offer ignores this, so the root is never rebuilt under a live — or closing —
-    /// panel. A change refreshes the Search or language page in place, focus kept by id, so a
-    /// landing never moves the row the viewer is on.
-    pub fn set_search(&mut self, search: plx_data::subsearch::SubSearchSnapshot) {
-        if self.search.is_none() || self.search.as_ref() == Some(&search) {
-            return;
-        }
-        if search.download.busy() {
-            self.search_watching = true;
-        }
-        self.search = Some(search);
-        if let Some(page @ (TrackPage::Search | TrackPage::SearchLanguage)) = self.pages.top() {
-            let form = self.page_form(page);
-            let fallback = self.page_initial(page);
-            self.form.refresh_with(form, None, fallback.as_ref());
-        }
-    }
-
-    /// Is the viewer on the Search pages? The screen opens the search only then, so merely opening
-    /// the menu never puts a query to the server's subtitle agent.
-    pub fn wants_search(&self) -> bool {
-        self.pages.iter().any(|saved| matches!(saved.page, TrackPage::Search | TrackPage::SearchLanguage))
-    }
-
     /// **The auto-select**, once, by the panel that watched the download in flight: the subtitle as the playing item should list
     /// it, and the commit that makes it the active one — the SAME `TrackCommit::Subtitle` a pick on
     /// its row would produce, so it runs the existing chain (client-drawn sidecar on direct play, a
@@ -1718,13 +1359,15 @@ impl TrackMenuState {
         self.search.as_ref()
     }
 
-    /// The Style page: one drill-in per field, each reading out its current value. Under an image
-    /// or styled subtitle Size and Position are disabled (dim, focusable, inert) and one note names
-    /// why; Color is live under every renderer — the subtitle ink tints bitmaps and ASS alike.
+    /// The Style page: one drill-in per field, each reading out its current value, then the Style editor
+    /// row. Under an image or styled subtitle Size, Position and Font are disabled (dim, focusable, inert)
+    /// and one note names why. Color stays pickable under every renderer: a gray tints any of them
+    /// (`player_hud::subtitle_tint`); Yellow reaches a synthesized text track and the pure-white
+    /// primaries of an authored ASS/SSA script (`plx_media::player::ass_ink`), never a picture. Where the
+    /// media fact `takes_colour` says it cannot reach, [`Self::picker_form`] disables the Yellow rung and
+    /// the note on this page says why.
     fn style_form(&self) -> TrackForm {
-        let field_row = |field: StyleField| {
-            Row::new(field.label()).value(field.rung_label(self.current_rung(field)))
-        };
+        let field_row = |field: StyleField| Row::new(field.label()).value(self.current_label(field));
         let reaches = self.renderer == SubRenderer::Text;
         let mut sec = FormSection::new("")
             .item(
@@ -1746,114 +1389,75 @@ impl TrackMenuState {
                 RowKind::Nav(TrackPage::Picker(StyleField::Color)),
                 (),
                 field_row(StyleField::Color),
-            );
-        if let Some(note) = self.renderer.note() {
+            )
+            .item(
+                TrackRow::OpenField(StyleField::Font),
+                RowKind::Nav(TrackPage::Picker(StyleField::Font)),
+                (),
+                field_row(StyleField::Font),
+            )
+            .disabled(!reaches);
+        if let Some(note) = self.renderer.note(self.takes_colour) {
             sec = sec.note(note);
         }
-        Form::new().section(sec)
+        // The picked face lacks the subtitle's letters: said under the Font row (the section's last)
+        // as a wrapped note, not a sub-line the row's value would cut, and not left to look broken.
+        // Only a plain-text subtitle reaches the face, and its renderer has no note of its own.
+        if let Some(language) = self.fallback_language(self.font).filter(|_| reaches) {
+            sec = sec.note(plx_os::i18n::msg::widgets_tracks_style_font_fallback_note(language));
+        }
+        // The page where every setting is set over a still, a value between the rungs included: under
+        // every renderer, since its Color reaches them all.
+        let editor = FormSection::new("").item(TrackRow::StyleEditor, RowKind::Button, (), Row::new(plx_os::i18n::msg::settings_subtitle_style_editor()));
+        Form::new().section(sec).section(editor)
     }
 
     /// A picker page: one choice per rung of `field`'s ladder, the current one checked.
+    ///
+    /// The Color picker under a subtitle the pick's colours cannot reach (`takes_colour` is false: a
+    /// picture, or an ASS/SSA script with no pure-white style) shows those rungs DISABLED (the shared
+    /// disabled-row state: dim, focusable, inert) with the reason as the page's note. The grays stay live
+    /// (they tint any renderer), and the stored pick stays the checked rung and the saved preference: the
+    /// page says the pick does not reach this subtitle, it never rewrites it.
     fn picker_form(&self, field: StyleField) -> TrackForm {
         let current = TrackRow::Choice(field, self.current_rung(field));
-        let sec = (0..field.rungs()).fold(FormSection::new(""), |sec, rung| {
-            sec.choice(TrackRow::Choice(field, rung), (), Row::new(field.rung_label(rung)), |id| *id == current)
+        let unreachable = |rung: usize| {
+            field == StyleField::Color
+                && !self.takes_colour
+                && SubtitleTone::from_index(rung as u8).text_rgb8().is_some()
+        };
+        let mut sec = (0..field.rungs()).fold(FormSection::new(""), |sec, rung| {
+            let row = Row::new(field.rung_label(rung));
+            // a face that lacks the subtitle's letters says so on its own row
+            let note = (field == StyleField::Font)
+                .then(|| self.fallback_language(SubtitleFont::from_index(rung as u8)))
+                .flatten()
+                .map(plx_os::i18n::msg::widgets_tracks_style_font_fallback);
+            let row = match note {
+                Some(note) => row.detail(note),
+                None => row,
+            };
+            sec.choice(TrackRow::Choice(field, rung), (), row, |id| *id == current).disabled(unreachable(rung))
         });
+        // A size or position from Settings' subtitle style page that is none of the named rungs: its
+        // px, checked, last.
+        if self.current_rung(field) == field.rungs() {
+            sec = sec.choice(current.clone(), (), Row::new(self.current_label(field)), |_| true);
+        }
+        if field == StyleField::Color && !self.takes_colour {
+            if let Some(note) = self.renderer.note(false) {
+                sec = sec.note(note);
+            }
+        }
         Form::new().section(sec)
     }
 
-    /// The explicit initial focus of a pushed page: the Style page opens on Size, a picker on its
-    /// checked rung, Other languages on the checked row (the active track's, or its language's
-    /// drill-in) else the first, a language page on the active variant if it is inside, else its
-    /// first track. `None` (a language already gone) leaves it to the table's opening row.
-    fn page_initial(&self, page: TrackPage) -> Option<TrackRow> {
-        let active = usize::try_from(self.checked_sub()).ok();
-        let holds_active = |o: &OtherLang| active.is_some_and(|a| o.tracks.iter().any(|t| t.i == a));
-        match page {
-            TrackPage::Style => Some(TrackRow::OpenField(StyleField::Size)),
-            TrackPage::Picker(field) => Some(TrackRow::Choice(field, self.current_rung(field))),
-            TrackPage::OtherLanguages => {
-                self.other.iter().find(|o| holds_active(o)).or(self.other.first()).map(Self::other_lang_row)
-            }
-            TrackPage::Language(stream) => {
-                let tracks = &self.other_lang(stream)?.tracks;
-                let t = tracks.iter().find(|t| active == Some(t.i)).or(tracks.first())?;
-                Some(TrackRow::Sub(t.i))
-            }
-            TrackPage::Search => Some(if self.search_hits().is_empty() {
-                TrackRow::SearchLang
-            } else {
-                TrackRow::SearchHit(0)
-            }),
-            TrackPage::SearchLanguage => {
-                let lang = self.search.as_ref().map_or("", |s| s.lang.as_str());
-                Some(TrackRow::LangChoice(search_languages().iter().position(|l| l.code == lang).unwrap_or(0)))
-            }
-        }
-    }
-
-    /// The title band's text of `page`.
-    fn page_title(&self, page: TrackPage) -> String {
-        page.title(&self.other)
-    }
-
-    /// Open `page` above the current one: remember the opener and its scroll, install the page's
-    /// rows (the pill snaps, the scroll returns to the top, focus lands on
-    /// [`Self::page_initial`]) and its title band.
-    fn push(&mut self, page: TrackPage) {
-        let Some(return_id) = self.form.selected_id().copied() else { return };
-        self.pages.push(page, return_id, self.form.table.scroll_pos());
-        let leaving = page_stack::leave_page(&mut self.form);
-        let form = self.page_form(page);
-        self.form.open(form, self.page_initial(page).as_ref());
-        // after the sections: the band moves every row, so the pill is re-jumped onto the focused one
-        self.form.table.set_title(Some(self.page_title(page)));
-        self.motion.begin_slide(leaving, 1.0);
-    }
-
-    /// Pop the top page: the page beneath comes back exactly as it was left — the opener focused
-    /// by id, the scroll reinstated ([`FormTable::restore`]). `false` at the root (nothing popped).
-    pub fn pop(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> bool {
-        let Some(saved) = self.pages.pop() else { return false };
-        let leaving = page_stack::leave_page(&mut self.form);
-        self.motion.begin_slide(leaving, -1.0);
-        match self.pages.top() {
-            None => {
-                let form = self.layout(ps, meta);
-                self.form.restore(form, Some(&saved.return_id), saved.scroll);
-                self.form.table.set_title(None);
-            }
-            Some(page) => {
-                let form = self.page_form(page);
-                // the opener may have changed shape while its page was open: a language that
-                // dropped to one track is a direct row now (and the reverse)
-                let return_id =
-                    if page == TrackPage::OtherLanguages { self.other_row_for(saved.return_id) } else { saved.return_id };
-                self.form.restore(form, Some(&return_id), saved.scroll);
-                self.form.table.set_title(Some(self.page_title(page)));
-            }
-        }
-        true
-    }
-
-    /// **LEFT**: pop a sub-page, else (on a root) the tab switch as before.
-    pub fn on_left(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
-        if !self.pop(ps, meta) {
-            self.focus_tab(ps, meta, 0);
-        }
-    }
-
-    /// **RIGHT**: on a Nav row it enters — the same as OK, and inert on a disabled one at the form
-    /// layer — else the tab switch as before.
-    pub fn on_right(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
-        let sel = self.form.table.sel.max(0) as usize;
-        if matches!(self.form.binding_at(sel).map(|b| &b.kind), Some(RowKind::Nav(_))) {
-            if let Some(Activation::Push(dest)) = self.form.activate(sel) {
-                self.push(dest);
-            }
-        } else {
-            self.focus_tab(ps, meta, 1);
-        }
+    /// The language of the subtitle on screen, named as the track list names it, when `font` lacks
+    /// its letters, so libass draws them in the bundled Noto faces and the pick changes nothing for
+    /// them (`None` when the face draws them, when nothing is known of the face, or with no subtitle on).
+    fn fallback_language(&self, font: SubtitleFont) -> Option<&str> {
+        let (tag, name) = self.sub_sig.as_ref()?.lang.as_ref()?;
+        plx_media::player::text_style::falls_back(font, tag, self.system_face).then_some(if name.is_empty() { tag } else { name })
     }
 
     /// The plain-language reason a `Disabled` pair is drawn dim (owner direction, 2026-09-29): every
@@ -1861,14 +1465,14 @@ impl TrackMenuState {
     fn enh_reason_text(reason: plx_media::route::DisabledReason) -> String {
         use plx_media::route::DisabledReason;
         match reason {
-            DisabledReason::NotAnalyzed => plx_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed(),
-            DisabledReason::DolbyVisionUnusable => plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable(),
-            DisabledReason::DolbyVisionSubtitle => plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle(),
-            DisabledReason::NotOriginalQuality => plx_platform::i18n::msg::widgets_tracks_enh_reason_quality(),
-            DisabledReason::ForcedDirectPlay => plx_platform::i18n::msg::widgets_tracks_enh_reason_forced(),
-            DisabledReason::ServerConverting => plx_platform::i18n::msg::widgets_tracks_enh_reason_converting(),
-            DisabledReason::NotCopyable => plx_platform::i18n::msg::widgets_tracks_enh_reason_not_copyable(),
-            DisabledReason::ServerRefused => plx_platform::i18n::msg::widgets_tracks_enh_reason_refused(),
+            DisabledReason::NotAnalyzed => plx_os::i18n::msg::widgets_tracks_enh_reason_not_analyzed(),
+            DisabledReason::DolbyVisionUnusable => plx_os::i18n::msg::widgets_tracks_enh_reason_dv_unusable(),
+            DisabledReason::DolbyVisionSubtitle => plx_os::i18n::msg::widgets_tracks_enh_reason_dv_subtitle(),
+            DisabledReason::NotOriginalQuality => plx_os::i18n::msg::widgets_tracks_enh_reason_quality(),
+            DisabledReason::ForcedDirectPlay => plx_os::i18n::msg::widgets_tracks_enh_reason_forced(),
+            DisabledReason::ServerConverting => plx_os::i18n::msg::widgets_tracks_enh_reason_converting(),
+            DisabledReason::NotCopyable => plx_os::i18n::msg::widgets_tracks_enh_reason_not_copyable(),
+            DisabledReason::ServerRefused => plx_os::i18n::msg::widgets_tracks_enh_reason_refused(),
         }
         .to_string()
     }
@@ -1881,132 +1485,62 @@ impl TrackMenuState {
     ) -> Option<String> {
         use plx_media::route::{EnhancementRoute, SubtitleEffect};
         match route {
-            EnhancementRoute::Burn => Some(plx_platform::i18n::msg::widgets_tracks_enh_note_burn().to_string()),
+            EnhancementRoute::Burn => Some(plx_os::i18n::msg::widgets_tracks_enh_note_burn().to_string()),
             EnhancementRoute::Remux if subtitle_effect == SubtitleEffect::Sidecar => {
-                Some(plx_platform::i18n::msg::widgets_tracks_enh_note_sidecar().to_string())
+                Some(plx_os::i18n::msg::widgets_tracks_enh_note_sidecar().to_string())
             }
             EnhancementRoute::Remux => None,
         }
     }
 
-    /// The Audio tab as a form: the track list, plus — whenever [`Self::enhance_shown`] is `Some`
-    /// OR [`Self::enhance_disabled`] is `Some` (every gate but no Plex Pass is now a visible
-    /// reason, owner direction 2026-09-29) — a second, headerless section carrying the two Plex
-    /// Pass DSP toggles (enabled, or dim with their reason), the same "own section, no header"
-    /// idiom the Subtitles tab's Timing/Style pair uses, plus an optional non-selectable note (an
-    /// inert slot: it takes a layout row and has no identity). Mirrors [`Self::layout`] for the
-    /// Subtitles tab.
-    fn audio_form(&self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackForm {
-        self.audio_form_for(
+    /// The Audio tab as a page ([`track_rows::audio_page`]): the track list, plus — whenever
+    /// [`Self::enhance_shown`] is `Some` OR [`Self::enhance_disabled`] is `Some` (every gate but no Plex Pass is now a
+    /// visible reason, owner direction 2026-09-29) — the Plex Pass DSP pair (enabled, or dim with their reason) and
+    /// its optional consequence note. Mirrors [`Self::layout`] for the Subtitles tab.
+    fn audio_page(&self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackPageOf {
+        self.audio_page_for(
             ps,
             meta,
             (self.enhance_shown, self.enhance_route, self.enhance_disabled, self.enhance_subtitle_effect),
         )
     }
 
-    /// [`Self::audio_form`] against an explicit enhancement answer ([`Self::enh_state`]'s shape),
+    /// [`Self::audio_page`] against an explicit enhancement answer ([`Self::enh_state`]'s shape),
     /// so the Audio root can be built while the menu shows Subtitles and has not stored one.
-    fn audio_form_for(&self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, enh: EnhState) -> TrackForm {
+    fn audio_page_for(&self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, enh: EnhState) -> TrackPageOf {
         let (enhance_shown, enhance_route, enhance_disabled, enhance_subtitle_effect) = enh;
-        let mut sec = FormSection::new(plx_platform::i18n::msg::widgets_tracks_audio());
-        let d = match tracks(meta) {
-            Some(t) => t,
-            None => return Form::new().section(sec),
+        let item = tracks(meta);
+        let audio: &[metadata::Stream] = item.map_or(&[], |t| t.audio.as_slice());
+        // an item with no tracks lists no DSP pair either
+        let dsp = match (item, enhance_shown, enhance_disabled) {
+            (None, ..) | (_, None, None) => Dsp::Hidden,
+            (_, Some(shown), _) => Dsp::Offered {
+                shown,
+                note: enhance_route.and_then(|route| Self::enh_note_text(route, enhance_subtitle_effect)),
+            },
+            (_, None, Some(reason)) => Dsp::Disabled { reason: Self::enh_reason_text(reason) },
         };
+        let marks: Vec<AudioMark> = audio.iter().map(|s| audio_mark(ps, s)).collect();
         let names = plx_media::player::SHARED.track_names.lock().unwrap();
-        for (i, s) in d.audio.iter().enumerate() {
-            let lang = if s.lang.is_empty() {
-                plx_platform::i18n::msg::widgets_tracks_unknown()
-            } else {
-                s.lang.as_str()
-            };
-            let label = if s.default {
-                plx_platform::i18n::msg::widgets_tracks_original(lang)
-            } else {
-                lang.to_string()
-            };
-            let mut row = Row::new(label).checked(i as c_int == self.active_audio());
-            // a per-track descriptor so sibling tracks in the same language are distinguishable
-            // (e.g. two Russian tracks: "Дубляж" vs "AC-3 5.1"). Prefer the stream title, else the
-            // codec + channel layout.
-            let name = track_label::track_name(
-                &s.title,
-                names.audio(plx_data::metadata::audio_ordinal(&d.audio, i)),
-                lang,
-            );
-            let sub = if name.is_empty() {
-                audio_descriptor(s)
-            } else {
-                name
-            };
-            let sub = audio_sub_line(ps, sub, s);
-            if !sub.is_empty() {
-                row = row.detail(sub);
-            }
-            if s.ad {
-                row = row.badge(Badge::Ad);
-            }
-            sec = sec.item(TrackRow::Audio(i), RowKind::Choice, (), row);
-        }
-        let mut form = Form::new().section(sec);
-        if let Some(shown) = enhance_shown {
-            let mut enh = FormSection::new("")
-                .item(
-                    TrackRow::Boost,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(plx_platform::i18n::msg::widgets_tracks_boost_dialog()).toggle(shown.boost_dialog),
-                )
-                .item(
-                    TrackRow::Loudness,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(plx_platform::i18n::msg::widgets_tracks_normalize_loudness()).toggle(shown.normalize_loudness),
-                );
-            if let Some(route) = enhance_route {
-                if let Some(note) = Self::enh_note_text(route, enhance_subtitle_effect) {
-                    enh = enh.note(note);
-                }
-            }
-            form = form.section(enh);
-        } else if let Some(reason) = enhance_disabled {
-            // Every gate but "no Plex Pass" is now a visible reason (owner direction, 2026-09-29):
-            // the rows stay in the list, dim and reading Off, with a one-line non-selectable
-            // footnote naming why. "No Plex Pass" is the ONE absence that stays a silent gap (I1/I2).
-            let enh = FormSection::new("")
-                .item(
-                    TrackRow::Boost,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(plx_platform::i18n::msg::widgets_tracks_boost_dialog()).toggle(false).dim(true),
-                )
-                .item(
-                    TrackRow::Loudness,
-                    RowKind::Toggle,
-                    (),
-                    Row::new(plx_platform::i18n::msg::widgets_tracks_normalize_loudness()).toggle(false).dim(true),
-                )
-                .note(Self::enh_reason_text(reason));
-            form = form.section(enh);
-        }
-        form
+        track_rows::audio_page(&self.cx(self.mode_readout()), audio, &names, Some(&AudioRoute { dsp, marks: &marks }))
     }
 
-    /// Build the Subtitles root's form from the CURRENT state — the one place the model
+    /// Build the Subtitles root from the CURRENT state — the one place the model
     /// (`metadata::sub_layout::sub_sections`) is asked, so what a row IS can never disagree with
     /// what was drawn. Also stores the [`SubSig`] and renderer the root is built from, for the
     /// poll and the Style page's locks.
-    fn layout(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackForm {
+    fn layout(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackPageOf {
         // M7 follow-up: while the live route is actually burning a subtitle in, Timing and Style
         // stay drawn (dim, with a reason) instead of being omitted the way an ordinary
         // non-enhancement transcode omits both — a viewer who turned the enhancement on must still
         // see why the control they had is gone, not just find it missing.
-        // The Forced only read-out is made once: the signature keeps it and the form shows it.
+        // The Forced only read-out is made once: the signature keeps it and the page shows it.
         let forced_readout = Self::forced_readout(ps, meta, self.active_sub, self.forced_only);
         let sig = self.sub_sig_for(ps, meta, self.active_sub, forced_readout);
         self.renderer = sig.renderer;
+        self.takes_colour = sig.takes_colour;
         self.sub_sig = Some(sig);
-        let (form, model) = self.sub_root_form(
+        let (page, model) = self.sub_root_page(
             ps, meta, self.sub_sig.as_ref().and_then(|sig| sig.forced_only.as_deref()),
         );
         self.root_tracks = model
@@ -2019,14 +1553,15 @@ impl TrackMenuState {
             })
             .collect();
         self.other = model.other;
-        form
+        page
     }
 
-    /// The Subtitles root's form and the model it was built from, storing nothing: [`Self::layout`]
-    /// keeps what it needs from the model, [`Self::warm_other_tab`] only draws the form.
-    fn sub_root_form(
+    /// The Subtitles root's page ([`track_rows::subtitles_page`], and the Search row after it) and the model it was
+    /// built from, storing nothing: [`Self::layout`] keeps what it needs from the model, [`Self::warm_other_tab`]
+    /// only draws the page.
+    fn sub_root_page(
         &self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, forced: Option<&str>,
-    ) -> (TrackForm, SubModel) {
+    ) -> (TrackPageOf, SubModel) {
         let presenter = plx_media::route::subtitle_presenter(ps);
         let burn = match presenter {
             plx_media::route::SubtitlePresenter::ServerBurn(why) => Some(why),
@@ -2038,32 +1573,27 @@ impl TrackMenuState {
         let show_timing = !plx_media::route::is_transcoding(ps)
             || presenter != plx_media::route::SubtitlePresenter::None;
         let model = self.sub_model(ps, meta, show_timing);
-        let mut form = table_form(
-            &model,
-            self.active_sub,
-            self.offset_ms,
-            burn,
-            plx_media::route::cur_memory_note(ps),
-            forced,
-        );
         // Auto-sync applies to a sidecar the app draws: under a server burn the text is in the
         // picture already, and the server is not asked to re-time what it burns.
-        if burn.is_none() {
-            if let Some(section) = auto_sync_section(plx_media::player::sidecar::auto_sync_status()) {
-                form = form.section(section);
-            }
-        }
+        let auto_sync = if burn.is_none() { self.auto_sync_shown() } else { None };
+        let route = SubtitleRoute {
+            offset_ms: self.offset_ms,
+            burn,
+            memory_note: plx_media::route::cur_memory_note(ps),
+            auto_sync,
+        };
+        let mut page = track_rows::subtitles_page(&self.cx(forced), &model, Some(&route));
         if self.search.is_some() {
             // offered on direct play AND during a transcode: a downloaded sidecar is drawn by the
             // client on one and burned by the server on the other, so it reaches the picture either way
-            form = form.section(FormSection::new("").item(
+            page.form = page.form.section(FormSection::new("").item(
                 TrackRow::OpenSearch,
                 RowKind::Nav(TrackPage::Search),
                 (),
-                Row::new(plx_platform::i18n::msg::widgets_tracks_search_open()),
+                Row::new(plx_os::i18n::msg::widgets_tracks_search_open()),
             ));
         }
-        (form, model)
+        (page, model)
     }
 
     /// The Subtitles model for the current item and route — the one place the root and the pages
@@ -2094,30 +1624,548 @@ impl TrackMenuState {
             EnhancementAvailability::Disabled(reason) => (None, None, Some(reason), subtitle_effect),
         }
     }
+}
 
-    fn rebuild(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, tab: c_int, slide: bool) {
-        if tab == 0 {
-            let (shown, route, disabled, subtitle_effect) = Self::enh_state(ps);
-            self.rebuild_audio(ps, shown, route, disabled, subtitle_effect, meta, slide);
+impl TrackMenuState {
+    /// Build the menu focused on `tab` (0=Audio, 1=Subtitles) — the on-screen audio/subs icons
+    /// pick a specific tab this way; the plain open path passes 0. `yours` is "your languages" in
+    /// preference order (pref, playing audio, current subtitle) — see [`Self::yours`].
+    pub fn new(
+        ps: &plx_media::route::PlaybackSession,
+        meta: metadata::MetadataView<'_>,
+        tab: c_int,
+        yours: Vec<String>,
+    ) -> Self {
+        Self::new_with(ps, meta, tab, yours, false)
+    }
+
+    /// [`Self::new`], with the Subtitles root offering *Search subtitles* from its FIRST build when
+    /// `offer_search` — the host can run the search. Offering it later, from a tick, would rebuild
+    /// the root under a live panel; a closing panel's refresh is what kept a fading Tracks surface
+    /// alive past its hand-off (`tracks_to_timing_hands_off_without_stacking_a_second_surface`).
+    pub fn new_with(
+        ps: &plx_media::route::PlaybackSession,
+        meta: metadata::MetadataView<'_>,
+        tab: c_int,
+        yours: Vec<String>,
+        offer_search: bool,
+    ) -> Self {
+        Self::new_with_preferences(ps, meta, tab, yours, offer_search,
+            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter, None,
+            crate::player_hud::classic::ctrl_row_hit_rect())
+    }
+
+    /// [`Self::new_with`] with the caption preferences the Style page reads out, and the rect `anchor` of the control
+    /// (widened to the end of its segment) the menu hangs from, as the player screen hands it over: the openers of one
+    /// segment share the panel's edge. The anchor is the host's for the menu's whole life ([`Host::Video`]); the plain
+    /// opens hang from the HUD's own control row, whose right edge is `CTRL_RIGHT`.
+    pub fn new_with_preferences(
+        ps: &plx_media::route::PlaybackSession,
+        meta: metadata::MetadataView<'_>,
+        tab: c_int,
+        yours: Vec<String>,
+        offer_search: bool,
+        size: SubtitleSize,
+        position: SubtitlePosition,
+        font: SubtitleFont,
+        system_face: Option<plx_media::player::text_style::Drawn>,
+        anchor: Rect,
+    ) -> Self {
+        let core = TrackCore {
+            tab,
+            active_audio: 0,
+            active_sub: -1,
+            awaiting: false,
+            forced_only: false,
+            forced_lang: String::new(),
+            offset_ms: plx_media::player::subtitle_offset_ms(),
+            auto_sync_flip: None,
+            tone: plx_media::player::subtitle_tone(),
+            size,
+            position,
+            font,
+            system_face,
+            renderer: SubRenderer::Text,
+            takes_colour: true,
+            sub_sig: None,
+            other: Vec::new(),
+            root_tracks: Vec::new(),
+            yours,
+            enhance_shown: None,
+            enhance_route: None,
+            enhance_disabled: None,
+            enhance_subtitle_effect: plx_media::route::SubtitleEffect::None,
+            sticky_audio_target: None,
+            search: offer_search.then(|| plx_data::subsearch::SubSearchSnapshot::idle(0)),
+            search_watching: false,
+            item_sidecars: Vec::new(),
+        };
+        // both tabs' pages are choices with sub-lines: a picker (HEADLINE rows)
+        let menu = Menu::new(host(anchor), Class::Picker, BAND_BASE);
+        let mut s = TrackMenuState { core, menu, background_owner: None };
+        s.sync_item(ps, meta);
+        s.rebuild(ps, meta, tab);
+        s
+    }
+
+    /// **The one menu component** this panel is: the form, the stack of pages, the card and its motion
+    /// ([`plx_ui::menu::Menu`]), for the host to draw, to prewarm and to ask for focus.
+    pub fn menu(&self) -> &Menu<TrackPage, TrackRow, ()> {
+        &self.menu
+    }
+
+    /// The highlighted row, for the focus probe (`crate::focusprobe`) — a READ of the cursor the
+    /// key ladder moves, and the reason it exists: `app.rs`'s UP/DOWN arm for this panel changes
+    /// nothing else, so without this the fingerprint records the panel opening and closing and
+    /// nothing between.
+    pub fn sel(&self) -> i32 {
+        self.menu.form().table.sel
+    }
+
+    /// **The replay canon** of this panel: the tab, the page path (each pushed page and the row
+    /// that opened it) and the selected row's [`RowKey`] — not its index, which moves when a row
+    /// is added above it. `screens::player::overlay` writes this in place of the bare row index, so
+    /// a replay tells Subtitles from Audio, the root from a Style page, and two return stacks
+    /// apart.
+    pub fn canon(&self, c: &mut Canon) {
+        c.u32(self.tab as u32);
+        self.menu.stack_canon(c, TrackPage::code, |r| r.key().0);
+        let form = self.menu.form();
+        c.u32(form.key_at(form.table.sel.max(0) as usize).map_or(u32::MAX, |k| k.0));
+    }
+
+    /// What the `submenuosc` trigger needs to choose its next key: the tab (0 Audio, 1 Subtitles),
+    /// how many pages are pushed above the root, and whether the root offers Other languages.
+    pub fn osc_probe(&self) -> (c_int, usize, bool) {
+        (self.tab, self.menu.depth(), self.menu.form().index_of(&TrackRow::OpenOther).is_some())
+    }
+
+    /// The pages pushed above the Subtitles root, outermost first, for tests and probes.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn page_path(&self) -> Vec<TrackPage> {
+        self.menu.pages().map(|s| s.page).collect()
+    }
+
+    /// The highlighted row's id (`None` on a note or an empty list).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn selected_id(&self) -> Option<TrackRow> {
+        self.menu.form().selected_id().copied()
+    }
+
+    /// The focusable rows at the current tab, in drawn order, by identity — for a test that needs
+    /// to name a row without duplicating this layout by hand (`screens::player::overlay_tests`'s
+    /// Timing hand-off test).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn ids(&self) -> Vec<TrackRow> {
+        let form = self.menu.form();
+        (0..form.table.n_rows() as usize).filter_map(|i| form.id_at(i).copied()).collect()
+    }
+
+    /// Every focusable row's focus element, in drawn order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keys(&self) -> Vec<u32> {
+        self.ids().iter().map(|id| id.key().0).collect()
+    }
+
+    /// The focus element (a row's [`RowKey`] number) of the row `id` names, if this tab has it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_of(&self, id: TrackRow) -> Option<u32> {
+        self.menu.form().index_of(&id).map(|_| id.key().0)
+    }
+
+    /// Move focus onto the row `id` names (a test's, or the `submenuosc` trigger's, way of
+    /// pressing DOWN to it); `false` when this tab has no such row.
+    pub fn focus_id(&mut self, id: TrackRow) -> bool {
+        self.step_pages(Event::Focused(id.key().0));
+        self.menu.form().selected_id() == Some(&id)
+    }
+
+    /// The Subtitles tab's half of the live poll `Self::update` runs every tick, mirroring the
+    /// Audio tab's own `enh_state` poll just above it. Issue #309's field report: a subtitle pick
+    /// that reroutes the play to (or away from) the enhancement's own Burn lands `active_sub`
+    /// at once (`Self::on_ok`'s own optimistic write), but the server-burn lock (`server_burn_built`) can only become true
+    /// once the Burn's `/decision` round trip actually answers (`route::decision::request_retranscode`
+    /// on a `route::flight` worker, a real network call) — seconds later. A panel that stays open across that window (the
+    /// diagnostic `screens::player::overlay::pick_track_row` trigger deliberately does, "so a
+    /// capture can show the picked track") was built and never touched again, so its drawn
+    /// checkmark and its Style/Timing dim state both kept whatever `Self::layout` baked at open,
+    /// disagreeing with the route by the time a capture actually looked at it. `rebuild`'s own
+    /// subtitle arm always re-homes the cursor onto the checked row — correct for an open or a tab
+    /// switch, wrong for a background poll that must not steal focus from wherever the viewer's
+    /// cursor actually is (the exact focus-desync class `refresh_audio`'s doc names)
+    /// — so this refreshes the form, which restores the current row by [`TrackRow`] in the
+    /// freshly built list instead of snapping to the active track, the same fix `refresh_audio` applies for the Audio
+    /// tab's own poll.
+    ///
+    /// A pick the route has not reported yet ([`TrackCore::awaiting`]) stands in for the session's
+    /// answer until the two agree, so the check never snaps back to the pre-pick row.
+    ///
+    /// **It rebuilds on a [`SubSig`] change**, not on the two values it once compared: the subs
+    /// list, the active index, the renderer kind, transcoding, and the enhancement route and
+    /// subtitle effect. On the root that is a refresh in place. ON A SUB-PAGE the page is refreshed in
+    /// place too (focus kept by id) and popped to the root only when its availability no longer
+    /// holds ([`SubSig::page_availability`]: the renderer, or whether Style is shown / locked), so a
+    /// Style page never outlives the renderer or the lock its Size and Position rows were built for
+    /// while a track list or enhancement change it does not read leaves it alone.
+    fn poll_subtitle_state(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
+        let live = (TrackCore::derive_active_sub(ps, meta), TrackCore::derive_forced_only(ps));
+        self.awaiting &= live != (self.active_sub, self.forced_only);
+        let (live_sub, live_forced) = if self.awaiting { (self.active_sub, self.forced_only) } else { live };
+        let live_lang = plx_media::route::forced_only_lang(ps);
+        if self.forced_lang != live_lang {
+            self.forced_lang = live_lang.to_string();
+        }
+        let sig = self.sub_sig_for(ps, meta, live_sub, TrackCore::forced_readout(ps, meta, live_sub, live_forced));
+        if self.sub_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.active_sub = live_sub;
+        self.forced_only = live_forced;
+        self.read_item_sidecars(meta);
+        if self.menu.depth() == 0 {
+            // a refresh in place: not the viewer's row any more (its track left the offered list), the checked row
+            // (the root's `initial`, [`TrackCore::build`])
+            self.step_full(ps, meta, Event::Refresh { keep: None }, RootCtx::default());
+            return;
+        }
+        // the pages' own data is read BEFORE judging them: a language whose entry is gone is as
+        // unavailable as a changed renderer
+        self.other = self.sub_model(ps, meta, true).other;
+        let availability_moved =
+            self.sub_sig.as_ref().is_some_and(|built| built.page_availability() != sig.page_availability());
+        if availability_moved || !self.pages_hold() {
+            // The page was opened on a root that no longer holds (the renderer changed under
+            // Size/Position, a burn landed or left, the language it lists left the offered list):
+            // pop to the root with no slide, restoring the opener and scroll the stack saved at its first push (a
+            // refresh that can build no page above the root, [`Event::Refresh`])
+            self.step_full(ps, meta, Event::Refresh { keep: None }, RootCtx { drop_pages: true, ..RootCtx::default() });
         } else {
-            let form = self.layout(ps, meta);
-            let keep = self.active_sub_id();
-            if slide {
-                self.form.set_sliding(form, Some(&keep));
-            } else {
-                self.form.set(form, Some(&keep));
+            // The page still holds: remember what the root is now built from (the pop back
+            // rebuilds it) and refresh this page in place, focus kept by id. The media fact the Color
+            // rungs are dimmed by (an ASS header arriving after the page opened) moves without
+            // changing the page's availability, so it is taken here.
+            self.takes_colour = sig.takes_colour;
+            self.sub_sig = Some(sig);
+            if let Some(page) = self.menu.top() {
+                // a language can change shape under the viewer (one track <-> several): the row
+                // they were on follows it to its new one
+                let prefer = (page == TrackPage::OtherLanguages)
+                    .then(|| self.menu.form().selected_id().map(|id| self.other_row_for(*id)))
+                    .flatten();
+                self.step_pages(Event::Refresh { keep: prefer });
             }
         }
-        // an open or a tab switch always lands on a tab's root; the card resizes to it, the
-        // content just stops sliding
-        self.pages.clear();
-        self.form.table.set_title(None);
-        self.motion.cancel_slide();
+    }
+
+    /// Does every pushed page still have what it lists? An Other languages page needs a language
+    /// to list; a language page needs ITS language (the same [`LangId`], whatever its tracks'
+    /// positions are now) still offered, with however many tracks it has left.
+    fn pages_hold(&self) -> bool {
+        self.menu.pages().all(|saved| match saved.page {
+            TrackPage::OtherLanguages => !self.other.is_empty(),
+            TrackPage::Language(stream) => self.other_lang(stream).is_some(),
+            TrackPage::Style | TrackPage::Picker(_) => true,
+            // its listing is the search's, not the item's: the download's own stream landing must
+            // not pop the page the viewer is watching it on
+            TrackPage::Search | TrackPage::SearchLanguage => self.search.is_some(),
+        })
+    }
+
+    /// Focus an ABSOLUTE table row — the /tmp/plxnative-menupick trigger's contract ("row N"), the
+    /// one dev-only entry that speaks positions (the named targets below do not). The interactive
+    /// path always moves relatively; this exists because the initial focus is the ACTIVE row
+    /// (derived from playback state), so a relative walk from it would land elsewhere.
+    pub fn focus_row(&mut self, row: c_int) {
+        if let Some(key) = usize::try_from(row).ok().and_then(|i| self.menu.form().key_at(i)) {
+            self.step_pages(Event::Focused(key.0));
+        }
+    }
+
+    /// Resolve a NAMED Audio-tab target (`"boost"`/`"loudness"`) to its absolute table row, for
+    /// the `/tmp/plxnative-menupick` trigger's named form — an alternative to a row number hand-
+    /// derived from the item's track count, which is exactly the issue #266 PR4 bug: this harness
+    /// once hardcoded the Normalize Loudness row from a WRONG assumed track count. Reading it back
+    /// through the form, the same identities [`Self::on_ok`] dispatches on, means the name
+    /// is correct however many tracks the item actually has. `None` when `name` is unrecognized,
+    /// or recognized but not currently built (the DSP toggle rows are not offered right now).
+    pub fn row_for_audio_target(&self, name: &str) -> Option<c_int> {
+        let target = match name {
+            "boost" => TrackRow::Boost,
+            "loudness" => TrackRow::Loudness,
+            _ => return None,
+        };
+        self.menu.form().index_of(&target).map(|i| i as c_int)
+    }
+
+    /// Show `tab` (0=Audio, 1=Subtitles) on a menu that is ALREADY open — the second disc pressed
+    /// while the first one's tab is showing. Same body as the LEFT/RIGHT arm below, which is why
+    /// that arm calls this rather than repeating it.
+    pub fn focus_tab(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, tab: c_int) {
+        if tab != self.tab {
+            self.tab = tab;
+            self.rebuild(ps, meta, tab); // swap the whole list → snap the pill, no long glide
+        }
+    }
+
+    /// **The one entry of a key, a click or a focus move** ([`Event`]): the screen feeds the panel what the viewer did
+    /// and acts on the answer. OK (or a click) on the row `key` commits it as the active track for its tab, opens its
+    /// page or says what the screen is to do ([`TrackOk`]); BACK and LEFT pop a page, RIGHT enters a Nav row, and a key
+    /// the menu has no meaning for is [`TrackOk::Edge`], which the screen spends on the tab switch
+    /// ([`Self::focus_tab`]). The title band's key pops. Dismissing the panel afterward is the container's job, not
+    /// this method's; the answer says whether it should.
+    pub fn step(
+        &mut self,
+        ps: &plx_media::route::PlaybackSession,
+        meta: metadata::MetadataView<'_>,
+        ev: Event<'_, TrackRow>,
+    ) -> TrackOk {
+        let out = match ev {
+            Event::Ok(key) if key != TITLE_KEY => return self.ok(key, ps, meta),
+            // a focus move asks for no page, so it needs no session
+            Event::Focused(_) => self.step_pages(ev),
+            ev => self.step_full(ps, meta, ev, RootCtx::default()),
+        };
+        match out {
+            Out::Moved => TrackOk::Navigated,
+            Out::Dismiss => TrackOk::Dismiss,
+            Out::Edge => TrackOk::Edge,
+            Out::Stay | Out::Picked(()) | Out::Stepped(..) => TrackOk::Inert,
+        }
+    }
+
+    /// OK on the row `key`. The row is read back by its [`TrackRow`] (never by position), and a row the form declared
+    /// DISABLED (the dim Timing/Style under a live burn, a Size/Position row the renderer cannot reach) is inert at the
+    /// form layer.
+    fn ok(&mut self, key: u32, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackOk {
+        let tab = self.tab;
+        let cursor = Some(key);
+        let focused = self.menu.id_of(key).copied();
+        if tab == 0 {
+            // The two Plex Pass DSP rows (issue #266), after the audio tracks — see
+            // `track_rows::audio_page`, which declares them beside the tracks, so a track pick below is
+            // never mistaken for one of these by position arithmetic.
+            return match focused {
+                // A `Disabled` pair is drawn dim, reading Off, and OK on it is a no-op — same
+                // "focusable but inert" shape `TrackRow::Timing` already uses while subtitles are
+                // Off. (The footnote under the pair is an inert slot: no key, never focused.)
+                Some(TrackRow::Boost | TrackRow::Loudness) if self.enhance_disabled.is_some() => {
+                    TrackOk::Inert
+                }
+                target @ (Some(TrackRow::Boost) | Some(TrackRow::Loudness)) => {
+                    let mut a = self.enhance_shown.unwrap_or(plx_plex::plex::AudioEnhancements::NONE);
+                    if target == Some(TrackRow::Boost) {
+                        a.boost_dialog = !a.boost_dialog;
+                    } else {
+                        a.normalize_loudness = !a.normalize_loudness;
+                    }
+                    self.enhance_shown = Some(a);
+                    // the switch reads its new state at once, before the route settles it: the page is built again from
+                    // it, the cursor kept on the row
+                    self.step_full(ps, meta, Event::Refresh { keep: target }, RootCtx { audio_keep: target, ..RootCtx::default() });
+                    plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
+                        feature: plx_telemetry::diag::schema::Feature::AudioEnhancement,
+                    });
+                    TrackOk::Commit { commit: TrackCommit::AudioEnhancement(a), keep_open: true }
+                }
+                Some(TrackRow::Audio(i)) => {
+                    let pick = i as c_int;
+                    let changed = self.active_audio != pick;
+                    self.active_audio = pick;
+                    if changed {
+                        // the menu only reports the pick — native-switch vs re-transcode is
+                        // route's policy. The demuxer-facing index is the CONTAINER ordinal
+                        // (audio_ordinal), not the row.
+                        if let Some(s) = tracks(meta).and_then(|t| t.audio.get(i)) {
+                            let ord = tracks(meta)
+                                .map(|t| metadata::audio_ordinal(&t.audio, i))
+                                .unwrap_or(pick);
+                            plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
+                                feature: plx_telemetry::diag::schema::Feature::AudioTrack,
+                            });
+                            return TrackOk::Commit {
+                                commit: TrackCommit::Audio {
+                                    carried: plx_media::route::CarriedAudio::from_stream(s, ord),
+                                    memo: tracks(meta).and_then(|t| plx_media::route::memo_of_audio(&t.audio, i)),
+                                },
+                                keep_open: false,
+                            };
+                        }
+                    }
+                    TrackOk::Dismiss
+                }
+                _ => TrackOk::Dismiss,
+            };
+        }
+
+        let (Some(id), Some(key)) = (focused, cursor) else { return TrackOk::Inert };
+        match self.step_pages(Event::Ok(key)) {
+            // M7 follow-up: while the live route is actually burning a subtitle into the picture,
+            // Timing and Style are declared disabled (`Self::layout`) — the text is already in
+            // the pixels — and so are Size/Position under an image or styled subtitle: OK on any
+            // of them is a no-op, and so is OK on a row with no action.
+            Out::Stay | Out::Dismiss | Out::Edge | Out::Stepped(..) => return TrackOk::Inert,
+            // a Nav row opened its page
+            Out::Moved => return TrackOk::Navigated,
+            Out::Picked(()) => {}
+        }
+        match id {
+            TrackRow::Choice(field, rung) => self.pick_style(field, rung),
+            TrackRow::StyleEditor => TrackOk::OpenStyle,
+            // Read LIVE, not from the form: a pick in this same open (`active_sub` written below,
+            // no rebuild) must make the next OK on Timing open the capsule.
+            TrackRow::Timing if self.active_sub >= 0 => TrackOk::OpenTiming,
+            TrackRow::Timing => TrackOk::Inert, // dim and inert while subtitles are Off
+            TrackRow::AutoSync => {
+                let ok = self.toggle_auto_sync();
+                // the switch reads its new state at once, before the sidecar is selected again under it: the root
+                // is built again, the cursor kept on the row
+                self.step_full(ps, meta, Event::Refresh { keep: Some(TrackRow::AutoSync) }, RootCtx::default());
+                ok
+            }
+            TrackRow::SubOff => self.commit_sub(-1, meta),
+            TrackRow::SubForcedOnly => self.commit_forced_only(meta),
+            TrackRow::Sub(i) => self.commit_sub(i as c_int, meta),
+            TrackRow::SearchHit(i) => self.search_download(i),
+            TrackRow::SearchRetry => TrackOk::Search(plx_data::subsearch::SubSearchCmd::Retry),
+            TrackRow::LangChoice(i) => self.pick_search_language(i),
+            _ => TrackOk::Inert,
+        }
+    }
+
+    /// A Style picker's pick: the field's new rung, committed live, the panel and page staying so a
+    /// run of picks is felt at once. The page's checkmark moves by refreshing it in place (scroll
+    /// and focus kept). The already-checked rung is inert: nothing changes, nothing is written.
+    fn pick_style(&mut self, field: StyleField, rung: usize) -> TrackOk {
+        let commit = match field {
+            StyleField::Size => {
+                // past the named rungs is the current value itself (a style-page size): nothing to write
+                let Some(size) = SubtitleSize::LADDER.get(rung).copied().filter(|s| *s != self.size) else {
+                    return TrackOk::Inert;
+                };
+                self.size = size;
+                TrackCommit::SubtitleSize(size)
+            }
+            StyleField::Position => {
+                let Some(position) = SubtitlePosition::PRESETS.get(rung).copied().filter(|p| *p != self.position) else {
+                    return TrackOk::Inert;
+                };
+                self.position = position;
+                TrackCommit::SubtitlePosition(position)
+            }
+            StyleField::Font => {
+                let font = SubtitleFont::from_index(rung as u8);
+                if font == self.font {
+                    return TrackOk::Inert;
+                }
+                self.font = font;
+                TrackCommit::SubtitleFont(font)
+            }
+            StyleField::Color => {
+                let tone = SubtitleTone::from_index(rung as u8);
+                if tone == self.tone {
+                    return TrackOk::Inert;
+                }
+                self.tone = tone;
+                TrackCommit::SubtitleTone(tone)
+            }
+        };
+        // the page's checkmark moves: refreshed in place, scroll and focus kept
+        if self.menu.top().is_some() {
+            self.step_pages(Event::Refresh { keep: None });
+        }
+        TrackOk::Commit { commit, keep_open: true }
+    }
+
+    /// OK on a language: back to the Search page, searching in it. The panel's copy of the search
+    /// reads "searching" at once, so the old language's results never sit under the new one's name
+    /// while the store is still asking.
+    fn pick_search_language(&mut self, i: usize) -> TrackOk {
+        let Some(lang) = search_languages().get(i).map(|l| l.code) else { return TrackOk::Inert };
+        let Some(s) = self.search.as_mut() else { return TrackOk::Inert };
+        if s.lang == lang {
+            return TrackOk::Inert;
+        }
+        s.lang = lang.to_string();
+        s.hits.clear();
+        s.failure = None;
+        s.status = plx_data::subsearch::SearchStatus::Searching;
+        self.pop_to_page();
+        TrackOk::Search(plx_data::subsearch::SubSearchCmd::SetLanguage(lang.to_string()))
+    }
+
+    /// Pop the top page onto the PAGE beneath it (never onto the root, which needs the session to
+    /// rebuild). `false`, leaving the stack as it was, when the root is beneath.
+    fn pop_to_page(&mut self) -> bool {
+        match self.menu.depth() {
+            0 | 1 => false,
+            n => matches!(self.step_pages(Event::PopTo(n - 1)), Out::Moved),
+        }
+    }
+
+    /// **Publish the subtitle search to the panel**, from the screen, once a frame. Whether the
+    /// search is OFFERED is fixed when the panel is built ([`Self::new_with`]); a panel built
+    /// without the offer ignores this, so the root is never rebuilt under a live — or closing —
+    /// panel. A change refreshes the Search or language page in place, focus kept by id, so a
+    /// landing never moves the row the viewer is on.
+    pub fn set_search(&mut self, search: plx_data::subsearch::SubSearchSnapshot) {
+        if self.search.is_none() || self.search.as_ref() == Some(&search) {
+            return;
+        }
+        if search.download.busy() {
+            self.search_watching = true;
+        }
+        self.search = Some(search);
+        // refreshed in place, focus kept by id (else the page's own initial row)
+        if let Some(TrackPage::Search | TrackPage::SearchLanguage) = self.menu.top() {
+            self.step_pages(Event::Refresh { keep: None });
+        }
+    }
+
+    /// Is the viewer on the Search pages? The screen opens the search only then, so merely opening
+    /// the menu never puts a query to the server's subtitle agent.
+    pub fn wants_search(&self) -> bool {
+        self.menu.pages().any(|saved| matches!(saved.page, TrackPage::Search | TrackPage::SearchLanguage))
+    }
+
+    /// One step of the menu machine for an event that never asks for the ROOT's rows (a push, a refresh of a pushed
+    /// page, a pop onto a page): the pages are built from the panel's own read-outs, no session in hand.
+    fn step_pages(&mut self, ev: Event<'_, TrackRow>) -> Out<()> {
+        let core = &mut self.core;
+        self.menu.step(ev, &mut |page| page.map(|page| core.build_page(page)))
+    }
+
+    /// One step of the menu machine, the root built from the session and the item.
+    fn step_full(
+        &mut self,
+        ps: &plx_media::route::PlaybackSession,
+        meta: metadata::MetadataView<'_>,
+        ev: Event<'_, TrackRow>,
+        ctx: RootCtx,
+    ) -> Out<()> {
+        let core = &mut self.core;
+        self.menu.step(ev, &mut |page| match page {
+            Some(_) if ctx.drop_pages => None,
+            Some(page) => Some(core.build_page(page)),
+            None => Some(core.build_root(ps, meta, ctx.audio_keep)),
+        })
+    }
+
+    /// **An open or a tab switch**: the tab's root replaces the page showing and the stack is cleared; the card resizes to
+    /// it, the content just stops sliding ([`Event::ReplaceRoot`] with no slide).
+    fn rebuild(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, tab: c_int) {
+        if tab == 0 {
+            let (shown, route, disabled, subtitle_effect) = TrackCore::enh_state(ps);
+            self.rebuild_audio(ps, shown, route, disabled, subtitle_effect, meta, true);
+        } else {
+            // the root lands on the checked row ([`TrackCore::build_root`])
+            self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, RootCtx::default());
+        }
     }
 
     /// The Audio tab's half of [`Self::rebuild`], taking the offer/displayed answer rather than
     /// recomputing it — `update`'s per-frame poll already has it fresh, and handing it here keeps
-    /// [`Self::enh_state`] to exactly one call per rebuild instead of two.
+    /// [`TrackCore::enh_state`] to exactly one call per rebuild instead of two. `replace` is an open or a tab switch (the
+    /// root is replaced); else it is the live poll's refresh in place.
     ///
     /// **Preserves the focused row by its [`TrackRow`] identity** rather than always
     /// snapping to the checked track — the fix for a reported focus desync: `update`'s live poll
@@ -2142,9 +2190,9 @@ impl TrackMenuState {
         enhance_disabled: Option<plx_media::route::DisabledReason>,
         enhance_subtitle_effect: plx_media::route::SubtitleEffect,
         meta: metadata::MetadataView<'_>,
-        slide: bool,
+        replace: bool,
     ) {
-        let prev_target = self.form.selected_id().copied();
+        let prev_target = self.menu.form().selected_id().copied();
         // The offer is about to VANISH (Some -> None): bank the toggle row identity before the
         // rebuild drops it, so a later return restores it instead of reading the table's cursor
         // back — see `Self::sticky_audio_target`'s own doc for why that would be wrong.
@@ -2157,7 +2205,7 @@ impl TrackMenuState {
         self.enhance_route = enhance_route;
         self.enhance_disabled = enhance_disabled;
         self.enhance_subtitle_effect = enhance_subtitle_effect;
-        let form = self.audio_form(ps, meta);
+        let form = self.audio_page(ps, meta).form;
         // The offer is back: prefer the banked identity over `prev_target` (which names whatever
         // row the cursor happened to sit on while the rows were gone) whenever it still exists.
         let restored = if enhance_shown.is_some() { self.sticky_audio_target.take() } else { None };
@@ -2165,36 +2213,12 @@ impl TrackMenuState {
             .or(prev_target)
             .filter(|t| form.contains(t))
             .unwrap_or(TrackRow::Audio(self.active_audio().max(0) as usize));
-        if slide {
-            self.form.set_sliding(form, Some(&keep));
+        let ctx = RootCtx { audio_keep: Some(keep), ..RootCtx::default() };
+        if replace {
+            self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, ctx);
         } else {
-            self.form.set(form, Some(&keep));
+            self.step_full(ps, meta, Event::Refresh { keep: Some(keep) }, ctx);
         }
-    }
-
-    /// The panel's NATURAL geometry — the layout of the page that is showing, shared by `update`,
-    /// `draw` and the focus queries so scrolling math matches. Cached against the table's
-    /// [`TableView::layout_rev`]: text is measured when the table changed, not once per caller per
-    /// frame. What is on screen is [`Self::shown_rect`], which springs toward this.
-    fn panel_rect(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
-        self.motion.natural(self.form.table.layout_rev(), || {
-            let placed = table_natural(&self.form.table, self.anchor, measure);
-            self.side.set(placed.side);
-            placed.rect
-        })
-    }
-
-    /// The card as it is drawn this frame: its top and left edges on their springs toward
-    /// [`Self::panel_rect`], the bottom and right on the anchor.
-    fn shown_rect(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
-        self.motion.shown(self.panel_rect(measure))
-    }
-
-    /// **Is the panel mid-transition** — resizing to a new layout or sliding a page? The player
-    /// overlay holds the pointer while this is true (`Screen::pointer_held`): hover and clicks are
-    /// swallowed rather than resolved against pages in motion.
-    pub fn transitioning(&self) -> bool {
-        self.motion.transitioning()
     }
 
     /// `ps`/`meta` are read only for the Audio tab, and only to notice a LIVE change: a request
@@ -2213,7 +2237,7 @@ impl TrackMenuState {
         meta: metadata::MetadataView<'_>,
     ) {
         if self.tab == 0 {
-            let (shown, route, disabled, subtitle_effect) = Self::enh_state(ps);
+            let (shown, route, disabled, subtitle_effect) = TrackCore::enh_state(ps);
             if shown != self.enhance_shown
                 || route != self.enhance_route
                 || disabled != self.enhance_disabled
@@ -2224,23 +2248,9 @@ impl TrackMenuState {
         } else {
             self.poll_subtitle_state(ps, meta);
         }
-        // `update` subtracts its own top/bottom padding now — pass the panel's raw height.
-        let natural = self.panel_rect(measure);
-        self.form.table.update(dt, natural.h);
-        self.motion.step(dt, natural);
-        self.motion.prewarm_text(natural, &self.form.table, measure);
+        // the cursor is this panel's own: it is not read back from the focus engine here (`Menu::reconcile`)
+        self.menu.step(Event::Tick { dt, measure, focus: None }, &mut |_| None);
         self.warm_other_tab(ps, meta, measure);
-    }
-
-    /// **Queue the ROOT page's strings on the frame the panel mounts**, from the screen's `prepare`.
-    /// A surface mounts at the nav commit, after that frame's Tick fan-out was built, so its first
-    /// `update` (which does this walk) runs a frame LATE and the open frame drew every string cold:
-    /// `textx4:2.1 … textx4:10.8` inside the 26–34 ms open frame on the television (2026-10-01).
-    /// `prepare` runs after the mount on the same frame and before the presenting side's drain
-    /// (`app::run::prepare_window`), so the strings are resident before the draw. Idempotent per
-    /// table layout, like `update`'s own walk; queues only, uploads nothing.
-    pub fn warm_open(&self, measure: &dyn plx_machine::machine::Measure) {
-        self.motion.warm_open(&self.form.table, || self.panel_rect(measure), measure);
     }
 
     /// **Queue the OTHER tab's root strings once the panel is idle**, so a tab switch does not
@@ -2260,11 +2270,8 @@ impl TrackMenuState {
         meta: metadata::MetadataView<'_>,
         measure: &dyn plx_machine::machine::Measure,
     ) {
-        if self.background_owner.is_some()
-            || !self.pages.is_empty()
-            || self.motion.transitioning()
-            || plx_gfx::text::prewarm_pending()
-        {
+        let idle = State { stack: Stack::Root, motion: Motion::Rest };
+        if self.background_owner.is_some() || self.menu.state() != idle || plx_gfx::text::prewarm_pending() {
             return;
         }
         // The whole recording part is speculative to the recorder (spec §5): the form's layout
@@ -2272,124 +2279,150 @@ impl TrackMenuState {
         // its recording lacks instead of refusing on it.
         let owner = plx_ui::rec::speculative(|| {
             let form = if self.tab == 0 {
-                let forced = Self::forced_readout(ps, meta, self.active_sub, self.forced_only);
-                self.sub_root_form(ps, meta, forced.as_deref()).0
+                let forced = TrackCore::forced_readout(ps, meta, self.active_sub, self.forced_only);
+                self.sub_root_page(ps, meta, forced.as_deref()).0.form
             } else {
-                self.audio_form_for(ps, meta, Self::enh_state(ps))
+                self.audio_page_for(ps, meta, TrackCore::enh_state(ps)).form
             };
-            let mut other = TrackTable::new(BAND_BASE);
-            other.table.min_panel_w = theme::layout::PLAYER_MENU_MIN_W;
-            other.set(form, None);
-            let natural = table_natural(&other.table, self.anchor, measure).rect;
-            PanelMotion::prewarm_background_text(natural, &other.table, measure)
+            self.menu.prewarm_aside(form, measure)
         });
         self.background_owner = Some(owner);
     }
+}
 
-    pub fn draw(&mut self, appear: f32, measure: &dyn plx_machine::machine::Measure) {
-        // The appear fade/rise — the container drives the phase and the appear spring. The dim
-        // over the video plane is the container's too (`PlayerOverlayScreen::scrim`,
-        // `theme::underlay::DIM_PLAYER`), painted at the end of the player's page pass.
-        // The panel rises from the side its opener is on (placed first: that is where the side is read).
-        let natural = self.panel_rect(measure);
-        let (dx, dy) = Popover::rise_offset(self.side.get(), Popover::RISE, appear);
-        let p = Painter::root().alpha(appear).translate(dx, dy);
-        // frosted panel card — near-opaque dark (no true backdrop blur on the GLES plane, so a solid
-        // dark card approximates it); only a hint of video shows through. ONE background at the
-        // animated rect, the page(s) under its clip (`PanelMotion::draw`).
-        self.motion.draw(p, natural, 28.0, &self.form.table, measure);
+#[cfg(test)]
+impl TrackMenuState {
+    /// Open `page` above the page showing, the focused row its opener (the slide runs): the way a test reaches a page
+    /// without walking the rows to it.
+    fn push(&mut self, page: TrackPage) {
+        let Some(opener) = self.menu.form().selected_id().copied() else { return };
+        let core = &mut self.core;
+        self.menu.open_page(page, opener, &mut |p| p.map(|p| core.build_page(p)));
+    }
+
+    /// OK on the row the cursor is on, as the screen feeds it ([`Self::step`]) with no session in hand: a test whose
+    /// answer rebuilds a root names its own ([`Self::ok_with`]).
+    fn on_ok(&mut self, meta: metadata::MetadataView<'_>) -> TrackOk {
+        self.ok_with(&plx_media::route::PlaybackSession::IDLE, meta)
+    }
+
+    fn ok_with(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> TrackOk {
+        match self.menu.form().selected_key() {
+            Some(key) => self.step(ps, meta, Event::Ok(key.0)),
+            None => TrackOk::Inert,
+        }
+    }
+
+    /// The focus engine moved to the row `key` ([`Event::Focused`]).
+    fn focus_key(&mut self, key: u32) {
+        self.step_pages(Event::Focused(key));
+    }
+
+    /// LEFT: pops a page; `false` at a root, where it is the tab switch's ([`Self::on_left`]).
+    fn pop(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> bool {
+        matches!(self.step(ps, meta, Event::Left), TrackOk::Navigated)
+    }
+
+    /// LEFT as the screen spends it: a page pops, a root switches to Audio.
+    fn on_left(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
+        if self.step(ps, meta, Event::Left) == TrackOk::Edge {
+            self.focus_tab(ps, meta, 0);
+        }
+    }
+
+    /// RIGHT as the screen spends it: a Nav row opens, any other answer switches to Subtitles.
+    fn on_right(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) {
+        let key = self.menu.form().selected_key().map(|k| k.0);
+        if self.step(ps, meta, Event::Right(key)) == TrackOk::Edge {
+            self.focus_tab(ps, meta, 1);
+        }
     }
 }
 
-/// **The Engine-shaped view of this popover** (restructure phase 12): one `Column` focus group
-/// over the ACTIVE tab's rows, built fresh by `screens::player::overlay::PlayerOverlayScreen`
-/// each frame from a `&TrackMenuState` — the same borrowed-view shape `appkit::more_menu::MoreMenuPart`
-/// and `ui::table_screen::TablePart` use for the other bare-`TableView` panels, so this popover
-/// answers the same [`Focusable`]/[`Part`] query protocol they do. LEFT/RIGHT are NOT a move
-/// within the group — LEFT pops a sub-page, else switches the whole row set to the other tab, and
-/// RIGHT enters a Nav row, else switches tab; both replace the rows, which only the owning screen
-/// can do (mirroring [`TrackMenuState::on_left`] / [`TrackMenuState::on_right`]), so both edges answer
-/// [`EdgeRule::Screen`], the same idiom `TablePart` uses for a RIGHT edge the screen itself must
-/// interpret.
-///
-/// **`state` is a SHARED reference, not `&mut`** — every [`Focusable`] method here is a pure read
-/// (`&self`), and the screen's own `Focusable` impl only ever has `&self` too (the engine holds
-/// screens behind `&dyn Screen`, §7.1's "the engine never mutates a screen"), so a mutable field
-/// would make this type unconstructable from there. The actual PAINT (`TrackMenuState::draw`,
-/// which needs `&mut` for its own lazy layout work) stays a direct call on the owned `Panel` from
-/// `PlayerOverlayScreen::draw`'s `&mut self`; [`Part::draw`] below only registers stops, which is
-/// read-only geometry like everything else in this impl.
-pub struct TrackMenuPart<'a> {
-    pub state: &'a TrackMenuState,
-    pub entry: EntryId,
-    pub group: GroupId,
+/// **What a root build is asked for** ([`TrackMenuState::step_full`]): the row the Audio root lands on, and a refresh that
+/// can build no page above the root.
+#[derive(Default)]
+struct RootCtx {
+    /// The Audio root's row to land on ([`TrackMenuState::rebuild_audio`]'s keep); `None`: the checked track.
+    audio_keep: Option<TrackRow>,
+    /// Every page above the root is unavailable: the refresh drops the whole stack with no slide.
+    drop_pages: bool,
 }
 
-impl PopoverPanel for TrackMenuState {
-    type Id = TrackRow;
-    type Act = ();
-    type Dest = TrackPage;
-    fn form(&self) -> &FormTable<Self::Id, Self::Act, Self::Dest> {
-        &self.form
+impl TrackCore {
+    /// **A pushed page**, from the panel's own read-outs: its rows, its title band and where focus opens
+    /// ([`plx_ui::menu::Page`]; the page builder of the one menu component). Other languages and a language page
+    /// are [`crate::track_rows`]'s (the same pages Detail shows); Style, its pickers and the search are this
+    /// menu's own.
+    fn build_page(&self, page: TrackPage) -> TrackPageOf {
+        use plx_os::i18n::msg;
+        let cx = self.cx(self.mode_readout());
+        match page {
+            TrackPage::OtherLanguages => track_rows::other_languages_page(&cx, &self.other),
+            TrackPage::Language(stream) => track_rows::language_page(&cx, &self.other, stream),
+            TrackPage::Style => {
+                Page::new(self.style_form(), msg::widgets_tracks_style()).initial(Some(TrackRow::OpenField(StyleField::Size)))
+            }
+            TrackPage::Picker(field) => Page::new(self.picker_form(field), field.label())
+                .initial(Some(TrackRow::Choice(field, self.current_rung(field)))),
+            TrackPage::Search => Page::new(self.search_form(), msg::widgets_tracks_search_open()).initial(Some(
+                if self.search_hits().is_empty() { TrackRow::SearchLang } else { TrackRow::SearchHit(0) },
+            )),
+            TrackPage::SearchLanguage => {
+                let lang = self.search.as_ref().map_or("", |s| s.lang.as_str());
+                Page::new(self.search_language_form(), msg::widgets_tracks_search_language()).initial(Some(
+                    TrackRow::LangChoice(search_languages().iter().position(|l| l.code == lang).unwrap_or(0)),
+                ))
+            }
+        }
     }
-    fn motion(&self) -> &PanelMotion {
-        &self.motion
-    }
-    fn panel_rect(&self, measure: &dyn Measure) -> Rect {
-        TrackMenuState::panel_rect(self, measure)
-    }
-    fn shown_rect(&self, measure: &dyn Measure) -> Rect {
-        TrackMenuState::shown_rect(self, measure)
-    }
-}
 
-impl<H: Host> Focusable<H> for TrackMenuPart<'_>
-where
-    H::Elem: IndexElem,
-{
-    fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        popover_groups(self.state, self.group, cx.measure, out);
-    }
-    fn group_of(&self, key: &H::Elem, _cx: &Cx<'_, H>) -> Option<GroupId> {
-        popover_group_of(self.state, key, self.group)
-    }
-    fn neighbour(&self, key: FocusKey<H::Elem>, dir: Dir, _cx: &Cx<'_, H>) -> Step<H::Elem> {
-        popover_neighbour(self.state, self.entry, key, dir)
-    }
-    fn place(&self, key: &H::Elem, cx: &Cx<'_, H>, _at: At) -> Option<Placed> {
-        popover_place(self.state, key, cx.measure)
-    }
-    fn reconcile(&self, want: FocusKey<H::Elem>, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        // Trust the panel's OWN cursor (`table.sel`), not `want`. The cursor is where
-        // `rebuild`/`rebuild_audio` already decided focus belongs — including a live poll rebuild
-        // that drops and later restores the enhancement rows (issue #266's follow-up,
-        // `Self::sticky_audio_target`) — so it is the identity-aware answer; `want` may name a row
-        // of the OTHER tab (a tab switch replaces the whole form) or one that has left, and there is
-        // no neighbour of a key to slide to. The cursor's row is reported by its KEY.
-        let _ = want;
-        let table = &self.state.form.table;
-        let key = self
-            .state
-            .form
-            .key_at(table.settle(table.sel).max(0) as usize)
-            .or_else(|| self.state.form.opening_key());
-        FocusKey { entry: self.entry, elem: H::Elem::of_index(key.map_or(0, |k| k.0)) }
-    }
-    fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, H>) -> FocusKey<H::Elem> {
-        popover_seat(self.state, self.entry)
+    /// **The active tab's root**, built from the session and the item, landing on the checked row: the Subtitles root's
+    /// ([`Self::layout`]), or the Audio root's `keep` (the focused row's identity carried across a live rebuild, else the
+    /// checked track).
+    fn build_root(&mut self, ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>, audio_keep: Option<TrackRow>) -> TrackPageOf {
+        if self.tab == 0 {
+            let mut page = self.audio_page(ps, meta);
+            page.initial = audio_keep.or(page.initial);
+            page
+        } else {
+            self.layout(ps, meta)
+        }
     }
 }
 
-impl<H: Host> Part<H> for TrackMenuPart<'_>
-where
-    H::Elem: IndexElem,
-{
-    fn prepare(&mut self, _b: &mut Budget, _cx: &Cx<'_, H>) {}
-    /// Registers every selectable row's stop and the title band's ([`popover_register_stops`]); the
-    /// popover's own paint happens directly on the owned state from `PlayerOverlayScreen::draw`
-    /// (struct doc above).
-    fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>, _rect: Rect) {
-        popover_register_stops(self.state, self.entry, f);
+/// **The Tracks menu's card over the video plane**: flat, hung from the control row by the player's placement, at the
+/// player's dim weight. The anchor is the rect the host names, the segment's ([`TrackMenuState::new_with_preferences`]).
+fn host(anchor: Rect) -> Host {
+    Host::Video {
+        anchor: [anchor.x, anchor.y, anchor.w, anchor.h].map(f32::to_bits),
+        placement: plx_ui::popover::Placement::PLAYER_MENU,
+        shade: Shade::Player,
+        // every page of the menu opens on the side the tallest one holds
+        need_h: Some(NEED_H),
+    }
+}
+
+impl TrackMenuState {
+    /// **Does a press of the row `key` write to the playing title** ([`TrackRow::writes_title`]), read off the form's
+    /// binding. The overlay screen asks it to name the title playing on those rows.
+    pub fn writes_title_at<E: IndexElem>(&self, key: &E) -> bool {
+        let form = self.menu.form();
+        key.index()
+            .and_then(|index| form.index_of_key(RowKey(index)))
+            .and_then(|at| form.binding_at(at))
+            .is_some_and(|binding| binding.id.writes_title())
+    }
+
+    /// A row is its [`TrackRow::a11y_path`], relative to the menu (the overlay screen that hosts the menu places it under
+    /// its own namespace). The inverse is the default walk: a page of a popover is a list a viewer reads, not a library.
+    pub fn a11y<E: IndexElem>(&self, key: &E) -> Option<A11y<'static>> {
+        popover_a11y(self.menu.form(), key, TrackRow::a11y_path)
+    }
+
+    /// Every row of the page showing, for the `a11y_elems` walk.
+    pub fn a11y_elems<E: IndexElem>(&self, g: GroupId, group: GroupId, out: &mut Vec<E>) {
+        popover_a11y_elems(self.menu.form(), g, group, out)
     }
 }
 
@@ -2421,314 +2454,109 @@ fn visible_subs(ps: &plx_media::route::PlaybackSession, meta: metadata::Metadata
 }
 
 /// Resolve the typed tone at the UI boundary; persisted values and technical logs stay stable.
-fn tone_label(tone: SubtitleTone) -> &'static str {
+pub fn subtitle_tone_label(tone: SubtitleTone) -> &'static str {
     match tone {
-        SubtitleTone::White => plx_platform::i18n::msg::widgets_tracks_tone_white(),
-        SubtitleTone::Silver => plx_platform::i18n::msg::widgets_tracks_tone_silver(),
-        SubtitleTone::LightGrey => plx_platform::i18n::msg::widgets_tracks_tone_light_grey(),
-        SubtitleTone::Grey => plx_platform::i18n::msg::widgets_tracks_tone_grey(),
-        SubtitleTone::DarkGrey => plx_platform::i18n::msg::widgets_tracks_tone_dark_grey(),
-        SubtitleTone::Charcoal => plx_platform::i18n::msg::widgets_tracks_tone_charcoal(),
+        SubtitleTone::White => plx_os::i18n::msg::widgets_tracks_tone_white(),
+        SubtitleTone::Yellow => plx_os::i18n::msg::widgets_tracks_tone_yellow(),
+        SubtitleTone::Silver => plx_os::i18n::msg::widgets_tracks_tone_silver(),
+        SubtitleTone::LightGrey => plx_os::i18n::msg::widgets_tracks_tone_light_grey(),
+        SubtitleTone::Grey => plx_os::i18n::msg::widgets_tracks_tone_grey(),
+        SubtitleTone::DarkGrey => plx_os::i18n::msg::widgets_tracks_tone_dark_grey(),
+        SubtitleTone::Charcoal => plx_os::i18n::msg::widgets_tracks_tone_charcoal(),
     }
 }
 
-/// The localized name of a caption size rung — the one place both the player's Style pages and
-/// Settings' Playback read it.
-pub fn subtitle_size_label(size: SubtitleSize) -> &'static str {
-    use plx_platform::i18n::msg;
+/// The localized name of a named caption size, or its px for a size set on Settings' subtitle
+/// style page ([`subtitle_size_px_label`]): what the player's Style page reads out.
+pub fn subtitle_size_label(size: SubtitleSize) -> String {
+    use plx_os::i18n::msg;
     match size {
-        SubtitleSize::Small => msg::settings_playback_subtitle_size_small(),
-        SubtitleSize::Medium => msg::settings_playback_subtitle_size_medium(),
-        SubtitleSize::Large => msg::settings_playback_subtitle_size_large(),
-        SubtitleSize::ExtraLarge => msg::settings_playback_subtitle_size_extra_large(),
-        SubtitleSize::Huge => msg::settings_playback_subtitle_size_huge(),
+        SubtitleSize::Small => msg::settings_playback_subtitle_size_small().into(),
+        SubtitleSize::Medium => msg::settings_playback_subtitle_size_medium().into(),
+        SubtitleSize::Large => msg::settings_playback_subtitle_size_large().into(),
+        SubtitleSize::ExtraLarge => msg::settings_playback_subtitle_size_extra_large().into(),
+        SubtitleSize::Huge => msg::settings_playback_subtitle_size_huge().into(),
+        _ => subtitle_size_px_label(size),
     }
 }
 
-/// The localized name of a caption position rung, shared like [`subtitle_size_label`].
-pub fn subtitle_position_label(position: SubtitlePosition) -> &'static str {
-    use plx_platform::i18n::msg;
+/// The localized name of a named caption position, or its px gap ([`subtitle_gap_label`]) for one
+/// set on Settings' subtitle style page, shared like [`subtitle_size_label`].
+pub fn subtitle_position_label(position: SubtitlePosition) -> String {
+    use plx_os::i18n::msg;
     match position {
-        SubtitlePosition::Low => msg::settings_playback_subtitle_position_low(),
-        SubtitlePosition::Middle => msg::settings_playback_subtitle_position_middle(),
-        SubtitlePosition::High => msg::settings_playback_subtitle_position_high(),
+        SubtitlePosition::LOW => msg::settings_playback_subtitle_position_low().into(),
+        SubtitlePosition::MIDDLE => msg::settings_playback_subtitle_position_middle().into(),
+        SubtitlePosition::HIGH => msg::settings_playback_subtitle_position_high().into(),
+        _ => subtitle_gap_label(position),
+    }
+}
+
+/// A caption size as Settings' subtitle style page prints it: "36 px", the face's em on the
+/// 1920x1080 canvas.
+pub fn subtitle_size_px_label(size: SubtitleSize) -> String {
+    format!("{} px", size.px())
+}
+
+/// A caption position as Settings' subtitle style page prints it: "180 px", the gap above the
+/// screen's bottom edge.
+pub fn subtitle_gap_label(position: SubtitlePosition) -> String {
+    format!("{} px", position.gap_px())
+}
+
+/// The name of a subtitle typeface, shared like [`subtitle_tone_label`].
+pub fn subtitle_font_label(font: SubtitleFont) -> &'static str {
+    use plx_os::i18n::msg;
+    match font {
+        SubtitleFont::Inter => msg::settings_subtitle_style_font_inter(),
+        SubtitleFont::LgDisplay => msg::settings_subtitle_style_font_lg_display(),
+        SubtitleFont::Arimo => msg::settings_subtitle_style_font_arimo(),
     }
 }
 
 /// An offset as localized signed seconds to the tenth (`appkit::timing_capsule::offset_seconds_in`,
 /// the one offset formatter).
-fn format_offset(ms: i64) -> String {
-    crate::timing_capsule::offset_seconds_in(ms, true, plx_platform::i18n::current())
+pub(crate) fn format_offset(ms: i64) -> String {
+    crate::timing_capsule::offset_seconds_in(ms, true, plx_os::i18n::current())
 }
 
-// ---- section building ----
-use plx_data::metadata::friendly_codec; // the ONE codec→display-name map (shared with the Info card)
-use plx_data::metadata::track_label::Kind;
+// ---- the route's marks on an audio row ----
 
-/// The sub-line under an audio track, saying so when the server would convert it: a track the TV
+/// What the route does to an audio track, for its sub-line ([`track_rows::audio_line`] words it): a track the TV
 /// cannot decode ("AAC 7.1" here) plays through the server's remux with only its audio converted,
 /// and the menu names that on the track it concerns rather than leaving the viewer to learn it
 /// from a log. Whether a track is converted is the planner's capability answer for THIS playback's
 /// attempt (`route::audio_converted_by_server`, which reads `ps`). A surround track the APP decodes
 /// (`route::audio_decoded_in_app`: a codec the recovery put in force as its very last rung, or the
 /// `appdecodelossy` debug trigger; never Force Direct Play, which refuses a surround track the set
-/// cannot decode instead of mixing it down) says it plays in stereo, since the descriptor ("DTS 5.1")
-/// would otherwise promise a layout the downmix does not keep; the server mark outranks it. Always ONE line: the
+/// cannot decode instead of mixing it down) plays in stereo; the server mark outranks it. Always ONE line: the
 /// longest label is graded against the panel by `converted_audio_sub_lines_fit_the_panel_in_every_language`.
-fn audio_sub_line(ps: &plx_media::route::PlaybackSession, sub: String, s: &metadata::Stream) -> String {
+fn audio_mark(ps: &plx_media::route::PlaybackSession, s: &metadata::Stream) -> AudioMark {
     let converted = plx_media::route::audio_converted_by_server(ps, &s.codec, s.channels, s.sampling_rate);
-    let in_app = plx_platform::devcaps::app_decode_mixes_down(s.channels)
+    let in_app = plx_os::devcaps::app_decode_mixes_down(s.channels)
         && plx_media::route::audio_decoded_in_app(ps, &s.codec, s.channels, s.sampling_rate);
-    audio_sub_line_for(sub, converted, in_app)
+    AudioMark::of(converted, in_app)
 }
 
-/// [`audio_sub_line`] with the facts given — the pure choice, host-testable.
+/// An audio row's sub-line for the facts given — the pure choice ([`track_rows::audio_line`]), for the tests.
+#[cfg(test)]
 fn audio_sub_line_for(sub: String, converted: bool, decoded_in_app: bool) -> String {
-    if sub.is_empty() {
-        sub
-    } else if converted {
-        plx_platform::i18n::msg::widgets_tracks_converted_by_server(&sub)
-    } else if decoded_in_app {
-        plx_platform::i18n::msg::widgets_tracks_decoded_in_app_stereo(&sub)
-    } else {
-        sub
-    }
+    track_rows::audio_line(sub, AudioMark::of(converted, decoded_in_app))
 }
 
-/// "AC-3 5.1", "Dolby TrueHD 7.1", "DTS 5.1" — a compact codec + channel-layout descriptor.
-fn audio_descriptor(s: &metadata::Stream) -> String {
-    let codec = friendly_codec(&s.codec);
-    let ch = if !s.layout.is_empty() {
-        channel_short(&s.layout)
-    } else if s.channels > 0 {
-        match s.channels {
-            1 => plx_platform::i18n::msg::widgets_tracks_mono().to_string(),
-            2 => plx_platform::i18n::msg::widgets_tracks_stereo().to_string(),
-            n => format!("{}.{}", n - 1, if n >= 6 { 1 } else { 0 }),
-        }
-    } else {
-        String::new()
-    };
-    match (codec.is_empty(), ch.is_empty()) {
-        (false, false) => format!("{codec} {ch}"),
-        (false, true) => codec,
-        (true, false) => ch,
-        _ => String::new(),
-    }
-}
-
-/// map a Plex audioChannelLayout ("5.1(side)", "7.1") to a short "5.1"/"7.1"/"Stereo"
-fn channel_short(layout: &str) -> String {
-    let base = layout.split('(').next().unwrap_or(layout).trim();
-    match base {
-        "mono" => plx_platform::i18n::msg::widgets_tracks_mono().to_string(),
-        "stereo" => plx_platform::i18n::msg::widgets_tracks_stereo().to_string(),
-        other => other.to_string(),
-    }
+/// An audio row's sub-line on `ps`'s route (what the Audio tab draws under the track), for the tests.
+#[cfg(test)]
+fn audio_sub_line(ps: &plx_media::route::PlaybackSession, sub: String, s: &metadata::Stream) -> String {
+    track_rows::audio_line(sub, audio_mark(ps, s))
 }
 
 // ---- Subtitles-tab sections (the model is `metadata::sub_layout`, plan §3) ------------------
 
-/// The drawn form of a row's one badge.
 /// The languages a subtitle search can be asked in: the account picker's list (`plex::languages`)
 /// narrowed to plain TWO-letter codes, the only form PMS accepts (`docs/pms-api.md` §8) — a region
 /// variant (`en-GB`) folds onto the same search and would only repeat a row.
 pub fn search_languages() -> Vec<&'static plx_plex::plex::languages::Language> {
     plx_plex::plex::languages::picker().filter(|l| l.code.len() == 2).collect()
-}
-
-fn row_badge(b: &RowBadge) -> Badge {
-    match b {
-        RowBadge::Forced => Badge::Forced,
-        RowBadge::Sdh => Badge::Sdh,
-        RowBadge::External => Badge::Text(plx_platform::i18n::msg::widgets_tracks_external_badge().to_string()),
-        RowBadge::Codec(c) => Badge::Text((*c).to_string()),
-    }
-}
-
-/// A flat row: label = language, detail = source/region (+ "Track N" when this track needed one),
-/// one badge. Used for a single-track "yours" language, and for every "Other languages" row.
-fn flat_row(t: &SubTrack, active_sub: c_int) -> Row {
-    let mut row = Row::new(t.lang.clone()).checked(active_sub >= 0 && t.i == active_sub as usize);
-    let mut parts: Vec<String> = Vec::new();
-    if !t.detail.is_empty() {
-        parts.push(t.detail.clone());
-    }
-    if let Some(n) = t.ordinal {
-        parts.push(plx_platform::i18n::msg::widgets_tracks_track_ordinal(n as i64));
-    }
-    if !parts.is_empty() {
-        row = row.detail(parts.join(" \u{b7} "));
-    }
-    for b in &t.badges {
-        row = row.badge(row_badge(b));
-    }
-    row
-}
-
-/// A row inside a multi-track "yours" language section (`player.html:1110-1115`): label = the
-/// source (+ "Track N" if needed), or — for a NAMELESS track — the kind word itself ("Forced",
-/// "SDH", "Full", "Commentary"), in which case a Forced/SDH badge that would only repeat the
-/// label is dropped.
-fn in_lang_row(t: &SubTrack, active_sub: c_int) -> Row {
-    let mut row = Row::new(in_lang_label(t)).checked(active_sub >= 0 && t.i == active_sub as usize);
-    // a Forced/SDH chip that would only repeat the kind word the label already is, is dropped; the
-    // image codec never is
-    let label_is_kind = t.detail.is_empty() && t.ordinal.is_none();
-    for b in &t.badges {
-        if !(label_is_kind && matches!(b, RowBadge::Forced | RowBadge::Sdh)) {
-            row = row.badge(row_badge(b));
-        }
-    }
-    row
-}
-
-/// A track's label inside its language: the source (+ "Track N" if needed), or the kind word for a
-/// nameless one. Also the value a language's drill-in reads out for its active variant.
-fn in_lang_label(t: &SubTrack) -> String {
-    let nth = t.ordinal.map(|n| plx_platform::i18n::msg::widgets_tracks_track_ordinal(n as i64));
-    if !t.detail.is_empty() {
-        match &nth {
-            Some(n) => format!("{} \u{b7} {}", t.detail, n),
-            None => t.detail.clone(),
-        }
-    } else if let Some(n) = &nth {
-        if t.kind == Kind::Full {
-            n.clone()
-        } else {
-            format!("{} \u{b7} {}", t.kind.fallback_label(), n)
-        }
-    } else {
-        t.kind.fallback_label().to_string()
-    }
-}
-
-/// **Declare the Subtitles root** from its model (`metadata::sub_layout::sub_sections`) as a keyed
-/// form — the catalog words for each header, the checkmark on `active_sub` (-1 for Off, unless
-/// Forced only holds it), and the Timing read-out (`offset_ms`). Each row is declared once: a track carries its subs-list index
-/// as its id and key; Timing is dim while no subtitle is drawn and hands off to the capsule (so it has
-/// no chevron); Style and Other languages are Nav rows, the drill-ins to [`TrackPage::Style`] and
-/// [`TrackPage::OtherLanguages`] (the latter reads out the language count, or — when the active
-/// track lives behind it — a check and that track's language).
-///
-/// `burn` (M7 follow-up, widened): while the server draws the subtitle into the picture
-/// ([`plx_media::route::subtitle_presenter`] is `ServerBurn`, with that reason), Timing and Style do nothing — the text is already in the pixels — so they are DISABLED (dim,
-/// focusable so the viewer can read why, inert under OK and RIGHT at the form layer) and one
-/// non-selectable [`FormSection::note`] naming why (by the burn's reason) follows Style, the same "visible, dim, plain
-/// reason" idiom the Audio tab's own Boost dialog / Normalize loudness rows use when THEY are
-/// disabled.
-///
-/// `memory_note` (track memory): the show's remembered subtitle was chosen for this play and the
-/// route shows none of it, so Off is on screen although a track is remembered. One non-selectable
-/// [`FormSection::note`] closes the FIRST group (Off and the tracks), where the viewer's eye is when
-/// the checkmark sits on Off; it is declared only when the flag is set.
-///
-/// `forced_only` (FO) is `Some(read-out)` while Forced only is the
-/// mode, else `None`. The read-out is the language the row shows or looked for
-/// ([`sub_layout::forced_only_readout`]). **One checkmark**: the check sits on the Forced only row
-/// and on nothing else: not on Off and not on the forced track it drew, whose own row (and its
-/// Other languages row) stays unchecked. `active_sub` still says whether a track is drawn, which is
-/// what keeps Timing live, so Timing is dim only while nothing is drawn.
-fn table_form(
-    model: &SubModel,
-    active_sub: c_int,
-    offset_ms: i64,
-    burn: Option<plx_media::route::BurnReason>,
-    memory_note: bool,
-    forced_only: Option<&str>,
-) -> TrackForm {
-    use plx_platform::i18n::msg;
-    // the track the rows check: the drawn one, unless Forced only holds the checkmark
-    let checked_sub = if forced_only.is_some() { -1 } else { active_sub };
-    let active_other =
-        model.other.iter().find(|o| o.tracks.iter().any(|t| checked_sub >= 0 && t.i == checked_sub as usize));
-    model.sections.iter().enumerate().fold(Form::new(), |form, (at, sec)| {
-        let head = match &sec.header {
-            SubHeader::Subtitles => Section::new(msg::widgets_tracks_subtitles()),
-            SubHeader::Language { name, tracks } => {
-                Section::new(name.clone()).accessory(msg::widgets_tracks_count(*tracks as i64))
-            }
-            SubHeader::Bare => Section::new(""),
-        };
-        let out = sec.rows.iter().fold(FormSection::from_head(head), |out, row| {
-            // the identity comes from the model's own row target, never from the position
-            let id = TrackRow::from(row.target());
-            match row {
-                SubRow::Off => out.item(
-                    id,
-                    RowKind::Choice,
-                    (),
-                    Row::new(msg::widgets_tracks_off()).checked(checked_sub < 0 && forced_only.is_none()),
-                ),
-                SubRow::ForcedOnly => {
-                    let row = Row::new(msg::widgets_tracks_forced_only()).checked(forced_only.is_some());
-                    // the read-out is a language name: the stream's own text, so it may elide
-                    // before the row's catalog words do
-                    out.item(id, RowKind::Choice, (), match forced_only {
-                        Some(language) => row.value(language).server_value(),
-                        None => row,
-                    })
-                }
-                SubRow::Flat(t) => out.item(id, RowKind::Choice, (), flat_row(t, checked_sub)),
-                SubRow::InLanguage(t) => out.item(id, RowKind::Choice, (), in_lang_row(t, checked_sub)),
-                SubRow::OtherLanguages { languages } => {
-                    let (value, checked) = match active_other {
-                        Some(o) => (o.name.clone(), true),
-                        None => (languages.to_string(), false),
-                    };
-                    out.item(
-                        id,
-                        RowKind::Nav(TrackPage::OtherLanguages),
-                        (),
-                        Row::new(msg::widgets_tracks_other_languages()).value(value).checked(checked),
-                    )
-                }
-                SubRow::Timing => out
-                    .item(
-                        id,
-                        RowKind::Button,
-                        (),
-                        Row::new(msg::widgets_tracks_timing()).value(format_offset(offset_ms)).dim(active_sub < 0),
-                    )
-                    .disabled(burn.is_some()),
-                SubRow::Style => {
-                    let out = out
-                        .item(id, RowKind::Nav(TrackPage::Style), (), Row::new(msg::widgets_tracks_style()))
-                        .disabled(burn.is_some());
-                    match burn {
-                        Some(plx_media::route::BurnReason::AudioConversion) => {
-                            out.note(msg::widgets_tracks_sub_burn_audio())
-                        }
-                        Some(plx_media::route::BurnReason::Quality) => out.note(msg::widgets_tracks_sub_burn_quality()),
-                        None => out,
-                    }
-                }
-            }
-        });
-        form.section(if at == 0 && memory_note { out.note(msg::widgets_tracks_sub_remembered_note()) } else { out })
-    })
-}
-
-/// The Subtitles root's Auto-sync toggle and the one-line note under it, for the selected sidecar's
-/// auto-sync state. `None` (no section at all) when no sidecar is selected or the server cannot
-/// re-time it, so the menu never offers a switch that would do nothing.
-fn auto_sync_section(
-    status: Option<plx_media::player::sidecar::AutoSyncStatus>,
-) -> Option<FormSection<TrackRow, (), TrackPage>> {
-    use plx_media::player::sidecar::AutoSyncStatus;
-    use plx_platform::i18n::msg;
-    let status = status?;
-    let section = FormSection::new("").item(
-        TrackRow::AutoSync,
-        RowKind::Toggle,
-        (),
-        Row::new(msg::widgets_tracks_auto_sync()).toggle(status != AutoSyncStatus::Off),
-    );
-    Some(match status {
-        AutoSyncStatus::Synced => section.note(msg::widgets_tracks_auto_sync_note_synced()),
-        AutoSyncStatus::NotSynced => section.note(msg::widgets_tracks_auto_sync_note_not_synced()),
-        AutoSyncStatus::Off | AutoSyncStatus::Pending => section,
-    })
 }
 
 /// The panel at its WIDEST ([`plx_ui::table::MENU_MAX_W`], the shared cap — either tab may hug
@@ -2738,7 +2566,12 @@ fn auto_sync_section(
 #[cfg(any(test, feature = "test-support"))]
 pub fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
     let pw = plx_ui::table::MENU_MAX_W;
-    let placed = place_panel(crate::player_hud::audit_geometry().row, (pw, plx_ui::consts::SCR_H));
+    let placed = plx_ui::popover::anchor_panel(
+        crate::player_hud::audit_geometry().row,
+        (pw, plx_ui::consts::SCR_H),
+        NEED_H,
+        plx_ui::popover::Placement::PLAYER_MENU,
+    );
     out.push(("track menu panel (widest)", placed.rect));
 }
 
@@ -2746,7 +2579,7 @@ pub fn overscan_rects(out: &mut Vec<(&'static str, Rect)>) {
 mod tests {
     use super::*;
     use plx_media::player::TrackNames;
-    use plx_ui::table::TableView;
+    use plx_ui::table::{Section, TableView};
 
     /// The focus element of the `i`-th Audio row — a test names a row by its identity, never by
     /// where it happens to sit.
@@ -2768,7 +2601,12 @@ mod tests {
         let yours: Vec<String> = yours.iter().map(|y| y.to_string()).collect();
         let model = sub_layout::sub_sections(subs, offered, names, &yours, show_timing);
         let mut built = FormTable::new(plx_ui::table_screen::BAND_BASE);
-        built.set(table_form(&model, active_sub, offset_ms, None, false, None), None);
+        let cx = TrackCx::Playing {
+            audio: None,
+            sub: if active_sub < 0 { SubState::Off } else { SubState::Track(active_sub as usize) },
+        };
+        let route = SubtitleRoute { offset_ms, burn: None, memory_note: false, auto_sync: None };
+        built.set(track_rows::subtitles_page(&cx, &model, Some(&route)).form, None);
         let ids = (0..built.table.n_rows() as usize).map(|i| built.id_at(i).copied()).collect();
         (std::mem::take(&mut built.table.sections), ids)
     }
@@ -2930,7 +2768,7 @@ mod tests {
     /// server text and may elide; the fixture's sources are short so only app text is judged.)
     #[test]
     fn every_subtitles_row_fits_the_panel_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut subs = vec![
             stream(1, 0, "Russian", "rus", "forced, DVD R5"),
             stream(2, 1, "Russian", "rus", "Netflix"),
@@ -2964,7 +2802,7 @@ mod tests {
     /// accented vowels), the fixture's own server values, or letter-free.
     #[test]
     fn every_app_owned_subtitles_string_comes_from_the_catalog() {
-        let _pseudo = plx_platform::i18n::pseudo_on_this_thread_for_test();
+        let _pseudo = plx_os::i18n::pseudo_on_this_thread_for_test();
         // a title's own "Commentary" stays its source (the mock strips no commentary word), so it
         // is server text here like the rest
         let server = ["Russian", "Spanish", "Portuguese", "Netflix", "DVD R5", "Commentary"];
@@ -3092,8 +2930,8 @@ mod tests {
         ]);
         let mut menu = TrackMenuState::new(&ps, store.view(), 1, vec!["rus".into()]);
         menu.active_sub = 1; // the second track is the checked one
-        menu.rebuild(&ps, store.view(), 1, false);
-        assert_eq!(menu.form.selected_id().copied(), Some(TrackRow::Sub(1)));
+        menu.rebuild(&ps, store.view(), 1);
+        assert_eq!(menu.menu.form().selected_id().copied(), Some(TrackRow::Sub(1)));
     }
 
     /// `sub_track_for_target("track:N")` names the N-th TRACK, never Off/Timing/Style: the
@@ -3226,7 +3064,8 @@ mod tests {
         }]);
         let mut menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".into()]);
         let timing_row = menu
-            .form
+            .menu
+            .form()
             .index_of(&TrackRow::Timing)
             .expect("Timing row");
 
@@ -3542,7 +3381,7 @@ mod enhancement_menu_tests {
         let (menu, ps) =
             audio_tab(EnhTestFixture { pass: plx_plex::plex::serverinfo::Subscription::No, ..Default::default() });
         assert_eq!(menu.enhance_shown, None);
-        assert_eq!(menu.form.table.sections.len(), 1, "track list only — no second section at all");
+        assert_eq!(menu.menu.form().table.sections.len(), 1, "track list only — no second section at all");
         teardown(&ps);
     }
 
@@ -3564,8 +3403,8 @@ mod enhancement_menu_tests {
         let _g = plx_base::testlock::serial();
         let (menu, ps) = audio_tab(EnhTestFixture { carried_capable: Some(false), ..Default::default() });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::NotAnalyzed));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_not_analyzed());
         teardown(&ps);
     }
 
@@ -3578,10 +3417,10 @@ mod enhancement_menu_tests {
         let (menu, ps) = audio_tab(EnhTestFixture { dv_declared: true, ..Default::default() });
         assert_eq!(menu.enhance_route, Some(plx_media::route::EnhancementRoute::Remux));
         assert!(menu.enhance_shown.is_some());
-        let last = menu.form.table.sections[1].rows.last().unwrap();
-        assert_ne!(last.label, plx_platform::i18n::msg::widgets_tracks_enh_note_burn());
-        assert_ne!(last.label, plx_platform::i18n::msg::widgets_tracks_enh_note_sidecar());
-        assert_eq!(menu.form.table.sections[1].rows.len(), 2, "the two DSP toggles and no note row");
+        let last = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_ne!(last.label, plx_os::i18n::msg::widgets_tracks_enh_note_burn());
+        assert_ne!(last.label, plx_os::i18n::msg::widgets_tracks_enh_note_sidecar());
+        assert_eq!(menu.menu.form().table.sections[1].rows.len(), 2, "the two DSP toggles and no note row");
         teardown(&ps);
     }
 
@@ -3594,8 +3433,8 @@ mod enhancement_menu_tests {
         let (menu, ps) = audio_tab(EnhTestFixture { dv_base_unusable: true, ..Default::default() });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::DolbyVisionUnusable));
         assert_eq!(menu.enhance_shown, None);
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_dv_unusable());
         teardown(&ps);
     }
 
@@ -3611,8 +3450,8 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::DolbyVisionSubtitle));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_dv_subtitle());
         teardown(&ps);
     }
 
@@ -3627,8 +3466,8 @@ mod enhancement_menu_tests {
         });
         assert_eq!(menu.enhance_route, Some(plx_media::route::EnhancementRoute::Burn));
         assert!(menu.enhance_shown.is_some());
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_note_burn());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_note_burn());
         teardown(&ps);
     }
 
@@ -3643,8 +3482,8 @@ mod enhancement_menu_tests {
         });
         assert_eq!(menu.enhance_route, Some(plx_media::route::EnhancementRoute::Remux));
         assert!(menu.enhance_shown.is_some());
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_note_sidecar());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_note_sidecar());
         teardown(&ps);
     }
 
@@ -3659,8 +3498,8 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::NotOriginalQuality));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_quality());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_quality());
         teardown(&ps);
     }
 
@@ -3702,9 +3541,9 @@ mod enhancement_menu_tests {
         ] {
             let (menu, ps) = audio_tab(fixture);
             assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::NotCopyable));
-            let note = menu.form.table.sections[1].rows.last().unwrap();
-            assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_not_copyable());
-            assert_ne!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_quality());
+            let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+            assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_not_copyable());
+            assert_ne!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_quality());
             teardown(&ps);
         }
     }
@@ -3747,8 +3586,8 @@ mod enhancement_menu_tests {
             assert!(plx_media::route::original_is_converted(&ps), "the picture is re-encoded");
             assert_eq!(menu.enhance_route, Some(plx_media::route::EnhancementRoute::Burn));
             assert_eq!(menu.enhance_disabled, None);
-            let note = menu.form.table.sections[1].rows.last().unwrap();
-            assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_note_burn());
+            let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+            assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_note_burn());
             teardown(&ps);
         }
     }
@@ -3761,8 +3600,8 @@ mod enhancement_menu_tests {
         let (menu, ps) = audio_tab(EnhTestFixture { remux: Some(false), ..Default::default() });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::ServerConverting));
         assert!(plx_media::route::original_is_converted(&ps));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_converting());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_converting());
         teardown(&ps);
     }
 
@@ -3777,8 +3616,8 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::ForcedDirectPlay));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_forced());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_forced());
         teardown(&ps);
     }
 
@@ -3787,8 +3626,8 @@ mod enhancement_menu_tests {
         let _g = plx_base::testlock::serial();
         let (menu, ps) = audio_tab(EnhTestFixture { refused: true, ..Default::default() });
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::ServerRefused));
-        let note = menu.form.table.sections[1].rows.last().unwrap();
-        assert_eq!(note.label, plx_platform::i18n::msg::widgets_tracks_enh_reason_refused());
+        let note = menu.menu.form().table.sections[1].rows.last().unwrap();
+        assert_eq!(note.label, plx_os::i18n::msg::widgets_tracks_enh_reason_refused());
         teardown(&ps);
     }
 
@@ -3807,12 +3646,12 @@ mod enhancement_menu_tests {
         let _g = plx_base::testlock::serial();
         let (menu, ps) = audio_tab(EnhTestFixture { remux: None, ..Default::default() });
         assert!(menu.enhance_shown.is_some());
-        assert_eq!(menu.form.table.sections.len(), 2, "track list + the headerless enhancement section");
-        let enh = &menu.form.table.sections[1];
+        assert_eq!(menu.menu.form().table.sections.len(), 2, "track list + the headerless enhancement section");
+        let enh = &menu.menu.form().table.sections[1];
         assert_eq!(enh.header, "");
         assert_eq!(enh.rows.len(), 2);
-        assert_eq!(enh.rows[0].label, plx_platform::i18n::msg::widgets_tracks_boost_dialog());
-        assert_eq!(enh.rows[1].label, plx_platform::i18n::msg::widgets_tracks_normalize_loudness());
+        assert_eq!(enh.rows[0].label, plx_os::i18n::msg::widgets_tracks_boost_dialog());
+        assert_eq!(enh.rows[1].label, plx_os::i18n::msg::widgets_tracks_normalize_loudness());
         teardown(&ps);
     }
 
@@ -3852,7 +3691,7 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         assert!(menu.enhance_shown.is_some());
-        let enh = &menu.form.table.sections[1];
+        let enh = &menu.menu.form().table.sections[1];
         assert_eq!(enh.rows[0].toggle, Some(true));
         assert_eq!(enh.rows[1].toggle, Some(false));
         teardown(&ps);
@@ -3876,8 +3715,8 @@ mod enhancement_menu_tests {
             plx_data::metadata::Stream { id: 502, index: 1, codec: "aac".into(), channels: 2, ..Default::default() },
         ]);
         let menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
-        assert_eq!(menu.form.table.sections[0].rows.len(), 2, "both tracks in the track section");
-        let enh = &menu.form.table.sections[1];
+        assert_eq!(menu.menu.form().table.sections[0].rows.len(), 2, "both tracks in the track section");
+        let enh = &menu.menu.form().table.sections[1];
         assert_eq!(enh.rows.len(), 2, "the toggle rows sit in their own section, right after the tracks");
         assert_eq!(
             menu.ids(),
@@ -3904,7 +3743,7 @@ mod enhancement_menu_tests {
                 keep_open: true,
             }
         );
-        assert_eq!(menu.form.table.sections[1].rows[0].toggle, Some(true));
+        assert_eq!(menu.menu.form().table.sections[1].rows[0].toggle, Some(true));
 
         // a second press on the SAME row flips it back, and the panel is still open to take it
         let outcome = menu.on_ok(store.view());
@@ -3953,7 +3792,7 @@ mod enhancement_menu_tests {
             applied: plx_plex::plex::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
             ..Default::default()
         });
-        assert_eq!(menu.form.table.sections[1].rows[1].toggle, Some(true));
+        assert_eq!(menu.menu.form().table.sections[1].rows[1].toggle, Some(true));
 
         // The SAME playback settles as Refused (I5 excludes it from the offer entirely) — a LIVE
         // change this menu never caused, delivered exactly the way `PlayerOverlayScreen`'s Tick
@@ -3969,39 +3808,38 @@ mod enhancement_menu_tests {
         // M7: the refusal is now a plain-language `Disabled` reason, not a vanished section — the
         // rows stay, dim, reading Off, with a one-line note naming why.
         assert_eq!(menu.enhance_disabled, Some(plx_media::route::DisabledReason::ServerRefused));
-        assert_eq!(menu.form.table.sections.len(), 2, "the headerless DSP section stays, dim, with its reason");
-        assert_eq!(menu.form.table.sections[1].rows[1].toggle, Some(false));
-        assert!(menu.form.table.sections[1].rows[1].dim);
+        assert_eq!(menu.menu.form().table.sections.len(), 2, "the headerless DSP section stays, dim, with its reason");
+        assert_eq!(menu.menu.form().table.sections[1].rows[1].toggle, Some(false));
+        assert!(menu.menu.form().table.sections[1].rows[1].dim);
 
         teardown(&ps_ok);
     }
 
-    /// **A rebuilt page's strings are rasterised in `update`, ahead of the draw.** On the player
+    /// **A rebuilt page's strings are queued by the screen's `prepare`, ahead of the draw.** On the player
     /// route the draw's first framebuffer command waits ~15 ms for a free back buffer, so text a
     /// new page met cold in its draw stacked on top of that wait: a 26.7 ms frame on the TV
     /// (`clear:12.8 … textx8:7.4`) on the first visit to each Tracks sub-page. `PanelMotion::
-    /// prewarm_text` walks the live table through the recorder in `update`, once per table layout;
-    /// the queue is drained on the presenting side (`app::run::prepare_window`) and NEVER in
-    /// `update`, because a frame that does not present uploads nothing (spec §10).
+    /// prewarm_text` walks the live table through the recorder from the menu's `prepare` (every presenting frame, after the
+    /// frame's rebuilds), once per table layout; the queue is drained on the presenting side (`app::run::prepare_window`) and
+    /// NEVER in `prepare`, because a frame that does not present uploads nothing (spec §10).
     #[test]
     fn update_rasterises_the_live_pages_text_before_the_draw() {
         use plx_ui::fixture::FixtureMeasure as M;
         let _g = plx_base::testlock::serial();
-        let (mut menu, ps) = audio_tab(EnhTestFixture::default());
-        let store = one_track_store();
+        let (menu, ps) = audio_tab(EnhTestFixture::default());
         plx_gfx::text::reset_prewarm_for_test();
         // a held modal's leftover must not eat the drain's budget
         plx_gfx::text::queue_prewarm(c"stale held string".as_ptr(), 24, 0);
-        menu.update(0.0, &M, &ps, store.view());
+        menu.menu().prepare(&M);
         let labels: Vec<String> =
-            menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).map(|r| r.label.clone()).collect();
+            menu.menu.form().table.sections.iter().flat_map(|s| s.rows.iter()).map(|r| r.label.clone()).collect();
         assert!(!labels.is_empty(), "premise: the Audio tab has rows");
-        // `update` alone is a frame that may not present: it records, it uploads nothing.
-        assert!(plx_gfx::text::prewarm_pending(), "update queued the page's strings");
+        // `prepare` alone is a frame that may not present: it records, it uploads nothing.
+        assert!(plx_gfx::text::prewarm_pending(), "prepare queued the page's strings");
         for label in &labels {
             assert!(
                 !plx_gfx::text::prewarm_resident_any_size_for_test(label.as_bytes()),
-                "{label:?} was uploaded by update, which may run on a frame that does not present"
+                "{label:?} was uploaded by prepare, which may run on a frame that does not present"
             );
         }
         // The presenting side's drain rasterises them, up to its time budget.
@@ -4016,7 +3854,7 @@ mod enhancement_menu_tests {
 
         // The same layout is walked once, not every frame.
         plx_gfx::text::reset_prewarm_for_test();
-        menu.update(0.016, &M, &ps, store.view());
+        menu.menu().prepare(&M);
         assert!(
             !plx_gfx::text::prewarm_resident_any_size_for_test(labels[0].as_bytes()),
             "an unchanged layout was walked again"
@@ -4027,20 +3865,21 @@ mod enhancement_menu_tests {
     /// **The root page's strings are resident before the OPEN frame draws, with no `update` yet.**
     /// A surface mounts after its frame's Tick fan-out was built, so `update` (the walk above)
     /// first runs a frame late: the open frame met `textx4:2.1 … textx4:10.8` cold on the TV.
-    /// `warm_open` is the screen's `prepare` hook, which runs after the mount on the same frame;
+    /// [`plx_ui::menu::Menu::prepare`] is the screen's `prepare` hook, which runs after the mount on the same frame;
     /// the presenting side's drain then uploads what it queued.
     ///
-    /// Observed RED with `warm_open` a no-op: nothing pending, no label resident.
+    /// Observed RED with `prepare` a no-op: nothing pending, no label resident.
     #[test]
-    fn warm_open_makes_the_root_strings_resident_without_an_update() {
+    fn prepare_makes_the_root_strings_resident_without_an_update() {
         use plx_ui::fixture::FixtureMeasure as M;
         let _g = plx_base::testlock::serial();
         let (menu, ps) = audio_tab(EnhTestFixture::default());
         plx_gfx::text::reset_prewarm_for_test();
-        menu.warm_open(&M);
-        assert!(plx_gfx::text::prewarm_pending(), "warm_open queued the root page's strings");
+        menu.menu().prepare(&M);
+        assert!(plx_gfx::text::prewarm_pending(), "prepare queued the root page's strings");
         let labels: Vec<String> = menu
-            .form
+            .menu
+            .form()
             .table
             .sections
             .iter()
@@ -4062,7 +3901,7 @@ mod enhancement_menu_tests {
         );
         // The same layout is walked once: the first `update` does not queue it again.
         plx_gfx::text::clear_prewarm();
-        menu.warm_open(&M);
+        menu.menu().prepare(&M);
         assert!(!plx_gfx::text::prewarm_pending(), "an unchanged layout was walked again by warm_open");
         let mut menu = menu;
         menu.update(0.016, &M, &ps, plx_data::stores::metadata::MetadataStore::default().view());
@@ -4112,7 +3951,8 @@ mod enhancement_menu_tests {
         }
         menu.focus_tab(&ps, store.view(), 1);
         let labels: Vec<String> = menu
-            .form
+            .menu
+            .form()
             .table
             .sections
             .iter()
@@ -4182,12 +4022,12 @@ mod enhancement_menu_tests {
         frame(&mut menu);
         assert!(plx_gfx::text::background_prewarm_pending(), "premise: the Audio warm is draining");
         // Into Other languages and straight back, the way the osc walks it.
-        let nav = (menu.form.table.sections.iter())
+        let nav = (menu.menu.form().table.sections.iter())
             .flat_map(|s| s.rows.iter())
             .position(|r| r.label == "Other languages");
         menu.focus_row(nav.expect("premise: an Other languages row") as c_int);
         menu.on_right(&ps, store.view());
-        assert!(!menu.pages.is_empty(), "premise: the page opened");
+        assert!(menu.menu.depth() > 0, "premise: the page opened");
         for _ in 0..40 {
             frame(&mut menu);
         }
@@ -4197,7 +4037,8 @@ mod enhancement_menu_tests {
         }
         menu.focus_tab(&ps, store.view(), 0);
         let cold: Vec<String> = menu
-            .form
+            .menu
+            .form()
             .table
             .sections
             .iter()
@@ -4223,17 +4064,17 @@ mod enhancement_menu_tests {
             applied: plx_plex::plex::AudioEnhancements { boost_dialog: false, normalize_loudness: true },
             ..Default::default()
         });
-        assert!(!menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()), "premise: no note yet");
+        assert!(!menu.menu.form().table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()), "premise: no note yet");
         let (ps_refused, _sid) = enhancement_test_session(EnhTestFixture { refused: true, ..Default::default() });
         let store = one_track_store();
         menu.update(0.0, &M, &ps_refused, store.view());
         // no draw, no panel_rect in between: read the table as `update` left it
-        let after_update = menu.form.table.measured_height();
-        let pw = menu.form.table.menu_panel_width(&M);
-        menu.form.table.fit_notes(pw, &M);
-        let note = menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).find(|r| r.is_note()).expect("the refusal note");
+        let after_update = menu.menu.form().table.measured_height();
+        let pw = menu.menu.form().table.menu_panel_width(&M);
+        menu.menu.form().table.fit_notes(pw, &M);
+        let note = menu.menu.form().table.sections.iter().flat_map(|s| s.rows.iter()).find(|r| r.is_note()).expect("the refusal note");
         assert!(note.note_lines.get() >= 2, "premise: the note wraps at {pw}");
-        assert_eq!(after_update, menu.form.table.measured_height(), "update left the note at a stale line count");
+        assert_eq!(after_update, menu.menu.form().table.measured_height(), "update left the note at a stale line count");
         teardown(&ps_ok);
     }
 
@@ -4276,7 +4117,7 @@ mod enhancement_menu_tests {
             "the toggle row stays focused across a live poll rebuild, not snapped to the checked track"
         );
         assert_eq!(
-            menu.form.selected_id().copied(),
+            menu.menu.form().selected_id().copied(),
             Some(TrackRow::Boost),
             "and the row at that position is still, logically, the same Boost row"
         );
@@ -4347,7 +4188,7 @@ mod enhancement_menu_tests {
 
         assert!(menu.enhance_shown.is_some(), "fixture shape: the offer is back");
         assert_eq!(
-            menu.form.selected_id().copied(),
+            menu.menu.form().selected_id().copied(),
             Some(TrackRow::Boost),
             "a rows-vanish-and-return round trip must restore focus to the row the viewer was \
              actually on, not wherever the vanished frame's engine-side clamp happened to land"
@@ -4363,12 +4204,12 @@ mod enhancement_menu_tests {
     /// prose the viewer who HAS them ever reads.
     #[test]
     fn enh_locale_values_never_mention_plex_pass() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             for value in [
-                plx_platform::i18n::msg::widgets_tracks_boost_dialog(),
-                plx_platform::i18n::msg::widgets_tracks_normalize_loudness(),
+                plx_os::i18n::msg::widgets_tracks_boost_dialog(),
+                plx_os::i18n::msg::widgets_tracks_normalize_loudness(),
             ] {
                 let lower = value.to_lowercase();
                 assert!(!lower.contains("plex pass"), "{language:?}: {value:?} names the gate");
@@ -4382,7 +4223,7 @@ mod enhancement_menu_tests {
     /// never heard the word "remux" and should not need to.
     #[test]
     fn enh_notes_and_reasons_never_use_jargon() {
-        use plx_platform::i18n::{language_on_this_thread_for_test};
+        use plx_os::i18n::{language_on_this_thread_for_test};
         const BANNED: &[&str] = &[
             "remux",
             "transcode",
@@ -4394,21 +4235,21 @@ mod enhancement_menu_tests {
             "base layer",
             "hdr10",
         ];
-        for language in plx_platform::i18n::SHIPPED {
+        for language in plx_os::i18n::SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             for (name, value) in [
-                ("enh_note_sidecar", plx_platform::i18n::msg::widgets_tracks_enh_note_sidecar()),
-                ("enh_note_burn", plx_platform::i18n::msg::widgets_tracks_enh_note_burn()),
-                ("enh_reason_not_analyzed", plx_platform::i18n::msg::widgets_tracks_enh_reason_not_analyzed()),
-                ("enh_reason_dv_unusable", plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_unusable()),
-                ("enh_reason_dv_subtitle", plx_platform::i18n::msg::widgets_tracks_enh_reason_dv_subtitle()),
-                ("enh_reason_quality", plx_platform::i18n::msg::widgets_tracks_enh_reason_quality()),
-                ("enh_reason_converting", plx_platform::i18n::msg::widgets_tracks_enh_reason_converting()),
-                ("enh_reason_forced", plx_platform::i18n::msg::widgets_tracks_enh_reason_forced()),
-                ("enh_reason_not_copyable", plx_platform::i18n::msg::widgets_tracks_enh_reason_not_copyable()),
-                ("enh_reason_refused", plx_platform::i18n::msg::widgets_tracks_enh_reason_refused()),
-                ("sub_burn_audio", plx_platform::i18n::msg::widgets_tracks_sub_burn_audio()),
-                ("sub_burn_quality", plx_platform::i18n::msg::widgets_tracks_sub_burn_quality()),
+                ("enh_note_sidecar", plx_os::i18n::msg::widgets_tracks_enh_note_sidecar()),
+                ("enh_note_burn", plx_os::i18n::msg::widgets_tracks_enh_note_burn()),
+                ("enh_reason_not_analyzed", plx_os::i18n::msg::widgets_tracks_enh_reason_not_analyzed()),
+                ("enh_reason_dv_unusable", plx_os::i18n::msg::widgets_tracks_enh_reason_dv_unusable()),
+                ("enh_reason_dv_subtitle", plx_os::i18n::msg::widgets_tracks_enh_reason_dv_subtitle()),
+                ("enh_reason_quality", plx_os::i18n::msg::widgets_tracks_enh_reason_quality()),
+                ("enh_reason_converting", plx_os::i18n::msg::widgets_tracks_enh_reason_converting()),
+                ("enh_reason_forced", plx_os::i18n::msg::widgets_tracks_enh_reason_forced()),
+                ("enh_reason_not_copyable", plx_os::i18n::msg::widgets_tracks_enh_reason_not_copyable()),
+                ("enh_reason_refused", plx_os::i18n::msg::widgets_tracks_enh_reason_refused()),
+                ("sub_burn_audio", plx_os::i18n::msg::widgets_tracks_sub_burn_audio()),
+                ("sub_burn_quality", plx_os::i18n::msg::widgets_tracks_sub_burn_quality()),
             ] {
                 let lower = value.to_lowercase();
                 for word in BANNED {
@@ -4433,7 +4274,7 @@ mod enhancement_menu_tests {
     /// string back; do not assume either phrase's width from the source text alone.
     #[test]
     fn enh_rows_fit_menu_cap_es_be() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut out = Vec::new();
         for language in SHIPPED {
             let _g = plx_base::testlock::serial();
@@ -4442,9 +4283,9 @@ mod enhancement_menu_tests {
                 applied: plx_plex::plex::AudioEnhancements { boost_dialog: true, normalize_loudness: true },
                 ..Default::default()
             });
-            out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+            out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
             teardown(&ps);
         }
         plx_ui::table::assert_no_fit_failures(&out);
@@ -4485,9 +4326,9 @@ mod enhancement_menu_tests {
         assert_eq!(audio_sub_line_for("DTS 7.1".into(), false, true), "DTS 7.1 \u{b7} played in stereo");
         assert_eq!(audio_sub_line_for("DTS 7.1".into(), false, false), "DTS 7.1");
         let dts = |channels| metadata::Stream { codec: "dca".into(), channels, sampling_rate: 48_000, ..Default::default() };
-        let measured = std::sync::Arc::new(plx_platform::devcaps::Caps {
-            app_lossy: plx_platform::devcaps::AppLossy::Measured,
-            ..plx_platform::devcaps::Caps::assumed()
+        let measured = std::sync::Arc::new(plx_os::devcaps::Caps {
+            app_lossy: plx_os::devcaps::AppLossy::Measured,
+            ..plx_os::devcaps::Caps::assumed()
         });
         let mut ps = plx_media::route::PlaybackSession::IDLE;
         plx_media::route::begin_attempt_for_test(&mut ps, measured.clone());
@@ -4505,7 +4346,7 @@ mod enhancement_menu_tests {
         assert_eq!(audio_sub_line(&ps, "DTS 5.1".into(), &dts(6)), "DTS 5.1", "Forced on a measured set: the refusal, no mark");
         let truehd = metadata::Stream { codec: "truehd".into(), channels: 8, sampling_rate: 48_000, ..Default::default() };
         assert_eq!(audio_sub_line(&ps, "Dolby TrueHD 7.1".into(), &truehd), "Dolby TrueHD 7.1", "unmeasured: not decoded here");
-        let native = std::sync::Arc::new(plx_platform::devcaps::Caps {
+        let native = std::sync::Arc::new(plx_os::devcaps::Caps {
             audio: "aac,ac3,eac3,dts".into(),
             audio_channels: [("dts".into(), 6)].into(),
             ..(*measured).clone()
@@ -4519,7 +4360,7 @@ mod enhancement_menu_tests {
     /// (`Dolby Digital Plus 7.1`, `Dolby TrueHD 7.1`).
     #[test]
     fn converted_audio_sub_lines_fit_the_panel_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut out = Vec::new();
         for language in SHIPPED {
             let _g = plx_base::testlock::serial();
@@ -4531,20 +4372,20 @@ mod enhancement_menu_tests {
             };
             let store = super::tests::store_with_audio(vec![mk(1, "truehd"), mk(2, "eac3"), mk(3, "dts")]);
             let menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
-            out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
             // The same track menu once the recovery's last rung put DTS in force on a measured set: the DTS
             // 7.1 track is decoded in the app, and its "played in stereo" line is graded the same way.
             plx_media::route::begin_attempt_for_test(&mut ps, std::sync::Arc::new(
-                plx_platform::devcaps::Caps {
-                    app_lossy: plx_platform::devcaps::AppLossy::Measured,
-                    ..plx_platform::devcaps::Caps::assumed()
+                plx_os::devcaps::Caps {
+                    app_lossy: plx_os::devcaps::AppLossy::Measured,
+                    ..plx_os::devcaps::Caps::assumed()
                 }
                 .with_app_lossy_for("dts"),
             ));
             let menu = TrackMenuState::new(&ps, store.view(), 0, Vec::new());
             let line = audio_sub_line(&ps, "DTS 7.1".into(), &mk(3, "dts"));
             assert_ne!(line, "DTS 7.1", "{}: the app-decoded track says so", language.tag());
-            out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
             teardown(&ps);
         }
         plx_ui::table::assert_no_fit_failures(&out);
@@ -4563,7 +4404,7 @@ mod enhancement_menu_tests {
     }
 
     fn flat_rows(menu: &TrackMenuState) -> Vec<&Row> {
-        menu.form.table.sections.iter().flat_map(|s| &s.rows).collect()
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).collect()
     }
 
     /// **The failing case this fix closes**: while the audio enhancement is actually burning the
@@ -4582,28 +4423,28 @@ mod enhancement_menu_tests {
         });
         assert!(menu.server_burn_built(), "the live route is burning this subtitle in");
 
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing row present");
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row present");
         let rows = flat_rows(&menu);
-        assert!(rows[timing_i].dim, "Timing is dim under a live burn");
-        assert!(rows[style_i].dim, "Style is dim under a live burn");
+        assert!(rows[timing_i].disabled, "Timing is disabled under a live burn");
+        assert!(rows[style_i].disabled, "Style is disabled under a live burn");
 
         let note_i = style_i + 1;
-        assert_eq!(menu.form.id_at(note_i), None, "a note is an inert slot with no id");
-        assert_eq!(rows[note_i].label, plx_platform::i18n::msg::widgets_tracks_sub_burn_audio());
+        assert_eq!(menu.menu.form().id_at(note_i), None, "a note is an inert slot with no id");
+        assert_eq!(rows[note_i].label, plx_os::i18n::msg::widgets_tracks_sub_burn_audio());
         assert!(rows[note_i].sep, "a note row is non-selectable");
 
         // The track rows themselves stay live: Off, and the embedded subtitle, neither dim.
-        let off_i = menu.form.index_of(&TrackRow::SubOff).expect("Off row present");
-        assert!(!rows[off_i].dim);
-        let sub_i = menu.form.index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
-        assert!(!rows[sub_i].dim);
+        let off_i = menu.menu.form().index_of(&TrackRow::SubOff).expect("Off row present");
+        assert!(!rows[off_i].disabled);
+        let sub_i = menu.menu.form().index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
+        assert!(!rows[sub_i].disabled);
 
         teardown(&ps);
     }
 
     /// Offered-but-not-applied (the enhancement toggle is off, or the offer is merely available)
-    /// must NOT lock the rows: `table_form` locks only when `subtitle_presenter` is `ServerBurn`,
+    /// must NOT lock the rows: `track_rows::subtitles_page` locks only when the route's `burn` is `Some` (`subtitle_presenter` is `ServerBurn`),
     /// and here the live route is Direct, so Timing stays live and no reason note is drawn.
     #[test]
     fn subtitles_tab_timing_and_color_stay_live_when_not_applied() {
@@ -4617,9 +4458,9 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         assert!(!menu.server_burn_built());
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
-        assert!(!flat_rows(&menu)[timing_i].dim);
-        assert!(!menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()));
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing row present");
+        assert!(!flat_rows(&menu)[timing_i].disabled);
+        assert!(!menu.menu.form().table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()));
         teardown(&ps);
     }
 
@@ -4632,7 +4473,7 @@ mod enhancement_menu_tests {
         for (route, reason) in [
             (
                 EnhTestFixture { remux: Some(true), subtitle_effect: plx_media::route::SubtitleEffect::Embedded, ..Default::default() },
-                plx_platform::i18n::msg::widgets_tracks_sub_burn_audio(),
+                plx_os::i18n::msg::widgets_tracks_sub_burn_audio(),
             ),
             (
                 EnhTestFixture {
@@ -4641,15 +4482,15 @@ mod enhancement_menu_tests {
                     subtitle_effect: plx_media::route::SubtitleEffect::Embedded,
                     ..Default::default()
                 },
-                plx_platform::i18n::msg::widgets_tracks_sub_burn_quality(),
+                plx_os::i18n::msg::widgets_tracks_sub_burn_quality(),
             ),
         ] {
             let (mut menu, ps) = subtitles_tab(route);
-            let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing stays in the menu");
-            let style_i = menu.form.index_of(&TrackRow::Style).expect("Style stays in the menu");
+            let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing stays in the menu");
+            let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style stays in the menu");
             let rows = flat_rows(&menu);
-            assert!(rows[timing_i].dim && rows[style_i].dim, "both dim");
-            assert_eq!(menu.form.id_at(style_i + 1), None, "the reason is an inert slot");
+            assert!(rows[timing_i].disabled && rows[style_i].disabled, "both disabled");
+            assert_eq!(menu.menu.form().id_at(style_i + 1), None, "the reason is an inert slot");
             assert_eq!(rows[style_i + 1].label, reason);
             let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
             menu.focus_row(timing_i as c_int);
@@ -4676,11 +4517,11 @@ mod enhancement_menu_tests {
             plx_media::route::SubtitlePresenter::ClientOverRemux
         );
         assert!(!menu.server_burn_built(), "nothing is burned");
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing row present");
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row present");
         let rows = flat_rows(&menu);
-        assert!(!rows[timing_i].dim && !rows[style_i].dim, "both live");
-        assert!(!menu.form.table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()), "no reason line");
+        assert!(!rows[timing_i].disabled && !rows[style_i].disabled, "both live");
+        assert!(!menu.menu.form().table.sections.iter().flat_map(|s| s.rows.iter()).any(|r| r.is_note()), "no reason line");
         teardown(&ps);
     }
 
@@ -4700,10 +4541,10 @@ mod enhancement_menu_tests {
             plx_media::route::SubtitlePresenter::ClientOverRemux
         );
         assert!(!menu.server_burn_built(), "nothing is burned");
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing row present");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing row present");
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row present");
         let rows = flat_rows(&menu);
-        assert!(!rows[timing_i].dim && !rows[style_i].dim, "both live");
+        assert!(!rows[timing_i].disabled && !rows[style_i].disabled, "both live");
         assert!(!rows.iter().any(|r| r.is_note()), "no reason line");
         teardown(&ps);
     }
@@ -4717,10 +4558,10 @@ mod enhancement_menu_tests {
             subtitle_effect: plx_media::route::SubtitleEffect::Embedded,
             ..Default::default()
         });
-        let timing_i = menu.form.index_of(&TrackRow::Timing).expect("Timing");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style");
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).expect("Timing");
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style");
         let rows = flat_rows(&menu);
-        assert!(!rows[timing_i].dim && !rows[style_i].dim);
+        assert!(!rows[timing_i].disabled && !rows[style_i].disabled);
         assert!(!rows.iter().any(|r| r.is_note()));
         teardown(&ps);
     }
@@ -4739,11 +4580,11 @@ mod enhancement_menu_tests {
         });
         let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
 
-        let timing_i = menu.form.index_of(&TrackRow::Timing).unwrap();
+        let timing_i = menu.menu.form().index_of(&TrackRow::Timing).unwrap();
         menu.focus_row(timing_i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Inert);
 
-        let style_i = menu.form.index_of(&TrackRow::Style).unwrap();
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).unwrap();
         menu.focus_row(style_i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Inert);
         assert!(menu.page_path().is_empty(), "a locked Style row opens no page");
@@ -4763,7 +4604,7 @@ mod enhancement_menu_tests {
             ..Default::default()
         });
         let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
-        let off_i = menu.form.index_of(&TrackRow::SubOff).unwrap();
+        let off_i = menu.menu.form().index_of(&TrackRow::SubOff).unwrap();
         menu.focus_row(off_i as c_int);
         match menu.on_ok(store.view()) {
             TrackOk::Commit { commit: TrackCommit::Subtitle { render_ordinal, stream_id, .. }, keep_open } => {
@@ -4815,11 +4656,11 @@ mod enhancement_menu_tests {
 
         assert_eq!(menu.active_sub, 0, "the embedded track must read checked once the route shows it");
         assert!(menu.server_burn_built(), "Color/Timing must lock once the live route is really a Burn");
-        let style_i = menu.form.index_of(&TrackRow::Style).expect("Style row present");
-        assert!(flat_rows(&menu)[style_i].dim, "Style must actually redraw dim, not just flag it internally");
-        let off_i = menu.form.index_of(&TrackRow::SubOff).expect("Off row present");
+        let style_i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row present");
+        assert!(flat_rows(&menu)[style_i].disabled, "Style must actually redraw disabled, not just flag it internally");
+        let off_i = menu.menu.form().index_of(&TrackRow::SubOff).expect("Off row present");
         assert!(!flat_rows(&menu)[off_i].checked, "Off must no longer read checked");
-        let sub_i = menu.form.index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
+        let sub_i = menu.menu.form().index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
         assert!(flat_rows(&menu)[sub_i].checked, "the embedded track must read checked, not Off");
 
         teardown(&ps_after);
@@ -4829,9 +4670,9 @@ mod enhancement_menu_tests {
     /// `enh_rows_fit_menu_cap_es_be` over the Audio panel.
     #[test]
     fn subtitles_locked_note_fits_menu_cap_es_be() {
-        use plx_platform::i18n::{language_on_this_thread_for_test};
+        use plx_os::i18n::{language_on_this_thread_for_test};
         let mut out = Vec::new();
-        for language in plx_platform::i18n::SHIPPED {
+        for language in plx_os::i18n::SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             // the audio-conversion reason (a remux) and the quality reason, as well as the own burn
@@ -4847,13 +4688,13 @@ mod enhancement_menu_tests {
                 subtitle_effect: plx_media::route::SubtitleEffect::Embedded,
                 ..Default::default()
             });
-            out.extend(menu_q.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu_q.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu_q.form.table.app_fit_failures_hugged(language.tag()));
+            out.extend(menu_q.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+            out.extend(menu_q.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu_q.menu.form().table.app_fit_failures_hugged(language.tag()));
             teardown(&ps_q);
-            out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+            out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
             teardown(&ps);
         }
         plx_ui::table::assert_no_fit_failures(&out);
@@ -4877,14 +4718,14 @@ mod enhancement_menu_tests {
 
         let (menu, ps) =
             subtitles_tab(EnhTestFixture { remux: Some(true), memory_note: true, ..Default::default() });
-        assert_eq!(notes(&menu), vec![plx_platform::i18n::msg::widgets_tracks_sub_remembered_note()]);
+        assert_eq!(notes(&menu), vec![plx_os::i18n::msg::widgets_tracks_sub_remembered_note()]);
         let rows = flat_rows(&menu);
         let note_i = rows.iter().position(|r| r.is_note()).expect("the note row");
-        assert_eq!(menu.form.id_at(note_i), None, "a note is an inert slot with no id");
-        let off_i = menu.form.index_of(&TrackRow::SubOff).expect("Off row present");
-        let sub_i = menu.form.index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
+        assert_eq!(menu.menu.form().id_at(note_i), None, "a note is an inert slot with no id");
+        let off_i = menu.menu.form().index_of(&TrackRow::SubOff).expect("Off row present");
+        let sub_i = menu.menu.form().index_of(&TrackRow::Sub(0)).expect("Sub(0) row present");
         assert!(off_i < sub_i && sub_i < note_i, "the note closes the first group, after Off and the track");
-        assert_eq!(menu.form.index_of(&TrackRow::Timing), None, "an Off remux omits Timing, so the note is last");
+        assert_eq!(menu.menu.form().index_of(&TrackRow::Timing), None, "an Off remux omits Timing, so the note is last");
         assert_eq!(note_i, rows.len() - 1);
         assert!(rows[off_i].checked, "Off is what is on screen, which is what the note explains");
         teardown(&ps);
@@ -4902,7 +4743,7 @@ mod enhancement_menu_tests {
         let (with, _sid) =
             enhancement_test_session(EnhTestFixture { remux: Some(true), memory_note: true, ..Default::default() });
         menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &with, store.view());
-        assert_eq!(notes(&menu), vec![plx_platform::i18n::msg::widgets_tracks_sub_remembered_note()]);
+        assert_eq!(notes(&menu), vec![plx_os::i18n::msg::widgets_tracks_sub_remembered_note()]);
 
         let (without, _sid) = enhancement_test_session(EnhTestFixture { remux: Some(true), ..Default::default() });
         menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &without, store.view());
@@ -4917,7 +4758,7 @@ mod enhancement_menu_tests {
         store: &plx_data::stores::metadata::MetadataStore,
         row: TrackRow,
     ) -> (i64, Option<plx_plex::plex::session::prefs::SubtitleMemo>) {
-        let at = menu.form.index_of(&row).expect("the row is on the page");
+        let at = menu.menu.form().index_of(&row).expect("the row is on the page");
         menu.focus_row(at as c_int);
         match menu.on_ok(store.view()) {
             TrackOk::Commit { commit: TrackCommit::Subtitle { stream_id, memo, .. }, .. } => (stream_id, memo),
@@ -4972,7 +4813,7 @@ mod enhancement_menu_tests {
         let (mut menu, mut ps) =
             subtitles_tab(EnhTestFixture { remux: Some(true), memory_note: true, ..Default::default() });
         let store = super::tests::store_with(vec![super::tests::stream(999, 0, "English", "eng", "")]);
-        let note = vec![plx_platform::i18n::msg::widgets_tracks_sub_remembered_note()];
+        let note = vec![plx_os::i18n::msg::widgets_tracks_sub_remembered_note()];
         assert_eq!(notes(&menu), note, "setup: the note is up");
 
         plx_media::route::commit_subtitle_pick(&mut ps, -1, 0, false, None);
@@ -4991,17 +4832,17 @@ mod enhancement_menu_tests {
     /// shared menu cap and at the hugged width, with the real font measure.
     #[test]
     fn the_remembered_note_fits_the_subtitles_panel_in_every_shipped_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut out = Vec::new();
         for language in SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             let (menu, ps) =
                 subtitles_tab(EnhTestFixture { remux: Some(true), memory_note: true, ..Default::default() });
-            assert_eq!(notes(&menu), vec![plx_platform::i18n::msg::widgets_tracks_sub_remembered_note()], "{language:?}");
-            out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-            out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-            out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+            assert_eq!(notes(&menu), vec![plx_os::i18n::msg::widgets_tracks_sub_remembered_note()], "{language:?}");
+            out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+            out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
             teardown(&ps);
         }
         plx_ui::table::assert_no_fit_failures(&out);
@@ -5011,10 +4852,10 @@ mod enhancement_menu_tests {
     /// viewer should not have to learn.
     #[test]
     fn the_remembered_note_never_uses_jargon() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
-            let note = plx_platform::i18n::msg::widgets_tracks_sub_remembered_note().to_lowercase();
+            let note = plx_os::i18n::msg::widgets_tracks_sub_remembered_note().to_lowercase();
             for word in ["remux", "transcode", "burn", "re-encode", "reencode", "sidecar"] {
                 assert!(!note.contains(word), "{language:?}: {note:?} uses the banned engineering term {word:?}");
             }
@@ -5028,7 +4869,7 @@ mod enhancement_menu_tests {
         use plx_machine::machine::Measure;
         use plx_base::fontcov::advances::ShippedMeasure;
         use plx_ui::fit::HEADROOM;
-        use plx_platform::i18n::{language_on_this_thread_for_test, Preference};
+        use plx_os::i18n::{language_on_this_thread_for_test, Preference};
         let _g = plx_base::testlock::serial();
         let _guard = language_on_this_thread_for_test(Preference::Es);
         let (menu, ps) = subtitles_tab(EnhTestFixture {
@@ -5037,14 +4878,14 @@ mod enhancement_menu_tests {
             applied_burn: true,
             ..Default::default()
         });
-        let note = plx_platform::i18n::msg::widgets_tracks_sub_burn_audio();
+        let note = plx_os::i18n::msg::widgets_tracks_sub_burn_audio();
         let line = ShippedMeasure.width_str(&note, plx_ui::theme::size::CAPTION, false);
-        let before = menu.form.table.measured_height();
-        let pw = menu.form.table.menu_panel_width(&ShippedMeasure);
-        let issues = menu.form.table.fit_report(pw, &ShippedMeasure, HEADROOM);
+        let before = menu.menu.form().table.measured_height();
+        let pw = menu.menu.form().table.menu_panel_width(&ShippedMeasure);
+        let issues = menu.menu.form().table.fit_report(pw, &ShippedMeasure, HEADROOM);
         assert!(issues.iter().all(|i| i.origin != plx_ui::table::Origin::App), "{issues:?}");
         assert!(line > pw, "the premise: one line of it is wider than the panel");
-        assert!(menu.form.table.measured_height() > before, "the panel grows by the wrapped note's extra lines");
+        assert!(menu.menu.form().table.measured_height() > before, "the panel grows by the wrapped note's extra lines");
         teardown(&ps);
     }
 }
@@ -5128,11 +4969,11 @@ mod forced_only_tests {
     }
 
     fn rows(menu: &TrackMenuState) -> Vec<&Row> {
-        menu.form.table.sections.iter().flat_map(|s| &s.rows).collect()
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).collect()
     }
 
     fn row_of(menu: &TrackMenuState, id: TrackRow) -> &Row {
-        rows(menu)[menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"))]
+        rows(menu)[menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"))]
     }
 
     /// The rows carrying a checkmark, by identity.
@@ -5140,12 +4981,12 @@ mod forced_only_tests {
         let flags: Vec<bool> = rows(menu).iter().map(|r| r.checked).collect();
         let ids = menu.ids();
         // notes carry no id, so line the ids up with the focusable rows only
-        let focusable: Vec<bool> = (0..flags.len()).filter(|&i| menu.form.id_at(i).is_some()).map(|i| flags[i]).collect();
+        let focusable: Vec<bool> = (0..flags.len()).filter(|&i| menu.menu.form().id_at(i).is_some()).map(|i| flags[i]).collect();
         ids.into_iter().zip(focusable).filter(|(_, c)| *c).map(|(id, _)| id).collect()
     }
 
     fn ok_on(menu: &mut TrackMenuState, store: &plx_data::stores::metadata::MetadataStore, id: TrackRow) -> TrackOk {
-        let i = menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
         menu.focus_row(i as c_int);
         menu.on_ok(store.view())
     }
@@ -5404,7 +5245,7 @@ mod forced_only_tests {
             open(SubMode::ForcedOnly, SubtitleEffect::None, vec![audio(10, "", "")], subs);
         assert_eq!(
             row_of(&menu, TrackRow::SubForcedOnly).value.as_deref(),
-            Some(plx_platform::i18n::msg::widgets_tracks_unknown()),
+            Some(plx_os::i18n::msg::widgets_tracks_unknown()),
             "control: no fallback, nothing to name"
         );
         teardown(&ps);
@@ -5468,13 +5309,37 @@ mod forced_only_tests {
         teardown(&ps);
     }
 
+    /// A pick the route has not reported yet keeps its check through the live poll (a pick that waits
+    /// on the server's answer, such as a burn), until the session agrees with it.
+    #[test]
+    fn the_live_poll_keeps_a_pick_until_the_session_reports_it() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, mut ps, store) = open(
+            SubMode::Track,
+            SubtitleEffect::Embedded,
+            vec![audio(10, "English", "eng")],
+            english_with_a_forced_track(),
+        );
+        assert_eq!(checked(&menu), [TrackRow::Sub(1)]);
+        ok_on(&mut menu, &store, TrackRow::Sub(0));
+        menu.poll_subtitle_state(&ps, store.view());
+        assert_eq!(checked(&menu), [TrackRow::Sub(0)], "the session still reports the old track");
+        plx_media::route::set_subtitle(&mut ps, 1);
+        menu.poll_subtitle_state(&ps, store.view());
+        assert!(!menu.awaiting, "the session caught up");
+        ok_on(&mut menu, &store, TrackRow::SubForcedOnly);
+        menu.poll_subtitle_state(&ps, store.view());
+        assert_eq!(checked(&menu), [TrackRow::SubForcedOnly], "a Forced only pick is held the same way");
+        teardown(&ps);
+    }
+
     /// **The row fits the panel in every shipped language WITH its read-out**, the longest case: the
     /// catalog words beside the longest language names a stream can carry (the read-out is bounded,
     /// so a long name or a region qualifier never clips the row's own words), at the shared menu cap
     /// and hugged.
     #[test]
     fn the_forced_only_row_with_its_readout_fits_the_panel_in_every_shipped_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut out = Vec::new();
         for language in SHIPPED {
             for name in ["Portuguese (Brazil)", "Norwegian Bokm\u{e5}l", "Serbo-Croatian", "Scottish Gaelic", "Tagalog"] {
@@ -5484,11 +5349,11 @@ mod forced_only_tests {
                 let (menu, ps, _store) =
                     open(SubMode::ForcedOnly, SubtitleEffect::Embedded, vec![audio(10, name, "xxx")], subs);
                 let row = row_of(&menu, TrackRow::SubForcedOnly);
-                assert_eq!(row.label, plx_platform::i18n::msg::widgets_tracks_forced_only(), "{language:?}");
+                assert_eq!(row.label, plx_os::i18n::msg::widgets_tracks_forced_only(), "{language:?}");
                 assert!(row.value.as_deref().is_some_and(|v| !v.is_empty() && v.chars().count() <= 11), "{language:?} {name}");
-                out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-                out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-                out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+                out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
                 teardown(&ps);
             }
         }
@@ -5500,7 +5365,7 @@ mod forced_only_tests {
     /// which the Belarusian review (skarnik.by, verbum.by) covered once.
     #[test]
     fn the_forced_only_words_are_in_every_catalogue_and_match_the_settings_value() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, msg, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, msg, SHIPPED};
         for language in SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
@@ -5514,7 +5379,44 @@ mod forced_only_tests {
 #[cfg(test)]
 mod focus_tests {
     use super::*;
-    use plx_machine::machine::{FocusRead, InputOwner, PressRead, Tick};
+    use plx_machine::machine::{Cx, EntryId, FocusKey, FocusRead, GroupId, Host as MachineHost, InputOwner, PressRead, Tick};
+    use plx_ui::a11y::Role;
+    use plx_ui::screen::{At, Dir, Focusable, GroupSpec, Placed, Step};
+
+    /// **The menu as the overlay screen answers the engine for it**: every query is the component's own
+    /// ([`plx_ui::menu::Menu`]), asked the way `PlayerOverlayScreen`'s `Focusable` asks it.
+    struct TrackMenuPart<'a> {
+        state: &'a TrackMenuState,
+        entry: EntryId,
+        group: GroupId,
+    }
+
+    impl Focusable<HostFixture> for TrackMenuPart<'_> {
+        fn groups(&self, cx: &Cx<'_, HostFixture>, out: &mut Vec<GroupSpec>) {
+            self.state.menu().groups(self.group, cx.measure, out);
+        }
+        fn group_of(&self, key: &u32, _cx: &Cx<'_, HostFixture>) -> Option<GroupId> {
+            self.state.menu().group_of(key, self.group)
+        }
+        fn neighbour(&self, key: FocusKey<u32>, dir: Dir, _cx: &Cx<'_, HostFixture>) -> Step<u32> {
+            self.state.menu().neighbour(self.entry, key, dir)
+        }
+        fn place(&self, key: &u32, cx: &Cx<'_, HostFixture>, _at: At) -> Option<Placed> {
+            self.state.menu().place(key, cx.measure)
+        }
+        fn reconcile(&self, want: FocusKey<u32>, _cx: &Cx<'_, HostFixture>) -> FocusKey<u32> {
+            self.state.menu().reconcile(self.entry, want, self.group)
+        }
+        fn seat(&self, _g: GroupId, _from: Placed, _cx: &Cx<'_, HostFixture>) -> FocusKey<u32> {
+            self.state.menu().seat(self.entry)
+        }
+        fn a11y(&self, key: &u32, _cx: &Cx<'_, HostFixture>) -> Option<plx_ui::a11y::A11y<'_>> {
+            self.state.a11y(key)
+        }
+        fn a11y_elems(&self, g: GroupId, _cx: &Cx<'_, HostFixture>, out: &mut Vec<u32>) {
+            self.state.a11y_elems(g, self.group, out)
+        }
+    }
 
     /// The focus element of the `i`-th Audio row, named by identity.
     fn audio_key(i: usize) -> u32 {
@@ -5522,7 +5424,7 @@ mod focus_tests {
     }
 
     struct HostFixture;
-    impl Host for HostFixture {
+    impl MachineHost for HostFixture {
         type Arg = plx_ui::fixture::FixtureArg;
         type Fx = plx_ui::fixture::FixtureFx;
         type Msg = plx_ui::fixture::FixtureMsg;
@@ -5541,6 +5443,7 @@ mod focus_tests {
             focus: FocusRead::default(),
             press: PressRead::default(),
             owner: InputOwner::Entry(entry),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
         })
     }
 
@@ -5553,19 +5456,27 @@ mod focus_tests {
         }
         let mut form = FormTable::new(plx_ui::table_screen::BAND_BASE);
         form.set(TrackForm::new().section(sec), None);
-        TrackMenuState {
+        menu_of(form)
+    }
+
+    /// A menu showing `form`, with nothing else about it asked of a playback or a playing item.
+    fn menu_of(form: TrackTable) -> TrackMenuState {
+        let core = TrackCore {
             tab: 0,
             active_audio: 0,
             active_sub: -1,
+            awaiting: false,
             forced_only: false,
             forced_lang: String::new(),
-            form,
             offset_ms: 0,
+            auto_sync_flip: None,
             tone: SubtitleTone::White,
             size: SubtitleSize::Medium,
-            position: SubtitlePosition::Low,
-            pages: PageStack::new(),
+            position: SubtitlePosition::LOW,
+            font: SubtitleFont::Inter,
+            system_face: None,
             renderer: SubRenderer::Text,
+            takes_colour: true,
             sub_sig: None,
             other: Vec::new(),
             root_tracks: Vec::new(),
@@ -5575,14 +5486,85 @@ mod focus_tests {
             enhance_disabled: None,
             enhance_subtitle_effect: plx_media::route::SubtitleEffect::None,
             sticky_audio_target: None,
-            motion: PanelMotion::new(),
-            background_owner: None,
             search: None,
             search_watching: false,
             item_sidecars: Vec::new(),
-            anchor: crate::player_hud::classic::ctrl_row_hit_rect(),
-            side: std::cell::Cell::new(plx_ui::popover::Side::Above),
-        }
+        };
+        let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect()), Class::Picker, BAND_BASE);
+        *menu.form_mut() = form;
+        TrackMenuState { core, menu, background_owner: None }
+    }
+
+    /// **The rows of the Audio tab are `audio.<i>`** and the menu conforms (every row projects,
+    /// ids are unique, the inverse finds each row, the group lists no more rows than it declares, and
+    /// some when it declares any); the title band's pointer-only key and a key of no row project nothing.
+    #[test]
+    fn audio_rows_are_named_by_their_track_index_and_conform() {
+        let e = EntryId(5);
+        let st = three_row_menu();
+        let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
+        with_cx(e, |cx| {
+            plx_ui::a11y::conformance(&part, cx);
+            let at = |key: u32| {
+                <TrackMenuPart as Focusable<HostFixture>>::a11y(&part, &key, cx).map(|a| (a.path.to_string(), a.role))
+            };
+            assert_eq!(at(audio_key(0)), Some(("audio.0".to_string(), Role::Row)));
+            assert_eq!(at(audio_key(2)), Some(("audio.2".to_string(), Role::Row)));
+            assert_eq!(at(plx_ui::page_stack::TITLE_KEY), None);
+            assert_eq!(at(9999), None);
+            let path = A11yPath::parse_relative("audio.1").expect("a relative path");
+            assert_eq!(<TrackMenuPart as Focusable<HostFixture>>::a11y_find(&part, &path, cx), Some(audio_key(1)));
+        });
+    }
+
+    /// **Every kind of row has a name of its own**: the root's Off, Forced only and tracks, the
+    /// DSP switches, the Style page's drill-ins and a picker's rungs, the language pages and the
+    /// search rows. One page holding one of each conforms, so no two share an id.
+    #[test]
+    fn every_kind_of_row_has_a_unique_name() {
+        use plx_data::metadata::sub_layout::LangId;
+        let nav = || RowKind::Nav(TrackPage::Style);
+        let rows: Vec<(TrackRow, RowKind<TrackPage>, &str, Role)> = vec![
+            (TrackRow::Audio(0), RowKind::Choice, "audio.0", Role::Row),
+            (TrackRow::Audio(1), RowKind::Choice, "audio.1", Role::Row),
+            (TrackRow::Boost, RowKind::Toggle, "boost", Role::Toggle),
+            (TrackRow::Loudness, RowKind::Toggle, "loudness", Role::Toggle),
+            (TrackRow::SubOff, RowKind::Choice, "off", Role::Row),
+            (TrackRow::SubForcedOnly, RowKind::Choice, "forced", Role::Row),
+            (TrackRow::Sub(0), RowKind::Choice, "sub.0", Role::Row),
+            (TrackRow::Sub(2), RowKind::Choice, "sub.2", Role::Row),
+            (TrackRow::Timing, nav(), "timing", Role::Row),
+            (TrackRow::Style, nav(), "style", Role::Row),
+            (TrackRow::OpenOther, nav(), "other", Role::Row),
+            (TrackRow::OpenLang(LangId { stream: 7, slot: 1 }), nav(), "lang.1", Role::Row),
+            (TrackRow::OpenField(StyleField::Size), nav(), "field.size", Role::Row),
+            (TrackRow::OpenField(StyleField::Position), nav(), "field.position", Role::Row),
+            (TrackRow::OpenField(StyleField::Color), nav(), "field.color", Role::Row),
+            (TrackRow::Choice(StyleField::Size, 0), RowKind::Choice, "size.0", Role::Row),
+            (TrackRow::Choice(StyleField::Position, 1), RowKind::Choice, "position.1", Role::Row),
+            (TrackRow::Choice(StyleField::Color, 3), RowKind::Choice, "color.3", Role::Row),
+            (TrackRow::OpenSearch, nav(), "search", Role::Row),
+            (TrackRow::SearchLang, nav(), "search_language", Role::Row),
+            (TrackRow::SearchRetry, RowKind::Button, "retry", Role::Button),
+            (TrackRow::SearchHit(4), RowKind::Button, "hit.4", Role::Button),
+            (TrackRow::LangChoice(2), RowKind::Choice, "language.2", Role::Row),
+        ];
+        let sec = rows
+            .iter()
+            .fold(FormSection::new("All"), |sec, (id, kind, _, _)| sec.item(*id, kind.clone(), (), Row::new("row")));
+        let mut form = FormTable::new(plx_ui::table_screen::BAND_BASE);
+        form.set(TrackForm::new().section(sec), None);
+        let st = menu_of(form);
+        let e = EntryId(5);
+        let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
+        with_cx(e, |cx| {
+            plx_ui::a11y::conformance(&part, cx);
+            for (id, _, name, role) in &rows {
+                let got = <TrackMenuPart as Focusable<HostFixture>>::a11y(&part, &id.key().0, cx)
+                    .map(|a| (a.path.to_string(), a.role));
+                assert_eq!(got, Some((name.to_string(), *role)), "{id:?}");
+            }
+        });
     }
 
     /// **UP/DOWN step by one row and clamp at both ends**, matching
@@ -5643,8 +5625,8 @@ mod focus_tests {
     fn place_matches_the_tables_own_row_frame() {
         let e = EntryId(5);
         let st = three_row_menu();
-        let r = st.panel_rect(&plx_ui::fixture::FixtureMeasure);
-        let want = st.form.table.row_frame(r, 2);
+        let r = st.menu.panel_rect(&plx_ui::fixture::FixtureMeasure);
+        let want = st.menu.form().table.row_frame(r, 2);
         let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
         with_cx(e, |cx| {
             let placed = <TrackMenuPart as Focusable<HostFixture>>::place(&part, &audio_key(2), cx, At::Drawn);
@@ -5663,14 +5645,15 @@ mod focus_tests {
     fn reordering_the_rows_moves_no_focus_key() {
         let e = EntryId(5);
         let mut st = three_row_menu();
-        st.form.table.sel = 2; // Audio(2), the last row
+        st.menu.form_mut().table.sel = 2; // Audio(2), the last row
         let mut sec = FormSection::new("Audio");
         for i in [2usize, 1, 0] {
             sec = sec.item(TrackRow::Audio(i), RowKind::Choice, (), Row::new(format!("row {i}")));
         }
-        st.form.set(TrackForm::new().section(sec), st.form.selected_id().copied().as_ref());
-        assert_eq!(st.form.selected_id(), Some(&TrackRow::Audio(2)), "focus followed the identity");
-        assert_eq!(st.form.table.sel, 0, "…to its new position");
+        let keep = st.menu.form().selected_id().copied();
+        st.menu.form_mut().set(TrackForm::new().section(sec), keep.as_ref());
+        assert_eq!(st.menu.form().selected_id(), Some(&TrackRow::Audio(2)), "focus followed the identity");
+        assert_eq!(st.menu.form().table.sel, 0, "…to its new position");
 
         let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
         with_cx(e, |cx| {
@@ -5712,7 +5695,7 @@ mod focus_tests {
         let mut st = three_row_menu();
         // The panel's own rebuild has already moved `table.sel` to row 2 (e.g. `sticky_audio_target`
         // restoring focus onto the toggle row once the enhancement rows came back).
-        st.form.table.sel = 2;
+        st.menu.form_mut().table.sel = 2;
         let part = TrackMenuPart { state: &st, entry: e, group: GroupId(0) };
         with_cx(e, |cx| {
             // The engine still remembers row 0 — a perfectly in-range index for this 3-row table,
@@ -5731,7 +5714,7 @@ mod focus_tests {
 mod localized_offset_tests {
     #[test]
     fn subtitle_timing_uses_locale_decimal_and_unit_without_changing_offset_sign() {
-        use plx_platform::i18n::{LocaleContext, Preference};
+        use plx_os::i18n::{LocaleContext, Preference};
         for (preference, region, negative, positive) in [
             (Preference::En, "en-US", "-0.1 s", "+1.3 s"),
             (Preference::Es, "es-ES", "-0,1 s", "+1,3 s"),
@@ -5760,15 +5743,16 @@ mod keyed_form_tests {
     }
 
     fn key_of(menu: &TrackMenuState, id: TrackRow) -> Option<RowKey> {
-        menu.form.index_of(&id).and_then(|i| menu.form.key_at(i))
+        menu.menu.form().index_of(&id).and_then(|i| menu.menu.form().key_at(i))
     }
 
     #[test]
     fn keys_are_distinct_across_both_tabs_and_below_the_ceiling() {
         let mut ids = vec![TrackRow::SubOff, TrackRow::Timing, TrackRow::Style, TrackRow::Boost, TrackRow::Loudness];
+        ids.push(TrackRow::StyleEditor);
         for field in StyleField::ALL {
             ids.push(TrackRow::OpenField(field));
-            ids.extend((0..field.rungs()).map(|i| TrackRow::Choice(field, i)));
+            ids.extend((0..=field.rungs()).map(|i| TrackRow::Choice(field, i)));
         }
         ids.extend((0..40).flat_map(|i| [TrackRow::Sub(i), TrackRow::Audio(i)]));
         let keys: Vec<u32> = ids.iter().map(|i| i.key().0).collect();
@@ -5800,7 +5784,7 @@ mod keyed_form_tests {
         assert_eq!(menu.ids().len(), 4, "two tracks + Boost + Loudness");
         assert_eq!(menu.selected_id(), Some(TrackRow::Audio(1)));
         assert_eq!(key_of(&menu, TrackRow::Audio(1)), before, "the track's key did not move");
-        assert_eq!(RowKeys::reseat(&menu.form), None, "the engine's key still names the landed row");
+        assert_eq!(RowKeys::reseat(menu.menu.form()), None, "the engine's key still names the landed row");
         reset_player_control_for_test(&ps_hidden);
         plx_plex::plex::reset_servers_for_test();
     }
@@ -5819,7 +5803,7 @@ mod keyed_form_tests {
         let (a, b) = (store_with(two), store_with(three));
         let before = TrackMenuState::new(&ps, a.view(), 1, yours());
         let after = TrackMenuState::new(&ps, b.view(), 1, yours());
-        assert!(after.form.index_of(&TrackRow::Sub(2)) < after.form.index_of(&TrackRow::Sub(0)),
+        assert!(after.menu.form().index_of(&TrackRow::Sub(2)) < after.menu.form().index_of(&TrackRow::Sub(0)),
             "premise: the new track is drawn ABOVE the existing ones");
         for id in [TrackRow::SubOff, TrackRow::Timing, TrackRow::Style, TrackRow::Sub(0), TrackRow::Sub(1)] {
             assert!(key_of(&before, id).is_some(), "{id:?} is built");
@@ -5855,8 +5839,8 @@ mod keyed_form_tests {
         let (before, after) = (other_page(base), other_page(more));
         let french = TrackRow::OpenLang(LangId { stream: 2, slot: 0 });
         assert!(key_of(&before, french).is_some(), "French is a drill-in on the page");
-        assert!(after.form.index_of(&french).is_some(), "the same identity is on the page after");
-        assert!(after.form.index_of(&TrackRow::Sub(3)) < after.form.index_of(&french), "premise: Arabic is drawn above it");
+        assert!(after.menu.form().index_of(&french).is_some(), "the same identity is on the page after");
+        assert!(after.menu.form().index_of(&TrackRow::Sub(3)) < after.menu.form().index_of(&french), "premise: Arabic is drawn above it");
         let keys = after.keys();
         assert_eq!(keys.len(), keys.iter().collect::<std::collections::HashSet<_>>().len(), "keys are unique on the page");
         assert_ne!(key_of(&after, french), key_of(&after, TrackRow::OpenOther));
@@ -5880,7 +5864,7 @@ mod keyed_form_tests {
         let mut menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".into(), "fra".into()]);
         assert_eq!(menu.selected_id(), Some(TrackRow::SubOff));
         menu.active_sub = 1;
-        menu.rebuild(&ps, store.view(), 1, false);
+        menu.rebuild(&ps, store.view(), 1);
         assert_eq!(menu.selected_id(), Some(TrackRow::Sub(1)));
         menu.focus_tab(&ps, store.view(), 0); // a tab switch re-opens on that tab's own active row
         menu.focus_tab(&ps, store.view(), 1);
@@ -5892,6 +5876,8 @@ mod keyed_form_tests {
 mod style_page_tests {
     use super::tests::{store_with, stream};
     use super::*;
+    use plx_ui::page_stack;
+    use plx_ui::theme;
     use plx_media::route::{enhancement_test_session, reset_player_control_for_test, EnhTestFixture, SubtitleEffect};
 
     fn teardown(ps: &plx_media::route::PlaybackSession) {
@@ -5904,11 +5890,22 @@ mod style_page_tests {
         codec: &str,
         effect: SubtitleEffect,
     ) -> (TrackMenuState, plx_media::route::PlaybackSession, plx_data::stores::metadata::MetadataStore) {
-        let (ps, _sid) = enhancement_test_session(EnhTestFixture {
+        open_with_ink(codec, effect, None)
+    }
+
+    /// [`open_with`] on a session whose readout already carries the media side's colour fact `ink`
+    /// (`player::deliver_subtitle_ink`'s value: `None` = the ASS header is not known yet).
+    fn open_with_ink(
+        codec: &str,
+        effect: SubtitleEffect,
+        ink: Option<bool>,
+    ) -> (TrackMenuState, plx_media::route::PlaybackSession, plx_data::stores::metadata::MetadataStore) {
+        let (mut ps, _sid) = enhancement_test_session(EnhTestFixture {
             remux: None,
             subtitle_effect: effect,
             ..Default::default()
         });
+        ps.step_readout(plx_media::player::readout::ReadoutEvent::SubtitleInk(ink));
         let mut s = stream(999, 0, "English", "eng", "");
         s.codec = codec.into();
         let store = store_with(vec![s]);
@@ -5921,14 +5918,14 @@ mod style_page_tests {
     }
 
     fn focus_id(menu: &mut TrackMenuState, id: TrackRow) {
-        let i = menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
         menu.focus_row(i as c_int);
         assert_eq!(menu.selected_id(), Some(id));
     }
 
     fn row_of(menu: &TrackMenuState, id: TrackRow) -> &Row {
-        let i = menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
-        menu.form.table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap()
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap()
     }
 
     /// OK on Style pushes the Style page, focus on Size by id; OK on Size pushes its picker with
@@ -5941,14 +5938,14 @@ mod style_page_tests {
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
         assert_eq!(menu.page_path(), [TrackPage::Style]);
         assert_eq!(menu.selected_id(), Some(TrackRow::OpenField(StyleField::Size)));
-        assert_eq!(menu.form.table.title(), Some(TrackPage::Style.title(&[]).as_str()));
+        assert_eq!(menu.menu.form().table.title(), Some(plx_os::i18n::msg::widgets_tracks_style()));
 
         focus_id(&mut menu, TrackRow::OpenField(StyleField::Position));
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
         assert_eq!(menu.page_path(), [TrackPage::Style, TrackPage::Picker(StyleField::Position)]);
         assert_eq!(
             menu.selected_id(),
-            Some(TrackRow::Choice(StyleField::Position, menu.position.index() as usize)),
+            Some(TrackRow::Choice(StyleField::Position, menu.current_rung(StyleField::Position))),
             "a picker opens on its checked rung"
         );
 
@@ -5958,7 +5955,7 @@ mod style_page_tests {
         menu.on_left(&ps, store.view());
         assert!(menu.page_path().is_empty());
         assert_eq!(menu.selected_id(), Some(TrackRow::Style));
-        assert_eq!(menu.form.table.title(), None, "the root has no title band");
+        assert_eq!(menu.menu.form().table.title(), None, "the root has no title band");
         teardown(&ps);
     }
 
@@ -5993,12 +5990,12 @@ mod style_page_tests {
         for _ in 0..240 {
             menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, store.view());
         }
-        let left_at = menu.form.table.scroll_pos();
+        let left_at = menu.menu.form().table.scroll_pos();
         assert!(left_at > 0.0, "the premise: 40 tracks push Style below the fold ({left_at})");
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-        assert!(menu.form.table.scroll_pos() < left_at, "a page starts at its top");
+        assert!(menu.menu.form().table.scroll_pos() < left_at, "a page starts at its top");
         assert!(menu.pop(&ps, store.view()));
-        assert_eq!(menu.form.table.scroll_pos(), left_at);
+        assert_eq!(menu.menu.form().table.scroll_pos(), left_at);
         assert_eq!(menu.selected_id(), Some(TrackRow::Style));
         teardown(&ps);
     }
@@ -6041,9 +6038,77 @@ mod style_page_tests {
         for field in StyleField::ALL {
             let row = row_of(&menu, TrackRow::OpenField(field));
             assert_eq!(row.label, field.label());
-            assert_eq!(row.value.as_deref(), Some(field.rung_label(menu.current_rung(field))));
+            assert_eq!(row.value, Some(menu.current_label(field)));
         }
         teardown(&ps);
+    }
+
+    /// A face that lacks the playing subtitle's letters says so: under the Style page's Font row for the
+    /// picked face, and on each lacking face's row of the Font picker. An Arabic subtitle: Inter and
+    /// Arimo map no Arabic; LG Display, whose file is unread on a host, is not claimed.
+    #[test]
+    fn a_font_that_lacks_the_subtitles_letters_says_so() {
+        let _g = plx_base::testlock::serial();
+        let (ps, _sid) = enhancement_test_session(EnhTestFixture {
+            remux: None,
+            subtitle_effect: SubtitleEffect::Sidecar,
+            ..Default::default()
+        });
+        let mut s = stream(999, 0, "Arabic", "ara", "");
+        s.codec = "srt".into();
+        let store = store_with(vec![s]);
+        let mut menu = TrackMenuState::new_with_preferences(&ps, store.view(), 1, vec!["ara".into()], false,
+            SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Arimo, None, crate::player_hud::classic::ctrl_row_hit_rect());
+        focus_id(&mut menu, TrackRow::Style);
+        menu.on_ok(store.view());
+        let page_notes = |menu: &TrackMenuState| -> Vec<String> {
+            menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).filter(|r| r.is_note()).map(|r| r.label.to_string()).collect()
+        };
+        assert_eq!(page_notes(&menu), [plx_os::i18n::msg::widgets_tracks_style_font_fallback_note("Arabic")]);
+        assert_eq!(row_of(&menu, TrackRow::OpenField(StyleField::Font)).detail, "", "a note, not a sub-line the value would cut");
+        focus_id(&mut menu, TrackRow::OpenField(StyleField::Font));
+        menu.on_ok(store.view());
+        let note = plx_os::i18n::msg::widgets_tracks_style_font_fallback("Arabic");
+        let details: Vec<String> = (0..3).map(|i| row_of(&menu, TrackRow::Choice(StyleField::Font, i)).detail.clone()).collect();
+        assert_eq!(details, [note.clone(), String::new(), note], "Inter, LG Display, Arimo");
+        teardown(&ps);
+    }
+
+    /// **The font note fits in every shipped language**: the Style page's wrapped note and the Font
+    /// picker's sub-lines, at the shared menu cap and the hugged width, with the real font measure.
+    #[test]
+    fn the_font_note_fits_in_every_shipped_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _g = plx_base::testlock::serial();
+            let _guard = language_on_this_thread_for_test(language);
+            let (ps, _sid) = enhancement_test_session(EnhTestFixture {
+                remux: None,
+                subtitle_effect: SubtitleEffect::Sidecar,
+                ..Default::default()
+            });
+            let mut s = stream(999, 0, "Arabic", "ara", "");
+            s.codec = "srt".into();
+            let store = store_with(vec![s]);
+            let mut menu = TrackMenuState::new_with_preferences(&ps, store.view(), 1, vec!["ara".into()], false,
+                SubtitleSize::Medium, SubtitlePosition::LOW, SubtitleFont::Inter, None, crate::player_hud::classic::ctrl_row_hit_rect());
+            focus_id(&mut menu, TrackRow::Style);
+            menu.on_ok(store.view());
+            let mut judge = |menu: &TrackMenuState| {
+                let table = &menu.menu.form().table;
+                out.extend(table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(table.app_fit_failures_hugged(language.tag()));
+            };
+            judge(&menu);
+            focus_id(&mut menu, TrackRow::OpenField(StyleField::Font));
+            menu.on_ok(store.view());
+            assert!(row_of(&menu, TrackRow::Choice(StyleField::Font, 0)).detail.contains("Arabic"), "{language:?}: on the picker");
+            judge(&menu);
+            teardown(&ps);
+        }
+        plx_ui::table::assert_no_fit_failures(&out);
     }
 
     /// Locks per renderer kind: plain text leaves all three live; an image subtitle dims Size and
@@ -6054,8 +6119,8 @@ mod style_page_tests {
         let _g = plx_base::testlock::serial();
         for (codec, renderer, note) in [
             ("srt", SubRenderer::Text, None),
-            ("pgs", SubRenderer::Image, Some(plx_platform::i18n::msg::widgets_tracks_style_image_note())),
-            ("ass", SubRenderer::Styled, Some(plx_platform::i18n::msg::widgets_tracks_style_styled_note())),
+            ("pgs", SubRenderer::Image, Some(plx_os::i18n::msg::widgets_tracks_style_image_note())),
+            ("ass", SubRenderer::Styled, Some(plx_os::i18n::msg::widgets_tracks_style_styled_note())),
         ] {
             let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
             assert_eq!(menu.renderer, renderer, "{codec}");
@@ -6063,11 +6128,12 @@ mod style_page_tests {
             assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated, "{codec}: Style itself is live");
             let locked = renderer != SubRenderer::Text;
             for field in [StyleField::Size, StyleField::Position] {
-                assert_eq!(row_of(&menu, TrackRow::OpenField(field)).dim, locked, "{codec} {field:?}");
+                assert_eq!(row_of(&menu, TrackRow::OpenField(field)).disabled, locked, "{codec} {field:?}");
             }
-            assert!(!row_of(&menu, TrackRow::OpenField(StyleField::Color)).dim, "{codec}: Color stays live");
+            assert!(!row_of(&menu, TrackRow::OpenField(StyleField::Color)).disabled, "{codec}: Color stays live");
             let notes: Vec<_> = menu
-                .form
+                .menu
+                .form()
                 .table
                 .sections
                 .iter()
@@ -6093,7 +6159,7 @@ mod style_page_tests {
     #[test]
     fn style_follows_timings_availability() {
         let _g = plx_base::testlock::serial();
-        let has = |menu: &TrackMenuState, id| menu.form.index_of(&id).is_some();
+        let has = |menu: &TrackMenuState, id| menu.menu.form().index_of(&id).is_some();
         // a transcode with no subtitle selected: nothing to offset or style, so neither row
         let (ps, _) = enhancement_test_session(EnhTestFixture { remux: Some(false), ..Default::default() });
         let store = store_with(vec![stream(999, 0, "English", "eng", "")]);
@@ -6103,7 +6169,83 @@ mod style_page_tests {
         // direct play: both, live
         let (menu, ps, _store) = open_text();
         assert!(has(&menu, TrackRow::Timing) && has(&menu, TrackRow::Style));
-        assert!(!row_of(&menu, TrackRow::Style).dim);
+        assert!(!row_of(&menu, TrackRow::Style).disabled);
+        teardown(&ps);
+    }
+
+    /// **A Color rung the active subtitle cannot take is dimmed with its reason, never unchecked.**
+    /// The one media fact (`player::subtitle_takes_colour`, which reads the session: the readout holds the
+    /// header's half) decides: plain text and an ASS/SSA track with a
+    /// pure-white-primary style take Yellow; an ASS track with none and a picture subtitle do not. Then
+    /// the Yellow rung is a disabled row (focusable, inert), the grays stay live (they tint any
+    /// renderer), the Style page's note and the picker's own note say why, and a stored Yellow pick stays
+    /// the checked rung and the saved preference. No subtitle registry is touched: the fact is a value
+    /// of the session.
+    #[test]
+    fn a_color_the_active_subtitle_cannot_take_is_dimmed_with_its_reason_and_the_stored_pick_stays() {
+        use plx_os::i18n::msg;
+        let _g = plx_base::testlock::serial();
+        let cases: [(&str, Option<bool>, bool, Option<&str>); 4] = [
+            ("srt", None, true, None),
+            ("ass", Some(true), true, Some(msg::widgets_tracks_style_styled_note())),
+            ("ass", Some(false), false, Some(msg::widgets_tracks_style_fixed_note())),
+            ("pgs", None, false, Some(msg::widgets_tracks_style_image_note())),
+        ];
+        for (codec, white_style, takes, note) in cases {
+            plx_media::player::restore_subtitle_tone(SubtitleTone::Yellow);
+            let (mut menu, ps, store) = open_with_ink(codec, SubtitleEffect::Sidecar, white_style);
+            let at = format!("{codec} white_style={white_style:?}");
+            assert_eq!(menu.takes_colour, takes, "{at}: the menu reads the media fact");
+            let notes = |menu: &TrackMenuState| -> Vec<String> {
+                menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).filter(|r| r.is_note()).map(|r| r.label.to_string()).collect()
+            };
+            focus_id(&mut menu, TrackRow::Style);
+            menu.on_ok(store.view());
+            assert_eq!(notes(&menu), note.map(str::to_string).into_iter().collect::<Vec<_>>(), "{at}: the Style page's note");
+            focus_id(&mut menu, TrackRow::OpenField(StyleField::Color));
+            menu.on_ok(store.view());
+            assert_eq!(menu.page_path(), [TrackPage::Style, TrackPage::Picker(StyleField::Color)], "{at}");
+            assert_eq!(notes(&menu), if takes { vec![] } else { note.map(str::to_string).into_iter().collect() }, "{at}: the picker says why");
+            for rung in 0..SubtitleTone::LADDER.len() {
+                let tone = SubtitleTone::from_index(rung as u8);
+                let row = row_of(&menu, TrackRow::Choice(StyleField::Color, rung));
+                let reaches = takes || tone.text_rgb8().is_none();
+                assert_eq!(row.disabled, !reaches, "{at}: {tone:?}");
+                assert_eq!(row.checked, tone == SubtitleTone::Yellow, "{at}: {tone:?} stays the checked rung when it is the pick");
+            }
+            if !takes {
+                focus_id(&mut menu, TrackRow::Choice(StyleField::Color, SubtitleTone::Yellow.index() as usize));
+                assert_eq!(menu.on_ok(store.view()), TrackOk::Inert, "{at}: the dimmed rung opens nothing");
+                assert_eq!(plx_media::player::subtitle_tone(), SubtitleTone::Yellow, "{at}: the saved pick is untouched");
+            }
+            focus_id(&mut menu, TrackRow::Choice(StyleField::Color, SubtitleTone::Silver.index() as usize));
+            assert_ne!(menu.on_ok(store.view()), TrackOk::Inert, "{at}: a gray tints every renderer and stays pickable");
+            plx_media::player::restore_subtitle_tone(SubtitleTone::White);
+            teardown(&ps);
+        }
+    }
+
+    /// **The dimmed rungs follow the fact live**: an ASS track's header is known only once the demuxer (or
+    /// the sidecar fetch) has delivered it, so the Color picker opened before that refreshes IN PLACE
+    /// (same page, same focused rung) when the fact arrives in the session's readout, rather than staying
+    /// optimistic.
+    #[test]
+    fn the_color_picker_dims_its_rungs_when_the_headers_fact_arrives_after_it_opened() {
+        let _g = plx_base::testlock::serial();
+        let (mut menu, mut ps, store) = open_with("ass", SubtitleEffect::Sidecar);
+        focus_id(&mut menu, TrackRow::Style);
+        menu.on_ok(store.view());
+        focus_id(&mut menu, TrackRow::OpenField(StyleField::Color));
+        menu.on_ok(store.view());
+        let yellow = TrackRow::Choice(StyleField::Color, SubtitleTone::Yellow.index() as usize);
+        assert!(!row_of(&menu, yellow).disabled, "no header yet: nothing is dimmed");
+        focus_id(&mut menu, yellow);
+        ps.step_readout(plx_media::player::readout::ReadoutEvent::SubtitleInk(Some(false)));
+        menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, store.view());
+        assert_eq!(menu.page_path(), [TrackPage::Style, TrackPage::Picker(StyleField::Color)], "refreshed in place");
+        assert!(!menu.takes_colour);
+        assert!(row_of(&menu, yellow).disabled, "the header has no white style: Yellow is dimmed");
+        assert_eq!(menu.selected_id(), Some(yellow), "on the row the viewer was on");
         teardown(&ps);
     }
 
@@ -6128,7 +6270,7 @@ mod style_page_tests {
         assert!(menu.page_path().is_empty(), "popped to the root");
         assert_eq!(menu.renderer, SubRenderer::Image);
         assert_eq!(menu.selected_id(), Some(TrackRow::Style), "on the row that opened it");
-        assert_eq!(menu.form.table.title(), None);
+        assert_eq!(menu.menu.form().table.title(), None);
         teardown(&ps);
     }
 
@@ -6183,17 +6325,17 @@ mod style_page_tests {
     /// notes), and each picker page, judged by the same gates as the rest of the menu.
     #[test]
     fn every_style_page_fits_the_panel_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test};
+        use plx_os::i18n::{language_on_this_thread_for_test};
         let mut out = Vec::new();
-        for language in plx_platform::i18n::SHIPPED {
+        for language in plx_os::i18n::SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             for codec in ["srt", "pgs", "ass"] {
                 let (mut menu, ps, store) = open_with(codec, SubtitleEffect::Sidecar);
                 let mut judge = |menu: &TrackMenuState| {
-                    out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-                    out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-                    out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+                    out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                    out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                    out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
                 };
                 judge(&menu);
                 menu.push(TrackPage::Style);
@@ -6214,24 +6356,34 @@ mod style_page_tests {
     /// note wrapped to three lines in a sliver.
     #[test]
     fn the_style_note_fits_two_lines_at_the_player_menu_floor() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, Preference};
+        use plx_os::i18n::{language_on_this_thread_for_test, Preference};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
-        for language in plx_platform::i18n::SHIPPED {
+        for language in plx_os::i18n::SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
-            for codec in ["pgs", "ass"] {
-                let (mut menu, ps, _store) = open_with(codec, SubtitleEffect::Sidecar);
-                menu.push(TrackPage::Style);
-                let w = menu.form.table.menu_panel_width(&measure);
-                assert!(w >= theme::layout::PLAYER_MENU_MIN_W, "{language:?}: the page is not a sliver ({w})");
-                menu.form.table.fit_notes(w, &measure);
-                let lines = menu.form.table.sections.iter().flat_map(|s| &s.rows)
-                    .filter(|r| r.is_note()).map(|r| r.note_lines.get()).max().expect("a note row");
-                // Spanish's longer wording needs ~520px for two lines; at the 440 floor it takes three
-                // (measured), English and Belarusian take two
-                let allowed = if language == Preference::Es { 3 } else { 2 };
-                assert!(lines <= allowed, "{language:?} {codec}: the note takes {lines} lines at {w}px");
-                teardown(&ps);
+            // the picture note, the styled note (white follows the pick) and the styled-with-no-white note,
+            // each on the Style page and (the dimmed Yellow rung's reason) on the Color picker
+            for (codec, white_style) in [("pgs", None), ("ass", None), ("ass", Some(false))] {
+                for picker in [false, true] {
+                    let (mut menu, ps, _store) = open_with_ink(codec, SubtitleEffect::Sidecar, white_style);
+                    menu.push(TrackPage::Style);
+                    if picker {
+                        menu.push(TrackPage::Picker(StyleField::Color));
+                    }
+                    let w = menu.menu.form().table.menu_panel_width(&measure);
+                    assert!(w >= theme::layout::PLAYER_MENU_MIN_W, "{language:?}: the page is not a sliver ({w})");
+                    menu.menu.form().table.fit_notes(w, &measure);
+                    let lines = menu.menu.form().table.sections.iter().flat_map(|s| &s.rows)
+                        .filter(|r| r.is_note()).map(|r| r.note_lines.get()).max();
+                    // the picker carries a note only when its rungs are dimmed
+                    assert_eq!(lines.is_some(), !picker || !menu.takes_colour, "{language:?} {codec} picker={picker}");
+                    let lines = lines.unwrap_or(0);
+                    // Spanish's longer wording needs ~520px for two lines; at the 440 floor it takes three
+                    // (measured), English and Belarusian take two
+                    let allowed = if language == Preference::Es { 3 } else { 2 };
+                    assert!(lines <= allowed, "{language:?} {codec} {white_style:?} picker={picker}: the note takes {lines} lines at {w}px");
+                    teardown(&ps);
+                }
             }
         }
     }
@@ -6330,14 +6482,14 @@ mod language_page_tests {
     }
 
     fn focus_id(menu: &mut TrackMenuState, id: TrackRow) {
-        let i = menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
         menu.focus_row(i as c_int);
         assert_eq!(menu.selected_id(), Some(id));
     }
 
     fn row_of(menu: &TrackMenuState, id: TrackRow) -> &Row {
-        let i = menu.form.index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
-        menu.form.table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap()
+        let i = menu.menu.form().index_of(&id).unwrap_or_else(|| panic!("{id:?} is not on this page"));
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap()
     }
 
     /// OK on the root's Other languages row opens the page A-Z (a single-track language is a pick
@@ -6353,7 +6505,7 @@ mod language_page_tests {
         focus_id(&mut menu, TrackRow::OpenOther);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
         assert_eq!(menu.page_path(), [TrackPage::OtherLanguages]);
-        assert_eq!(menu.form.table.title(), Some("Other languages"));
+        assert_eq!(menu.menu.form().table.title(), Some("Other languages"));
         assert_eq!(
             menu.ids(),
             [TrackRow::Sub(5), TrackRow::OpenLang(LangId { stream: 11, slot: 1 }), TrackRow::Sub(4)],
@@ -6365,7 +6517,7 @@ mod language_page_tests {
         focus_id(&mut menu, TrackRow::OpenLang(LangId { stream: 11, slot: 1 }));
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
         assert_eq!(menu.page_path(), [TrackPage::OtherLanguages, TrackPage::Language(11)]);
-        assert_eq!(menu.form.table.title(), Some("French"));
+        assert_eq!(menu.menu.form().table.title(), Some("French"));
         assert_eq!(
             menu.ids(),
             [TrackRow::Sub(1), TrackRow::Sub(2), TrackRow::Sub(3)],
@@ -6374,10 +6526,10 @@ mod language_page_tests {
 
         assert!(menu.pop(&ps, store.view()));
         assert_eq!(menu.selected_id(), Some(TrackRow::OpenLang(LangId { stream: 11, slot: 1 })), "the opener, by id");
-        assert_eq!(menu.form.table.title(), Some("Other languages"));
+        assert_eq!(menu.menu.form().table.title(), Some("Other languages"));
         assert!(menu.pop(&ps, store.view()));
         assert_eq!(menu.selected_id(), Some(TrackRow::OpenOther), "the root's row");
-        assert_eq!(menu.form.table.title(), None);
+        assert_eq!(menu.menu.form().table.title(), None);
         teardown(&ps);
     }
 
@@ -6439,7 +6591,7 @@ mod language_page_tests {
         let _g = plx_base::testlock::serial();
         let (mut menu, ps, store) = open(subs());
         menu.active_sub = 2; // French SDH
-        menu.rebuild(&ps, store.view(), 1, false);
+        menu.rebuild(&ps, store.view(), 1);
         assert!(row_of(&menu, TrackRow::OpenOther).checked, "the active track lives behind it");
         assert_eq!(row_of(&menu, TrackRow::OpenOther).value.as_deref(), Some("French"));
         focus_id(&mut menu, TrackRow::OpenOther);
@@ -6455,7 +6607,7 @@ mod language_page_tests {
         // a single-track active language: its pick row on Other languages
         let (mut menu, ps2, store) = open(subs());
         menu.active_sub = 4; // German
-        menu.rebuild(&ps2, store.view(), 1, false);
+        menu.rebuild(&ps2, store.view(), 1);
         focus_id(&mut menu, TrackRow::OpenOther);
         menu.on_ok(store.view());
         assert_eq!(menu.selected_id(), Some(TrackRow::Sub(4)));
@@ -6536,7 +6688,7 @@ mod language_page_tests {
         menu.update(0.016, &measure, &ps, store3.view());
         assert!(menu.page_path().is_empty(), "popped to the root");
         assert_eq!(menu.selected_id(), Some(TrackRow::OpenOther), "on the row that opened the stack");
-        assert_eq!(menu.form.table.title(), None);
+        assert_eq!(menu.menu.form().table.title(), None);
         teardown(&ps);
     }
 
@@ -6550,7 +6702,7 @@ mod language_page_tests {
         let store2 = store_with(vec![stream(10, 0, "English", "eng", "")]);
         menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, store2.view());
         assert!(menu.page_path().is_empty());
-        assert!(menu.form.index_of(&TrackRow::OpenOther).is_none(), "and the root no longer offers it");
+        assert!(menu.menu.form().index_of(&TrackRow::OpenOther).is_none(), "and the root no longer offers it");
         teardown(&ps);
     }
 
@@ -6558,10 +6710,10 @@ mod language_page_tests {
     fn open_language_named(menu: &mut TrackMenuState, store: &plx_data::stores::metadata::MetadataStore, name: &str) {
         focus_id(menu, TrackRow::OpenOther);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-        let at = (0..menu.form.table.n_rows().max(0) as usize)
+        let at = (0..menu.menu.form().table.n_rows().max(0) as usize)
             .find(|&i| {
-                matches!(menu.form.id_at(i), Some(TrackRow::OpenLang(_)))
-                    && menu.form.table.sections.iter().flat_map(|s| &s.rows).nth(i).is_some_and(|r| r.label == name)
+                matches!(menu.menu.form().id_at(i), Some(TrackRow::OpenLang(_)))
+                    && menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).nth(i).is_some_and(|r| r.label == name)
             })
             .unwrap_or_else(|| panic!("{name} has no drill-in on the Other languages page"));
         menu.focus_row(at as c_int);
@@ -6608,7 +6760,7 @@ mod language_page_tests {
         let _g = plx_base::testlock::serial();
         let (mut menu, ps, store) = open(vec![stream(10, 0, "English", "eng", ""), stream(11, 1, "Unknown", "", "")]);
         menu.active_sub = 1;
-        menu.rebuild(&ps, store.view(), 1, false);
+        menu.rebuild(&ps, store.view(), 1);
         assert_eq!(menu.selected_id(), Some(TrackRow::OpenOther));
         teardown(&ps);
     }
@@ -6653,7 +6805,7 @@ mod language_page_tests {
         ];
         let (mut menu, ps, store) = open(before);
         open_language_named(&mut menu, &store, "French");
-        assert_eq!(menu.form.table.title(), Some("French"));
+        assert_eq!(menu.menu.form().table.title(), Some("French"));
         let after = store_with(vec![
             stream(12, 0, "French", "fra", ""),
             stream(13, 1, "French", "fra", "SDH"),
@@ -6662,7 +6814,7 @@ mod language_page_tests {
         ]);
         menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, after.view());
         if !menu.page_path().is_empty() {
-            assert_eq!(menu.form.table.title(), Some("French"), "a page stays its language");
+            assert_eq!(menu.menu.form().table.title(), Some("French"), "a page stays its language");
             assert_eq!(menu.ids(), [TrackRow::Sub(0), TrackRow::Sub(1)], "and lists its tracks");
         }
         teardown(&ps);
@@ -6699,7 +6851,7 @@ mod language_page_tests {
         let store2 = store_with(sidecar_french(["/a.srt", "", ""]));
         menu.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, store2.view());
         assert_eq!(menu.page_path().len(), 2, "the page stays open at one track");
-        assert_eq!(menu.form.table.title(), Some("French"));
+        assert_eq!(menu.menu.form().table.title(), Some("French"));
         assert_eq!(menu.ids(), [TrackRow::Sub(1)]);
         assert!(menu.pop(&ps, store2.view()));
         assert_eq!(menu.page_path(), [TrackPage::OtherLanguages]);
@@ -6760,21 +6912,21 @@ mod language_page_tests {
     /// judged by the same gates as the rest of the menu.
     #[test]
     fn the_language_pages_fit_the_panel_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test};
+        use plx_os::i18n::{language_on_this_thread_for_test};
         let mut out = Vec::new();
-        for language in plx_platform::i18n::SHIPPED {
+        for language in plx_os::i18n::SHIPPED {
             let _g = plx_base::testlock::serial();
             let _guard = language_on_this_thread_for_test(language);
             let (mut menu, ps, store) = open(subs_with_vobsub());
             let judge = |menu: &TrackMenuState, out: &mut Vec<_>| {
-                out.extend(menu.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-                out.extend(menu.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-                out.extend(menu.form.table.app_fit_failures_hugged(language.tag()));
+                out.extend(menu.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(menu.menu.form().table.app_fit_failures_hugged(language.tag()));
             };
             judge(&menu, &mut out);
             for active in [-1, 2] {
                 menu.active_sub = active;
-                menu.rebuild(&ps, store.view(), 1, false);
+                menu.rebuild(&ps, store.view(), 1);
                 judge(&menu, &mut out);
                 menu.push(TrackPage::OtherLanguages);
                 judge(&menu, &mut out);
@@ -6823,16 +6975,16 @@ mod motion_tests {
         let mut menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".into()]);
         // the first update places the card AT its layout: the open is the appear animation's
         frame(&mut menu, &ps, &store);
-        assert!(!menu.transitioning(), "a freshly opened panel is at rest");
+        assert!(!menu.menu.pointer_held(), "a freshly opened panel is at rest");
         (menu, ps, store)
     }
 
     /// One loop frame, as the dispatcher runs it: forget last frame's motion, then update. Returns
     /// whether a spring moved (what keeps the present gate awake).
     fn frame(menu: &mut TrackMenuState, ps: &plx_media::route::PlaybackSession, store: &plx_data::stores::metadata::MetadataStore) -> bool {
-        plx_machine::idle::frame_begin(DT);
+        plx_machine::motion::report::frame_begin(DT);
         menu.update(DT, &ShippedMeasure, ps, store.view());
-        plx_machine::idle::present_moving()
+        plx_machine::motion::report::present_moving()
     }
 
     fn run(menu: &mut TrackMenuState, ps: &plx_media::route::PlaybackSession, store: &plx_data::stores::metadata::MetadataStore, n: usize) {
@@ -6842,15 +6994,15 @@ mod motion_tests {
     }
 
     fn shown(menu: &TrackMenuState) -> Rect {
-        menu.shown_rect(&ShippedMeasure)
+        menu.menu.shown_rect(&ShippedMeasure)
     }
 
     fn natural(menu: &TrackMenuState) -> Rect {
-        menu.panel_rect(&ShippedMeasure)
+        menu.menu.panel_rect(&ShippedMeasure)
     }
 
     fn push_style(menu: &mut TrackMenuState, store: &plx_data::stores::metadata::MetadataStore) {
-        let i = menu.form.index_of(&TrackRow::Style).expect("Style row");
+        let i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row");
         menu.focus_row(i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
     }
@@ -6862,9 +7014,9 @@ mod motion_tests {
         let (mut menu, ps, store) = open();
         let root = natural(&menu);
         push_style(&mut menu, &store);
-        assert!(menu.transitioning(), "the page slide is running the moment the page is pushed");
+        assert!(menu.menu.pointer_held(), "the page slide is running the moment the page is pushed");
         assert!(frame(&mut menu, &ps, &store), "a running transition keeps the present gate awake");
-        assert!(menu.motion.sliding());
+        assert!(menu.menu.motion().sliding());
         assert_ne!(shown(&menu), natural(&menu), "the card is between the two layouts");
         assert_ne!(natural(&menu), root, "the Style page has its own layout");
 
@@ -6874,8 +7026,8 @@ mod motion_tests {
             assert!(frames_moving < 240, "the transition never settles");
         }
         assert!((6..120).contains(&frames_moving), "a transition spans a handful of frames, not {frames_moving}");
-        assert!(!menu.transitioning());
-        assert!(!menu.motion.sliding());
+        assert!(!menu.menu.pointer_held());
+        assert!(!menu.menu.motion().sliding());
         assert_eq!(shown(&menu), natural(&menu), "the card lands EXACTLY on the layout");
         // idle is truly idle: a settled panel steps without a single frame requested
         for _ in 0..30 {
@@ -6898,21 +7050,21 @@ mod motion_tests {
         run(&mut menu, &ps, &store, 11);
         let mid = shown(&menu);
         assert_ne!(mid, root, "mid-slide the card is not at the root layout");
-        let before = menu.motion.live_dx();
+        let before = menu.menu.motion().live_dx();
         assert!(before > 0.0, "a push arrives from the right: {before}");
-        let (leaving_before, live_before) = menu.motion.alphas();
+        let (leaving_before, live_before) = menu.menu.motion().alphas();
         assert!(live_before > 0.0 && live_before < 1.0, "caught mid-fade: {live_before}");
 
         assert!(menu.pop(&ps, store.view()));
         assert_eq!(shown(&menu), mid, "the reversal continues from the drawn rect, no jump");
-        assert!(menu.motion.sliding(), "the slide reverses rather than ending");
-        let (leaving_after, live_after) = menu.motion.alphas();
+        assert!(menu.menu.motion().sliding(), "the slide reverses rather than ending");
+        let (leaving_after, live_after) = menu.menu.motion().alphas();
         assert_eq!(leaving_after, vec![live_before], "the page that was live leaves from its own alpha");
         let revived = leaving_before.last().copied().unwrap_or(0.0);
         assert_eq!(live_after, revived, "the page returned to continues from its own alpha");
-        let after = menu.motion.live_dx();
+        let after = menu.menu.motion().live_dx();
         assert!(after <= 0.0, "a pop returns the root from the left, not the right: {after}");
-        assert!(menu.transitioning());
+        assert!(menu.menu.pointer_held());
 
         let mut n = 0;
         while frame(&mut menu, &ps, &store) {
@@ -6920,8 +7072,8 @@ mod motion_tests {
             assert!(n < 240, "the reversed transition never settles");
         }
         assert_eq!(shown(&menu), root, "settles on the root layout");
-        assert!(!menu.transitioning());
-        assert!(menu.pages.is_empty());
+        assert!(!menu.menu.pointer_held());
+        assert!(menu.menu.depth() == 0);
         assert_eq!(menu.selected_id(), Some(TrackRow::Style), "the opener is focused again");
         teardown(&ps);
     }
@@ -6934,10 +7086,10 @@ mod motion_tests {
         let _g = plx_base::testlock::serial();
         let (mut menu, ps, store) = open();
         let check = |menu: &TrackMenuState, what: &str| {
-            let (leaving, live) = menu.motion.alphas();
+            let (leaving, live) = menu.menu.motion().alphas();
             let loudest = leaving.iter().copied().fold(0.0_f32, f32::max);
             assert!(loudest.min(live) <= plx_ui::panel_motion::GATE + 1e-4, "{what}: leaving {leaving:?} and live {live} overlap");
-            assert_eq!(menu.motion.leaving_pills(), 0, "{what}: a leaving page draws a focus pill");
+            assert_eq!(menu.menu.motion().leaving_pills(), 0, "{what}: a leaving page draws a focus pill");
         };
         push_style(&mut menu, &store);
         let mut saw_leaving_only = false;
@@ -6945,7 +7097,7 @@ mod motion_tests {
         for i in 0..90 {
             frame(&mut menu, &ps, &store);
             check(&menu, &format!("push frame {i}"));
-            let (leaving, live) = menu.motion.alphas();
+            let (leaving, live) = menu.menu.motion().alphas();
             saw_leaving_only |= !leaving.is_empty() && live == 0.0;
             saw_live_only |= leaving.is_empty() && live > 0.0 && live < 1.0;
         }
@@ -6979,22 +7131,22 @@ mod motion_tests {
         let (mut menu, ps, store) = open();
         push_style(&mut menu, &store);
         run(&mut menu, &ps, &store, 12);
-        let (old_leaving, live) = menu.motion.alphas();
-        let dx = menu.motion.live_dx();
+        let (old_leaving, live) = menu.menu.motion().alphas();
+        let dx = menu.menu.motion().live_dx();
         assert!(live > 0.0 && live < 1.0, "mid-fade: {live}");
-        let i = menu.form.index_of(&TrackRow::OpenField(StyleField::Size)).expect("Size row");
+        let i = menu.menu.form().index_of(&TrackRow::OpenField(StyleField::Size)).expect("Size row");
         menu.focus_row(i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-        let (leaving, new_live) = menu.motion.alphas();
+        let (leaving, new_live) = menu.menu.motion().alphas();
         assert_eq!(new_live, 0.0, "the new page arrives from transparent");
         assert_eq!(leaving.last().copied(), Some(live), "the page that was arriving leaves from its own alpha");
         for (kept, was) in leaving.iter().zip(old_leaving.iter()) {
             assert_eq!(kept, was, "an older leaving page is not touched by the swap");
         }
-        assert_eq!(menu.motion.leaving_pills(), 0);
+        assert_eq!(menu.menu.motion().leaving_pills(), 0);
         assert_ne!(dx, 0.0);
         run(&mut menu, &ps, &store, 240);
-        assert!(!menu.motion.sliding());
+        assert!(!menu.menu.motion().sliding());
         assert_eq!(shown(&menu), natural(&menu));
         teardown(&ps);
     }
@@ -7015,18 +7167,18 @@ mod motion_tests {
         // and a push that goes deeper while the first is still sliding
         push_style(&mut menu, &store);
         run(&mut menu, &ps, &store, 2);
-        let i = menu.form.index_of(&TrackRow::OpenField(StyleField::Size)).expect("Size row");
+        let i = menu.menu.form().index_of(&TrackRow::OpenField(StyleField::Size)).expect("Size row");
         menu.focus_row(i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-        assert_eq!(menu.pages.len(), 2);
+        assert_eq!(menu.menu.depth(), 2);
         run(&mut menu, &ps, &store, 240);
-        assert!(!menu.transitioning());
+        assert!(!menu.menu.pointer_held());
         assert_eq!(shown(&menu), natural(&menu));
         assert!(menu.pop(&ps, store.view()));
         assert!(menu.pop(&ps, store.view()));
         run(&mut menu, &ps, &store, 240);
         assert_eq!(shown(&menu), root);
-        assert!(!menu.transitioning());
+        assert!(!menu.menu.pointer_held());
         teardown(&ps);
     }
 
@@ -7045,8 +7197,8 @@ mod motion_tests {
         assert!(frame(&mut menu, &ps, &store), "the resize is motion");
         let first = shown(&menu);
         assert!(first.h > short.h && first.h <= tall.h, "mid-resize the card is between the two heights: {first:?}");
-        assert!(!menu.motion.sliding(), "a tab switch swaps the content, it does not slide it");
-        assert_eq!(menu.motion.live_dx(), 0.0);
+        assert!(!menu.menu.motion().sliding(), "a tab switch swaps the content, it does not slide it");
+        assert_eq!(menu.menu.motion().live_dx(), 0.0);
         run(&mut menu, &ps, &store, 240);
         assert_eq!(shown(&menu), short);
         // and back
@@ -7063,13 +7215,13 @@ mod motion_tests {
     fn the_layout_is_cached_until_the_table_changes() {
         let _g = plx_base::testlock::serial();
         let (mut menu, ps, store) = open();
-        let rev = menu.form.table.layout_rev();
+        let rev = menu.menu.form().table.layout_rev();
         let a = natural(&menu);
         run(&mut menu, &ps, &store, 3);
-        assert_eq!(menu.form.table.layout_rev(), rev, "update/draw/place do not touch the table's layout");
+        assert_eq!(menu.menu.form().table.layout_rev(), rev, "update/draw/place do not touch the table's layout");
         assert_eq!(natural(&menu), a);
         push_style(&mut menu, &store);
-        assert_ne!(menu.form.table.layout_rev(), rev, "a page change moves the revision");
+        assert_ne!(menu.menu.form().table.layout_rev(), rev, "a page change moves the revision");
         teardown(&ps);
     }
 
@@ -7135,7 +7287,7 @@ mod motion_tests {
         assert_eq!(menu.page_path(), [TrackPage::Search]);
         assert!(menu.wants_search());
         assert_eq!(menu.ids(), [TrackRow::SearchLang], "searching: nothing to list yet");
-        assert_eq!(menu.form.selected_id(), Some(&TrackRow::SearchLang));
+        assert_eq!(menu.menu.form().selected_id(), Some(&TrackRow::SearchLang));
     }
 
     /// Results land in place, and a press quotes the generation they were published under — the
@@ -7299,11 +7451,11 @@ mod motion_tests {
         );
         let (row_a, row_b) = (TrackRow::SearchHit(0), TrackRow::SearchHit(1));
         let value_of = |menu: &TrackMenuState, id: TrackRow| {
-            let i = menu.form.index_of(&id).expect("on the page");
-            let row = menu.form.table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap();
+            let i = menu.menu.form().index_of(&id).expect("on the page");
+            let row = menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).nth(i).unwrap();
             row.value.clone().unwrap_or_default()
         };
-        assert_eq!(value_of(&menu, row_a), plx_platform::i18n::msg::widgets_tracks_search_added());
+        assert_eq!(value_of(&menu, row_a), plx_os::i18n::msg::widgets_tracks_search_added());
         assert_eq!(value_of(&menu, row_b), "", "a hit the item lacks is not marked");
         menu.focus_key(row_a.key().0);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Inert);
@@ -7386,6 +7538,7 @@ mod motion_tests {
 mod classic_placement_tests {
     use super::tests::stream;
     use super::*;
+    use plx_ui::theme;
     use plx_base::fontcov::advances::ShippedMeasure;
 
     fn item(audio: usize) -> plx_data::stores::metadata::MetadataStore {
@@ -7404,12 +7557,12 @@ mod classic_placement_tests {
         let mut out = Vec::new();
         for (tab, name) in [(0, "audio root"), (1, "subtitles root")] {
             let mut menu = TrackMenuState::new(&ps, store.view(), tab, vec!["eng".into()]);
-            let r = menu.panel_rect(&ShippedMeasure);
+            let r = menu.menu.panel_rect(&ShippedMeasure);
             out.push((format!("{name} ({audio} dubs)"), [r.x + r.w, r.y + r.h, r.w, r.h]));
-            if let Some(i) = menu.form.index_of(&TrackRow::Style) {
+            if let Some(i) = menu.menu.form().index_of(&TrackRow::Style) {
                 menu.focus_row(i as c_int);
                 assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-                let r = menu.panel_rect(&ShippedMeasure);
+                let r = menu.menu.panel_rect(&ShippedMeasure);
                 out.push((format!("style page ({audio} dubs)"), [r.x + r.w, r.y + r.h, r.w, r.h]));
             }
         }
@@ -7425,9 +7578,10 @@ mod classic_placement_tests {
         assert_eq!(
             got.iter().map(|(n, r)| (n.as_str(), *r)).collect::<Vec<_>>(),
             [
-                ("audio root (3 dubs)", [1824.0, 764.0, 468.0, 356.0]),
-                ("subtitles root (3 dubs)", [1824.0, 764.0, 447.0, 488.0]),
-                ("style page (3 dubs)", [1824.0, 764.0, 440.0, 296.0]),
+                ("audio root (3 dubs)", [1824.0, 764.0, 468.0, 334.0]),
+                ("subtitles root (3 dubs)", [1824.0, 764.0, 447.0, 466.0]),
+                // Size, Position, Color and Font, then the Style editor row in its own section
+                ("style page (3 dubs)", [1824.0, 764.0, 440.0, 406.0]),
             ],
         );
     }
@@ -7458,7 +7612,10 @@ mod classic_placement_tests {
     fn menu_at(anchor: Rect, tab: c_int) -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
         let ps = plx_media::route::PlaybackSession::IDLE;
         let store = item(3);
-        (TrackMenuState::new(&ps, store.view(), tab, vec!["eng".into()]).with_anchor(anchor), store)
+        let st = TrackMenuState::new_with_preferences(&ps, store.view(), tab, vec!["eng".into()], false,
+            plx_plex::plex::session::SubtitleSize::Medium, plx_plex::plex::session::SubtitlePosition::LOW,
+            plx_plex::plex::session::SubtitleFont::Inter, None, anchor);
+        (st, store)
     }
 
     /// The panel opens beside the anchor it was handed, whichever side that is.
@@ -7470,14 +7627,14 @@ mod classic_placement_tests {
         // an opener high on the screen: the panel hangs BELOW it, from its right edge
         let high = Rect::new(1500.0, 120.0, 324.0, 64.0);
         let (menu, _store) = menu_at(high, 1);
-        let r = menu.panel_rect(&ShippedMeasure);
-        assert_eq!(menu.side.get(), Side::Below);
+        let r = menu.menu.panel_rect(&ShippedMeasure);
+        assert_eq!(menu.menu.side().expect("a video card has a side"), Side::Below);
         assert_eq!((r.y, r.x + r.w), (high.y + high.h + gap, high.x + high.w));
         // an opener in the middle of the right edge with no room above or below for NEED_H: to its left
         let mid = Rect::new(1700.0, 560.0, 64.0, 64.0);
         let (menu, _store) = menu_at(mid, 1);
-        let r = menu.panel_rect(&ShippedMeasure);
-        assert_eq!(menu.side.get(), Side::Start);
+        let r = menu.menu.panel_rect(&ShippedMeasure);
+        assert_eq!(menu.menu.side().expect("a video card has a side"), Side::Start);
         assert_eq!(r.x + r.w, mid.x - gap);
         assert!(plx_ui::consts::SAFE.contains(r.x, r.y) && r.y + r.h <= plx_ui::consts::SAFE.y + plx_ui::consts::SAFE.h);
         plx_plex::plex::reset_servers_for_test();
@@ -7490,15 +7647,15 @@ mod classic_placement_tests {
     fn the_panel_does_not_move_off_its_anchor_while_it_is_open() {
         let _g = plx_base::testlock::serial();
         let (mut menu, store) = menu_at(Rect::new(1500.0, 300.0, 324.0, 64.0), 1);
-        let first = menu.panel_rect(&ShippedMeasure);
-        let side = menu.side.get();
+        let first = menu.menu.panel_rect(&ShippedMeasure);
+        let side = menu.menu.side().expect("a video card has a side");
         assert_eq!(side, plx_ui::popover::Side::Below, "the opener is high: the panel hangs under it");
-        let i = menu.form.index_of(&TrackRow::Style).expect("Style row");
+        let i = menu.menu.form().index_of(&TrackRow::Style).expect("Style row");
         menu.focus_row(i as c_int);
         assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-        let pushed = menu.panel_rect(&ShippedMeasure);
+        let pushed = menu.menu.panel_rect(&ShippedMeasure);
         assert_ne!((pushed.w, pushed.h), (first.w, first.h), "the page changed the panel's size");
-        assert_eq!(menu.side.get(), side);
+        assert_eq!(menu.menu.side().expect("a video card has a side"), side);
         assert_eq!(pushed.x + pushed.w, first.x + first.w, "the edge by the opener");
         assert_eq!(pushed.y, first.y, "and the panel's start (below the opener: its top)");
         plx_plex::plex::reset_servers_for_test();
@@ -7514,11 +7671,11 @@ mod classic_placement_tests {
         let mut tallest = 0.0f32;
         for tab in [0, 1] {
             let mut menu = TrackMenuState::new_with(&ps, store.view(), tab, vec!["eng".into()], true);
-            tallest = tallest.max(menu.form.table.measured_height());
-            if let Some(i) = menu.form.index_of(&TrackRow::Style) {
+            tallest = tallest.max(menu.menu.form().table.measured_height());
+            if let Some(i) = menu.menu.form().index_of(&TrackRow::Style) {
                 menu.focus_row(i as c_int);
                 assert_eq!(menu.on_ok(store.view()), TrackOk::Navigated);
-                tallest = tallest.max(menu.form.table.measured_height());
+                tallest = tallest.max(menu.menu.form().table.measured_height());
             }
         }
         assert!(tallest > 200.0, "something was measured: {tallest}");
@@ -7529,12 +7686,146 @@ mod classic_placement_tests {
 
     /// The overscan audit's rect is the placer's, and sits inside SAFE.
     #[test]
+    fn captured_preference_tracks_keep_the_opening_size_and_position() {
+        use plx_plex::plex::session::{SubtitleFont, SubtitleSize, SubtitlePosition};
+        let _serial = plx_base::testlock::serial();
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let meta = plx_data::stores::metadata::MetadataStore::default();
+        let mut a = TrackMenuState::new_with_preferences(&ps, meta.view(), 0, Vec::new(), false,
+            SubtitleSize::Large, SubtitlePosition::LOW, SubtitleFont::Arimo, None, crate::player_hud::classic::ctrl_row_hit_rect());
+        let b = TrackMenuState::new_with_preferences(&ps, meta.view(), 0, Vec::new(), false,
+            SubtitleSize::Small, SubtitlePosition::LOW, SubtitleFont::Inter, None, crate::player_hud::classic::ctrl_row_hit_rect());
+        a.update(0.016, &plx_ui::fixture::FixtureMeasure, &ps, meta.view());
+        assert_eq!(a.size, SubtitleSize::Large);
+        assert_eq!(b.size, SubtitleSize::Small);
+        assert_eq!(a.position, SubtitlePosition::LOW);
+        assert_eq!((a.font, b.font), (SubtitleFont::Arimo, SubtitleFont::Inter));
+    }
+
+    #[test]
     fn the_overscan_rect_comes_from_the_placer() {
         let mut out = Vec::new();
         overscan_rects(&mut out);
         let r = out[0].1;
         assert_eq!((r.x + r.w, r.y + r.h, r.w), (1824.0, 764.0, plx_ui::table::MENU_MAX_W));
         assert_eq!(r.y, plx_ui::consts::SAFE.y, "the whole room");
+    }
+
+    #[test]
+    fn audio_for_stream_id_resolves_ordinal_without_memorizing() {
+        let mut item = metadata::PlayingItem::with_subs(Vec::new());
+        let mut first = stream(101, 2, "English", "eng", "Stereo");
+        first.codec = "aac".into();
+        let mut second = stream(102, 1, "Japanese", "jpn", "5.1");
+        second.codec = "ac3".into();
+        item.audio = vec![first, second];
+
+        assert_eq!(TrackCommit::audio_for_stream_id(&item, 0), None);
+        assert_eq!(TrackCommit::audio_for_stream_id(&item, -5), None);
+        assert_eq!(TrackCommit::audio_for_stream_id(&item, 999), None);
+
+        let commit_second = TrackCommit::audio_for_stream_id(&item, 102).expect("matching audio id");
+        assert_eq!(
+            commit_second,
+            TrackCommit::Audio {
+                carried: plx_media::route::CarriedAudio::from_stream(&item.audio[1], 0),
+                memo: None,
+            }
+        );
+
+        let commit_first = TrackCommit::audio_for_stream_id(&item, 101).expect("matching audio id");
+        assert_eq!(
+            commit_first,
+            TrackCommit::Audio {
+                carried: plx_media::route::CarriedAudio::from_stream(&item.audio[0], 1),
+                memo: None,
+            }
+        );
+    }
+
+    #[test]
+    fn subtitle_for_stream_id_handles_off_embedded_sidecar_and_unknown_ids() {
+        let embedded_first = stream(201, 2, "English", "eng", "");
+        let mut external_sidecar = stream(202, -1, "French", "fra", "External");
+        external_sidecar.external = true;
+        external_sidecar.key = "/library/streams/202".into();
+        external_sidecar.codec = "srt".into();
+        let mut embedded_second = stream(203, 3, "Spanish", "spa", "");
+        embedded_second.codec = "pgs".into();
+        let mut unrenderable_external = stream(204, -1, "German", "deu", "VobSub");
+        unrenderable_external.external = true;
+        unrenderable_external.key = "/library/streams/204".into();
+        unrenderable_external.codec = "vobsub".into();
+
+        let item = metadata::PlayingItem::with_subs(vec![
+            embedded_first,
+            external_sidecar,
+            embedded_second,
+            unrenderable_external,
+        ]);
+
+        assert_eq!(TrackCommit::subtitle_for_stream_id(&item, -1), None);
+        assert_eq!(TrackCommit::subtitle_for_stream_id(&item, 999), None);
+
+        assert_eq!(
+            TrackCommit::subtitle_for_stream_id(&item, 0),
+            Some(TrackCommit::Subtitle {
+                render_ordinal: -1,
+                stream_id: 0,
+                sidecar_key: None,
+                sidecar_codec: String::new(),
+                sidecar_auto_sync: false,
+                memo: None,
+            })
+        );
+
+        assert_eq!(
+            TrackCommit::subtitle_for_stream_id(&item, 201),
+            Some(TrackCommit::Subtitle {
+                render_ordinal: 0,
+                stream_id: 201,
+                sidecar_key: None,
+                sidecar_codec: "srt".into(),
+                sidecar_auto_sync: false,
+                memo: None,
+            })
+        );
+
+        assert_eq!(
+            TrackCommit::subtitle_for_stream_id(&item, 202),
+            Some(TrackCommit::Subtitle {
+                render_ordinal: -1,
+                stream_id: 202,
+                sidecar_key: Some("/library/streams/202".into()),
+                sidecar_codec: "srt".into(),
+                sidecar_auto_sync: false,
+                memo: None,
+            })
+        );
+
+        assert_eq!(
+            TrackCommit::subtitle_for_stream_id(&item, 203),
+            Some(TrackCommit::Subtitle {
+                render_ordinal: 1,
+                stream_id: 203,
+                sidecar_key: None,
+                sidecar_codec: "pgs".into(),
+                sidecar_auto_sync: false,
+                memo: None,
+            })
+        );
+
+        assert_eq!(
+            TrackCommit::subtitle_for_stream_id(&item, 204),
+            Some(TrackCommit::Subtitle {
+                render_ordinal: -1,
+                stream_id: 204,
+                sidecar_key: None,
+                sidecar_codec: "vobsub".into(),
+                sidecar_auto_sync: false,
+                memo: None,
+            })
+        );
     }
 }
 
@@ -7546,7 +7837,7 @@ mod auto_sync_tests {
     use super::tests::store_with;
     use super::*;
     use plx_media::player::sidecar;
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
 
     fn syncable_sidecar() -> metadata::Stream {
         metadata::Stream {
@@ -7564,11 +7855,11 @@ mod auto_sync_tests {
     }
 
     fn rows(menu: &TrackMenuState) -> Vec<&Row> {
-        menu.form.table.sections.iter().flat_map(|s| &s.rows).collect()
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).collect()
     }
 
     fn auto_sync_row(menu: &TrackMenuState) -> Option<&Row> {
-        menu.form.index_of(&TrackRow::AutoSync).map(|i| rows(menu)[i])
+        menu.menu.form().index_of(&TrackRow::AutoSync).map(|i| rows(menu)[i])
     }
 
     fn notes(menu: &TrackMenuState) -> Vec<String> {
@@ -7644,7 +7935,7 @@ mod auto_sync_tests {
     /// at the shared menu cap and at the hugged width, with the real font measure.
     #[test]
     fn the_row_and_its_notes_fit_the_panel_in_every_shipped_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let mut out = Vec::new();
         for language in SHIPPED {
             for synced in [true, false] {
@@ -7653,9 +7944,9 @@ mod auto_sync_tests {
                 sidecar::select_syncable_for_test(42, true, Some(synced));
                 let (m, _store) = menu();
                 assert!(auto_sync_row(&m).is_some(), "{language:?}");
-                out.extend(m.form.table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
-                out.extend(m.form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
-                out.extend(m.form.table.app_fit_failures_hugged(language.tag()));
+                out.extend(m.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(m.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(m.menu.form().table.app_fit_failures_hugged(language.tag()));
                 sidecar::reset();
             }
         }
@@ -7666,7 +7957,7 @@ mod auto_sync_tests {
     /// never reads the same as Timing, the row beside it.
     #[test]
     fn the_words_never_use_jargon_and_differ_from_timing() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             assert_ne!(msg::widgets_tracks_auto_sync(), msg::widgets_tracks_timing(), "{language:?}");

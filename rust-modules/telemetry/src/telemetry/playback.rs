@@ -165,6 +165,8 @@ pub fn event_body(
         }]},
         "tags": {
             "playback.kind": code,
+            "playback.backend": context.backend.code(),
+            "playback.terminal_stage": context.terminal_stage.code(),
             "playback.delivery": context.delivery.code(),
             "playback.selected_quality": context.selected.code(),
             "playback.requested_quality": context.requested.code(),
@@ -182,6 +184,8 @@ pub fn event_body(
         },
         "contexts": {"playback": {
             "type": "playback",
+            "backend": context.backend.code(),
+            "terminal_stage": context.terminal_stage.code(),
             "delivery": context.delivery.code(),
             "selected_quality": context.selected.code(),
             "requested_quality": context.requested.code(),
@@ -204,6 +208,12 @@ pub fn event_body(
         }},
         "breadcrumbs": {"values": breadcrumbs},
     });
+    // Which condition refused a trailer preview: one closed tag, and only on the kind it explains
+    // (the failtest and jail shapes outrank the preview verdict in the kind, and must not carry a
+    // reason that is no longer the cause). The fingerprint above is untouched: one issue.
+    if let (FailureClass::PreviewNotDirect, Some(reason)) = (kind, context.preview_refusal) {
+        body["tags"]["playback.preview_refusal"] = Value::String(reason.code().to_string());
+    }
     if let Some(r) = context.refusal {
         // Tags so an issue can be searched and grouped on them, a context so one event reads in
         // one place. Every value is the `code()` of a closed enum; the server's own sentence has
@@ -406,6 +416,7 @@ fn queue_handled(event_id: String, body: Vec<u8>, what: &str) {
 pub fn preview_event() -> Vec<u8> {
     use crate::telemetry::classes::{
         AttemptOrdinal, AttemptOrigin, AudioCodecClass, BufferClass, DecisionCodeClass, DeliveryClass,
+        ErrorBackendClass, TerminalStageClass,
         DeliveryReason, HttpClass, OriginalProbePhase, PipelineClass, QualityClass, RasterClass, RateClass, RefusalContext,
         TraceAge, TraceDirection, TraceOutcome, TransferAgeClass, TransportClass, VideoCodecClass,
         DemuxExitClass,
@@ -471,6 +482,8 @@ pub fn preview_event() -> Vec<u8> {
         Some(super::native::PREVIEW_USER_ID),
         FailureClass::PlaybackInterrupted,
         PlaybackErrorContext {
+            backend: ErrorBackendClass::Feed,
+            terminal_stage: TerminalStageClass::Decode,
             delivery: DeliveryClass::Hls,
             selected: QualityClass::Auto,
             requested: QualityClass::M22,
@@ -491,8 +504,10 @@ pub fn preview_event() -> Vec<u8> {
             http_status: 404,
             pipeline_error: 601,
             // Representative of a `decision_refused` report's extra block, shown here so the
-            // consent screen's sample carries every key a report can; a real report has it only
-            // when the server refused the plan.
+            // consent screen's sample carries every key a report can, bar one: the
+            // `playback.preview_refusal` tag belongs to a `preview_not_direct` report and is
+            // listed by `preview_domains` instead. A real report has this block only when the
+            // server refused the plan.
             refusal: Some(RefusalContext {
                 general: DecisionCodeClass::C2000,
                 transcode: DecisionCodeClass::C4007,
@@ -500,6 +515,8 @@ pub fn preview_event() -> Vec<u8> {
                 source_video: VideoCodecClass::Vp9,
                 source_audio: AudioCodecClass::Eac3,
             }),
+            // Only a `preview_not_direct` report carries one, and this sample is not that kind.
+            preview_refusal: None,
         },
         &trace,
     )
@@ -530,7 +547,7 @@ pub fn preview_recovered_domains() -> String {
     use crate::telemetry::classes::{
         AudioCodecClass as A, ChannelBucket as C, RecoveryRung as R, VideoCodecClass as V,
     };
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
     let domains: [(&str, String); 5] = [
         (msg::core_preview_domain_recovered_rung(), codes(&R::ALL, R::code)),
         (msg::core_preview_domain_recovered_stream(), "none / video / audio".to_owned()),
@@ -567,34 +584,27 @@ fn codes<T: Copy>(values: &[T], code: fn(T) -> &'static str) -> String {
 
 /// Closed value domains for the representative handled-error payload above. Generated from the
 /// same enum `code()` methods as the serializer, so the consent screen does not imply that its one
-/// sample value is the only possible one.
+/// sample value is the only possible one. It also names the one key the sample cannot carry, the
+/// `playback.preview_refusal` tag of a `preview_not_direct` report.
 pub fn preview_domains() -> String {
     use crate::telemetry::classes::{
-        BufferClass as B, DeliveryClass as D, DeliveryReason as W, HttpClass as H,
+        BufferClass as B, DeliveryClass as D, DeliveryReason as W, ErrorBackendClass as U,
+        TerminalStageClass as S, HttpClass as H,
         OriginalProbePhase as P, PipelineClass as L, QualityClass as Q, RasterClass as X,
         RateClass as R, TraceAge as A, TraceDirection as I, TraceOutcome as O,
         DemuxExitClass as E, TransferAgeClass as T, TransportClass as K,
     };
     use crate::telemetry::classes::{AudioCodecClass as Z, DecisionCodeClass as N, VideoCodecClass as V};
-    use crate::telemetry::classes::{AttemptOrdinal, AttemptOrigin};
+    use crate::telemetry::classes::{AttemptOrdinal, AttemptOrigin, PreviewRefusal};
     use FailureClass as F;
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
     // The labels are the reader's words; the codes after them are the wire values themselves.
-    let domains: [(&str, String); 25] = [
-        (msg::core_preview_domain_failure_kind(), codes(
-            &[
-                F::DecisionRefused,
-                F::PlaybackPolicy,
-                F::NoVideoTranscodeTarget,
-                F::NoVideoTrack,
-                F::MediaSource,
-                F::PlaybackInterrupted,
-                F::TvPipeline,
-                F::OriginalRollback,
-                F::Unspecified,
-            ],
-            F::code,
-        )),
+    let domains: [(&str, String); 28] = [
+        // Every class reaches the handled report (`FailureKind::class`), so the row is the whole
+        // enum: a class added to `FailureClass` appears here without anyone remembering to.
+        (msg::core_preview_domain_failure_kind(), codes(&F::ALL, F::code)),
+        (msg::core_preview_domain_backend(), codes(&U::ALL, U::code)),
+        (msg::core_preview_domain_terminal_stage(), codes(&S::ALL, S::code)),
         (msg::core_preview_domain_delivery(), codes(&[D::Unknown, D::Direct, D::Remux, D::Hls, D::Transcode], D::code)),
         // The route the failed attempt was opening rides every report (a refusal's own block names
         // the same value), so its row is the whole delivery domain.
@@ -607,6 +617,10 @@ pub fn preview_domains() -> String {
         (msg::core_preview_domain_refusal_codes(), codes(&N::ALL, N::code)),
         (msg::core_preview_domain_source_video(), codes(&V::ALL, V::code)),
         (msg::core_preview_domain_source_audio(), codes(&Z::ALL, Z::code)),
+        // The `playback.preview_refusal` tag rides a `preview_not_direct` report only, so the
+        // sample above (a `playback_interrupted` one) cannot show it; the label says which
+        // reports carry it, and the list is the enum's own `ALL`.
+        (msg::core_preview_domain_preview_refusal(), codes(&PreviewRefusal::ALL, PreviewRefusal::code)),
         (msg::core_preview_domain_quality(), codes(
             &[
                 Q::Unknown,
@@ -722,12 +736,15 @@ mod tests {
     use super::*;
     use crate::telemetry::classes::{
         AttemptOrdinal, AttemptOrigin, AudioCodecClass, BufferClass, DecisionCodeClass,
+        ErrorBackendClass, TerminalStageClass,
         DeliveryClass, HttpClass, OriginalProbePhase, PipelineClass, QualityClass, RasterClass, RateClass, RefusalContext,
         TraceAge, TraceOutcome, TransferAgeClass, TransportClass, VideoCodecClass, DemuxExitClass,
     };
 
     fn context() -> PlaybackErrorContext {
         PlaybackErrorContext {
+            backend: ErrorBackendClass::Unknown,
+            terminal_stage: TerminalStageClass::Unknown,
             delivery: DeliveryClass::Hls,
             selected: QualityClass::Auto,
             requested: QualityClass::M22,
@@ -748,7 +765,37 @@ mod tests {
             http_status: 0,
             pipeline_error: 0,
             refusal: None,
+            preview_refusal: None,
         }
+    }
+
+    #[test]
+    fn handled_error_names_backend_and_terminal_stage_even_when_unobserved() {
+        let body = event_body(&"a".repeat(32), "", None,
+            FailureClass::MediaSource, context(), &[]);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["tags"]["playback.backend"], "unknown");
+        assert_eq!(value["tags"]["playback.terminal_stage"], "unknown");
+        assert_eq!(value["contexts"]["playback"]["backend"], "unknown");
+        assert_eq!(value["contexts"]["playback"]["terminal_stage"], "unknown");
+        assert!(value.get("request_id").is_none());
+        assert!(value.get("attempt_id").is_none());
+    }
+
+    #[test]
+    fn handled_error_carries_only_closed_current_backend_and_stage_codes() {
+        let mut context = context();
+        context.backend = ErrorBackendClass::Uri;
+        context.terminal_stage = TerminalStageClass::Decode;
+        let body = event_body(&"a".repeat(32), "", None,
+            FailureClass::TvPipeline, context, &[]);
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["tags"]["playback.backend"], "uri");
+        assert_eq!(value["tags"]["playback.terminal_stage"], "decode");
+        assert_eq!(value["contexts"]["playback"]["backend"], "uri");
+        assert_eq!(value["contexts"]["playback"]["terminal_stage"], "decode");
+        assert_eq!(value["fingerprint"], serde_json::json!(["playback-error", "tv_pipeline"]),
+            "backend and stage refine context without splitting the established issue group");
     }
 
     #[test]
@@ -993,6 +1040,7 @@ mod tests {
                 "attempt_origin",
                 "attempt_started",
                 "attempted_delivery",
+                "backend",
                 "buffer",
                 "declared_rate",
                 "delivery",
@@ -1006,6 +1054,7 @@ mod tests {
                 "requested_quality",
                 "selected_quality",
                 "started",
+                "terminal_stage",
                 "transfer_age",
                 "transport",
                 "type",
@@ -1018,6 +1067,7 @@ mod tests {
                 "playback.attempt_origin",
                 "playback.attempt_started",
                 "playback.attempted_delivery",
+                "playback.backend",
                 "playback.declared_rate",
                 "playback.delivery",
                 "playback.demux_exit",
@@ -1027,6 +1077,7 @@ mod tests {
                 "playback.requested_quality",
                 "playback.selected_quality",
                 "playback.started",
+                "playback.terminal_stage",
                 "playback.transfer_age",
                 "playback.transport",
             ]
@@ -1118,6 +1169,7 @@ mod tests {
                 "playback.attempt_origin",
                 "playback.attempt_started",
                 "playback.attempted_delivery",
+                "playback.backend",
                 "playback.declared_rate",
                 "playback.delivery",
                 "playback.demux_exit",
@@ -1131,6 +1183,7 @@ mod tests {
                 "playback.source_audio",
                 "playback.source_video",
                 "playback.started",
+                "playback.terminal_stage",
                 "playback.transfer_age",
                 "playback.transport",
             ]
@@ -1141,6 +1194,50 @@ mod tests {
         assert_eq!(v["tags"]["playback.source_video"], "hevc");
         // Grouping is unchanged: the fingerprint is the failure kind, as before.
         assert_eq!(v["fingerprint"], serde_json::json!(["playback-error", "decision_refused"]));
+    }
+
+    /// **Sentry PLX-NATIVE-23.** A refused trailer preview says WHICH condition refused it, as one
+    /// closed tag, and only on the `preview_not_direct` kind (a failtest or jail shape can outrank
+    /// the verdict in the kind, and must not carry a stale reason). The issue stays one group.
+    #[test]
+    fn a_preview_refusal_is_tagged_only_on_the_preview_not_direct_kind() {
+        use crate::telemetry::classes::PreviewRefusal;
+        let body = |kind: FailureClass, reason: Option<PreviewRefusal>| -> Value {
+            let mut ctx = context();
+            ctx.attempt_origin = AttemptOrigin::Preview;
+            ctx.preview_refusal = reason;
+            serde_json::from_slice(&event_body(&"a".repeat(32), "", None, kind, ctx, &[])).expect("handled event JSON")
+        };
+        for reason in PreviewRefusal::ALL {
+            let v = body(FailureClass::PreviewNotDirect, Some(reason));
+            assert_eq!(v["tags"]["playback.preview_refusal"], reason.code(), "{reason:?}");
+            assert_eq!(
+                v["fingerprint"],
+                serde_json::json!(["playback-error", "preview", "preview_not_direct"]),
+                "the reason refines the issue, it never splits its group"
+            );
+            assert!(v["contexts"]["playback"].get("preview_refusal").is_none());
+            assert!(
+                body(FailureClass::TvPipeline, Some(reason))["tags"].get("playback.preview_refusal").is_none(),
+                "another kind carries no refusal reason: {reason:?}"
+            );
+        }
+        assert!(
+            body(FailureClass::PreviewNotDirect, None)["tags"].get("playback.preview_refusal").is_none(),
+            "no verdict, no tag"
+        );
+    }
+
+    #[test]
+    fn privacy_names_the_preview_refusal_tag_and_every_value() {
+        use crate::telemetry::classes::PreviewRefusal;
+        let privacy = include_str!("../../../../PRIVACY.md");
+        assert!(privacy.contains("`preview_refusal`"), "PRIVACY.md omitted the tag");
+        let codes: Vec<_> = PreviewRefusal::ALL.iter().map(|r| r.code()).collect();
+        assert_eq!(codes, ["not_direct", "no_part", "adaptive"]);
+        for code in codes {
+            assert!(privacy.contains(&format!("`{code}`")), "PRIVACY.md omitted {code}");
+        }
     }
 
     #[test]
@@ -1189,6 +1286,46 @@ mod tests {
             assert!(legend.contains(reason.code()), "the legend omitted {}", reason.code());
         }
         assert!(privacy.contains("`refusal_recovery`"), "PRIVACY.md omitted the facet rung's reason");
+    }
+
+    /// The values of the legend row headed `label`, read from the one line the legend wrote for it.
+    /// A code can be a substring of another (`not_direct` of `preview_not_direct`), so a test of a
+    /// row's domain reads the row it means and never searches the whole legend.
+    fn legend_row_values(label: &str) -> String {
+        let prefix = plx_os::i18n::msg::core_preview_domain_line(label, "");
+        let legend = preview_domains();
+        let mut rows = legend.lines().filter_map(|line| line.strip_prefix(prefix.as_str()));
+        let values = rows.next().unwrap_or_else(|| panic!("the legend has no row {label:?}"));
+        assert!(rows.next().is_none(), "the legend has two rows {label:?}");
+        values.to_owned()
+    }
+
+    /// **Sentry PLX-NATIVE-23.** The consent screen shows every field a report can carry, and
+    /// `playback.preview_refusal` rides a `preview_not_direct` report, so its closed domain has a
+    /// row of its own and the failure-kind row names the kind that carries it. The sample event
+    /// cannot show the key (it is a `playback_interrupted` report), which is why the row's label
+    /// says which reports have it.
+    #[test]
+    fn consent_legend_lists_the_preview_refusal_domain_on_its_own_row() {
+        use crate::telemetry::classes::PreviewRefusal;
+        use plx_os::i18n::msg;
+        let want: Vec<&str> = PreviewRefusal::ALL.iter().map(|r| r.code()).collect();
+        assert_eq!(want, ["not_direct", "no_part", "adaptive"], "the domain is closed at three");
+        let row = legend_row_values(msg::core_preview_domain_preview_refusal());
+        assert_eq!(row.split(" / ").collect::<Vec<_>>(), want, "the whole domain, in the enum's order");
+    }
+
+    /// The failure-kind row is the whole `FailureClass` domain, in declaration order: every kind
+    /// reaches the handled report through `FailureKind::class`, so a kind the row leaves out is a
+    /// value the person was never shown (`preview_not_direct`, `jail_missing_rtkmem` and the rest
+    /// were once missing).
+    #[test]
+    fn consent_legend_failure_kind_row_lists_every_failure_class() {
+        use plx_os::i18n::msg;
+        let row = legend_row_values(msg::core_preview_domain_failure_kind());
+        let want: Vec<&str> = FailureClass::ALL.iter().map(|k| k.code()).collect();
+        assert_eq!(row.split(" / ").collect::<Vec<_>>(), want);
+        assert!(want.contains(&"preview_not_direct"));
     }
 
     #[test]
@@ -1472,7 +1609,7 @@ mod tests {
         let codes: Vec<_> = AttemptOrigin::ALL.iter().map(|o| o.code()).collect();
         assert_eq!(
             codes,
-            ["fresh", "user_retry", "quality_change", "auto_handoff", "recovery", "resume", "preview"],
+            ["fresh", "user_retry", "quality_change", "viewer_reconfigure", "auto_handoff", "recovery", "resume", "preview"],
         );
         assert_eq!(AttemptOrdinal::all().count(), 10, "1..=9 and the saturated value");
     }
@@ -1512,9 +1649,11 @@ mod tests {
     /// legend names each field with its domain, and PRIVACY.md describes them.
     #[test]
     fn the_consent_sample_legend_and_privacy_list_every_attempt_field() {
-        use plx_platform::i18n::msg;
+        use plx_os::i18n::msg;
         let v: Value = serde_json::from_slice(&preview_event()).expect("preview JSON");
         for key in [
+            "backend",
+            "terminal_stage",
             "attempted_delivery",
             "attempt_started",
             "attempt_origin",
@@ -1527,6 +1666,8 @@ mod tests {
         assert!(v["contexts"]["playback"]["http_status"].is_u64());
         let legend = preview_domains();
         for label in [
+            msg::core_preview_domain_backend(),
+            msg::core_preview_domain_terminal_stage(),
             msg::core_preview_domain_attempted_delivery(),
             msg::core_preview_domain_attempt_started(),
             msg::core_preview_domain_attempt_origin(),
@@ -1536,11 +1677,14 @@ mod tests {
             assert!(legend.contains(label), "legend omitted the row {label:?}");
         }
         assert!(legend.contains("yes / no"), "the attempt_started domain");
+        assert!(legend.contains("unknown / feed / uri"), "the backend domain");
+        assert!(legend.contains("unknown / planning / open / decode / presentation / release"),
+            "the terminal-stage domain");
         assert!(legend.contains("100 to 599"), "the http_status domain");
         // Every origin and every ordinal the producer can send is listed, in the enum's own order.
         assert!(
             legend.contains(
-                "fresh / user_retry / quality_change / auto_handoff / recovery / resume / preview"
+                "fresh / user_retry / quality_change / viewer_reconfigure / auto_handoff / recovery / resume / preview"
             ),
             "the attempt_origin domain",
         );
@@ -1553,6 +1697,8 @@ mod tests {
         assert_eq!(legend.matches(all).count(), 2, "delivery and attempted delivery both list it");
         let privacy = include_str!("../../../../PRIVACY.md");
         for key in [
+            "backend",
+            "terminal_stage",
             "attempted_delivery",
             "attempt_started",
             "attempt_origin",

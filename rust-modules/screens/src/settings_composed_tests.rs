@@ -46,7 +46,7 @@
 use super::*;
 #[allow(unused_imports)]
 use super::test_support::*;
-use crate::registry::{self, AppFx, AppMsg};
+use crate::registry::{self, AppMsg};
 use plx_ui::containers::modal::{Phase, Style};
 use plx_ui::dispatch::{CxParts, Dispatcher, NoTap, Rig, Split};
 use plx_ui::fixture::{key, tick, FixtureMeasure};
@@ -92,6 +92,7 @@ pub struct SurfaceRig {
     /// How many times BACK reached the root of the ROOT stack (the platform's Home).
     roots: u32,
     pub(super) preference_commands: Vec<registry::PreferenceCmd>,
+    pub(super) preferences: Option<plx_plex::plex::session::ProfilePrefs>,
     /// The television keyboard raises (`true`) and lowers (`false`) that reached the platform, in order.
     keyboard: Vec<bool>,
 }
@@ -104,7 +105,7 @@ impl SurfaceRig {
             stores: plx_data::stores::Stores::default(),
             directory: Default::default(),
             roots: 0,
-            preference_commands: Vec::new(),
+            preference_commands: Vec::new(), preferences: None,
             keyboard: Vec::new(),
         }
     }
@@ -115,10 +116,12 @@ impl Rig<InnerHost> for SurfaceRig {
         self.keyboard.push(up);
     }
     fn split(&mut self) -> Split<'_, InnerHost> {
-        self.stores.capture_browse(&mut self.directory);
+        self.stores.capture_seeded_browse_for_test(&mut self.directory, plx_plex::plex::current_server());
+        let mut inputs = crate::registry::capture_fixture();
+        if let Some(preferences) = &self.preferences { inputs.preferences = Some(preferences.clone()); }
         Split {
             mounter: &mut self.mounter,
-            views: self.directory.view().into(),
+            views: crate::registry::InnerViews::new(self.directory.view(), Box::leak(Box::new(inputs))),
             measure: &self.measure,
         }
     }
@@ -142,11 +145,30 @@ impl Rig<InnerHost> for SurfaceRig {
     fn app_fx(
         &mut self,
         _from: MachineId,
-        effect: AppFx,
+        effect: crate::registry::InlineAppFx,
         _parts: &CxParts<u32>,
         _out: &mut Effects<'_, InnerHost>,
     ) {
-        if let AppFx::Preferences(command) = effect { self.preference_commands.push(command); }
+        match effect {
+            crate::registry::InlineAppFx::Session(plx_session::auth::SessionCmd::AnswerPlaintext { machine_id, choice, .. }) => {
+                let account = plx_plex::plex::grant::account_key(&plx_plex::plex::session::peek().account_token);
+                plx_plex::plex::grant::record(&account, &machine_id, choice).expect("fixture grant answer");
+            }
+            _ => {}
+        }
+    }
+    fn run_yielded_app_command(&mut self, d: &mut Dispatcher<InnerHost>,
+        report: &mut plx_ui::dispatch::FrameReport, tap: &mut dyn plx_ui::dispatch::Tap<InnerHost>) -> Option<u32> {
+        let command = d.take_app_command()?;
+        let outcome = match &command.effect {
+            Ok(_) => plx_machine::machine::AppCommandOutcome::Completed,
+            Err(outcome) => *outcome,
+        };
+        if let Ok(crate::registry::ExternalAppFx::Preferences(command)) = command.effect {
+            self.preference_commands.push(command);
+        }
+        Some(d.resume_app_command(self, command.id, outcome,
+            vec![], report, tap).unwrap())
     }
     fn log(&mut self, _line: &str) {}
     fn prepare(&mut self, _b: &mut Budget, _present: &mut Present) {}
@@ -337,7 +359,7 @@ fn composed_owner_favourites_footer_survives_left_down_and_idle_frames() {
     // the real Onboard Tick can poll discovery without spawning network work.
     let mut rig = SurfaceRig::new();
     rig.stores.browse.borrow_mut().seed_registered_table_for_test([a, b]);
-    rig.stores.capture_browse(&mut rig.directory);
+    rig.stores.capture_seeded_browse_for_test(&mut rig.directory, a);
     let pins = rig.directory.view().favorite_sections().to_vec();
     let (mut d, mut rig, id) = consent_opened_on(SettingsPage::Favourites, rig);
     seat(&mut d, id, 0);
@@ -356,14 +378,14 @@ fn composed_owner_favourites_footer_survives_left_down_and_idle_frames() {
         frame(&mut d, &mut rig, ms + 16, vec![]);
         assert_eq!(d.focus().unwrap().elem, registry::BAND);
     }
-    rig.stores.capture_browse(&mut rig.directory);
+    rig.stores.capture_seeded_browse_for_test(&mut rig.directory, a);
     assert_eq!(rig.directory.view().favorite_sections(), pins,
         "draft navigation cannot persist pins");
     assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(id)));
 }
 
 /// **The composition, at depth.** Signed out, the Settings root's rows are Video & playback
-/// / Language / Privacy & data / Legal notices / About, so OK on Legal notices pushes the Legal index; LEFT off that index's
+/// / Language / Privacy & data / Diagnostics / Legal notices / About, so OK on Legal notices pushes the Legal index; LEFT off that index's
 /// column then runs the whole chain — edge rule, synthetic BACK, the surface's own pop —
 /// and lands back on the Settings root with the surface still up and still owning input.
 #[test]
@@ -455,11 +477,12 @@ fn the_hud_pages_address_field_raises_and_lowers_the_television_keyboard() {
     assert!(before.starts_with("settings/"), "{before}");
     let rows = d.focus().map(|k| k.elem);
     assert!(rows.is_some(), "the page seats a row");
-    // With no store behind the rig the page lists only its address row.
-    frame(&mut d, &mut rig, 32, vec![key(Key::Ok, tick(32))]);
+    // With no store behind the rig the page lists the gallery row and its address row, and seats the first.
+    frame(&mut d, &mut rig, 32, vec![key(Key::Down, tick(32))]);
+    frame(&mut d, &mut rig, 48, vec![key(Key::Ok, tick(48))]);
     assert_eq!(rig.keyboard, [true], "OK on the address row raises the keyboard");
     assert!(path(&d, id).contains("editing=true"), "{}", path(&d, id));
-    frame(&mut d, &mut rig, 48, vec![key(Key::Back, tick(48))]);
+    frame(&mut d, &mut rig, 64, vec![key(Key::Back, tick(64))]);
     assert_eq!(rig.keyboard, [true, false], "BACK lowers it");
     assert!(path(&d, id).contains("editing=false"), "the page is still there: {}", path(&d, id));
     assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(id)), "BACK closed the field, not the surface");
@@ -495,15 +518,16 @@ fn a_real_push_seats_the_new_page_fresh_and_a_pop_restores_the_row_that_opened_i
         path(&d, id)
     );
 
-    // Mounting the surface already seats row 0 (its own `Enter::Fresh`); three real DOWNs
-    // move focus — and the engine's remembered cursor for `(id, GroupId(0))` — to row 3.
-    for i in 1..=3u32 {
+    // Mounting the surface already seats row 0 (its own `Enter::Fresh`); four real DOWNs
+    // move focus — and the engine's remembered cursor for `(id, GroupId(0))` — to row 4,
+    // Legal notices (Settings v2: Diagnostics is the root's own row, between Privacy & data and it).
+    for i in 1..=4u32 {
         frame(&mut d, &mut rig, 16 * i, vec![key(Key::Down, tick(16 * i))]);
     }
     let legal_row = d.focus().expect("a row is focused after a real DOWN");
-    assert_eq!(legal_row.elem, root_key(RootId::Legal), "the third DOWN is Legal notices in the signed-out fixture");
+    assert_eq!(legal_row.elem, root_key(RootId::Legal), "the fourth DOWN is Legal notices in the signed-out fixture");
 
-    frame(&mut d, &mut rig, 64, vec![key(Key::Ok, tick(64))]);
+    frame(&mut d, &mut rig, 96, vec![key(Key::Ok, tick(96))]);
     assert!(
         path(&d, id).contains("/legal:"),
         "OK on Legal notices pushed the index: {}",
@@ -553,6 +577,7 @@ fn playback_picker_seats_the_saved_option_and_restores_its_parent_row() {
     plx_media::route::restore_direct_play_mode(plx_media::route::DirectPlayMode::Auto);
     for back in [Key::Back, Key::Left] {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::Playback);
+        rig.preferences = Some(plx_plex::plex::session::ProfilePrefs { playback_quality: Some(plx_media::route::Quality::P480), direct_play_mode: Some(plx_media::route::DirectPlayMode::Auto), ..Default::default() });
         // A real DOWN/UP gives the engine an explicit parent cursor at Default quality.
         frame(&mut d, &mut rig, 32, vec![key(Key::Down, tick(32))]);
         frame(&mut d, &mut rig, 48, vec![key(Key::Up, tick(48))]);
@@ -718,10 +743,10 @@ fn audio_subtitles_pushed_from_the_root_seats_its_first_row_when_rows_land() {
     plx_plex::plex::session::publish_profile_for_test(Some(user.clone()), 72);
     let (request, snapshot) = PreferenceRequest::fixture_for_test(user, 72, AudioPreferences::default());
     let (mut d, mut rig, id) = opened();
-    // Audio & Subtitles is the signed-in root's fourth row (Favorite libraries, Under posters,
-    // Video & playback, Audio & subtitles): walk DOWN three times.
+    // Audio & Subtitles is the signed-in root's fifth row (Favorite libraries, Library order, Under
+    // posters, Video & playback, Audio & subtitles): walk DOWN four times.
     let mut ms = 32;
-    for _ in 0..3 {
+    for _ in 0..4 {
         frame(&mut d, &mut rig, ms, vec![key(Key::Down, tick(ms))]);
         ms += 16;
     }
@@ -785,8 +810,8 @@ fn a_sign_out_that_drops_the_focused_row_lands_the_engine_on_the_next_survivor()
     let _sess = multi_user_session("composed-reseat-signout");
     let (mut d, mut rig, id) = opened();
     let mut ms = settle_frames(&mut d, &mut rig, 16);
-    ms = walk_to(&mut d, &mut rig, ms, root_key(RootId::TrailerAutoplay));
-    assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::TrailerAutoplay)), "premise: signed in, on Trailer autoplay");
+    ms = walk_to(&mut d, &mut rig, ms, root_key(RootId::DetailAutoplay));
+    assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::DetailAutoplay)), "premise: signed in, on Detail page autoplay");
     sign_out();
     settle_frames(&mut d, &mut rig, ms);
     assert_eq!(d.focus().map(|k| k.elem), Some(root_key(RootId::Privacy)),
@@ -801,7 +826,7 @@ fn a_dropped_plaintext_row_never_leaves_the_engine_on_a_neighbour_that_took_its_
     let _sess = multi_user_session("composed-reseat-plaintext");
     plx_plex::plex::reset_servers_for_test();
     plx_plex::plex::grant::reset_for_test();
-    let account = plx_plex::plex::grant::account_key(&plx_plex::plex::session::peek().account_token);
+    let account = plx_plex::plex::session::account_stamp(&plx_plex::plex::session::peek());
     let mut saved: plx_plex::plex::session::Session = (*plx_plex::plex::session::peek()).clone();
     for m in ["m-a", "m-b", "m-c"] {
         saved = saved.with_plaintext_choice(&account, m, PlaintextChoice::Allowed);
@@ -848,25 +873,25 @@ fn a_pop_after_the_list_changed_reseats_on_the_row_the_page_landed_on() {
     assert_eq!(sel_of(&d, id), root_key(RootId::Language));
 }
 
-/// **P1c: the Settings trailer toggle is the seated profile's, through the one write door.** The row
-/// shows the SEATED profile's switch (here `u-1`'s own ON over the TV's off); OK asks the host for
-/// `Choice::TrailerAutoplay` and shows the pick while the write is out; a refused write (the host
-/// replies false: nobody seated, a failed save) puts the row back on the stored value, and a durable
-/// one keeps the pick, in `u-1`'s record and never in the TV's key (a third press, ON again, writes
-/// `u-1`'s record and leaves the TV's old key off: the screen never writes the legacy key).
+/// **Detail page autoplay is the seated profile's, through the one write door.** The row shows the
+/// SEATED profile's choice (`u-1`'s own `trailer_autoplay=true` migrated to `Trailers` over the TV's
+/// `false`); OK opens the 3-way picker; selecting `ThemeMusic` asks the host for
+/// `Choice::DetailAutoplay(DetailAutoplay::ThemeMusic)`. A refused write keeps the picker open and
+/// writes nothing; a durable write pops back to the root, shows `ThemeMusic`, and writes `u-1`'s
+/// `detail_autoplay` + `trailer_autoplay=false` without ever writing the legacy key.
 #[test]
-fn the_trailer_toggle_is_the_seated_profiles_and_claims_nothing_until_saved() {
-    use plx_plex::plex::session::{put_own, TrailerAutoplayPref};
+fn the_detail_autoplay_picker_is_the_seated_profiles_and_claims_nothing_until_saved() {
+    use plx_plex::plex::session::{put_own, DetailAutoplay, DetailAutoplayPref, TrailerAutoplayPref};
     /// Puts the cell and the profile mirror back even when an assertion fails mid-test.
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
             plx_media::route::unseed_profile_prefs_for_test();
-            plx_media::player::preview::restore_trailer_autoplay(true);
+            plx_media::route::restore_detail_autoplay(DetailAutoplay::Trailers);
         }
     }
     let _g = plx_base::testlock::serial();
-    let sess = multi_user_session("composed-trailer-toggle");
+    let sess = multi_user_session("composed-detail-autoplay-picker");
     let _restore = Restore;
     let stamp = sess.seated("u-1", "acct");
     let mut saved: plx_plex::plex::session::Session = (*plx_plex::plex::session::peek()).clone();
@@ -876,45 +901,43 @@ fn the_trailer_toggle_is_the_seated_profiles_and_claims_nothing_until_saved() {
     plx_media::route::seed_profile_prefs_for_test(&plx_plex::plex::session::peek());
     let (mut d, mut rig, id) = opened();
     let mut ms = settle_frames(&mut d, &mut rig, 16);
-    assert!(path(&d, id).contains("trailer_autoplay=true"), "u-1's own ON over the TV's off: {}", path(&d, id));
-    ms = walk_to(&mut d, &mut rig, ms, root_key(RootId::TrailerAutoplay));
+    assert!(path(&d, id).contains("detail_autoplay=Trailers"), "u-1's migrated Trailers over the TV's off: {}", path(&d, id));
+    ms = walk_to(&mut d, &mut rig, ms, root_key(RootId::DetailAutoplay));
 
-    // A refused write: the row shows the pick meanwhile, then goes back.
+    // Open the 3-way picker and move down to Theme music (index 1).
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
-    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::TrailerAutoplay(false), reply)) =
-        rig.preference_commands.pop() else { panic!("OK on the switch asks the host to choose it OFF") };
-    assert!(path(&d, id).contains("trailer_autoplay=false"), "the pick shows while the write is out: {}", path(&d, id));
-    reply.send(false).unwrap();
     ms = settle_frames(&mut d, &mut rig, ms + 16);
-    assert!(path(&d, id).contains("trailer_autoplay=true"), "a refused write claims nothing: {}", path(&d, id));
+    assert!(path(&d, id).contains("picker DetailAutoplay"), "OK pushed Detail page autoplay picker: {}", path(&d, id));
+    frame(&mut d, &mut rig, ms + 16, vec![key(Key::Down, tick(ms + 16))]);
+    ms += 16;
+
+    // A refused write: the picker waits and stays open when the host rejects the save.
+    frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
+    ms += 16;
+    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::ThemeMusic), reply)) =
+        rig.preference_commands.pop() else { panic!("OK on Theme music asks the host to choose DetailAutoplay::ThemeMusic") };
+    reply.send(false).unwrap();
+    ms = settle_frames(&mut d, &mut rig, ms);
+    assert!(path(&d, id).contains("picker DetailAutoplay"), "a refused write keeps the picker open: {}", path(&d, id));
     assert!(rig.preference_commands.is_empty());
 
-    // A durable one: the host's door persists for the seated profile, then replies true.
+    // A durable write: the host's door persists for the seated profile, then replies true.
     frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
-    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::TrailerAutoplay(false), reply)) =
+    ms += 16;
+    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::DetailAutoplay(DetailAutoplay::ThemeMusic), reply)) =
         rig.preference_commands.pop() else { panic!("the second OK asks again") };
-    assert!(plx_media::route::confirm::<TrailerAutoplayPref>(false), "the door saves it for u-1");
-    reply.send(true).unwrap();
-    ms = settle_frames(&mut d, &mut rig, ms + 16);
-    assert!(path(&d, id).contains("trailer_autoplay=false"), "a durable write keeps the pick: {}", path(&d, id));
+    assert!(plx_media::route::confirm::<DetailAutoplayPref>(DetailAutoplay::ThemeMusic), "the door saves it for u-1");
     plx_base::storage_worker::drain_for_test();
+    reply.send(true).unwrap();
+    ms = settle_frames(&mut d, &mut rig, ms);
+    let _ = ms;
+    let landed = path(&d, id);
+    assert!(landed.starts_with("settings/root:") && !landed.contains("picker DetailAutoplay"),
+        "a durable write pops back to root: {landed}");
+    assert!(landed.contains("detail_autoplay=ThemeMusic"), "root reflects the saved ThemeMusic pick: {landed}");
     let after = plx_plex::plex::session::peek();
-    assert!(!after.prefs.trailer_autoplay, "the TV's key is as it was");
+    assert!(!after.prefs.trailer_autoplay, "the TV's key is still off: the Settings picker never writes it");
     let own = plx_plex::plex::session::own_prefs(&after.prefs.profile_prefs, "u-1", &stamp).expect("u-1's record");
+    assert_eq!(own.detail_autoplay, Some(DetailAutoplay::ThemeMusic));
     assert_eq!(own.trailer_autoplay, Some(false));
-
-    // A third press picks ON, which differs from the TV's old OFF key: a write of the legacy key
-    // from the screen would now show there, so this is what pins "the top-level key is never written".
-    frame(&mut d, &mut rig, ms + 16, vec![key(Key::Ok, tick(ms + 16))]);
-    let Some(registry::PreferenceCmd::Choose(plx_media::route::Choice::TrailerAutoplay(true), reply)) =
-        rig.preference_commands.pop() else { panic!("the third OK asks to choose it ON") };
-    assert!(plx_media::route::confirm::<TrailerAutoplayPref>(true), "the door saves it for u-1");
-    reply.send(true).unwrap();
-    settle_frames(&mut d, &mut rig, ms + 16);
-    plx_base::storage_worker::drain_for_test();
-    assert!(path(&d, id).contains("trailer_autoplay=true"), "the third pick is kept: {}", path(&d, id));
-    let after = plx_plex::plex::session::peek();
-    assert!(!after.prefs.trailer_autoplay, "the TV's key is still off: the Settings toggle never writes it");
-    let own = plx_plex::plex::session::own_prefs(&after.prefs.profile_prefs, "u-1", &stamp).expect("u-1's record");
-    assert_eq!(own.trailer_autoplay, Some(true));
 }

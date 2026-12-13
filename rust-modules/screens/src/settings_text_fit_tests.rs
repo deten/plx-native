@@ -11,32 +11,44 @@
 
 use super::*;
 use plx_base::fontcov::advances::ShippedMeasure;
-use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
 use plx_ui::route_screen::RouteLayout;
 use plx_ui::table::TableView;
 
 /// The app-owned findings for `table` at the Settings column's width.
-fn overflowing(page: &str, table: &TableView, out: &mut Vec<String>) {
+pub(super) fn overflowing(page: &str, table: &TableView, out: &mut Vec<String>) {
     let frame_w = RouteLayout::screen().sectioned_table().w;
     out.extend(table.app_fit_failures(frame_w, page));
 }
 
+/// Every status the playback trace can be in; the Diagnostics Export row's value is `trace_label` of it.
+const ALL_TRACE_STATUSES: [plx_os::playback_trace::Status; 7] = {
+    use plx_os::playback_trace::Status::*;
+    [Off, Recording, Saved, Exported, Saving, Unavailable, Failed]
+};
+
+/// The packet probe's row values, with the widest tally a run can produce (every step of every scenario).
+const ALL_PROBE_STATUSES: [plx_os::tv::packet_probe::Status; 4] = {
+    use plx_os::tv::packet_probe::Status::*;
+    [Idle, Running, Done { pass: 199, fail: 199 }, Refused]
+};
+
 /// The baseline `RootInputs` each variant below changes one field of (a sum over fields, not a
 /// product).
-fn base_root_inputs() -> RootInputs {
+pub(super) fn base_root_inputs() -> RootInputs {
     RootInputs {
-        trace: plx_platform::playback_trace::Status::Off,
+        trace: plx_os::playback_trace::Status::Off,
         signed_in: true, multi_user: false, library_count: 0,
-        auto_sign_in: false, trailer_autoplay: true, resolution: UiResolution::Auto, resolution_offered: true,
-        language: plx_platform::i18n::Preference::System,
+        auto_sign_in: false, detail_autoplay: plx_plex::plex::session::DetailAutoplay::Trailers, resolution: UiResolution::Auto, resolution_offered: true,
+        language: plx_os::i18n::Preference::System,
         under_posters: plx_plex::plex::session::UnderPosters::DEFAULT, plaintext: Vec::new(),
+        library_order: plx_os::i18n::msg::library_order_value_server().to_string(),
     }
 }
 
 /// Build `inputs` through the real [`root_form`] and collect the app-owned findings.
 fn overflowing_root(tag: &str, inputs: &RootInputs, out: &mut Vec<String>) {
-    let mut form = FormTable::<RootId, Action, SettingsPage>::new(super::super::registry::BAND);
-    form.table.compact = false;
+    let mut form = FormTable::<RootId, Action, SettingsPage>::page(super::super::registry::BAND);
     form.set(root_form(inputs), None);
     overflowing(tag, &form.table, out);
 }
@@ -48,14 +60,25 @@ fn every_settings_row_fits_its_column_in_every_language() {
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();
-        overflowing(&format!("{tag} root (signed out)"), &RootPage::new(EntryId(0), test_support::cx(None).views.directory).form.table, &mut out);
-        overflowing(&format!("{tag} language"), &LanguagePage::new(EntryId(0)).form.table, &mut out);
+        overflowing(&format!("{tag} root (signed out)"), &RootPage::new(EntryId(0), test_support::cx(None).views.directory, &crate::registry::capture_fixture()).form.table, &mut out);
+        overflowing(&format!("{tag} language"), &LanguagePage::new(EntryId(0), &crate::registry::capture_fixture()).form.table, &mut out);
+        // The Diagnostics page's Export row reads `trace_label(status)`: every status, through the
+        // page's own constructor (the table it draws), not a table of the test's own.
+        for status in ALL_TRACE_STATUSES {
+            let page = diagnostics::DiagnosticsPage::at(EntryId(0), status, plx_os::tv::packet_probe::Status::Unavailable);
+            overflowing(&format!("{tag} diagnostics page {status:?}"), &page.form.table, &mut out);
+        }
+        // The packet probe's row (Tizen only), in each of its values; the largest tally the probe can report.
+        for probe in ALL_PROBE_STATUSES {
+            let page = diagnostics::DiagnosticsPage::at(EntryId(0), plx_os::playback_trace::Status::Off, probe);
+            overflowing(&format!("{tag} diagnostics page packet probe {probe:?}"), &page.form.table, &mut out);
+        }
 
         overflowing_root(&format!("{tag} root (signed in)"), &base_root_inputs(), &mut out);
-        for trace in [plx_platform::playback_trace::Status::Off, plx_platform::playback_trace::Status::Recording,
-            plx_platform::playback_trace::Status::Saved, plx_platform::playback_trace::Status::Saving,
-            plx_platform::playback_trace::Status::Exported, plx_platform::playback_trace::Status::Unavailable,
-            plx_platform::playback_trace::Status::Failed] {
+        for trace in [plx_os::playback_trace::Status::Off, plx_os::playback_trace::Status::Recording,
+            plx_os::playback_trace::Status::Saved, plx_os::playback_trace::Status::Saving,
+            plx_os::playback_trace::Status::Exported, plx_os::playback_trace::Status::Unavailable,
+            plx_os::playback_trace::Status::Failed] {
             overflowing_root(&format!("{tag} diagnostics={trace:?}"),
                 &RootInputs { trace, ..base_root_inputs() }, &mut out);
         }
@@ -71,9 +94,13 @@ fn every_settings_row_fits_its_column_in_every_language() {
             overflowing_root(&format!("{tag} auto_sign_in={auto_sign_in}"),
                 &RootInputs { auto_sign_in, ..base_root_inputs() }, &mut out);
         }
-        for trailer_autoplay in [true, false] {
-            overflowing_root(&format!("{tag} trailer_autoplay={trailer_autoplay}"),
-                &RootInputs { trailer_autoplay, ..base_root_inputs() }, &mut out);
+        for detail_autoplay in [
+            plx_plex::plex::session::DetailAutoplay::Trailers,
+            plx_plex::plex::session::DetailAutoplay::ThemeMusic,
+            plx_plex::plex::session::DetailAutoplay::Off,
+        ] {
+            overflowing_root(&format!("{tag} detail_autoplay={detail_autoplay:?}"),
+                &RootInputs { detail_autoplay, ..base_root_inputs() }, &mut out);
         }
         overflowing_root(&format!("{tag} resolution row hidden"),
             &RootInputs { resolution_offered: false, ..base_root_inputs() }, &mut out);
@@ -98,7 +125,7 @@ fn every_settings_row_fits_its_column_in_every_language() {
                         &RootInputs { plaintext: vec![PlaintextRowInput {
                             machine: ServerMachineId("machine".into()),
                             name: if named { "some-server-machine-name-that-is-very-long".into() }
-                                  else { plx_platform::i18n::msg::settings_plaintext_server().into() },
+                                  else { plx_os::i18n::msg::settings_plaintext_server().into() },
                             named, on, connected,
                         }], ..base_root_inputs() }, &mut out);
                 }
@@ -136,7 +163,7 @@ fn the_restart_hint_fits_the_language_narrative_in_every_language() {
     for language in SHIPPED {
         let _guard = language_on_this_thread_for_test(language);
         let tag = language.tag();
-        let message = plx_platform::i18n::msg::settings_language_restart_hint("\u{fffc}");
+        let message = plx_os::i18n::msg::settings_language_restart_hint("\u{fffc}");
         if message.matches('\u{fffc}').count() != 1 {
             out.push(format!("{tag}: needs exactly one key placeholder: {message:?}"));
         }
@@ -144,13 +171,13 @@ fn the_restart_hint_fits_the_language_narrative_in_every_language() {
         if w > layout.narrative.w {
             out.push(format!("{tag}: {w:.0}px wider than the {:.0}px narrative column", layout.narrative.w));
         }
-        let title = plx_platform::i18n::msg::settings_language_title();
+        let title = plx_os::i18n::msg::settings_language_title();
         let frame = layout.narrative_copy_frame(true, title, layout.action.y, &ShippedMeasure);
         for copy in [
-            plx_platform::i18n::msg::settings_language_copy(),
-            plx_platform::i18n::msg::settings_language_pending(),
-            plx_platform::i18n::msg::settings_language_saving(),
-            plx_platform::i18n::msg::settings_language_save_failed(),
+            plx_os::i18n::msg::settings_language_copy(),
+            plx_os::i18n::msg::settings_language_pending(),
+            plx_os::i18n::msg::settings_language_saving(),
+            plx_os::i18n::msg::settings_language_save_failed(),
         ] {
             let copy_h = TextView::new(copy, theme::size::LABEL, theme::TEXT_READING)
                 .leading(theme::size::LABEL as f32 + theme::space::XS)

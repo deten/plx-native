@@ -24,7 +24,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_int;
 
-use plx_data::metadata::{Detail, Episode, Extra};
+use plx_data::metadata::{Detail, Extra, PreplayPick};
 use plx_ui::hstack::{Flow, Item, Span};
 use plx_ui::label::HAlign;
 use plx_machine::machine::{GroupId, Measure};
@@ -52,6 +52,8 @@ pub const ELEM_VERSION: u32 = 7;
 /// `show_rk`), never on a show's page, whose hero is already about the show.
 pub const ELEM_GO_TO_SHOW: u32 = 8;
 pub const ELEM_MORE: u32 = 9;
+/// The Audio & Subtitles disc: opens the picker for the tracks the page's Play starts with (#1532).
+pub const ELEM_AUDIO_SUBTITLES: u32 = 10;
 
 /// The hero's one focus group. Local to this screen — nothing outside `screens::detail` ever names
 /// it — so, like `screens::profiles`'s `ROSTER_GROUP`/`FOOTER_GROUP`, any small integer would do;
@@ -70,33 +72,52 @@ const PEOPLE_MAX_LINES: usize = 2;
 /// Names on the hero's Starring line: a summary. The whole cast is the Cast row further down the
 /// page, one headshot per credit with nothing cut (`cards::Cards` counts `Detail::credits_len`).
 const PEOPLE_SUMMARY: usize = 3;
-const PEOPLE_LABEL_INK: [f32; 4] = theme::TEXT_TERTIARY;
+const PEOPLE_LABEL_INK: [f32; 4] = theme::hero::INK_TERTIARY;
 const FACTS_SEP_PAD: f32 = theme::space::SM;
 
 /// The Alt pill's trailing mark: drawn by `Button::trailing_icon` and counted by [`alt_pill_w`], so
 /// the pill is sized to the very glyph it carries.
 pub const ALT_ICON: plx_ui::icons::Icon = plx_ui::icons::Icon::ChevronDown;
 
-pub fn alt_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_also_available_c() }
+pub fn alt_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_also_available_c() }
 
-fn mark_watched_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_mark_watched_c() }
-fn mark_unwatched_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_mark_unwatched_c() }
-fn mark_episode_watched_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_mark_episode_watched_c() }
-fn mark_episode_unwatched_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_mark_episode_unwatched_c() }
-fn play_from_start_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_play_start_c() }
-fn trailer_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_trailer_c() }
-fn play_version_label() -> &'static CStr { plx_platform::i18n::msg::browse_detail_play_version_c() }
-fn go_to_show_label() -> &'static CStr { plx_platform::i18n::msg::browse_menu_go_show_c() }
+fn mark_watched_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_mark_watched_c() }
+fn mark_unwatched_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_mark_unwatched_c() }
+fn mark_episode_watched_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_mark_episode_watched_c() }
+fn mark_episode_unwatched_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_mark_episode_unwatched_c() }
+fn play_from_start_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_play_start_c() }
+fn trailer_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_trailer_c() }
+fn select_version_label() -> &'static CStr { plx_os::i18n::msg::browse_detail_select_version_c() }
+fn go_to_show_label() -> &'static CStr { plx_os::i18n::msg::browse_menu_go_show_c() }
+pub fn audio_subtitles_label() -> &'static CStr { plx_os::i18n::msg::settings_audio_title_c() }
 
-/// The Play Version disc's mark: a portrait card with another behind it — several copies of one
+/// The Select Version disc's mark: a portrait card with another behind it — several copies of one
 /// title, which is what a version list is. It used to be [`plx_ui::icons::Icon::Show`], the item
 /// menu's own *Go to Show* glyph; that mark is now the Go to Show disc's, and two identical glyphs
 /// in one row would make the only icon-only pair of controls indistinguishable at three metres.
-pub const VERSION_ICON: plx_ui::icons::Icon = plx_ui::icons::Icon::Collection;
+const VERSION_ICON: plx_ui::icons::Icon = plx_ui::icons::Icon::Collection;
 
 /// The Go to Show disc's mark: the same stack-of-episodes glyph the item menu's *Go to Show* row
 /// wears, so the row and the disc name one destination with one mark.
-pub const GO_TO_SHOW_ICON: plx_ui::icons::Icon = plx_ui::icons::Icon::Show;
+const GO_TO_SHOW_ICON: plx_ui::icons::Icon = plx_ui::icons::Icon::Show;
+
+/// **The one table of a hero action's mark and verb**: the round disc draws it (`DetailScreen::draw_hero`,
+/// [`disc_verb`]'s label) and the … menu's row wears it (`item_menu::build_hero_overflow`, through
+/// `registry::hero_face`), so a control and the row that replaces it cannot disagree. The actions that
+/// can move into the … menu, plus the glyph-only discs with a fixed mark; `None` for the pills, the
+/// Watchlist disc (its face animates) and the watched toggle (its mark follows the state).
+/// Exhaustive: a new control must be placed here.
+pub fn face(ctl: HeroCtl) -> Option<(plx_ui::icons::Icon, &'static CStr)> {
+    use plx_ui::icons::Icon;
+    match ctl {
+        HeroCtl::Restart => Some((Icon::Restart, play_from_start_label())),
+        HeroCtl::Trailer => Some((Icon::Trailer, trailer_label())),
+        HeroCtl::Version => Some((VERSION_ICON, select_version_label())),
+        HeroCtl::GoToShow => Some((GO_TO_SHOW_ICON, go_to_show_label())),
+        HeroCtl::AudioSubtitles => Some((Icon::Audio, audio_subtitles_label())),
+        HeroCtl::Play | HeroCtl::Alt | HeroCtl::More | HeroCtl::Watchlist | HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => None,
+    }
+}
 
 /// A control in the hero action row, named rather than numbered — ported verbatim from
 /// `ui/detail.rs::HeroCtl`.
@@ -125,6 +146,9 @@ pub enum HeroCtl {
     /// the Play Version disc, present only while the loaded movie or episode has two or more
     /// versions; it opens the list of them (`screens::versions_panel`)
     Version,
+    /// The Audio & Subtitles disc, present wherever the page has tracks to show
+    /// (`MetadataView::preplay_tracks`); it opens the picker (`screens::preplay_panel`)
+    AudioSubtitles,
     /// The remaining item actions, through the shared item menu.
     More,
 }
@@ -142,6 +166,7 @@ impl HeroCtl {
             HeroCtl::Watchlist => ELEM_WATCHLIST,
             HeroCtl::GoToShow => ELEM_GO_TO_SHOW,
             HeroCtl::Version => ELEM_VERSION,
+            HeroCtl::AudioSubtitles => ELEM_AUDIO_SUBTITLES,
             HeroCtl::More => ELEM_MORE,
         }
     }
@@ -159,6 +184,7 @@ impl HeroCtl {
             ELEM_WATCHLIST => Some(HeroCtl::Watchlist),
             ELEM_GO_TO_SHOW => Some(HeroCtl::GoToShow),
             ELEM_VERSION => Some(HeroCtl::Version),
+            ELEM_AUDIO_SUBTITLES => Some(HeroCtl::AudioSubtitles),
             ELEM_MORE => Some(HeroCtl::More),
             _ => None,
         }
@@ -167,74 +193,211 @@ impl HeroCtl {
     pub fn is_watch(self) -> bool {
         matches!(self, HeroCtl::MarkWatched | HeroCtl::MarkUnwatched)
     }
+    /// Does pressing this control start a playback? Play and Restart play the item, Trailer plays
+    /// its extra. A platform that composed no playback driver ([`Stops::no_playback`]) can start
+    /// none of them, so none owns a focus stop there. The Play Version disc is not one: it only
+    /// opens the list, whose own rows are disabled in that state (`versions_panel`).
+    pub const fn starts_playback(self) -> bool {
+        matches!(self, HeroCtl::Play | HeroCtl::Restart | HeroCtl::Trailer)
+    }
+    /// Does pressing this control WRITE to the household's account? The bookmark disc adds or
+    /// removes the title on the plex.tv Watchlist, and the watched toggle in either face marks it
+    /// watched or unwatched on the server. The rest play, navigate or open a menu or panel. The page
+    /// never seats ITSELF on one of these once its item is there ([`default_stop`]): a reflex OK on a
+    /// page that has just appeared must not change the record. Travel still reaches them, and focus
+    /// the viewer put on one stays. Before the item lands, the one seat on a write control (the
+    /// watched toggle of a page with no driver) presses nothing (`activate_hero`) and is the page's
+    /// own seat, which every frame moves to `DetailScreen::default_elem` until the viewer acts at it
+    /// (`DetailScreen::provisional` lists the acts).
+    pub const fn writes_account(self) -> bool {
+        matches!(self, HeroCtl::Watchlist | HeroCtl::MarkWatched | HeroCtl::MarkUnwatched)
+    }
+    /// **The control's accessibility word** (`detail.hero.<word>`): one static word per variant, never
+    /// derived from the label, which changes with the item (Play wears "Resume" mid-title: both are
+    /// `play`) and the language. The watched toggle's two faces are two words, for what pressing each does.
+    pub const fn a11y_name(self) -> &'static str {
+        match self {
+            HeroCtl::Play => "play",
+            HeroCtl::Restart => "restart",
+            HeroCtl::Trailer => "trailer",
+            HeroCtl::Alt => "alt",
+            HeroCtl::MarkWatched => "mark_watched",
+            HeroCtl::MarkUnwatched => "mark_unwatched",
+            HeroCtl::Watchlist => "watchlist",
+            HeroCtl::GoToShow => "go_to_show",
+            HeroCtl::Version => "version",
+            HeroCtl::AudioSubtitles => "audio_subtitles",
+            HeroCtl::More => "more",
+        }
+    }
+    /// The inverse of [`a11y_name`](Self::a11y_name): the control a word names, whether the row
+    /// shows it or not (the caller checks that).
+    pub fn of_a11y_name(word: &str) -> Option<Self> {
+        const ALL: [HeroCtl; 11] = [
+            HeroCtl::Play,
+            HeroCtl::Restart,
+            HeroCtl::Trailer,
+            HeroCtl::Alt,
+            HeroCtl::MarkWatched,
+            HeroCtl::MarkUnwatched,
+            HeroCtl::Watchlist,
+            HeroCtl::GoToShow,
+            HeroCtl::Version,
+            HeroCtl::AudioSubtitles,
+            HeroCtl::More,
+        ];
+        ALL.into_iter().find(|ctl| ctl.a11y_name() == word)
+    }
 }
 
 /// Which of the conditional controls the row is showing: the independent bits (bookmark, Go to
 /// Show, Play Version, restart, trailer, Also available), plus the item's watch state, which
-/// decides which FACE the watched toggle wears.
+/// decides which FACE the watched toggle wears. Whether the row carries a More (…) button is NOT a
+/// bit: it follows from how many actions the page has ([`actions`], [`split_actions`]) and from
+/// [`HeroSet::delete`] ([`split_set`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct HeroSet {
+    /// deletion is offered for this page's item (an owned server that allows media deletion, under
+    /// the owner profile): Delete is a row of the … menu only, never a round button, so the … exists
+    /// then whatever the action count ([`split_set`]), and its last row is Delete
+    pub delete: bool,
+    /// the item carries a playable trailer extra: Play Trailer is a row of the … menu only, never
+    /// a round button, so the … exists whenever it is present ([`split_set`])
+    pub play_trailer: bool,
     /// the item carries a `plex://movie|show` guid the Watchlist takes — the bookmark disc exists only then
     pub watchlist: bool,
     /// this is an EPISODE's own page and it names its show — the Go to Show disc exists only then
     pub go_show: bool,
     /// the loaded movie or episode has two or more versions — the Play Version disc exists only then
     pub version: bool,
+    /// the page has tracks to show — the Audio & Subtitles disc exists only then
+    pub tracks: bool,
     pub restart: bool,
     pub trailer: bool,
     pub alt: bool,
     pub mark: PosterMark,
-    pub more: bool,
+}
+
+/// How many round buttons follow Play/Resume. A page with more actions than this shows
+/// `ROUND_SLOTS - 1` of them and a More (…) button that holds the rest (VER-8).
+pub const ROUND_SLOTS: usize = 3;
+
+/// The longest action list a page can have: Watchlist, the watch toggle and the movable ones.
+const MAX_ACTIONS: usize = 9;
+
+/// **The page's actions, in priority order**: Watchlist, the watch toggle, then the movable ones —
+/// Go to Show, Play from Start, Play Version, Audio & Subtitles. A new action is one more `push` at
+/// the END of this list; [`split_actions`] and the row follow from it. Play/Resume, the hidden
+/// Trailer and *Also available* are not actions in this sense: they never count toward
+/// [`ROUND_SLOTS`] and are never moved.
+pub fn actions(set: HeroSet) -> ([HeroCtl; MAX_ACTIONS], usize) {
+    let mut v = [HeroCtl::Play; MAX_ACTIONS];
+    let mut n = 0;
+    let mut push = |c: HeroCtl, on: bool| {
+        if on {
+            v[n] = c;
+            n += 1;
+        }
+    };
+    push(HeroCtl::Watchlist, set.watchlist);
+    push(if set.mark == PosterMark::Watched { HeroCtl::MarkUnwatched } else { HeroCtl::MarkWatched }, true);
+    push(HeroCtl::GoToShow, set.go_show);
+    push(HeroCtl::Restart, set.restart);
+    push(HeroCtl::Version, set.version);
+    push(HeroCtl::AudioSubtitles, set.tracks);
+    (v, n)
+}
+
+/// **The overflow rule**: up to [`ROUND_SLOTS`] actions are all round buttons; more than that shows
+/// the first `ROUND_SLOTS - 1` and moves the rest under …, which takes the last slot. So … exists
+/// only when at least two actions move into it (4 actions move 2, 5 move 3) and never holds a single
+/// one. Generic over the element so the rule is pinned independent of which actions exist. Delete, a
+/// menu-only row, is the one thing that brings the … on its own ([`split_set`], [`HeroSet::delete`]).
+pub fn split_actions<T>(all: &[T]) -> (&[T], &[T]) {
+    if all.len() <= ROUND_SLOTS {
+        return (all, &[]);
+    }
+    let (round, moved) = all.split_at(ROUND_SLOTS - 1);
+    debug_assert!(moved.len() >= 2, "… never holds a single item");
+    (round, moved)
+}
+
+/// [`split_actions`] for one set. With Delete or Play Trailer offered ([`HeroSet::delete`],
+/// [`HeroSet::play_trailer`]) the … exists whatever the count, so it takes the last round slot at
+/// once: up to `ROUND_SLOTS - 1` actions stay round and the rest move under it. Without them, the
+/// plain overflow rule.
+pub fn split_set(set: HeroSet, all: &[HeroCtl]) -> (&[HeroCtl], &[HeroCtl]) {
+    if set.delete || set.play_trailer {
+        all.split_at(all.len().min(ROUND_SLOTS - 1))
+    } else {
+        split_actions(all)
+    }
+}
+
+/// The actions that live under … for this set, in menu order (empty when the row has no …, and
+/// possibly empty when it holds only Delete, [`HeroSet::delete`]).
+pub fn overflow_ctls(set: HeroSet) -> ([HeroCtl; MAX_ACTIONS], usize) {
+    let (all, n) = actions(set);
+    let (_, moved) = split_set(set, &all[..n]);
+    let mut v = [HeroCtl::Play; MAX_ACTIONS];
+    v[..moved.len()].copy_from_slice(moved);
+    (v, moved.len())
 }
 
 /// The row's controls, in drawn order, for a given set. A fixed [`MAX_CTLS`]-slot array plus a
-/// live count, so no per-frame allocation. The bookmark disc (only when `set.watchlist`) is SECOND, after Play/Resume;
-/// whether it wears the outline or the filled face is membership ([`face`]), not presence. The Go to
-/// Show disc (only when `set.go_show`) follows the bookmark, before the state discs: it names the
-/// page the episode belongs to, which is navigation rather than an action on the item. The Play
-/// Version disc follows the watched toggle; More is last for an on-deck hero.
+/// live count, so no per-frame allocation. After Play/Resume come the page's round buttons per the
+/// overflow rule ([`split_actions`]) — Watchlist, the watch toggle, then the movable actions, or the
+/// first two and then More (…) — and Also available is the trailing pill when present, so it leaves
+/// the disc positions intact as its result lands. The hidden Trailer (never set by the page today)
+/// sits after the round buttons and does not count.
 pub fn hero_ctls(set: HeroSet) -> ([HeroCtl; MAX_CTLS], usize) {
     let mut v = [HeroCtl::Play; MAX_CTLS];
     let mut n = 1;
-    if set.watchlist {
-        v[n] = HeroCtl::Watchlist;
-        n += 1;
-    }
-    if set.go_show {
-        v[n] = HeroCtl::GoToShow;
-        n += 1;
-    }
-    if set.restart {
-        v[n] = HeroCtl::Restart;
+    let (all, count) = actions(set);
+    let (round, moved) = split_set(set, &all[..count]);
+    for &c in round {
+        v[n] = c;
         n += 1;
     }
     if set.trailer {
         v[n] = HeroCtl::Trailer;
         n += 1;
     }
+    if !moved.is_empty() || set.delete || set.play_trailer {
+        v[n] = HeroCtl::More;
+        n += 1;
+    }
     if set.alt {
         v[n] = HeroCtl::Alt;
         n += 1;
     }
-    v[n] = if set.mark == PosterMark::Watched {
-        HeroCtl::MarkUnwatched
-    } else {
-        HeroCtl::MarkWatched
-    };
-    n += 1;
-    if set.version {
-        v[n] = HeroCtl::Version;
-        n += 1;
-    }
-    if set.more { v[n] = HeroCtl::More; n += 1; }
     (v, n)
 }
 
-/// Whether `ctl` may hold — or be enumerated as holding — focus right now, given whether
-/// full-trailer mode owns the screen. The ONE predicate [`visible_ctls`] (group extent) and
-/// `DetailScreen::reconcile`/`valid` (focus legitimacy) all gate on, so the row cannot offer a
-/// control the mode has taken away — the exact class of bug this predicate replaced (two
-/// independent "what's visible" checks that had silently drifted apart).
+/// The two facts that decide which of the row's controls own a focus stop, read where the row is
+/// enumerated (never stored: a screen keeps no copy of either).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Stops {
+    /// Full-trailer mode owns the screen (`DetailScreen::full_trailer`).
+    pub full_trailer: bool,
+    /// The platform composed no playback driver at all (`ScreenInputs::can_play` is false).
+    pub no_playback: bool,
+}
+
+impl Stops {
+    /// The row of a platform that can play, with only full-trailer mode deciding: what the row was
+    /// before a platform could compose no driver.
+    pub const fn trailer(full_trailer: bool) -> Self {
+        Self { full_trailer, no_playback: false }
+    }
+}
+
+/// Whether `ctl` may hold — or be enumerated as holding — focus right now, given [`Stops`]. The
+/// ONE predicate [`visible_ctls`] (group extent), the travel, the seat and the fallback
+/// (`DetailScreen::neighbour`/`seat`/`reconcile`), `valid` (focus legitimacy) and the pointer's
+/// stops all gate on, so the row cannot offer a control the state has taken away — the exact class
+/// of bug this predicate replaced (two independent "what's visible" checks that had silently
+/// drifted apart).
 ///
 /// **Play survives as the ANCHOR, not as a reachable control.** Full-trailer mode fades the whole
 /// row out together (`DetailScreen::draw_buttons` draws every control from [`hero_ctls`]
@@ -244,30 +407,40 @@ pub fn hero_ctls(set: HeroSet) -> ([HeroCtl; MAX_CTLS], usize) {
 /// EMPTY hero group would push it into the sections below, scrolling the page out from under a
 /// trailer nobody asked to leave. Keys never reach the row anyway: the mode answers them itself,
 /// before the engine.
-pub fn focusable(ctl: HeroCtl, full_trailer: bool) -> bool {
-    !full_trailer || ctl == HeroCtl::Play
+///
+/// **A disabled control owns no focus stop** (`plx_ui::focus::next_enabled_index`; the player HUD's
+/// disabled discs): with no playback driver composed, the controls that start playback
+/// ([`HeroCtl::starts_playback`]) are drawn disabled and the focus travels only between the
+/// controls that can act. The shared button draws no focused face for a disabled control, so a stop
+/// on one would leave focus visibly nowhere. Where the page rests when nothing says where is a
+/// separate rule ([`default_stop`]): the page never seats itself on a control that writes to the
+/// account once its item is there.
+pub fn focusable(ctl: HeroCtl, stops: Stops) -> bool {
+    if stops.full_trailer {
+        return ctl == HeroCtl::Play;
+    }
+    !(stops.no_playback && ctl.starts_playback())
 }
 
-/// [`hero_ctls`], filtered through [`focusable`] for full-trailer mode's FOCUS/hit-testing extent
-/// only — the transient UI state where the row narrows to its Play anchor alone and everything
-/// else (Restart/Trailer/Alt/the watch toggle) stops being reachable the instant `full_trailer()`
-/// flips. **This is not what gets drawn.** `DetailScreen::draw_buttons` draws every control
-/// [`hero_ctls`] returns, full_trailer or not, so the row fades out together with the rest of the
+/// [`hero_ctls`], filtered through [`focusable`] for the FOCUS/hit-testing extent only: in
+/// full-trailer mode the row narrows to its Play anchor alone, and with no playback driver it
+/// drops the controls that play. **This is not what gets drawn.** `DetailScreen::draw_buttons`
+/// draws every control [`hero_ctls`] returns, so the row fades out together with the rest of the
 /// chrome instead of four pills hard-cutting a frame ahead of the one that fades (2026-09-17
-/// fix — a control losing its focus must not also lose its paint on the same frame). Deliberately
-/// NOT a flag on [`HeroSet`]: that struct describes what the ITEM offers, not a screen's transient
-/// presentation mode. Every call site that enumerates the row for focus/hit-testing extent must go
-/// through this rather than `hero_ctls` directly, or the two can disagree about which controls
-/// exist right now.
-pub fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; MAX_CTLS], usize) {
+/// fix — a control losing its focus must not also lose its paint on the same frame), and a
+/// disabled Play is still drawn, as disabled. Deliberately NOT a flag on [`HeroSet`]: that struct
+/// describes what the ITEM offers, not a screen's transient presentation mode or the platform.
+/// Every call site that enumerates the row for focus/hit-testing extent must go through this
+/// rather than `hero_ctls` directly, or the two can disagree about which controls exist right now.
+///
+/// The result is a SUBSET in drawn order, not a prefix: its positions are not drawn indices. A
+/// control's drawn index is [`index_of`] over [`hero_ctls`].
+pub fn visible_ctls(set: HeroSet, stops: Stops) -> ([HeroCtl; MAX_CTLS], usize) {
     let (all, n) = hero_ctls(set);
-    if !full_trailer {
-        return (all, n);
-    }
     let mut v = [HeroCtl::Play; MAX_CTLS];
     let mut count = 0;
     for &c in &all[..n] {
-        if focusable(c, full_trailer) {
+        if focusable(c, stops) {
             v[count] = c;
             count += 1;
         }
@@ -275,7 +448,52 @@ pub fn visible_ctls(set: HeroSet, full_trailer: bool) -> ([HeroCtl; MAX_CTLS], u
     (v, count)
 }
 
-/// The control at index `i` in `set`, or `None` for an index the set does not have.
+/// The row's first stop: Play with a playback driver composed (it is always first), the first
+/// control that can act without one. A press UP into the row from a section below seats on
+/// [`default_stop`] and reaches for this one only when every stop writes (a movie with no driver:
+/// the bookmark and the watched toggle), so the write controls stay reachable by travel; it is
+/// also the last resort of [`DetailScreen::default_elem`](super::DetailScreen). The row always
+/// has a stop (the watched toggle is unconditional and plays nothing, and Play anchors
+/// full-trailer mode), so the answer needs no `Option`; were that ever false it is the array's
+/// own fill, Play.
+pub fn first_stop(set: HeroSet, stops: Stops) -> HeroCtl {
+    visible_ctls(set, stops).0[0]
+}
+
+/// The row's stop the page opens on when nothing says which: its first stop that does not write to
+/// the account ([`HeroCtl::writes_account`]). That is Play with a playback driver composed, and
+/// without one Go to Show, More, the versions or tracks control or Also available, whichever the row has.
+/// `None` when every stop the row has writes (a movie with no driver: the bookmark and the watched
+/// toggle), which sends the page's default below the row (`DetailScreen::default_elem`).
+pub fn default_stop(set: HeroSet, stops: Stops) -> Option<HeroCtl> {
+    let (v, n) = visible_ctls(set, stops);
+    v[..n].iter().copied().find(|ctl| !ctl.writes_account())
+}
+
+/// The row's stop on drawn index `col` (a restored spot's column), or `None` when that column is
+/// past the row or names a control the row does not stop on right now (a platform that cannot play
+/// has no stop on Play). A restore that names a stop keeps it, whatever it does: it is where the
+/// viewer left their own focus. One that does not resolves by the default rule ([`default_stop`]),
+/// not onto the nearest stop, which would be a write as often as not.
+pub fn stop_at(set: HeroSet, stops: Stops, col: usize) -> Option<HeroCtl> {
+    let (v, n) = hero_ctls(set);
+    (col < n && focusable(v[col], stops)).then(|| v[col])
+}
+
+/// The drawn indices of the row's first and last stop, for the group's extent: the row's
+/// controls are placed by drawn index, so a stop's place is `hero_btn_rect_at` of its
+/// [`index_of`], never of its position among the stops.
+pub fn stop_span(set: HeroSet, stops: Stops) -> Option<(usize, usize)> {
+    let (v, n) = hero_ctls(set);
+    let mut stops_at = (0..n).filter(|&i| focusable(v[i], stops));
+    let first = stops_at.next()?;
+    Some((first, stops_at.last().unwrap_or(first)))
+}
+
+/// The control at index `i` in `set`, or `None` for an index the set does not have. The pages
+/// resolve a column through [`stop_at`] (a column may name a control that is not a stop); this
+/// is the plain inverse of [`index_of`] the tests pin the row's identities with.
+#[cfg(test)]
 pub fn ctl_at(set: HeroSet, i: usize) -> Option<HeroCtl> {
     let (v, n) = hero_ctls(set);
     (i < n).then(|| v[i])
@@ -295,27 +513,11 @@ pub fn watch_index(set: HeroSet) -> Option<usize> {
     v[..n].iter().position(|&c| c.is_watch())
 }
 
-/// Has this show been started AT ALL? PMS puts `S1E1 off=0` on deck for a show nobody has
-/// touched, so "there is something on deck" is not the same question as "this show is underway".
-/// A locally marked on-deck leaf remains the subject until the server replaces it.
-pub fn show_started(d: &Detail) -> bool {
-    d.on_deck.as_ref().is_some_and(|e| e.resume_ms > 0 || e.watched)
-        || d.seasons.iter().any(|s| s.viewed_leaf_count > 0)
-}
-
-/// The episode a show's hero is ABOUT — the server's on-deck episode, once the show has actually
-/// been started. `None` means the hero presents the SERIES instead (finished, or never opened).
-/// Ported verbatim from `ui/detail.rs::hero_episode`.
-pub fn hero_episode(d: &Detail) -> Option<&Episode> {
-    let ep = d.on_deck.as_ref()?;
-    show_started(d).then_some(ep)
-}
-
 /// The resume position (ns) the hero's Play control would ACTUALLY apply. Ported verbatim from
 /// `ui/detail.rs::hero_resume_ns`.
 pub fn hero_resume_ns(d: &Detail) -> i64 {
     if d.is_show {
-        hero_episode(d)
+        d.resume_episode()
             .map(|e| plx_data::metadata::resume_ns(e.resume_ms, e.dur_ms))
             .unwrap_or(0)
     } else {
@@ -348,14 +550,14 @@ pub fn hero_watch_state(
 
 /// Watch state of the episode displayed by the hero, or the series when there is no on-deck subject.
 pub fn hero_mark(d: &Detail) -> PosterMark {
-    if let Some(ep) = hero_episode(d) {
+    if let Some(ep) = d.resume_episode() {
         hero_watch_state(false, false, ep.watched, plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms))
-    } else { hero_watch_state(d.is_show, show_started(d), d.watched, hero_resume_ns(d)) }
+    } else { hero_watch_state(d.is_show, d.show_started(), d.watched, hero_resume_ns(d)) }
 }
 
 /// Name the episode explicitly when the hero presents a leaf, including a show's on-deck item.
 pub fn watch_names_episode(d: &Detail) -> bool {
-    d.kind == "episode" || hero_episode(d).is_some()
+    d.kind == "episode" || d.resume_episode().is_some()
 }
 
 /// The Go to Show disc's target: `(show_rk, season)` for an EPISODE's own page, `None` for a
@@ -370,15 +572,30 @@ pub fn go_to_show_target(d: &Detail) -> Option<(&str, i64)> {
 /// name: it is its glyph and its focus fill.
 pub fn disc_verb(ctl: HeroCtl, name_episode: bool) -> Option<(usize, &'static CStr)> {
     match (ctl, name_episode) {
-        (HeroCtl::Restart, _) => Some((0, play_from_start_label())),
-        (HeroCtl::Trailer, _) => Some((1, trailer_label())),
+        (HeroCtl::Restart | HeroCtl::Trailer, _) => face(ctl).map(|f| (if ctl == HeroCtl::Restart { 0 } else { 1 }, f.1)),
         (HeroCtl::MarkWatched, false) => Some((2, mark_watched_label())),
         (HeroCtl::MarkWatched, true) => Some((2, mark_episode_watched_label())),
         (HeroCtl::MarkUnwatched, false) => Some((2, mark_unwatched_label())),
         (HeroCtl::MarkUnwatched, true) => Some((2, mark_episode_unwatched_label())),
-        (HeroCtl::Version, _) => Some((3, play_version_label())),
-        (HeroCtl::GoToShow, _) => Some((4, go_to_show_label())),
+        (HeroCtl::Version, _) => face(ctl).map(|f| (3, f.1)),
+        (HeroCtl::GoToShow, _) => face(ctl).map(|f| (4, f.1)),
+        (HeroCtl::AudioSubtitles, _) => face(ctl).map(|f| (5, f.1)),
         _ => None,
+    }
+}
+
+/// **The disc slot a control's width is read from** (`HeroWidths::disc`): the one index rule
+/// [`disc_verb`]'s slots, [`control_widths`] and the tests' reference layout all follow. `None` for the
+/// two pills and for the circles that never unfurl (the bookmark, …).
+pub const fn disc_slot(ctl: HeroCtl) -> Option<usize> {
+    match ctl {
+        HeroCtl::Restart => Some(0),
+        HeroCtl::Trailer => Some(1),
+        HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => Some(2),
+        HeroCtl::Version => Some(3),
+        HeroCtl::GoToShow => Some(4),
+        HeroCtl::AudioSubtitles => Some(5),
+        HeroCtl::Play | HeroCtl::Alt | HeroCtl::Watchlist | HeroCtl::More => None,
     }
 }
 
@@ -410,6 +627,10 @@ pub fn press(guid: &str, m: Membership) -> Option<crate::registry::ItemMenuActio
 #[path = "hero_watchlist_tests.rs"]
 mod watchlist_tests;
 
+#[cfg(test)]
+#[path = "hero_overflow_tests.rs"]
+mod overflow_tests;
+
 /// The Trailer disc's play fields — extra identity and HUD title, always from start.
 /// `None` when the loaded item has no playable trailer (no button, no-op activate).
 pub fn trailer_play(d: &Detail) -> Option<(&Extra, &str)> {
@@ -438,16 +659,21 @@ fn control_widths(set: HeroSet, cw: HeroWidths) -> ([f32; MAX_CTLS], usize) {
         *slot = match c {
             HeroCtl::Play => cw.pill,
             HeroCtl::Alt => cw.alt,
-            HeroCtl::Restart => cw.disc[0],
             // no verb to unfurl: a circle at every instant
             HeroCtl::Watchlist | HeroCtl::More => CD,
-            HeroCtl::Trailer => cw.disc[1],
-            HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => cw.disc[2],
-            HeroCtl::Version => cw.disc[3],
-            HeroCtl::GoToShow => cw.disc[4],
+            disc => cw.disc[disc_slot(*disc).expect("every other control is a disc")],
         };
     }
     (widths, n)
+}
+
+/// The rect the whole action row occupies from `y` (page coordinates): from the left margin to the
+/// last control's right edge. What the control ground is sampled over, and what the hero shade
+/// stands behind.
+pub fn hero_row_rect(set: HeroSet, y: f32, cw: HeroWidths) -> Rect {
+    let (_, n) = hero_ctls(set);
+    let last = hero_btn_rect_at(set, n.saturating_sub(1), y, cw);
+    Rect::new(plx_ui::consts::MARGIN_X, y, last.x + last.w - plx_ui::consts::MARGIN_X, CD)
 }
 
 /// The drawn frame of control `i`, using the shared row spacing and measured widths.
@@ -524,17 +750,18 @@ pub fn hero_credit(d: &Detail) -> Option<(&'static str, Vec<&str>)> {
             .filter(|credit| credit.role.contains("Writer"))
             .map(|credit| credit.tag.as_str())
             .collect();
-        return (!names.is_empty()).then_some((plx_platform::i18n::msg::browse_detail_created_by(), names));
+        return (!names.is_empty()).then_some((plx_os::i18n::msg::browse_detail_created_by(), names));
     }
     let names: Vec<&str> = d.directors.iter().map(String::as_str).collect();
-    (!names.is_empty()).then_some((plx_platform::i18n::msg::browse_detail_directed_by(), names))
-}
-
-pub fn has_people(d: &Detail) -> bool {
-    !d.cast.is_empty() || hero_credit(d).is_some()
+    (!names.is_empty()).then_some((plx_os::i18n::msg::browse_detail_directed_by(), names))
 }
 
 pub fn draw_people(p: Painter, d: &Detail, button_y: f32, measure: &dyn Measure) {
+    people_blocks(d, button_y, measure, |view, at| { view.draw(p, Rect::new(at.x, at.y, at.w, 0.0)); });
+}
+
+/// Walk the credits' blocks as they stand, bottom-anchored on the facts' cap band.
+fn people_blocks(d: &Detail, button_y: f32, measure: &dyn Measure, mut f: impl FnMut(&TextView<'_>, Rect)) {
     use plx_ui::detail_layout::PEOPLE_W;
     let x = plx_ui::consts::SCR_W - plx_ui::consts::MARGIN_X - PEOPLE_W;
     let cast_names: Vec<&str> = d
@@ -549,7 +776,7 @@ pub fn draw_people(p: Painter, d: &Detail, button_y: f32, measure: &dyn Measure)
     let cast_text = people_text(&cast_names);
     let credit_text = credit.as_ref().map(|(_, names)| people_text(names));
     let cast = (!cast_names.is_empty()).then(|| {
-        people_view(&cast_text, plx_platform::i18n::msg::browse_detail_starring(), measure)
+        people_view(&cast_text, plx_os::i18n::msg::browse_detail_starring(), measure)
     });
     let credit_view = credit.as_ref().zip(credit_text.as_deref()).map(|((label, _), text)| people_view(text, label, measure));
     let heights = [
@@ -562,7 +789,7 @@ pub fn draw_people(p: Painter, d: &Detail, button_y: f32, measure: &dyn Measure)
     for span in stack.placed() {
         let view = if span.i == 0 { credit_view.as_ref() } else { cast.as_ref() };
         if let Some(view) = view {
-            view.draw(p, Rect::new(x, span.y, PEOPLE_W, 0.0));
+            f(view, Rect::new(x, span.y, PEOPLE_W, span.h));
         }
     }
 }
@@ -585,7 +812,7 @@ fn people_view<'a>(names: &'a str, label: &'a str, measure: &'a dyn Measure) -> 
 }
 
 fn hero_facts(d: &Detail) -> (String, Option<String>) {
-    plx_appkit::hero_layout::meta_facts(d, hero_episode(d))
+    plx_appkit::hero_layout::meta_facts(d, d.resume_episode())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -616,7 +843,7 @@ fn item_subscription(d: &Detail) -> plx_plex::plex::serverinfo::Subscription {
 }
 
 const FACTS_GLYPH_D: f32 = theme::size::CAPTION as f32;
-fn converts_on_server_c() -> &'static CStr { plx_platform::i18n::msg::browse_detail_converts_c() }
+fn converts_on_server_c() -> &'static CStr { plx_os::i18n::msg::browse_detail_converts_c() }
 
 #[derive(Clone, Copy)]
 enum Bit {
@@ -631,15 +858,55 @@ enum Bit {
 
 const FACTS_BITS: usize = 8;
 
-fn play_mode_bits(d: &Detail, after: bool) -> ([Bit; FACTS_BITS], usize) {
-    match plx_media::route::playback_preview(d) {
-        Some(plx_media::route::Preview::DirectPlay | plx_media::route::Preview::Remux) => ([Bit::Air(0.0); FACTS_BITS], 0),
-        Some(preview) => play_mode_bits_for(preview, d.hdr, item_subscription(d), after),
-        None => ([Bit::Air(0.0); FACTS_BITS], 0),
+/// **What the facts line says of the route Play would take, read ONCE per draw.** Reading the route
+/// (`detail_playback_preview`) applies the viewer's pick over the file's flags, so the draw resolves it
+/// here and derives every width and every painted bit of the clause from the value, with or without the
+/// separator in front ([`Self::bits`]); nothing is kept between draws.
+#[derive(Clone, Copy)]
+enum PlayMode {
+    /// Nothing to say: the route direct plays or remuxes, or no route can be read for the item.
+    Quiet,
+    /// No playback driver is composed: the one reason word, whatever the item.
+    NoPlayback,
+    Route { preview: plx_media::route::Preview, hdr: bool, subscription: plx_plex::plex::serverinfo::Subscription },
+}
+
+fn play_mode(d: &Detail, picks: &[PreplayPick], playable: bool) -> PlayMode {
+    if !playable {
+        return PlayMode::NoPlayback;
+    }
+    match plx_media::route::detail_playback_preview(d, picks) {
+        Some((plx_media::route::Preview::DirectPlay | plx_media::route::Preview::Remux, _)) | None => PlayMode::Quiet,
+        Some((preview, file)) => PlayMode::Route { preview, hdr: file.hdr, subscription: item_subscription(d) },
     }
 }
 
-/// [`play_mode_bits`] once the item's route has been read: the line's play-mode clause, behind a
+impl PlayMode {
+    /// The clause's bits, behind a separator of its own when something already stands in front of it (`after`).
+    fn bits(self, after: bool) -> ([Bit; FACTS_BITS], usize) {
+        match self {
+            PlayMode::Quiet => ([Bit::Air(0.0); FACTS_BITS], 0),
+            PlayMode::NoPlayback => no_playback_bits(after),
+            PlayMode::Route { preview, hdr, subscription } => play_mode_bits_for(preview, hdr, subscription, after),
+        }
+    }
+}
+
+/// The play-mode clause of a device that composes no playback driver: the one reason word, in the
+/// facts line's own ink, in the place the preview clause takes. Nothing about the item's route is read,
+/// since no route can start.
+fn no_playback_bits(after: bool) -> ([Bit; FACTS_BITS], usize) {
+    let mut bits = [Bit::Air(0.0); FACTS_BITS];
+    let mut n = 0;
+    if after {
+        bits[n] = Bit::Sep;
+        n += 1;
+    }
+    bits[n] = Bit::Word(plx_os::i18n::msg::browse_detail_no_playback_c(), plx_ui::detail_layout::FACTS_INK, 0);
+    (bits, n + 1)
+}
+
+/// [`PlayMode::bits`] once the item's route has been read: the line's play-mode clause, behind a
 /// separator of its own when something already stands in front of it (`after`).
 fn play_mode_bits_for(
     preview: plx_media::route::Preview,
@@ -659,10 +926,10 @@ fn play_mode_bits_for(
     match play_note(preview, hdr, subscription) {
         PlayNote::Quiet => push(Bit::Word(
             match preview {
-                plx_media::route::Preview::DirectPlay => plx_platform::i18n::msg::browse_detail_direct_play_c(),
-                plx_media::route::Preview::Remux => plx_platform::i18n::msg::browse_detail_direct_stream_c(),
+                plx_media::route::Preview::DirectPlay => plx_os::i18n::msg::browse_detail_direct_play_c(),
+                plx_media::route::Preview::Remux => plx_os::i18n::msg::browse_detail_direct_stream_c(),
                 plx_media::route::Preview::OriginalAudioConverted => {
-                    plx_platform::i18n::msg::browse_detail_original_audio_converted_c()
+                    plx_os::i18n::msg::browse_detail_original_audio_converted_c()
                 }
                 plx_media::route::Preview::Converts => converts_on_server_c(),
             },
@@ -673,8 +940,8 @@ fn play_mode_bits_for(
             push(Bit::Word(converts_on_server_c(), plx_ui::detail_layout::FACTS_INK, 0));
             push(Bit::Sep);
             push(Bit::Word(
-                plx_platform::i18n::msg::browse_detail_hardware_needs_c(),
-                theme::TEXT_SECONDARY,
+                plx_os::i18n::msg::browse_detail_hardware_needs_c(),
+                theme::hero::INK_SECONDARY,
                 0,
             ));
             push(Bit::Air(theme::space::SM));
@@ -683,9 +950,9 @@ fn play_mode_bits_for(
         PlayNote::Warn => {
             push(Bit::Glyph);
             push(Bit::Air(theme::space::SM));
-            push(Bit::Word(c"HDR \u{2192} SDR", theme::TEXT_SECONDARY, 1));
+            push(Bit::Word(c"HDR \u{2192} SDR", theme::hero::INK_SECONDARY, 1));
             push(Bit::Sep);
-            push(Bit::Word(plx_platform::i18n::msg::browse_detail_tonemap_needs_c(), theme::TEXT_SECONDARY, 0));
+            push(Bit::Word(plx_os::i18n::msg::browse_detail_tonemap_needs_c(), theme::hero::INK_SECONDARY, 0));
             push(Bit::Air(theme::space::SM));
             push(Bit::Capsule);
         }
@@ -727,20 +994,20 @@ fn bits_flow(
     flow.end() - x
 }
 
-fn play_mode_w(d: &Detail, after: bool, measure: &dyn plx_machine::machine::Measure) -> f32 {
-    let (bits, n) = play_mode_bits(d, after);
+fn play_mode_w(mode: PlayMode, after: bool, measure: &dyn plx_machine::machine::Measure) -> f32 {
+    let (bits, n) = mode.bits(after);
     bits_flow(&bits[..n], 0.0, measure, |_, _| {})
 }
 
 fn draw_play_mode(
     p: Painter,
-    d: &Detail,
+    mode: PlayMode,
     x: f32,
     y: f32,
     after: bool,
     measure: &dyn plx_machine::machine::Measure,
 ) -> f32 {
-    let (bits, n) = play_mode_bits(d, after);
+    let (bits, n) = mode.bits(after);
     paint_bits(p, &bits[..n], x, y, measure)
 }
 
@@ -759,7 +1026,7 @@ fn paint_bits(p: Painter, bits: &[Bit], x: f32, y: f32, measure: &dyn plx_machin
             p,
             plx_ui::icons::Icon::Alert,
             Rect::new(span.x, cy - FACTS_GLYPH_D * 0.5, FACTS_GLYPH_D, FACTS_GLYPH_D),
-            theme::TEXT_SECONDARY,
+            theme::hero::INK_SECONDARY,
         ),
         Bit::Capsule => {
             plx_ui::widgets::pass_capsule(p, span.x, cy, false, measure);
@@ -832,32 +1099,35 @@ fn facts_flow(
     flow.end()
 }
 
-pub fn draw_facts(p: Painter, d: &Detail, y: f32, measure: &dyn plx_machine::machine::Measure) {
+/// Draw the facts line at `y`; the width it draws from the margin.
+pub fn draw_facts(
+    p: Painter, d: &Detail, picks: &[PreplayPick], playable: bool, y: f32, measure: &dyn plx_machine::machine::Measure,
+) -> f32 {
     let (date, extent) = hero_facts(d);
     let extent = extent.as_deref().unwrap_or("");
     let credit = plx_ui::fmt::shared_by(&d.source()).unwrap_or_default();
-    if play_mode_w(d, false, measure) == 0.0 {
-        plx_ui::widgets::hero_facts(p, Rect::new(plx_ui::consts::MARGIN_X, y,
-            FACTS_R - plx_ui::consts::MARGIN_X, theme::hero::FACTS_H),
-            &date, extent, hero_resume_ns(d) > 0, &credit, measure);
-        return;
+    let column = Rect::new(plx_ui::consts::MARGIN_X, y, FACTS_R - plx_ui::consts::MARGIN_X, theme::hero::FACTS_H);
+    let mode = play_mode(d, picks, playable);
+    if play_mode_w(mode, false, measure) == 0.0 {
+        let resumes = hero_resume_ns(d) > 0;
+        return plx_ui::widgets::hero_facts(p, column, &date, extent, resumes, &credit, measure);
     }
     let width = |fit: FactsFit| {
         facts_flow(
             &[date.as_str(), if fit.extent { extent } else { "" }],
             if fit.credit { &credit } else { "" },
             |text, _, size, _| measure.width_str(text, size, false),
-            |_, after| play_mode_w(d, after, measure),
+            |_, after| play_mode_w(mode, after, measure),
         )
     };
     let fit = facts_fit(
         !credit.is_empty(),
-        FACTS_R - plx_ui::consts::MARGIN_X,
+        column.w,
         width,
     );
     let elided;
     let date = if fit.elide {
-        let budget = (FACTS_R - plx_ui::consts::MARGIN_X - play_mode_w(d, true, measure)).max(0.0);
+        let budget = (column.w - play_mode_w(mode, true, measure)).max(0.0);
         elided = plx_gfx::text::elide_by(&date, budget, false, |t| {
             measure.width_str(t, theme::size::CAPTION, false)
         });
@@ -884,13 +1154,50 @@ pub fn draw_facts(p: Painter, d: &Detail, y: f32, measure: &dyn plx_machine::mac
                 })
                 .unwrap_or(0.0)
         },
-        |dx, after| draw_play_mode(p, d, plx_ui::consts::MARGIN_X + dx, y, after, measure),
-    );
+        |dx, after| draw_play_mode(p, mode, plx_ui::consts::MARGIN_X + dx, y, after, measure),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plx_data::metadata::Episode;
+
+    /// The round disc's verb and the menu row are one table: every control with a face unfurls
+    /// the face's own label (the watched toggle and the pills have none).
+    #[test]
+    fn a_discs_verb_is_its_faces_label() {
+        for ctl in [HeroCtl::Restart, HeroCtl::Trailer, HeroCtl::Version, HeroCtl::GoToShow, HeroCtl::AudioSubtitles] {
+            assert_eq!(disc_verb(ctl, false).map(|v| v.1), face(ctl).map(|f| f.1), "{ctl:?}");
+        }
+        assert!(face(HeroCtl::Play).is_none() && face(HeroCtl::MarkWatched).is_none());
+    }
+
+    #[test]
+    fn the_hdr_warning_follows_the_version_play_starts() {
+        let version = |id: i64, resolution: &str, width: i64, height: i64, vcodec: &str, hdr: bool| plx_data::pms::MediaVersion {
+            id: plx_plex::plex::MediaId(id),
+            resolution: resolution.into(),
+            width,
+            height,
+            vcodec: vcodec.into(),
+            hdr,
+            ..Default::default()
+        };
+        let mut d = Detail {
+            kind: "movie".into(),
+            part: "/library/parts/1/1/uhd.mkv".into(),
+            vcodec: "vp9".into(),
+            width: 3840,
+            height: 2160,
+            hdr: true,
+            versions: vec![version(1, "4k", 3840, 2160, "vp9", true), version(2, "1080", 1920, 1080, "h264", false)],
+            ..Default::default()
+        };
+        assert!(!plx_media::route::detail_played_video(&d).unwrap().hdr, "the 1080p SDR copy plays, not the 4K HDR one");
+        d.versions.clear();
+        assert!(plx_media::route::detail_played_video(&d).unwrap().hdr, "a single version is described by the item itself");
+    }
 
     // TEST ONLY: this module's few call sites still read/write metadata as free functions, a
     // shape written for the old crate-global statics. A thread-confined store (same pattern as
@@ -911,10 +1218,12 @@ mod tests {
 
     fn set_full(restart: bool, alt: bool, mark: PosterMark, trailer: bool) -> HeroSet {
         HeroSet {
-            more: false,
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart,
             trailer,
             alt,
@@ -963,12 +1272,12 @@ mod tests {
                 for alt in [false, true] {
                     for trailer in [false, true] {
                         let s = set_full(restart, alt, mark, trailer);
-                        let (v, n) = visible_ctls(s, true);
+                        let (v, n) = visible_ctls(s, Stops::trailer(true));
                         assert_eq!(n, 1, "set={s:?}");
                         assert_eq!(v[0], HeroCtl::Play, "set={s:?}");
                         // And the non-full-trailer path must be byte-identical to `hero_ctls` —
                         // `visible_ctls` is a strict narrowing, never a second row model.
-                        assert_eq!(visible_ctls(s, false), hero_ctls(s), "set={s:?}");
+                        assert_eq!(visible_ctls(s, Stops::trailer(false)), hero_ctls(s), "set={s:?}");
                         // Drawing does not narrow with `visible_ctls` — `draw_buttons` iterates
                         // `hero_ctls` directly — so drawing always sees strictly more than
                         // full-trailer mode makes focusable/pointer-reachable: the watch toggle
@@ -1084,7 +1393,7 @@ mod tests {
         assert!(has_restart(1), "any positive resume position offers one");
         let with = set(true, false, PosterMark::None);
         let without = set(false, false, PosterMark::None);
-        assert_eq!(index_of(with, HeroCtl::Restart), Some(2), "after Play and the bookmark disc");
+        assert_eq!(index_of(with, HeroCtl::Restart), Some(3), "after Play, the bookmark disc and the watch toggle");
         assert_eq!(
             index_of(without, HeroCtl::Restart),
             None,
@@ -1124,7 +1433,7 @@ mod tests {
     /// the unfurl budget. A set's logical order and its measured width order must agree.
     #[test]
     fn the_row_geometry_uses_shared_spacing_for_every_control_set() {
-        let cw = HeroWidths { pill: 211.0, alt: 263.0, disc: [57.0, 61.0, 67.0, 71.0, 73.0] };
+        let cw = HeroWidths { pill: 211.0, alt: 263.0, disc: [57.0, 61.0, 67.0, 71.0, 73.0, 79.0] };
         for restart in [false, true] {
             for alt in [false, true] {
                 for trailer in [false, true] {
@@ -1134,12 +1443,8 @@ mod tests {
                         let widths: Vec<f32> = controls[..n].iter().map(|ctl| match ctl {
                             HeroCtl::Play => cw.pill,
                             HeroCtl::Alt => cw.alt,
-                            HeroCtl::Restart => cw.disc[0],
-                            HeroCtl::Trailer => cw.disc[1],
                             HeroCtl::Watchlist | HeroCtl::More => CD,
-                            HeroCtl::MarkWatched | HeroCtl::MarkUnwatched => cw.disc[2],
-                            HeroCtl::Version => cw.disc[3],
-                            HeroCtl::GoToShow => cw.disc[4],
+                            disc => cw.disc[disc_slot(*disc).unwrap()],
                         }).collect();
                         for i in 0..=n + 1 {
                             let got = hero_btn_rect_at(set, i, 13.0, cw);
@@ -1399,10 +1704,13 @@ mod tests {
 
     #[test]
     fn restart_and_the_watch_tail_are_independent() {
-        let set = HeroSet { more: false,
+        let set = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: true,
             trailer: false,
             alt: false,
@@ -1411,16 +1719,19 @@ mod tests {
         let (controls, n) = hero_ctls(set);
         assert_eq!(
             &controls[..n],
-            &[HeroCtl::Play, HeroCtl::Watchlist, HeroCtl::Restart, HeroCtl::MarkUnwatched]
+            &[HeroCtl::Play, HeroCtl::Watchlist, HeroCtl::MarkUnwatched, HeroCtl::Restart]
         );
     }
 
     #[test]
     fn the_actions_row_grows_an_also_available_control_only_for_a_second_source() {
-        let without = HeroSet { more: false,
+        let without = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: false,
             trailer: false,
             alt: false,
@@ -1430,6 +1741,7 @@ mod tests {
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             alt: true,
             ..without
         };
@@ -1441,10 +1753,13 @@ mod tests {
     fn the_hero_row_carries_no_track_information_disc() {
         for alt in [false, true] {
             for trailer in [false, true] {
-                let set = HeroSet { more: false,
+                let set = HeroSet {
+                    delete: false,
+                    play_trailer: false,
                     watchlist: true,
                     go_show: false,
                     version: false,
+            tracks: false,
                     restart: true,
                     trailer,
                     alt,
@@ -1484,14 +1799,14 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            hero_episode(&d).is_none(),
+            d.resume_episode().is_none(),
             "an untouched show is about the series"
         );
         d.seasons[0].viewed_leaf_count = 1;
-        assert_eq!(hero_episode(&d).map(|ep| ep.rk.as_str()), Some("e1"));
+        assert_eq!(d.resume_episode().map(|ep| ep.rk.as_str()), Some("e1"));
         d.seasons[0].viewed_leaf_count = 0;
         d.on_deck.as_mut().unwrap().watched = true;
-        assert_eq!(hero_episode(&d).map(|ep| ep.rk.as_str()), Some("e1"),
+        assert_eq!(d.resume_episode().map(|ep| ep.rk.as_str()), Some("e1"),
             "an optimistic watched flip retains the displayed leaf until the server replaces OnDeck");
         assert_eq!(hero_mark(&d), PosterMark::Watched);
     }
@@ -1576,19 +1891,25 @@ mod tests {
 
     #[test]
     fn hero_indices_mean_different_actions_in_the_two_control_sets() {
-        let compact = HeroSet { more: false,
+        let compact = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: false,
             trailer: false,
             alt: false,
             mark: PosterMark::None,
         };
-        let wide = HeroSet { more: false,
+        let wide = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: true,
             trailer: false,
             alt: true,
@@ -1597,16 +1918,20 @@ mod tests {
         assert_eq!(ctl_at(compact, 1), Some(HeroCtl::Watchlist));
         assert_eq!(ctl_at(compact, 2), Some(HeroCtl::MarkWatched));
         assert_eq!(ctl_at(wide, 1), Some(HeroCtl::Watchlist));
-        assert_eq!(ctl_at(wide, 2), Some(HeroCtl::Restart));
-        assert_eq!(ctl_at(wide, 3), Some(HeroCtl::Alt));
+        assert_eq!(ctl_at(wide, 2), Some(HeroCtl::MarkWatched));
+        assert_eq!(ctl_at(wide, 3), Some(HeroCtl::Restart));
+        assert_eq!(ctl_at(wide, 4), Some(HeroCtl::Alt));
     }
 
     #[test]
     fn the_actions_row_accumulates_around_a_variable_width_control() {
-        let set = HeroSet { more: false,
+        let set = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: true,
             trailer: false,
             alt: true,
@@ -1615,7 +1940,7 @@ mod tests {
         let widths = HeroWidths {
             pill: 210.0,
             alt: 300.0,
-            disc: [90.0, 120.0, 120.0, 150.0, 160.0],
+            disc: [90.0, 120.0, 120.0, 150.0, 160.0, 170.0],
         };
         let (controls, n) = hero_ctls(set);
         for i in 1..n {
@@ -1641,24 +1966,24 @@ mod tests {
                             let set = HeroSet { version, go_show, ..set_full(restart, alt, mark, trailer) };
                             let (_, n) = hero_ctls(set);
                             for labels in [
-                                [10.0, 12.0, 12.0, 11.0, 10.0],
-                                [201.0, 80.0, 316.0, 150.0, 132.0],
-                                [400.0, 400.0, 400.0, 400.0, 400.0],
-                                [900.0, 40.0, 40.0, 40.0, 40.0],
-                                [40.0, 40.0, 40.0, 900.0, 40.0],
-                                [40.0, 40.0, 40.0, 40.0, 900.0],
+                                [10.0, 12.0, 12.0, 11.0, 10.0, 0.0],
+                                [201.0, 80.0, 316.0, 150.0, 132.0, 0.0],
+                                [400.0, 400.0, 400.0, 400.0, 400.0, 0.0],
+                                [900.0, 40.0, 40.0, 40.0, 40.0, 0.0],
+                                [40.0, 40.0, 40.0, 900.0, 40.0, 0.0],
+                                [40.0, 40.0, 40.0, 40.0, 900.0, 0.0],
                             ] {
                                 for e in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
                                     for unfurl in [
-                                        [e, 0.0, 1.0 - e, 0.0, 0.0],
-                                        [1.0 - e, 0.0, e, 0.0, 0.0],
-                                        [e, e, 0.0, 0.0, 0.0],
-                                        [0.0, e, e, 0.0, 0.0],
-                                        [0.0, 0.0, 1.0 - e, e, 0.0],
-                                        [1.0 - e, 0.0, 0.0, e, 0.0],
-                                        [e, e, e, e, e],
-                                        [0.0, 0.0, 0.0, 0.0, e],
-                                        [0.0, 0.0, 0.0, 0.0, 1.0 - e],
+                                        [e, 0.0, 1.0 - e, 0.0, 0.0, 0.0],
+                                        [1.0 - e, 0.0, e, 0.0, 0.0, 0.0],
+                                        [e, e, 0.0, 0.0, 0.0, 0.0],
+                                        [0.0, e, e, 0.0, 0.0, 0.0],
+                                        [0.0, 0.0, 1.0 - e, e, 0.0, 0.0],
+                                        [1.0 - e, 0.0, 0.0, e, 0.0, 0.0],
+                                        [e, e, e, e, e, 0.0],
+                                        [0.0, 0.0, 0.0, 0.0, e, 0.0],
+                                        [0.0, 0.0, 0.0, 0.0, 1.0 - e, 0.0],
                                     ] {
                                         let disc = disc_caps_at(set, PW + 62.0, 340.0, unfurl, labels);
                                         let last = hero_btn_rect_at(
@@ -1680,20 +2005,23 @@ mod tests {
         assert!(opened, "the sweep must exercise a real open capsule");
     }
 
-    /// **The widest row with all five discs** (bookmark, Go to Show, Play Version, Restart, Alt,
-    /// the watch toggle, Trailer drawn as well): every real verb, measured, either unfurls inside
+    /// **The widest shipped row** (bookmark, Go to Show, Play Version, Restart, Alt,
+    /// the watch toggle and More): every real verb, measured, either unfurls inside
     /// the People column or the row stays circles. Never across.
     #[test]
-    fn five_discs_never_cross_the_people_column_in_any_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+    fn the_widest_shipped_row_never_crosses_the_people_column_in_any_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         // Go to Show belongs to an episode page; the on-deck More disc is absent there.
-        let wide = HeroSet { more: false,
+        let wide = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: true,
             version: true,
+            tracks: true,
             restart: true,
-            trailer: true,
+            trailer: false, // previews replaced the Trailer disc
             alt: true,
             mark: PosterMark::InProgress,
         };
@@ -1720,10 +2048,13 @@ mod tests {
     #[test]
     fn the_real_verbs_all_fit_the_widest_row() {
         let measure = plx_ui::fixture::FixtureMeasure;
-        let wide = HeroSet { more: false,
+        let wide = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: true,
             restart: true,
             trailer: true,
             alt: true,
@@ -1746,10 +2077,13 @@ mod tests {
             "the 5-control row collapses rather than crossing People"
         );
 
-        let roomy = HeroSet { more: false,
+        let roomy = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: false,
             trailer: true,
             alt: false,
@@ -1775,10 +2109,13 @@ mod tests {
 
     #[test]
     fn a_verb_that_does_not_fit_is_dropped_whole() {
-        let set = HeroSet { more: false,
+        let set = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: true,
             trailer: true,
             alt: true,
@@ -1817,10 +2154,13 @@ mod tests {
 
     #[test]
     fn the_widest_action_row_clears_the_people_column() {
-        let set = HeroSet { more: false,
+        let set = HeroSet {
+            delete: false,
+            play_trailer: false,
             watchlist: true,
             go_show: false,
             version: false,
+            tracks: false,
             restart: true,
             trailer: true,
             alt: true,
@@ -1849,15 +2189,15 @@ mod tests {
             &[
                 HeroCtl::Play,
                 HeroCtl::Watchlist,
+                HeroCtl::MarkWatched,
                 HeroCtl::Restart,
-                HeroCtl::Alt,
-                HeroCtl::MarkWatched
+                HeroCtl::Alt
             ]
         );
     }
 
     #[test]
-    fn trailer_true_inserts_between_restart_and_alt() {
+    fn trailer_true_follows_the_round_buttons() {
         let set = set_full(true, true, PosterMark::None, true);
         let (controls, n) = hero_ctls(set);
         assert_eq!(
@@ -1865,10 +2205,10 @@ mod tests {
             &[
                 HeroCtl::Play,
                 HeroCtl::Watchlist,
+                HeroCtl::MarkWatched,
                 HeroCtl::Restart,
                 HeroCtl::Trailer,
-                HeroCtl::Alt,
-                HeroCtl::MarkWatched
+                HeroCtl::Alt
             ]
         );
     }
@@ -1880,9 +2220,9 @@ mod tests {
         assert_eq!(index_of(before, HeroCtl::Play), Some(0));
         assert_eq!(index_of(after, HeroCtl::Play), Some(0));
         assert_eq!(index_of(before, HeroCtl::Trailer), None);
-        assert_eq!(index_of(after, HeroCtl::Trailer), Some(2));
+        assert_eq!(index_of(after, HeroCtl::Trailer), Some(3), "after the round buttons, and it never counts");
         let watch = index_of(after, HeroCtl::MarkWatched).unwrap();
-        assert_eq!(watch, index_of(before, HeroCtl::MarkWatched).unwrap() + 1);
+        assert_eq!(watch, index_of(before, HeroCtl::MarkWatched).unwrap(), "the hidden trailer moves nothing before it");
         assert_eq!(ctl_at(after, watch).unwrap().elem(), ELEM_MARK_WATCHED);
     }
 
@@ -1890,7 +2230,7 @@ mod tests {
     fn losing_the_trailer_disc_drops_its_identity() {
         let with = set_full(true, false, PosterMark::None, true);
         let without = set(true, false, PosterMark::None);
-        assert_eq!(index_of(with, HeroCtl::Trailer), Some(3));
+        assert_eq!(index_of(with, HeroCtl::Trailer), Some(4));
         assert_eq!(index_of(without, HeroCtl::Trailer), None);
     }
 
@@ -1969,16 +2309,20 @@ mod tests {
     #[test]
     fn the_trailer_unfurl_spring_reports_while_opening_and_is_quiet_at_rest() {
         let _g = plx_base::testlock::serial();
-        plx_machine::idle::reset_for_test();
+        plx_machine::motion::report::reset_for_test();
         // What the spring REPORTS is graded on this thread's own motion channel (`scoped_motion`),
         // not through `should_present`: that also reads the process-wide `DIRTY`, which an unlocked
         // test's repaint on another thread sets at any moment, so a quiet-frame assertion on it
         // failed at random under load. The `invalidate` from another thread between the steps below
         // is that repaint, raised on purpose: the verdict must not read it.
         let step = |spring: &mut plx_ui::Spring, target: f32| {
-            plx_machine::idle::scoped_motion(|| spring.step(target, plx_ui::widgets::K_DISC_UNFURL, 1.0 / 60.0)).1
+            plx_machine::motion::report::scoped_motion(|| spring.step(target, plx_ui::widgets::K_DISC_UNFURL, 1.0 / 60.0)).1
         };
-        let foreign_repaint = || std::thread::spawn(plx_machine::idle::invalidate).join().expect("the repaint thread");
+        let foreign_repaint = || std::thread::spawn(|| {
+            let mut other = plx_machine::present::Present::new();
+            other.note(plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Input));
+            assert!(other.page_damaged());
+        }).join().expect("the repaint thread");
         let mut springs = [plx_ui::Spring::at(0.0); 3];
         for spring in springs.iter_mut() {
             foreign_repaint();
@@ -2040,10 +2384,10 @@ mod tests {
 
         let bare = HeroSet { go_show: true, ..Default::default() };
         let (ctls, n) = hero_ctls(bare);
-        assert_eq!(&ctls[..n], &[HeroCtl::Play, HeroCtl::GoToShow, HeroCtl::MarkWatched]);
+        assert_eq!(&ctls[..n], &[HeroCtl::Play, HeroCtl::MarkWatched, HeroCtl::GoToShow]);
         let with_bookmark = HeroSet { watchlist: true, go_show: true, ..Default::default() };
         let (ctls, n) = hero_ctls(with_bookmark);
-        assert_eq!(&ctls[..n], &[HeroCtl::Play, HeroCtl::Watchlist, HeroCtl::GoToShow, HeroCtl::MarkWatched]);
+        assert_eq!(&ctls[..n], &[HeroCtl::Play, HeroCtl::Watchlist, HeroCtl::MarkWatched, HeroCtl::GoToShow]);
         assert_eq!(HeroCtl::GoToShow.elem(), ELEM_GO_TO_SHOW);
         assert_eq!(HeroCtl::of_elem(ELEM_GO_TO_SHOW), Some(HeroCtl::GoToShow));
         assert_eq!(disc_verb(HeroCtl::GoToShow, false), Some((4, go_to_show_label())));
@@ -2077,7 +2421,7 @@ mod tests {
     /// all-language sweep above covers the languages where the row itself collapses to circles.
     #[test]
     fn the_go_to_show_disc_opens_in_every_english_episode_row() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         let english = SHIPPED
             .iter()
@@ -2114,12 +2458,13 @@ mod tests {
     /// may collapse; this one must not.
     #[test]
     fn go_to_show_unfurls_in_every_language_when_the_row_has_no_alt() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         for restart in [false, true] {
             for version in [false, true] {
+              for tracks in [false, true] {
                 for mark in [PosterMark::None, PosterMark::InProgress, PosterMark::Watched] {
-                    let set = HeroSet { more: false, watchlist: false, version, restart, trailer: false, alt: false, mark, go_show: true };
+                    let set = HeroSet { delete: false, play_trailer: false, watchlist: false, version, tracks, restart, trailer: false, alt: false, mark, go_show: true };
                     for language in SHIPPED {
                         let _guard = language_on_this_thread_for_test(language);
                         let mut unfurl = [0.0; DISCS];
@@ -2127,6 +2472,83 @@ mod tests {
                         let caps = disc_caps(&measure, set, unfurl, false);
                         assert!(caps[4] > CD, "{} {set:?}: the verb unfurls (cap {})", language.tag(), caps[4]);
                     }
+                }
+              }
+            }
+        }
+    }
+
+    /// The Audio & Subtitles disc (slot 5) is fitted like every other verb: in each shipped language its
+    /// own verb unfurls when the row is the one a movie shows (no Alt), and no unfurl of any slot
+    /// pushes the widest tracks-bearing row across the People column.
+    #[test]
+    fn audio_and_subtitles_unfurls_in_every_language_when_the_row_has_no_alt() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let measure = plx_base::fontcov::advances::ShippedMeasure;
+        for restart in [false, true] {
+            for version in [false, true] {
+                // Restart + Play Version + Audio & Subtitles + the watch toggle leave no room for a
+                // verb even in English (cap 60 = the bare circle): the designed degradation (a verb
+                // that does not fit is dropped whole), reported rather than shortened.
+                if restart && version {
+                    continue;
+                }
+                let set = HeroSet { delete: false, play_trailer: false, watchlist: false, version, tracks: true, restart, trailer: false, alt: false, mark: PosterMark::None, go_show: false };
+                for language in SHIPPED {
+                    let _guard = language_on_this_thread_for_test(language);
+                    let mut unfurl = [0.0; DISCS];
+                    unfurl[5] = 1.0;
+                    let caps = disc_caps(&measure, set, unfurl, false);
+                    assert!(caps[5] > CD, "{} {set:?}: the verb unfurls (cap {})", language.tag(), caps[5]);
+                }
+            }
+        }
+    }
+
+    /// W6c: with no playback driver composed the play-mode clause is the one reason word (after a
+    /// separator when something precedes it) and never the item's preview; with a driver it is
+    /// today's clause, which an item with no route preview leaves empty.
+    #[test]
+    fn no_playback_replaces_the_play_mode_clause_with_one_reason_word() {
+        let d = Detail::default();
+        let measure = plx_ui::fixture::FixtureMeasure;
+        assert_eq!(play_mode_w(play_mode(&d, &[], true), false, &measure), 0.0, "today: nothing to say for this item");
+        assert!(play_mode_w(play_mode(&d, &[], false), false, &measure) > 0.0, "no driver: the reason is drawn");
+        let (bits, n) = play_mode(&d, &[], false).bits(false);
+        assert_eq!(n, 1);
+        assert!(matches!(bits[0], Bit::Word(word, ink, 0)
+            if word == plx_os::i18n::msg::browse_detail_no_playback_c()
+                && ink == plx_ui::detail_layout::FACTS_INK), "one word in the facts line's own ink");
+        let (after, n) = play_mode(&d, &[], false).bits(true);
+        assert!(n == 2 && matches!(after[0], Bit::Sep) && matches!(after[1], Bit::Word(..)));
+    }
+
+    /// W6c: a host that never says (the default inputs) is a platform with a driver.
+    #[test]
+    fn inputs_that_set_no_backends_mean_a_playable_platform() {
+        use crate::registry::ScreenInputs;
+        use plx_media::route::BackendSet;
+        assert!(ScreenInputs::default().can_play());
+        for (set, can) in [(BackendSet::FEED, true), (BackendSet::URI, true), (BackendSet::BOTH, true),
+            (BackendSet::NONE, false)] {
+            assert_eq!(ScreenInputs { backends: set, ..Default::default() }.can_play(), can);
+        }
+        assert!(!ScreenInputs::default().same_facts(&ScreenInputs { backends: BackendSet::NONE, ..Default::default() }),
+            "the set is a screen-visible fact, so a change of it presents");
+    }
+
+    /// **Whatever the page can move under …, the menu can draw**: every control any set of the hero's
+    /// actions moves into the overflow has a round-button face, so `build_hero_overflow` never meets one
+    /// without (it asserts that in debug builds and skips it in release).
+    #[test]
+    fn overflow_faces_are_total() {
+        for bits in 0u32..(1 << 5) {
+            let on = |n: u32| bits & (1 << n) != 0;
+            for mark in [PosterMark::None, PosterMark::InProgress, PosterMark::Watched] {
+                let set = HeroSet { watchlist: on(0), go_show: on(1), version: on(2), tracks: on(3), restart: on(4), mark, ..HeroSet::default() };
+                let (ctls, n) = overflow_ctls(set);
+                for ctl in &ctls[..n] {
+                    assert!(face(*ctl).is_some(), "{ctl:?} can move under … and must have a face: {set:?}");
                 }
             }
         }

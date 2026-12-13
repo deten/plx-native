@@ -2,8 +2,8 @@
 //!
 //! Both player menus (the track menu, opened by `open_tracks`, and More, opened by `open_more`) are placed
 //! through ONE call of the shared placer, `plx_ui::popover::anchor_panel(.., Placement::PLAYER_MENU)` with
-//! `theme::layout::PLAYER_MENU_GAP`, which each menu exposes as `place_panel` (the live panel, the overscan
-//! audit and this lint all call it, so none can drift from another). This module asks it, for every opener
+//! `theme::layout::PLAYER_MENU_GAP` (the live panel is the menu component's, [`plx_ui::menu::Menu`], whose `Host::Video`
+//! carries that placement; the overscan audit and this lint call the same placer, so none can drift from another). This module asks it, for every opener
 //! of every compiled state, where the menu would open, and holds the answer to four invariants.
 //!
 //! **The anchor** (`CompiledState::menu_anchor`, the one derivation the player screen also hands to the menu it
@@ -119,12 +119,11 @@ impl Menu {
         }
     }
 
-    /// The menu's own call of the shared placer, deciding the side on `need_h`.
+    /// **The ONE call of the shared placer**, the player's placement ([`plx_ui::popover::Placement::PLAYER_MENU`]) deciding the side on
+    /// `need_h`: the same placement the live panels hand the menu component (`plx_ui::menu::Host::Video`), so the lint and
+    /// a menu on screen cannot place differently.
     fn place(self, anchor: Rect, size: (f32, f32), need_h: f32) -> Anchored {
-        match self {
-            Menu::Tracks => track_menu::place_panel(anchor, size),
-            Menu::More => more_menu::place_panel(anchor, size, need_h),
-        }
+        plx_ui::popover::anchor_panel(anchor, size, need_h, plx_ui::popover::Placement::PLAYER_MENU)
     }
 }
 
@@ -439,7 +438,8 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         pointer: "/layout/block/1/cells/0/segment/items/0",
         base: Base::Minimal,
         edits: &[
-            (r#""inset": "MD","#, r#""inset": 237,"#),
+            (r#""inset": "MD","#, r#""inset": 247,"#),
+	    (r#""gap_before": "SM","#, r#""gap_before": 0,"#),
             (r#""segment": { "id": "right", "items": ["#, r#""segment": { "id": "right", "gap": 1000, "items": ["#),
             (
                 r#"{ "id": "more", "command": "open_more", "widget": "disc", "size": 52 }"#,
@@ -476,7 +476,7 @@ mod tests {
     const TABS: &str = include_str!("fixtures/tabs/hud.json");
     const PALETTE: &str = include_str!("fixtures/palette/hud.json");
 
-    /// Every case of [`INVALID`] yields exactly its code at its pointer, in all eleven languages.
+    /// Every case of [`INVALID`] yields exactly its code at its pointer, in all fifteen languages.
     #[test]
     fn invalid_cases_yield_exactly_their_code() {
         assert!(!INVALID.is_empty());
@@ -487,9 +487,9 @@ mod tests {
 
     /// The goldens: classic and the reference place both menus cleanly in every shipped language.
     #[test]
-    fn classic_and_the_reference_place_both_menus_cleanly_in_all_eleven_languages() {
+    fn classic_and_the_reference_place_both_menus_cleanly_in_all_fifteen_languages() {
         let langs = LintLang::shipped();
-        assert_eq!(langs.len(), 11);
+        assert_eq!(langs.len(), 15);
         for (name, text) in [("classic", CLASSIC_HUD), ("reference", REFERENCE)] {
             let found: Vec<_> = lint(text, &ShippedMeasure, &langs).into_iter().filter(|f| f.code.starts_with("HUD-E13")).collect();
             assert!(found.is_empty(), "{name}: {found:?}");
@@ -585,9 +585,9 @@ mod tests {
     fn a_folded_root_asks_for_the_room_its_rows_need() {
         assert_eq!(more_menu::need_h(0), more_menu::NEED_H, "no folded row: the tallest page decides, as before");
         assert_eq!(more_menu::need_h(3), more_menu::NEED_H, "three rows still fit the 600 the Quality page asks");
-        assert_eq!(more_menu::need_h(4), 608.0);
-        assert_eq!(more_menu::need_h(5), 668.0);
-        assert_eq!(more_menu::need_h(7), 788.0);
+        assert_eq!(more_menu::need_h(4), 600.0);
+        assert_eq!(more_menu::need_h(5), 646.0);
+        assert_eq!(more_menu::need_h(7), 766.0);
         let text = super::super::lint::testing::apply(Base::Minimal, INVALID[3].edits);
         with_cx(&text, |cx| {
             assert_eq!(cx.compiled.folds().len(), 5, "the package folds five commands");

@@ -1,7 +1,7 @@
 // The library page header (redesign PR4): geometry, controls per kind, the focus table and the
 // "focus never switches the library" rule. Included from `navigation_tests` for its `Fixture`.
 use super::*;
-use super::header::pack_names;
+use plx_ui::page_header::pack_names;
 use plx_machine::machine::{InputEvent, InputKind, Source};
 
 fn key_press(key: Key) -> ScreenEvent<TestHost> {
@@ -46,6 +46,7 @@ fn a_non_favorite_gets_one_selected_temporary_pill_after_the_favorites() {
     fixture.publish(0, 36);
     let mut page = fixture.screen();
     let engine = FocusEngine::new();
+    let more = page.header_rect(MORE, At::Drawn).unwrap();
     let favorite_rects: Vec<_> = page.libraries.iter().filter(|(elem, _)| *elem != MORE)
         .map(|(elem, index)| (*index, page.header_rect(*elem, At::Drawn).unwrap())).collect();
     for current in [2, 3] {
@@ -59,20 +60,22 @@ fn a_non_favorite_gets_one_selected_temporary_pill_after_the_favorites() {
         }
         let items = &page.header.row().unwrap().page.spec().left;
         assert_eq!(items.iter().filter(|item| item.selected_plate).count(), 1);
-        assert!(items[2].selected_plate);
+        assert!(items[3].selected_plate);
+        assert_eq!(page.header_rect(MORE, At::Drawn), Some(more), "the menu anchor stays with the shortcuts");
         assert_eq!(page.layout.row_y(0, 0.0), layout::LIBRARY_GRID_TOP, "no extra identity row");
     }
     fixture.publish(1, 36);
     page.sync(&fixture.cx(&engine));
     assert_eq!(page.libraries.iter().filter(|(elem, _)| *elem != MORE).count(), 2);
+    assert_eq!(page.header_rect(MORE, At::Drawn), Some(more));
 }
 
 #[test]
 fn long_favorite_names_leave_room_for_options_in_every_language() {
     let _guard = plx_base::testlock::serial();
     let measure = plx_base::fontcov::advances::ShippedMeasure;
-    for language in plx_platform::i18n::SHIPPED {
-        let _language = plx_platform::i18n::language_on_this_thread_for_test(language);
+    for language in plx_os::i18n::SHIPPED {
+        let _language = plx_os::i18n::language_on_this_thread_for_test(language);
         let mut fixture = Fixture::new(3, 36, 0);
         for section in &mut fixture.sections {
             section.row.title = format!("{} — {}", section.row.title, "International cinema and restored classics ".repeat(5));
@@ -84,7 +87,7 @@ fn long_favorite_names_leave_room_for_options_in_every_language() {
         let mut page = LibraryScreen::new(ENTRY, InstanceId(19), SecKind::Movie);
         page.sync(&cx);
         let row = page.header.row().unwrap();
-        assert_eq!(page.libraries.last().map(|(elem, _)| *elem), Some(MORE), "{}", language.tag());
+        assert_eq!(page.libraries[2].0, MORE, "{}", language.tag());
         let names: Vec<_> = row.page.spec().left.iter().filter(|item| item.glyph.is_none()).collect();
         assert!(!names.is_empty(), "{}: a frequent library remains directly reachable", language.tag());
         assert!(names.iter().all(|item| item.label.ends_with('…')), "{}", language.tag());
@@ -94,6 +97,60 @@ fn long_favorite_names_leave_room_for_options_in_every_language() {
         assert_eq!(names.len(), 3, "{}: both favorites and the active visit fit", language.tag());
         assert!(names[2].selected_plate);
     }
+}
+
+/// **The Library order preview and the real header assemble their names alike**: for the same
+/// directory (short names, long names that fold, a library that is not a favourite so a visit slot
+/// is reserved, the current library a visitor) the preview's names row shows the same names, plated
+/// the same, standing at the same x, as the header the page builds for a library that offers every
+/// sort the shared table knows (the preview cannot know a server's list). The preview omits the ⋯
+/// when nothing folded; the real header keeps its opener.
+#[test]
+fn the_library_order_preview_lays_names_out_exactly_as_the_real_header_does() {
+    let _guard = plx_base::testlock::serial();
+    let measure = plx_base::fontcov::advances::ShippedMeasure;
+    let long = |title: &str| format!("{title} \u{2014} International cinema and restored classics and more");
+    // (favourites, a non-favourite library too, long titles, the library on view)
+    let cases = [(3, false, false, 0), (3, false, true, 1), (5, false, true, 4), (2, true, false, 0), (4, true, true, 2), (3, true, true, 3), (12, false, false, 11)];
+    let mut folds = 0;
+    let mut visits = 0;
+    for (favourites, extra, long_titles, current) in cases {
+        let mut fixture = Fixture::new(favourites + usize::from(extra), 36, 0);
+        for section in &mut fixture.sections {
+            if long_titles { section.row.title = long(&section.row.title); }
+        }
+        if extra { fixture.sections[favourites].row.pinned = false; }
+        fixture.publish(current, 36);
+        // the preview cannot know a server's sorts, so it stands in the right cluster of a library
+        // that offers every sort the shared table knows: give the real library that listing
+        let labels: Vec<(&str, &str)> = plx_data::sortfacts::SortFact::ALL.iter().map(|fact| (fact.label(), fact.label())).collect();
+        fixture.listing = fixture.listing.clone().with_sorts(&labels, 0);
+        let engine = FocusEngine::new();
+        let cx = Cx { measure: &measure, ..fixture.cx(&engine) };
+        let mut page = LibraryScreen::new(ENTRY, InstanceId(19), SecKind::Movie);
+        page.sync(&cx);
+        let real = page.header.row().expect("the header is built");
+        let pinned: Vec<usize> = (0..favourites).collect();
+        let preview = super::header::names_preview(
+            &pinned, &current, SecKind::Movie, fixture.directory.view(), &measure,
+            |at, room| plx_ui::page_header::fit_name(&fixture.sections[*at].row.title, "", room, &measure),
+        );
+        let names = |spec: &plx_ui::page_header::PageHeaderSpec| -> Vec<(String, bool)> {
+            spec.left.iter().filter(|item| item.glyph.is_none()).map(|item| (item.label.clone(), item.selected_plate)).collect()
+        };
+        let what = format!("{favourites} favourites, extra {extra}, long {long_titles}, on view {current}");
+        folds += usize::from(preview.overflowed());
+        visits += usize::from(preview.slots.last().is_some_and(|slot| *slot == plx_ui::page_header::NameSlot::Pill(current)) && current >= preview.slots.len().saturating_sub(2));
+        assert_eq!(names(preview.page.spec()), names(real.page.spec()), "{what}: the same names, fitted and plated alike");
+        // the shortcuts stand at the same x (the visitor, after a ⋯ only the header draws, may differ)
+        let shortcuts = real.page.spec().left.iter().take_while(|item| item.glyph.is_none()).count();
+        for at in 0..shortcuts {
+            assert_eq!(preview.layout.items[at].text, real.layout.items[at].text, "{what}: name {at} stands where the header's does");
+        }
+        assert!(real.page.spec().left.iter().any(|item| item.glyph.is_some()), "{what}: the real header keeps its opener");
+        assert_eq!(preview.page.spec().left.iter().any(|item| item.glyph.is_some()), preview.overflowed(), "{what}: the preview draws a ⋯ only when it folded names");
+    }
+    assert!(folds >= 2 && visits >= 1, "the cases fold names ({folds}) and put a visitor after the shortcuts ({visits})");
 }
 
 #[test]
@@ -143,7 +200,7 @@ fn the_collections_control_is_on_the_row_only_with_a_known_count_for_this_librar
     let (fixture, mut page, engine) = grid_page(1);
     assert_eq!(page.collections, CollectionsControl::Unknown, "premise: the probe has not answered");
     assert_eq!(page.toolbar_elems(), [RECOMMENDED, SORTFILTER], "an unknown count is not a control on the row");
-    let collections = plx_platform::i18n::msg::library_header_collections();
+    let collections = plx_os::i18n::msg::library_header_collections();
     let labels = |page: &LibraryScreen| page.header.row().unwrap().page.spec().right.iter().map(|item| item.label.clone()).collect::<Vec<_>>();
     assert!(!labels(&page).iter().any(|label| label == collections), "and it is not laid out: {:?}", labels(&page));
     for (answer, control) in [
@@ -212,7 +269,7 @@ fn the_cluster_declares_places_a_divider_and_a_value_only_sort_control() {
     let divider = row.layout.items.iter().find(|r| r.slot == Slot::Right(2)).unwrap();
     assert!(!divider.focusable && !right[2].focusable, "the divider is no stop");
     let sort = &right[3];
-    assert_eq!(sort.label, plx_platform::i18n::msg::library_header_sort_filter(), "its name stays 'Sort & Filter'");
+    assert_eq!(sort.label, plx_os::i18n::msg::library_header_sort_filter(), "its name stays 'Sort & Filter'");
     assert!(sort.value_only && sort.fold_glyph && sort.fold_quiet && sort.glyph == Some(plx_ui::icons::Icon::Sort));
     assert!(sort.value.is_some());
     let elems: Vec<u32> = row.stops.iter().map(|(elem, _)| *elem).collect();
@@ -367,7 +424,7 @@ fn back_from_the_nav_leaves_for_home() {
 /// language (measured with the device's whole-pixel advances).
 #[test]
 fn the_header_cluster_leaves_the_names_room_in_every_shipped_language() {
-    use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+    use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
     let _guard = plx_base::testlock::serial();
     let (fixture, page, engine) = grid_page(1);
     let measure = plx_base::fontcov::advances::ShippedMeasure;
@@ -397,7 +454,7 @@ fn the_header_cluster_leaves_the_names_room_in_every_shipped_language() {
 /// width the LIVE item was placed for.)
 #[test]
 fn the_collections_widest_case_reserves_three_digits_and_a_longer_count_widens_only_its_own() {
-    use plx_platform::i18n::{language_on_this_thread_for_test, Preference};
+    use plx_os::i18n::{language_on_this_thread_for_test, Preference};
     let _guard = plx_base::testlock::serial();
     let _en = language_on_this_thread_for_test(Preference::En);
     let (fixture, mut page, engine) = grid_page(1);
@@ -488,7 +545,7 @@ fn a_known_count_stays_on_the_row_while_the_same_library_reads_unknown() {
         let seen = <LibraryScreen as Focusable<TestHost>>::reconcile(&page, page.key(COLLECTIONS), &fixture.cx(&engine));
         assert_eq!(seen.elem, COLLECTIONS, "focus on the control is seated elsewhere");
         let built = page.header.row().unwrap().page.spec().right.iter()
-            .find(|item| item.label == plx_platform::i18n::msg::library_header_collections()).map(|item| item.value.clone());
+            .find(|item| item.label == plx_os::i18n::msg::library_header_collections()).map(|item| item.value.clone());
         assert_eq!(built, Some(Some("4".to_string())), "the built row dropped the control");
     }
     // The answer that follows is the truth, whatever it says.
@@ -562,7 +619,8 @@ fn a_control_its_menu_has_lifted_draws_no_focus_pill() {
     page.scroll.jump(0.0);
 }
 
-/// **Every header opener stays lit while its menu is open** (design review S12: one rule). Sort &
+/// **Every header opener is painted lit by the lift while its menu owns it** (design review S12: one
+/// rule; the glass then consumes it at the morph's `opener_alpha`). Sort &
 /// Filter and `+N` are both lifted out of the page's pass (no capsule, no label: the page draws
 /// none of the control) and the opener lift (`Screen::redraw_focused`) paints each as the focused
 /// control, the accent pill at the focused extent and every run of the face in the focused ink,
@@ -611,7 +669,7 @@ fn every_header_opener_is_lit_by_the_lift_while_its_menu_is_open() {
 /// new one rises, and the settled lift draws the new one alone.
 #[test]
 fn a_picked_sort_swaps_its_criterion_through_the_opener_lift() {
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
     use plx_ui::screen::Screen;
     let _guard = plx_base::testlock::serial();
     let (mut fixture, mut page, mut engine) = grid_page(2);
@@ -702,7 +760,7 @@ fn the_filter_readout_stays_and_glides_while_a_picked_sort_reloads_the_listing()
     let _guard = plx_base::testlock::serial();
     let (mut fixture, mut page, mut engine, mut ms) = filtered_page();
     let readout = page.header.row().and_then(|row| row.readout()).unwrap().to_owned();
-    let collections = plx_platform::i18n::msg::library_header_collections();
+    let collections = plx_os::i18n::msg::library_header_collections();
     let x_of = |runs: &[plx_ui::draw_census::Run], text: &str, frame: &str| {
         runs.iter().find(|run| run.text == text).unwrap_or_else(|| panic!("{frame}: {text} is drawn")).at.x
     };
@@ -1070,6 +1128,59 @@ fn a_library_switch_keeps_the_rows_pill_and_travels_the_plate_to_the_picked_name
     }
 }
 
+#[test]
+fn the_selection_arrives_on_a_new_visit_and_does_not_sweep_its_slot_on_return() {
+    let _guard = plx_base::testlock::serial();
+    let mut fixture = Fixture::new(3, 36, 0);
+    fixture.sections[2].row.pinned = false;
+    fixture.publish(0, 36);
+    let mut page = fixture.screen();
+    page.initial = false;
+    let first = page.libraries[0].0;
+    let second = page.libraries[1].0;
+    let mut engine = FocusEngine::new();
+    engine.set(OWNER, page.key(MORE), Some(LIBRARY_GROUP), By::Restore);
+    for frame in 1..=90 {
+        header_rrects_after_a_frame(&fixture, &mut page, &mut engine, frame * 16);
+    }
+    let more = page.header.row().unwrap().plate(MORE).unwrap();
+
+    fixture.step(&mut page, &mut engine, ScreenEvent::App(AppMsg::LibrarySelect(SectionAddress {
+        epoch: fixture.epoch, sid: plx_plex::plex::ServerId::UNSET, section: 3,
+    })));
+    let visit = page.header.row().unwrap().selected_stop().unwrap();
+    let visit_plate = page.header.row().unwrap().plate(visit).unwrap();
+    assert_eq!(at(&engine), visit);
+    let plate = |rects: &[Rect]| rects.iter().find(|r| (r.h - plx_ui::page_header::HEIGHT).abs() < 0.01).copied();
+    let frame = header_rrects_after_a_frame(&fixture, &mut page, &mut engine, 91 * 16);
+    assert_eq!(plate(&frame), Some(visit_plate), "the selection starts inside the inserted slot");
+    let focus = frame.iter().find(|r| r.h > plx_ui::page_header::HEIGHT + 1.0).unwrap();
+    assert!(more.cx() < focus.cx() && focus.cx() < visit_plate.cx(), "focus glides from the fixed menu to the visit");
+
+    for n in 92..=95 {
+        header_rrects_after_a_frame(&fixture, &mut page, &mut engine, n * 16);
+    }
+    fixture.publish(2, 36);
+    fixture.step(&mut page, &mut engine, ScreenEvent::StoreChanged(StoreId::Browse.ord(), 1));
+    for n in 96..=180 {
+        let frame = header_rrects_after_a_frame(&fixture, &mut page, &mut engine, n * 16);
+        assert_eq!(plate(&frame), Some(visit_plate), "the listing landing does not move the selection");
+    }
+    assert_eq!(at(&engine), visit);
+    fixture.direction(&mut page, &mut engine, Dir::Left);
+    assert_eq!(at(&engine), MORE);
+    fixture.direction(&mut page, &mut engine, Dir::Left);
+    assert_eq!(at(&engine), second);
+    fixture.direction(&mut page, &mut engine, Dir::Left);
+    assert_eq!(at(&engine), first);
+    fixture.step(&mut page, &mut engine, ScreenEvent::Activate(first));
+    let favorite_plate = page.header.row().unwrap().plate(first).unwrap();
+    assert!(page.header.row().unwrap().plate(visit).is_none());
+    assert_eq!(page.header.row().unwrap().plate(MORE), Some(more));
+    let frame = header_rrects_after_a_frame(&fixture, &mut page, &mut engine, 181 * 16);
+    assert_eq!(plate(&frame), Some(favorite_plate), "the removed slot leaves no traveling selection behind");
+}
+
 /// **While the Sort & Filter menu is up, the control's accent pill is not under its panel.** The
 /// engine's focus is on the menu's own rows (another entry), so the row's motion HOLDS (a pill
 /// that faded meanwhile would have to fade back in when the closing morph hands over), and the
@@ -1156,7 +1267,7 @@ struct Frame {
 fn rest_alpha() -> f32 { plx_ui::theme::CONTROL_TEXT_REST[3] }
 
 fn watch_frame(fixture: &Fixture, page: &mut LibraryScreen, engine: &mut FocusEngine<u32>, ms: u32, numbers: &[&str]) -> Frame {
-    use plx_platform::i18n::msg;
+    use plx_os::i18n::msg;
     let runs = header_runs_after_a_frame(fixture, page, engine, ms);
     let collections = msg::library_header_collections();
     Frame {
@@ -1257,7 +1368,7 @@ fn a_switch_to_a_known_count_cross_fades_the_number_in_place() {
 fn a_count_of_another_width_dissolves_at_each_x_and_moves_nothing_else() {
     let _guard = plx_base::testlock::serial();
     for to in [123, 1_234] {
-        let text = plx_platform::i18n::current().number(i64::from(to));
+        let text = plx_os::i18n::current().number(i64::from(to));
         let (rest, frames) = switch_and_watch(4, Ok(to), true, &["4", text.as_str()]);
         let (from_x, to_x) = (rest.labels[0].0, frames.last().unwrap().labels[0].0);
         assert!(to_x < from_x - 1.0, "{to}: premise: the wider count moves the label left ({from_x} -> {to_x})");
@@ -1457,4 +1568,17 @@ fn entering_a_library_with_collections_fades_the_whole_control_in_when_its_count
         }
     }
     knows_collections(&[]);
+}
+
+/// A Library order moves the pills and nothing else the header reads: the row must redraw anyway.
+#[test]
+fn a_reorder_with_nothing_else_changed_redraws_the_pills() {
+    let _guard = plx_base::testlock::serial();
+    let (mut fixture, mut page, engine) = grid_page(3);
+    let pills = |page: &LibraryScreen| page.probe_libraries().into_iter().map(|(_, index)| index)
+        .filter(|index| *index != usize::MAX).collect::<Vec<_>>();
+    assert_eq!(pills(&page), [0, 1, 2]);
+    fixture.directory = fixture.directory.clone().with_presentation_order(vec![2, 0, 1]);
+    page.sync(&fixture.cx(&engine));
+    assert_eq!(pills(&page), [2, 0, 1], "the pills follow the profile's order");
 }

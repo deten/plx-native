@@ -51,16 +51,53 @@ rust-modules/target-fast/
 # in the checkout so `make disk` / `tools/build-gc.sh` see it and `git add -A` cannot commit it.
 # (`make check-nodef` has no dir of its own: it builds into `target/` above.)
 rust-modules/target-hostsim/
+# `make fuzz-hud` -- the fuzz package's own tree and the files its tool generates (fuzz/Cargo.toml says why
+# the lock is a copy of the shipped one rather than a committed file). All of it is derived and may go with a
+# lane except `fuzz/artifacts/`: a crash input is a finding, so tools/build-gc.sh keeps a lane that holds one.
+rust-modules/target-fuzz/
+fuzz/Cargo.lock
+fuzz/.lock-base
+fuzz/seeds/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/coverage/
 # `make LAB=1` and `make LAB=1 sim` — the Lab Diagnostics feature set gets its own build trees for
 # the reason every other feature set does (cargo does not hash its output; see the Makefile).
 rust-modules/target-lab/
 rust-modules/target-sim-lab/
-# `make screenshots-sim` — the documentation-screenshot simulator (hostsim + devtriggers).
+# `make screenshots-sim` — the documentation-screenshot simulator (`sim` + devtriggers).
 rust-modules/target-sim-shots/
 rust-modules/target-sim-video/
+# `simulators.yml` builds into `target-sim-ci` (`make sim-macos SIM_TDIR=...`) and `target-sim-ci-macapp`
+# (the macapp feature set's link), in the checkout; a lane reproducing that job gets the same trees.
+rust-modules/target-sim-ci*/
 # pkg/plxnative-storage's own target dir, deliberately separate from $(RUST_TDIR) — see the
 # Makefile's STORAGE_TDIR comment. One glob for every RELEASE/LAB/SYMBOLS combination.
 rust-modules/target*-storage/
+# `make PLATFORM=tizen tizen-so` (mk/platform-tizen.mk, docs/tizen.md): the Tizen build's own cargo tree (the glob above does
+# not cover it: it names `target*-storage`), the library and package it writes, and the static SDL it builds from the pins.
+rust-modules/target-tizen/
+tizen/out/
+tizen/sdl-build/
+# The .NET host project's generated half (tizen/host/PlxHost/): `tizen-tpk` stages the library, the font, the icon and the two
+# dev-boot values into it and dotnet writes bin/ and obj/. The dev-boot files carry an address the builder chose (never a
+# credential), so they are listed one by one, and a stale one must never ride into the next package.
+tizen/host/PlxHost/bin/
+tizen/host/PlxHost/obj/
+tizen/host/PlxHost/lib/
+tizen/host/PlxHost/res/appfont*.ttf
+tizen/host/PlxHost/res/fonts/
+tizen/host/PlxHost/res/esprobe/
+tizen/host/PlxHost/res/libass-plx*.so.0
+tizen/host/PlxHost/res/OFL.txt
+tizen/host/PlxHost/res/THIRD-PARTY-NOTICES.md
+tizen/host/PlxHost/res/licenses/
+tizen/host/PlxHost/res/dev-boot.json
+tizen/host/PlxHost/res/log-host.txt
+tizen/host/PlxHost/shared/res/plxntizen0.png
+# Signing material is never source: a Samsung author or distributor certificate and its profile (docs/tizen.md, "Signing").
+*.p12
+*.pfx
 
 # dead prototype dir (code lives in rust-modules/ now)
 rust-poc/
@@ -152,6 +189,9 @@ pkg/lab.json
 # Build products, like pkg/plxnative and the .ipk above — and the bundle carries ~10 copied
 # Homebrew dylibs, which are neither ours to commit nor meaningful outside the machine that
 # assembled them. ci/mkmacapp.py rebuilds all three in about a minute.
+pkg/Plyn.app/
+pkg/Plyn-*.zip
+pkg/Plyn-README.md
 pkg/PlxNative.app/
 pkg/PlxNative-*.zip
 pkg/PlxNative-README.md
@@ -210,3 +250,11 @@ tests/fixtures/softfloat/arm.tbl
 
 # Node tools (tools/package.json): `npm ci --prefix tools`
 tools/node_modules/
+
+# Native backend feature matrices use separate, rebuildable Cargo trees.
+rust-modules/target*-uri/
+rust-modules/target*-feed/
+rust-modules/target*-none/
+
+# Empryo local workspace state, reviews and scratch artifacts.
+/.empryo/

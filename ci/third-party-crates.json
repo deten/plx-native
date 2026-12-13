@@ -1,8 +1,8 @@
 {
  "_comment": "Inputs of ci/gen-third-party-notices.py (THIRD-PARTY-NOTICES.md section 2.4). Versions are NOT here: they come from rust-modules/Cargo.lock and the std snapshot below.",
  "toolchain": {
-  "pin": "1.99.1",
-  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "pin": "1.100.1",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
   "backtrace": "0.3.76"
  },
  "std_lock": {
@@ -21,6 +21,7 @@
  "std_not_shipped": [
   "cc",
   "dlmalloc",
+  "find-msvc-tools",
   "foldhash",
   "fortanix-sgx-abi",
   "getopts",
@@ -185,6 +186,11 @@
      "name": "crc32fast",
      "licence": "MIT OR Apache-2.0",
      "copyright": "2018 Sam Rijs, Alex Crichton and contributors"
+    },
+    {
+     "name": "ed25519-compact",
+     "licence": "MIT",
+     "copyright": "2020-2026 Frank Denis"
     },
     {
      "name": "either",
@@ -380,7 +386,7 @@
     },
     {
      "name": "dolby_vision",
-     "copyright": "Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`plx_media`'s `ff.rs`); used unmodified, with no optional features"
+     "copyright": "Copyright (c) 2026 quietvoid. Parses and rewrites Dolby Vision RPUs for the Profile 7 to 8.1 conversion (`plx_play_feed`'s `ff.rs`); used unmodified, with no optional features"
     },
     {
      "name": "funty",

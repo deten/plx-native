@@ -18,6 +18,8 @@ pub struct AssSubtitles {
     frame: Option<Arc<ass::Frame>>,
     source: u64,
     clock: ass_source::Clock,
+    /// The `now` of the previous `update`: the tick the renderer paces a moving cue by.
+    last_tick: Option<u32>,
     textures: Vec<CachedTexture>,
     uploaded: u64,
     viewport: Viewport,
@@ -53,6 +55,7 @@ impl AssSubtitles {
             self.frame = None;
             self.aligns = None;
         }
+        let tick_ms = self.last_tick.replace(now).map_or(16, |last| i64::from(now.wrapping_sub(last)));
         let clock = self.clock.sample(
             position_ns,
             now,
@@ -61,8 +64,11 @@ impl AssSubtitles {
         let clock = clock.saturating_sub(plx_media::player::subtitle_offset_ms());
         let (viewport, (coded_w, coded_h)) = frame_geometry(
             source.origin,
-            plx_media::player::video_viewport(SCR_W as i32, SCR_H as i32),
-            plx_media::player::video_raster(),
+            plx_media::player::video_viewport(ps, SCR_W as i32, SCR_H as i32)
+                .unwrap_or(plx_media::player::video_geometry::Viewport {
+                    x: 0, y: 0, width: SCR_W as i32, height: SCR_H as i32,
+                }),
+            plx_media::player::video_raster(ps).unwrap_or((0, 0)),
         );
         if self.viewport != viewport {
             self.viewport = viewport;
@@ -70,7 +76,15 @@ impl AssSubtitles {
         }
         let origin = source.origin;
         if let Some(frame) =
-            ass::request(source, clock, viewport.width, viewport.height, coded_w, coded_h)
+            ass::request(
+                source,
+                clock,
+                viewport.width,
+                viewport.height,
+                coded_w,
+                coded_h,
+                plx_media::player::subtitle_pace(ps, tick_ms),
+            )
         {
             self.frame = Some(frame);
             self.frame_origin = origin;
@@ -91,6 +105,7 @@ impl AssSubtitles {
             width: 0,
             height: 0,
             rects: Vec::new(),
+            scale: ass::RenderScale::Full,
             error: None,
         }));
     }
@@ -153,22 +168,15 @@ impl AssSubtitles {
             UNKNOWN_ALIGNS
         };
         self.spans.clear();
-        self.spans.extend(frame.rects.iter().map(|r| (r.y, r.height)));
+        self.spans.extend(frame.rects.iter().map(|r| output_span(&frame, r)));
         lift_dys(origin, lift, band, &self.spans, aligns, &mut self.dys);
-        let ink = plx_appkit::player_hud::subtitle_ink(model);
+        let ink = plx_appkit::player_hud::subtitle_tint(model);
         for (i, (texture, rect)) in self.textures.iter().zip(&frame.rects).enumerate() {
-            let dy = self.dys[i];
-            Painter::root().tex(
-                texture.id,
-                Rect::new(
-                    (self.viewport.x + rect.x) as f32,
-                    (self.viewport.y + rect.y) as f32 + dy,
-                    rect.width as f32,
-                    rect.height as f32,
-                ),
-                0.0,
-                ink,
-            );
+            // The facade composes the regions premultiplied (`ass::Rect::rgba`), so they take the
+            // premultiplied draw: the same ink rung, no straight-alpha conversion on the CPU. The
+            // texture is sampled linearly (`upload_rgba`), so a region drawn smaller (`frame.scale`)
+            // is drawn up to the rectangle it covers on the output.
+            Painter::root().tex_premultiplied(texture.id, region_rect(self.viewport, &frame, rect, self.dys[i]), ink);
         }
     }
 
@@ -191,6 +199,21 @@ impl AssSubtitles {
             bytes: self.textures.iter().map(|t| t.pixels.len()).sum(),
         }
     }
+}
+
+/// Where a region of `frame` is drawn on the screen: the rectangle it covers on the output canvas
+/// ([`ass::Frame::output_edges`], so a frame drawn smaller lands exactly where the full-size one does
+/// and regions that abut still abut), inside `viewport` and moved `dy` (output pixels).
+fn region_rect(viewport: Viewport, frame: &ass::Frame, rect: &ass::Rect, dy: f32) -> Rect {
+    let (left, top, right, bottom) = frame.output_edges(rect);
+    Rect::new(viewport.x as f32 + left, viewport.y as f32 + top + dy, right - left, bottom - top)
+}
+
+/// `(y, height)` of a region on the output canvas, in whole pixels: what the lift reasons about.
+fn output_span(frame: &ass::Frame, rect: &ass::Rect) -> (i32, i32) {
+    let (_, top, _, bottom) = frame.output_edges(rect);
+    let top = top.round() as i32;
+    (top, bottom.round() as i32 - top)
 }
 
 /// The viewport a frame is rendered into and the storage raster it is sized against. An authored
@@ -268,13 +291,14 @@ fn lift_dys(
         dys.fill(-1.0);
     }
     let Some(top) = moving_top(regions, dys) else { return };
-    // the moving group rises by the band's fixed lift and, while a section is open, by the rise that
-    // clears it, unless the group's own top would then cross the safe area (it overlaps the section
-    // instead, at its own size). The one shared delta is the same for every region that moves.
+    // the moving group rises by the band's lift for the Position (the fixed lift, plus how far a pick
+    // below Low sits under Low, so it ends at Low's limit) and, while a section is open, by the rise
+    // that clears it, unless the group's own top would then cross the safe area (it overlaps the
+    // section instead, at its own size). The one shared delta is the same for every region that moves.
     let position = style.position;
     let height = (moving_bottom(regions, dys).unwrap_or(top) - top) as f32;
     let rise = HudBand::clear_rise(band.rise_for(position), band.rest_limit(position), height);
-    let lift = (band.lift + rise).min(top.max(0) as f32);
+    let lift = (band.lift_for(position) + rise).min(top.max(0) as f32);
     for dy in dys.iter_mut().filter(|d| **d != 0.0) {
         *dy = -lift;
     }
@@ -381,7 +405,7 @@ mod tests {
     }
 
     fn style(size: SubtitleSize, position: SubtitlePosition) -> TextStyle {
-        TextStyle { size, position }
+        TextStyle { size, position, ..TextStyle::default() }
     }
 
     /// A one-line region whose bottom edge sits on the style's bottom anchor, `extra` px below
@@ -415,14 +439,18 @@ mod tests {
                 let plain = line_at(style, 0);
                 let deep = line_at(style, 12);
                 let dys = dys_of(ass::Origin::Text(style), true, &[plain, deep], BOTTOM);
-                assert_eq!(dys, [-200.0, -200.0], "{position:?} {size:?}");
+                // 200 px from Low up; a pick below Low rises further, to Low's lifted line.
+                let lift = HudBand::CLASSIC.lift_for(position);
+                assert_eq!(dys, [-lift, -lift], "{position:?} {size:?}");
+                assert_eq!(lift, 200.0 + (100.0 - position.gap_px() as f32).max(0.0));
                 assert_eq!(HudBand::CLASSIC.lift, 200.0);
             }
         }
     }
 
-    /// A band that is not classic's lifts a bottom block by ITS lift: exactly the band's
-    /// difference more than classic's, at every position and size.
+    /// A band that is not classic's lifts a bottom block by ITS lift (plus, for a pick below Low, the
+    /// distance to Low's line): exactly the band's difference more than classic's, at every position
+    /// and size.
     #[test]
     fn bottom_cues_rise_exactly_the_bands_lift_for_a_non_classic_band() {
         let band = HudBand::from_controls_top(700.0);
@@ -433,7 +461,8 @@ mod tests {
                 let regions = [line_at(style, 0), line_at(style, 12)];
                 let classic = dys_in(HudBand::CLASSIC, text(style), true, &regions, BOTTOM);
                 let moved = dys_in(band, text(style), true, &regions, BOTTOM);
-                assert_eq!(moved, [-band.lift, -band.lift], "{position:?} {size:?}");
+                let lift = band.lift_for(position);
+                assert_eq!(moved, [-lift, -lift], "{position:?} {size:?}");
                 assert_eq!(classic[0] - moved[0], shift, "{position:?} {size:?}");
             }
         }
@@ -442,7 +471,7 @@ mod tests {
     /// The largest block at the highest position, three lines, as libass places it, lifted by the
     /// band's `lift`: where its top starts and where it ends up.
     fn lifted_libass_top(band: HudBand) -> (f32, f32) {
-        let style = style(SubtitleSize::Huge, SubtitlePosition::High);
+        let style = style(SubtitleSize::Huge, SubtitlePosition::HIGH);
         let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
         let height = text_style::CAPTION_ANCHOR_LINES as f32 * pitch;
         let top = text_style::bottom_anchor_y(style.position) - height;
@@ -481,7 +510,11 @@ mod tests {
         ];
         for (top, limits) in table {
             let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(top));
-            for (position, limit) in SubtitlePosition::LADDER.into_iter().zip(limits) {
+            // the three named rungs, and a pick below Low, which stands on Low's limit
+            let named = [SubtitlePosition::LOW, SubtitlePosition::MIDDLE, SubtitlePosition::HIGH];
+            let below = [SubtitlePosition::LADDER[0], SubtitlePosition::from_gap_px(50)];
+            let rows = named.into_iter().zip(limits).chain(below.into_iter().map(|p| (p, limits[0])));
+            for (position, limit) in rows {
                 for size in SubtitleSize::LADDER {
                     let style = style(size, position);
                     let (y, h) = line_at(style, 0);
@@ -499,7 +532,7 @@ mod tests {
     /// One delta for every region that moves, a region above the limit staying, with a section open.
     #[test]
     fn the_section_rise_is_one_delta_for_the_group_that_moves() {
-        let style = style(SubtitleSize::Medium, SubtitlePosition::Low);
+        let style = style(SubtitleSize::Medium, SubtitlePosition::LOW);
         let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(668.0));
         let (y, h) = line_at(style, 0);
         let regions = [(y - h, h), (y, h), (100, 48)];
@@ -510,7 +543,7 @@ mod tests {
     /// Where the lifted block's top would cross the safe area the rise stops: the block overlaps the section.
     #[test]
     fn the_section_rise_stops_where_the_block_would_leave_the_safe_area() {
-        let style = style(SubtitleSize::Huge, SubtitlePosition::Low);
+        let style = style(SubtitleSize::Huge, SubtitlePosition::LOW);
         let pitch = text_style::CAPTION_LINE_PITCH * style.scale();
         let height = text_style::CAPTION_ANCHOR_LINES as f32 * pitch;
         let top = text_style::bottom_anchor_y(style.position) - height;
@@ -543,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_four_line_block_moves_as_one() {
-        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::High);
+        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::HIGH);
         let pitch = 72;
         let bottom = text_style::bottom_anchor_y(style.position) as i32;
         let region = (bottom - 4 * pitch, 4 * pitch);
@@ -570,7 +603,7 @@ mod tests {
                 let bottom_cue = line_at(style, 12);
                 assert_eq!(
                     dys_of(text(style), true, &[top_cue, bottom_cue], TOP_AND_BOTTOM),
-                    [0.0, -200.0],
+                    [0.0, -HudBand::CLASSIC.lift_for(position)],
                     "{position:?} {size:?}"
                 );
             }
@@ -595,7 +628,7 @@ mod tests {
 
     #[test]
     fn a_four_line_block_as_separate_regions_moves_together_beside_a_top_cue() {
-        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::High);
+        let style = style(SubtitleSize::ExtraLarge, SubtitlePosition::HIGH);
         let pitch = (text_style::CAPTION_LINE_PITCH * style.scale()) as i32;
         let bottom = text_style::bottom_anchor_y(style.position) as i32;
         let mut regions = vec![(100, 48)];
@@ -619,7 +652,7 @@ mod tests {
                     &[(100, 48), (450, 48), line_at(style, 12)],
                     UNKNOWN_ALIGNS,
                 );
-                assert_eq!(dys, [0.0, 0.0, -200.0], "{position:?} {size:?}");
+                assert_eq!(dys, [0.0, 0.0, -HudBand::CLASSIC.lift_for(position)], "{position:?} {size:?}");
             }
         }
     }
@@ -645,6 +678,66 @@ mod tests {
         // A tall block whose top is 60 px down moves only 60.
         assert_eq!(dys_of(text(style), true, &[(60, 900)], BOTTOM), [-60.0]);
         assert_eq!(dys_of(text(style), true, &[], BOTTOM), Vec::<f32>::new());
+    }
+
+    fn region(x: i32, y: i32, width: i32, height: i32) -> ass::Rect {
+        ass::Rect { x, y, width, height, rgba: Arc::from(vec![0u8; (width * height * 4) as usize]) }
+    }
+
+    fn frame_at(scale: ass::RenderScale, width: i32, height: i32, rects: Vec<ass::Rect>) -> ass::Frame {
+        ass::Frame { source_id: 1, serial: 1, width, height, rects, scale, error: None }
+    }
+
+    /// A moving stretch drawn at half or two thirds of the output covers the same rectangle of the
+    /// screen as the full-size frame: positions and sizes are mapped back by the frame's scale, inside
+    /// the viewport, with the HUD's lift applied on the output.
+    #[test]
+    fn a_region_drawn_smaller_lands_on_the_screen_rectangle_the_full_size_one_has() {
+        use ass::RenderScale::{Full, Half, TwoThirds};
+        let viewport = Viewport { x: 0, y: 140, width: 1920, height: 800 };
+        let full = frame_at(Full, 1920, 800, vec![region(480, 270, 680, 370)]);
+        let want = region_rect(viewport, &full, &full.rects[0], 0.0);
+        assert_eq!(want, Rect::new(480.0, 410.0, 680.0, 370.0), "full size is the region itself, in the viewport");
+        let half = frame_at(Half, 1920, 800, vec![region(240, 135, 340, 185)]);
+        assert_eq!(region_rect(viewport, &half, &half.rects[0], 0.0), want);
+        let two_thirds = frame_at(TwoThirds, 1920, 800, vec![region(320, 180, 453, 247)]);
+        let got = region_rect(viewport, &two_thirds, &two_thirds.rects[0], 0.0);
+        assert!((got.x - want.x).abs() <= 1.5 && (got.y - want.y).abs() <= 1.5, "{got:?} against {want:?}");
+        assert!((got.w - want.w).abs() <= 1.5 && (got.h - want.h).abs() <= 1.5, "{got:?} against {want:?}");
+        // the lift is in output pixels: the same at every scale
+        assert_eq!(
+            region_rect(viewport, &half, &half.rects[0], -200.0),
+            Rect::new(want.x, want.y - 200.0, want.w, want.h)
+        );
+    }
+
+    #[test]
+    fn regions_drawn_smaller_still_abut_on_the_screen() {
+        let viewport = Viewport { x: 0, y: 0, width: 1920, height: 800 };
+        let frame = frame_at(ass::RenderScale::TwoThirds, 1920, 800, vec![region(0, 100, 10, 17), region(0, 117, 10, 20)]);
+        let (above, below) = (region_rect(viewport, &frame, &frame.rects[0], 0.0), region_rect(viewport, &frame, &frame.rects[1], 0.0));
+        assert_eq!(above.y + above.h, below.y, "the bottom of one is the top of the next");
+    }
+
+    /// The lift reasons about where a region is on the screen, so its spans are in output pixels.
+    #[test]
+    fn the_lift_reads_a_regions_span_on_the_output_whatever_the_scale() {
+        use ass::RenderScale::{Full, Half};
+        let full = frame_at(Full, 1920, 1080, vec![region(480, 900, 680, 100)]);
+        assert_eq!(output_span(&full, &full.rects[0]), (900, 100));
+        let half = frame_at(Half, 1920, 1080, vec![region(240, 450, 340, 50)]);
+        assert_eq!(output_span(&half, &half.rects[0]), (900, 100));
+        // the lift moves a bottom cue the same whichever size it was drawn at
+        let style = TextStyle::default();
+        let (y, h) = line_at(style, 0);
+        let dys = |frame: &ass::Frame| {
+            let spans: Vec<_> = frame.rects.iter().map(|r| output_span(frame, r)).collect();
+            dys_of(text(style), true, &spans, BOTTOM)
+        };
+        let full = frame_at(Full, 1920, 1080, vec![region(480, y, 680, h)]);
+        let half = frame_at(Half, 1920, 1080, vec![region(240, y / 2, 340, h / 2)]);
+        assert_eq!(dys(&half), dys(&full));
+        assert_eq!(dys(&full), [-200.0]);
     }
 
     #[test]

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Build `PlxNative.app` — the app core as a SELF-CONTAINED macOS application.
+"""Build `Plyn.app` — the app core as a SELF-CONTAINED macOS application.
 
-This is the `hostsim` build (`rust-modules/src/bin/sim.rs`): the same UI, the same Plex data layer
-and the same event loop the television runs, wrapped in a bundle that carries its own SDL, its own
+This is the desktop platform's build (`rust-modules/platform-desktop/src/lib.rs`, entered by
+`rust-modules/platform-desktop/src/bin/sim.rs`, package `plx_platform_desktop`, feature `sim`): the same UI, the same Plex data layer and the same
+event loop the television runs, booted on the desktop's own platform and wrapped in a bundle that carries its own SDL, its own
 fonts and its own copy of every non-system library it links, so it starts on a Mac that has none of
 this repo's build environment installed. What it is NOT is a television — there is no video
-pipeline off-device (`player/ffi_host.rs`), so Play lands on the app's real failure read-out.
+pipeline off-device (`play-feed/src/ffi_host.rs`), so Play lands on the app's real failure read-out.
 `docs/macos-app.md` is the full account of what is and is not in it.
 
 Three things here are load-bearing, and each is a way this ships broken while working perfectly on
@@ -124,11 +125,15 @@ def build_binary(tdir: Path) -> Path:
     `/tmp/plxnative-*` surface, the remote FIFO and the capture listener). A binary somebody was
     sent must not take instructions from a world-writable directory — and with the feature off
     there is nothing to take: `devtrig::flag` is `false` and `devtrig::read` is `None` at COMPILE time.
+
+    `play-feed` is named because `--no-default-features` drops it too, and the simulator's video
+    sink (`plx_play_feed::ffi_host`) is the Feed backend's: without it the build selects no backend at
+    all and installs `NoSink`. `ci/test_sim_backend.py` holds that for every simulator build.
     """
     print("==> building plxnative-sim (release, no dev features)")
     run("cargo", "+" + pinned(REPO), "build", "--manifest-path", REPO / "rust-modules/Cargo.toml",
         "--target-dir", tdir, "--release", "--no-default-features",
-        "--features", "hostsim", "--bin", "plxnative-sim",
+        "--features", "sim,play-feed", "-p", "plx_platform_desktop", "--bin", "plxnative-sim",
         env=dict(os.environ, CARGO_INCREMENTAL="0"))
     return tdir / "release/plxnative-sim"
 
@@ -150,14 +155,14 @@ def write_icon(res: Path):
 
 
 def write_plist(contents: Path, ver: str):
-    """`NSHighResolutionCapable` is the half that makes `app.rs`'s ALLOW_HIGHDPI window real: with
+    """`NSHighResolutionCapable` is the half that makes `plx_shell_sdl`'s ALLOW_HIGHDPI window real: with
     it the 960x540-point window gets a 1920x1080 drawable, i.e. `surface::scale() == 1.0` — the
     same 1:1 texel contract the television renders under. Without it the OS hands back a
     half-resolution surface and doubles the whole interface."""
     plist = {
-        "CFBundleName": "PlxNative",
-        "CFBundleDisplayName": "PlxNative",
-        "CFBundleExecutable": "PlxNative",
+        "CFBundleName": "Plyn",
+        "CFBundleDisplayName": "Plyn",
+        "CFBundleExecutable": "Plyn",
         "CFBundleIdentifier": "com.beb.plxnative",
         "CFBundleIconFile": "AppIcon",
         "CFBundleInfoDictionaryVersion": "6.0",
@@ -168,7 +173,7 @@ def write_plist(contents: Path, ver: str):
         "CFBundleVersion": package_version(),
         # Free-form by definition, and the one plist field that may carry the suffix. It is what
         # Finder's Get Info shows, so "which build is this?" is answerable without launching it.
-        "CFBundleGetInfoString": f"PlxNative {ver}",
+        "CFBundleGetInfoString": f"Plyn {ver}",
         "LSMinimumSystemVersion": "11.0",
         "NSHighResolutionCapable": True,
         "NSHumanReadableCopyright":
@@ -176,7 +181,7 @@ def write_plist(contents: Path, ver: str):
         # macOS 15+ asks before letting an app reach the LAN, and a Plex client that cannot is
         # useless. The string is what the person sees in that prompt, so it says why.
         "NSLocalNetworkUsageDescription":
-            "PlxNative streams from a Plex Media Server on your local network.",
+            "Plyn streams from a Plex Media Server on your local network.",
     }
     (contents / "Info.plist").write_bytes(plistlib.dumps(plist))
 
@@ -248,6 +253,15 @@ def verify_self_contained(macos: Path, frameworks: Path, resources: Path):
     print(f"    {len(list(frameworks.iterdir()))} bundled libraries, no external paths")
 
 
+BUNDLE_PKG_FILES = (
+    "appfont.ttf", "appfont-bold.ttf", "appfont-cjk.ttf", "appfont-emoji.ttf",
+    "appfont-arabic.ttf", "appfont-arabic-bold.ttf", "appfont-hebrew.ttf", "appfont-hebrew-bold.ttf",
+    "OFL.txt", "subfont-arimo-bold.ttf", "OFL-subtitle-fonts.txt",
+    "subscene-day.jpg", "subscene-night.jpg", "subscene-dusk.jpg",
+    "le-roots.pem", "libass-plx.0.dylib",
+)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(REPO / "pkg"))
@@ -261,7 +275,7 @@ def main():
 
     ver = version()
     out = Path(args.out)
-    app = out / "PlxNative.app"
+    app = out / "Plyn.app"
     contents, = (app / "Contents",)
     macos, frameworks, res = contents / "MacOS", contents / "Frameworks", contents / "Resources"
 
@@ -273,14 +287,12 @@ def main():
         shutil.rmtree(app)
     for d in (macos, frameworks, res):
         d.mkdir(parents=True)
-    shutil.copy2(binary, macos / "PlxNative")
-    (macos / "PlxNative").chmod(0o755)
+    shutil.copy2(binary, macos / "Plyn")
+    (macos / "Plyn").chmod(0o755)
 
-    # paths::app_dir resolves Contents/Resources: both fonts and the dynamically
+    # paths::app_dir resolves Contents/Resources: both fonts, bundled assets and the dynamically
     # loaded native subtitle renderer must be placed there.
-    for f in ("appfont.ttf", "appfont-bold.ttf", "appfont-cjk.ttf", "appfont-emoji.ttf",
-              "appfont-arabic.ttf", "appfont-arabic-bold.ttf", "appfont-hebrew.ttf", "appfont-hebrew-bold.ttf",
-              "OFL.txt", "le-roots.pem", "libass-plx.0.dylib"):
+    for f in BUNDLE_PKG_FILES:
         shutil.copy2(REPO / "pkg" / f, res / f)
     # The subtitle faces (tools/cut-noto-subs.py): paths::app_dir/fonts/subs, read by player::ass::fonts.
     shutil.copytree(REPO / "pkg" / "fonts" / "subs", res / "fonts" / "subs")
@@ -292,11 +304,11 @@ def main():
     write_icon(res)
     write_plist(contents, ver)
 
-    bundle_libraries(macos / "PlxNative", frameworks)
+    bundle_libraries(macos / "Plyn", frameworks)
     bundle_dlopened_sdl3(frameworks)
     # One rpath, on the executable: every rewritten reference is `@rpath/<leaf>` and resolves
     # through it, including the ones inside the bundled libraries themselves.
-    run("install_name_tool", "-add_rpath", "@executable_path/../Frameworks", macos / "PlxNative")
+    run("install_name_tool", "-add_rpath", "@executable_path/../Frameworks", macos / "Plyn")
     verify_self_contained(macos, frameworks, res)
 
     # Ad-hoc signing is what is available without a paid Developer ID: it satisfies Apple Silicon's
@@ -310,10 +322,10 @@ def main():
 
     readme = REPO / "docs/macos-app-readme.md"
     if readme.exists():
-        shutil.copy2(readme, out / "PlxNative-README.md")
+        shutil.copy2(readme, out / "Plyn-README.md")
 
     if args.zip:
-        zip_path = out / f"PlxNative-{ver}-{platform.machine()}.zip"
+        zip_path = out / f"Plyn-{ver}-{platform.machine()}.zip"
         zip_path.unlink(missing_ok=True)
         # ditto, not zipfile: it is the tool that preserves the extended attributes and symlink
         # layout a signed bundle needs. A plain zip can arrive with a broken signature.

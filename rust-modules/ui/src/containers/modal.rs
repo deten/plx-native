@@ -7,16 +7,16 @@
 //! popover's phase.
 //!
 //! - `input_owner()` = the topmost Opening|Open surface.
-//! - `draw_scrims()` runs inside the PAGE PASS, so the dim is on the framebuffer before the
-//!   surface's own glass looks through it — see its doc for the two hand-placed calls it replaces.
-//!   Every dim is painted through the stack's ONE inherited field ([`ModalUnderlay`]), latched
-//!   from the undimmed host page (over the video plane: unlatched, the flat neutral ink) at the head
-//!   of that call, re-latched when the host snapshot is re-taken, reset with the last surface.
+//! - `draw_scrims()` paints page-backed dims before the first surface. Dims above an opaque
+//!   surface are painted in the surface pass, after that ground and before the owning panel.
+//!   Page-backed dims use the stack's inherited field ([`ModalUnderlay`]), latched from the undimmed
+//!   page. Dims over an opaque surface or the hardware video plane use flat neutral ink.
 //!   A surface's LIFT (the element it was opened from) is drawn by the dispatcher's one lift pass
 //!   (`Z::OPENER`), after every surface, so a panel never covers the element it grows out of. The
 //!   host page's own opener (`Screen::opener`) is drawn in that same pass, by the dispatcher.
-//! - `prune()` clears a Closing surface once its fade settles (a page opening over one retires it
-//!   at once instead: `Navigation::commit`), so Closing surfaces step unconditionally (the
+//! - `prune()` clears a Closing surface once its fade settles, or once its body has handed its
+//!   opener back (`Surface::faded`, `Screen::handed_back`: a morph menu's droplet is gone) (a page
+//!   opening over one retires it at once instead: `Navigation::commit`), so Closing surfaces step unconditionally (the
 //!   fade must finish whatever the host is doing) — `the_closing_phase_is_stepped_even_when_the_host_is_frozen`.
 //! - `on_miss(style)` is consulted only while the surface is `Open`: a click beside a Compact,
 //!   Sheet or PlayerPanel dismisses it; an Alert ignores the miss; an Opaque surface swallows it.
@@ -27,6 +27,7 @@ use plx_machine::motion;
 use plx_machine::machine::GroupId;
 use super::super::screen::{Enter, FocusTarget, ReturnState, ScreenEvent, UnderlaySource};
 use super::stack::{Entry, Instance};
+use super::transition::{dip_eased, DIP_IN_MS, DIP_OUT_MS};
 use super::{Life, Minter};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,6 +77,19 @@ pub enum OnMiss {
     Swallow,
 }
 
+/// **How a surface arrives** ([`Screen::entry_motion`](crate::screen::Screen::entry_motion)).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EntryMotion {
+    /// The appear spring ([`APPEAR_K`]) every surface rides: the ground rises over the live host.
+    #[default]
+    Spring,
+    /// **The route dip** (Settings v2): the host dips to the app ground in [`DIP_OUT_MS`], then the
+    /// surface's own opaque ground fades up off it in [`DIP_IN_MS`], on `PageDip`'s smoothstep —
+    /// the page transition every other route already has, as a surface's entry. It is the entry
+    /// only: a dismissal runs the appear spring back down from wherever the surface is.
+    Dip,
+}
+
 /// The appear spring (the `Popover` choreography's first half, pure).
 #[derive(Clone, Copy, Debug)]
 pub struct PopoverMotion {
@@ -100,6 +114,13 @@ pub struct PopoverMotion {
     held_ms: f32,
     /// Ticks the current hold has lasted; the first is the capture frame.
     held_ticks: u32,
+    /// How the surface arrives; chosen from the mounted screen on its first ticks
+    /// ([`PopoverMotion::choose`]) and fixed once a real step has run.
+    entry: EntryMotion,
+    /// Milliseconds of the entry dip stepped so far (`EntryMotion::Dip` only).
+    dip_ms: f32,
+    /// A real (non-held) step has run: `entry` is fixed.
+    begun: bool,
 }
 
 /// The appear spring's stiffness (`popover.rs`'s number).
@@ -127,7 +148,26 @@ impl PopoverMotion {
             holding: false,
             held_ms: 0.0,
             held_ticks: 0,
+            entry: EntryMotion::Spring,
+            dip_ms: 0.0,
+            begun: false,
         }
+    }
+    /// Choose how the surface arrives. Honoured until the first real step has run (the screen is
+    /// mounted by the time the held frames tick, and a late answer must not retime a running entry).
+    pub fn choose(&mut self, entry: EntryMotion) {
+        if !self.begun {
+            self.entry = entry;
+        }
+    }
+    /// **How far the entry dip has taken the host page to the app ground**, `0..=1`: it rises over
+    /// [`DIP_OUT_MS`], stays at 1 while the ground fades up over it, and is 0 for every other
+    /// surface, before the dip starts and once it is over or a dismissal has begun.
+    pub fn floor(&self) -> f32 {
+        if self.entry != EntryMotion::Dip || self.target <= 0.0 || self.dip_ms >= DIP_OUT_MS + DIP_IN_MS {
+            return 0.0;
+        }
+        dip_eased(self.dip_ms / DIP_OUT_MS)
     }
     /// Pin the spring where it is for the next [`tick`](Self::tick) — see [`hold`](Self::hold).
     pub fn hold_one_frame(&mut self) {
@@ -173,6 +213,11 @@ impl PopoverMotion {
             present.note(plx_machine::present::PresentEvent::Motion);
             return;
         }
+        self.begun = true;
+        if self.entry == EntryMotion::Dip && self.target > 0.0 && self.dip_ms < DIP_OUT_MS + DIP_IN_MS {
+            self.step_dip(t, present);
+            return;
+        }
         motion::spring(&mut self.appear, &mut self.vel, self.target, APPEAR_K, t, present);
         if self.settled() {
             let changed = self.appear != self.target || self.vel != 0.0;
@@ -187,11 +232,52 @@ impl PopoverMotion {
     }
 }
 
+impl PopoverMotion {
+    /// One frame of the entry dip: the host dips for [`DIP_OUT_MS`] with the surface still at
+    /// appear 0, then `appear` rises over [`DIP_IN_MS`] on the dip's smoothstep and lands exactly on
+    /// its target. Time-driven, so a frame dump and a replay see the same curve.
+    fn step_dip(&mut self, t: Tick, present: &mut PresentHandle<'_>) {
+        self.dip_ms += t.dt() * 1000.0;
+        self.vel = 0.0;
+        if self.dip_ms >= DIP_OUT_MS + DIP_IN_MS {
+            self.appear = self.target;
+        } else {
+            self.appear = self.target * dip_eased((self.dip_ms - DIP_OUT_MS) / DIP_IN_MS);
+        }
+        // the frame that lands the endpoint is painted too
+        present.note(plx_machine::present::PresentEvent::Motion);
+    }
+}
+
 impl<H: Host> Surface<H> {
-    /// A menu (`Compact`) dismissed and faded past [`CLOSING_GONE`]: draws nothing, owes its host
-    /// no dim. Only menus: a sheet's or an opaque surface's close is decided by the spring's rest.
+    /// A surface dismissed and already GONE: draws nothing, owes its host no dim. Two ways:
+    ///
+    /// - a menu (`Compact`) faded past [`CLOSING_GONE`] on the container's appear spring; a sheet's
+    ///   or an opaque surface's close is otherwise decided by the spring's rest;
+    /// - a surface whose body has HANDED BACK its opener ([`Screen::handed_back`](crate::screen::Screen::handed_back)):
+    ///   the morph's droplet is gone, whatever the spring still says. The morph is not faded by the
+    ///   container's appear (it begins and ends as the opener), so that spring's tail is a surface
+    ///   with nothing to draw; waiting for it kept the opener's lift (frozen glass, a lighter body)
+    ///   in the opener's place for about twice as long as the droplet's own close.
     pub fn faded(&self) -> bool {
-        self.phase == Phase::Closing && self.style == Style::Compact && self.motion.gone()
+        self.phase == Phase::Closing
+            && ((self.style == Style::Compact && self.motion.gone())
+                || self.entry.inst.as_ref().is_some_and(|i| i.screen.handed_back()))
+    }
+
+    pub(crate) fn scrim_alpha(&self, nav_page_alpha: f32) -> f32 {
+        self.scrim().map_or(0.0, |scrim| {
+            scrim.alpha * scrim.ramp.unwrap_or(self.motion.appear) * nav_page_alpha
+        })
+    }
+
+    fn scrim(&self) -> Option<crate::screen::Scrim> {
+        if self.phase == Phase::Hidden || self.faded() || matches!(self.style, Style::Opaque { .. }) {
+            return None;
+        }
+        let scrim = self.entry.inst.as_ref()?.screen.scrim();
+        // A dim that exists only over a held host page ([`Scrim::over_host`]) is no dim over a live one.
+        (!scrim.host_only || style_caches_host(self.style)).then_some(scrim)
     }
 }
 
@@ -226,15 +312,8 @@ pub fn surface_policy(style: Style, phase: Phase, ground_ready: bool) -> (HostUp
     }
 }
 
-/// **Does this STYLE hold a snapshot of its host?** — the one answer `popover`'s process-wide
-/// `HOST_USERS` counter is driven from (`app/bridge.rs`'s `sync_host`).
-///
-/// DERIVED from [`surface_policy`] rather than restating it as a second `matches!` over `Style`,
-/// and that is the whole point of the function existing. The counter is what arms
-/// `popover::host::page_pass`'s freeze, so a style the table calls `HostRender::Cached` and this
-/// answer calls `false` produces a surface whose host is redrawn in full on every frame it is up
-/// — with nothing failing, because the two statements live three modules apart and nothing
-/// compares them.
+/// Does this style retain a host snapshot? Derived from the sole policy table, never
+/// restated in Bridge or the renderer. `ModalPresentation` captures this request explicitly.
 ///
 /// **That is exactly what happened to `Style::Compact` (restructure phase 8).** The bridge listed
 /// `Sheet | Opaque { snapshot: true } | Alert` by hand and left Compact out — the one production
@@ -244,11 +323,8 @@ pub fn surface_policy(style: Style, phase: Phase, ground_ready: bool) -> (HostUp
 /// 58 ms frames with the whole library page — ambient wash, shelves, poster grid and all their
 /// text — re-rendered under an open menu, `loop=` 43-45 against a floor of 45.
 ///
-/// The phase is deliberately NOT a parameter. `HOST_USERS` is an ownership count held from the
-/// surface's first live frame to its release; a per-frame answer would flap as
-/// `Opaque { snapshot: true }` crosses into `Replaced` and the bridge would owe a release it
-/// never took. `Phase::Opening` with no ground drawn is the phase at which every style states
-/// its host policy in full.
+/// The snapshot may remain useful through an opaque surface's replaced phase and its close.
+/// Opening with no ground drawn states the style's full snapshot lifetime requirement.
 pub fn style_caches_host(style: Style) -> bool {
     surface_policy(style, Phase::Opening, false).1 != HostRender::Live
 }
@@ -258,34 +334,56 @@ pub fn style_caches_host(style: Style) -> bool {
 /// ~0.2 s of frames nobody can see, each one a full panel (and, for a glass menu, the source
 /// pass behind it, which a page reflowing under a Remove re-takes every frame). 2% of a panel and
 /// of a 30% dim is below what the panel can show.
-pub const CLOSING_GONE: f32 = 0.02;
+pub const CLOSING_GONE: f32 = plx_machine::machine::MODAL_CLOSING_GONE;
 
-thread_local! {
-    /// The most opaque surface over the page after this frame's surface step ([`set_veil`]).
-    pub(crate) static VEIL: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+/// Immutable owner-addressed render input. The identity only separates GL cache borrowers;
+/// every logical fact is derived from ModalStack, never published to TLS.
+#[derive(Clone, Debug)]
+pub struct ModalPresentation {
+    pub read: plx_machine::machine::ModalRead,
+    pub reflow: bool,
+    /// **The frame's lowest modal dim, as a value** ([`ModalStack::first_dim`]): what the host bakes the
+    /// frost's body from at the head of the frame, before `draw_scrims` paints it. `None` unless the
+    /// owner asked for it ([`Dispatcher::modal_presentation_at`](crate::dispatch::Dispatcher)).
+    pub dim: Option<crate::frame::backdrop::Dim>,
+    key: ModalCacheKey,
+}
+/// GL snapshot signature only. Never consulted for phase, policy, veil or input decisions.
+#[derive(Clone, Debug)]
+pub struct ModalCacheKey {
+    owner: std::sync::Arc<()>,
+    layers: Vec<(EntryId, bool)>,
+}
+impl ModalCacheKey {
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.owner, &other.owner) && self.layers == other.layers
+    }
+    /// Is `other` this key's stack with the same layers, some of which STARTED closing and none of
+    /// which came or went (a layer is `(entry, closing)`)? What a dismissal changes and nothing
+    /// else: `false` for any other change.
+    pub fn began_closing(&self, other: &Self) -> bool {
+        if !std::sync::Arc::ptr_eq(&self.owner, &other.owner) || self.layers.len() != other.layers.len() {
+            return false;
+        }
+        let mut began = false;
+        for (a, b) in self.layers.iter().zip(&other.layers) {
+            // the same layer, which may only have STARTED closing (never un-closed)
+            if a.0 != b.0 || (a.1 && !b.1) {
+                return false;
+            }
+            began |= !a.1 && b.1;
+        }
+        began
+    }
+}
+impl ModalPresentation {
+    pub fn cache_key(&self) -> ModalCacheKey { self.key.clone() }
 }
 
-/// The dispatcher's statement, right after it steps the surfaces and before any page tick, of how
-/// much of a surface stands over the page this frame: 1 for an `Opening` or `Open` one, the
-/// appear of a `Closing` one, the largest of them, 0 for none. Thread-local, like
-/// [`page_image_held`](super::transition::page_image_held), and for the same reader: a page's
-/// layout animation that must not run under a menu ([`page_veiled`]).
-pub fn set_veil(v: f32) {
-    VEIL.with(|c| c.set(v));
-}
+// Veil is captured by ModalStack::presentation before pages tick. Consumers read Cx.modal;
+// there is no ambient logical publication, even when two dispatchers share one render thread.
 
-/// The page is under a menu this frame: a surface is opening, open, or still at least
-/// [`CLOSING_GONE`] opaque on its way out, which is to say the menu still holds the host. **The page
-/// does not move while this is true**: a layout motion that a menu's choice started (the
-/// Watchlist's Remove, a card leaving its grid) waits for this to clear (`cards::landing`), and so
-/// does the data that would change what the page shows (`app/watchlist.rs`'s feed). A surface
-/// whose body answers [`Screen::lets_host_reflow`] (the Watchlist's Sort & Filter menu) casts no veil:
-/// the page reflows under it.
-pub fn page_veiled() -> bool {
-    VEIL.with(|c| c.get()) >= CLOSING_GONE
-}
-
-/// The veil a set of surfaces casts ([`set_veil`]).
+/// The veil captured from the owning stack, after its surfaces step.
 pub(crate) fn veil_of<H: Host>(surfaces: &[Surface<H>]) -> f32 {
     surfaces
         .iter()
@@ -314,6 +412,7 @@ pub struct ModalStack<H: Host> {
     pub retired: Vec<Entry<H>>,
     /// The ONE field every surface's dim inherits through — see [`ModalUnderlay`].
     pub underlay: ModalUnderlay,
+    presentation_owner: std::sync::Arc<()>,
 }
 
 /// **What the stack's underlay field was last latched from.** The latch is re-taken exactly when
@@ -390,12 +489,28 @@ pub trait DimSink {
     fn in_flight(&mut self, pending: bool);
     /// Paint one surface's dim through `field` at `alpha`.
     fn dim(&mut self, field: &crate::underlay::UnderlayField, alpha: f32);
+    /// The frame's lowest dim as the field stands once [`ModalUnderlay::sync`] has run, i.e. the dim the
+    /// glass is about to composite under. The host baked a glass menu's frost body at the head of the
+    /// frame from a PREDICTION of it (`ModalStack::first_dim` before the sync), and a field that
+    /// latched in this very sync makes the prediction wrong: the glass then draws that body for one
+    /// frame (`popover_glass::draw_shadowed`). Nothing else presents the frame whose head bakes the right
+    /// one, so the sink does: on a frost baked for another dim it keeps the loop turning for exactly
+    /// that one frame, the way [`in_flight`](Self::in_flight) does for the read itself.
+    fn dim_settled(&mut self, dim: Option<crate::frame::backdrop::Dim>);
 }
 
 /// The production [`DimSink`].
-pub struct GlDims;
+pub struct GlDims<'a> {
+    present: plx_machine::machine::PresentHandle<'a>,
+}
 
-impl DimSink for GlDims {
+impl<'a> GlDims<'a> {
+    pub fn new(present: &'a mut plx_machine::present::Present) -> Self {
+        Self { present: plx_machine::machine::PresentHandle::of(present) }
+    }
+}
+
+impl DimSink for GlDims<'_> {
     fn video_plane(&self) -> bool {
         plx_gfx::gfx::video_plane_frame()
     }
@@ -429,7 +544,12 @@ impl DimSink for GlDims {
         if pending {
             // A frame for the read to land in, without claiming the page changed — which would
             // re-capture the host and restart the read it is waiting on.
-            plx_machine::idle::wake();
+            self.present.note(plx_machine::present::PresentEvent::Wake);
+        }
+    }
+    fn dim_settled(&mut self, dim: Option<crate::frame::backdrop::Dim>) {
+        if crate::popover::host::frost_body_stale(dim) {
+            self.present.note(plx_machine::present::PresentEvent::Wake);
         }
     }
     fn dim(&mut self, field: &crate::underlay::UnderlayField, alpha: f32) {
@@ -446,11 +566,11 @@ impl DimSink for GlDims {
 
 /// **The one inherited field under a presented stack** — owned HERE, by the container, rather than
 /// by any surface or a static: every surface over one host dims the same page, so the page is read
-/// once and every dim in the ladder is painted through the same texture.
+/// once and every page-backed dim in the ladder is painted through the same texture.
 ///
 /// **When it latches, and why it can never see its own dim.** It is brought up to date at the head
 /// of [`ModalStack::draw_scrims`], before the first dim of the frame is painted, and
-/// `draw_scrims` is the only place a surface's dim is ever painted. That call is the last thing in
+/// `draw_scrims` paints only the page-backed dims. That call is the last thing in
 /// the host's page pass and runs inside the frame's first `popover::host::live()` — the instant
 /// `popover::host` defines as "the page is complete and no surface has put a pixel on the
 /// framebuffer" and takes its own snapshot at. So what is sampled is the undimmed page (live, or
@@ -467,6 +587,7 @@ impl DimSink for GlDims {
 /// artwork colour), and when [`ModalStack::prune`] retires the last surface.
 pub struct ModalUnderlay {
     field: crate::underlay::UnderlayField,
+    flat: crate::underlay::UnderlayField,
     held: Latched,
     /// A page read queued and not yet landed: the epoch it reads, and its ticket.
     pending: Option<(u32, plx_gfx::gfx::FieldTicket)>,
@@ -476,6 +597,7 @@ impl ModalUnderlay {
     pub const fn new() -> Self {
         Self {
             field: crate::underlay::UnderlayField::new(),
+            flat: crate::underlay::UnderlayField::new(),
             held: Latched::Nothing,
             pending: None,
         }
@@ -489,6 +611,11 @@ impl ModalUnderlay {
 
     pub fn field(&self) -> &crate::underlay::UnderlayField {
         &self.field
+    }
+
+    /// The neutral underlay for a panel above an opaque surface. It never latches a page.
+    pub(crate) fn flat_field(&self) -> &crate::underlay::UnderlayField {
+        &self.flat
     }
 
     pub fn held(&self) -> Latched {
@@ -546,6 +673,18 @@ impl ModalUnderlay {
         self.held = Latched::Nothing;
         self.pending = None;
     }
+
+    /// The field as a stack that has read its page holds it: latched on texture `tex`, the read
+    /// landed. A host test has no framebuffer to read, and the fixture's surfaces declare no dim to
+    /// keep a latch alive (one would paint through GL, which a host test has no context for), so a
+    /// test states the field's condition at the top of a frame itself. `held` stays `Nothing`: the
+    /// frame's dim pass, with nobody dimming, then KEEPS the field (`latch_step`) through to the lift
+    /// pass, as a dimming surface's page source does on the device, instead of resetting it.
+    #[cfg(test)]
+    pub(crate) fn latch_for_test(&mut self, tex: u32) {
+        self.field = crate::underlay::UnderlayField::latched_for_test(tex);
+        self.held = Latched::Nothing;
+    }
 }
 
 impl Default for ModalUnderlay {
@@ -566,6 +705,28 @@ impl<H: Host> ModalStack<H> {
             surfaces: Vec::new(),
             retired: Vec::new(),
             underlay: ModalUnderlay::new(),
+            presentation_owner: std::sync::Arc::new(()),
+        }
+    }
+
+    pub fn presentation(&self) -> ModalPresentation {
+        let holders: Vec<_> = self.surfaces.iter()
+            .filter(|s| s.phase != Phase::Hidden && style_caches_host(s.style))
+            .map(|s| s.entry.id).collect();
+        let closing_only = !holders.is_empty() && self.surfaces.iter()
+            .filter(|s| holders.contains(&s.entry.id)).all(|s| s.phase == Phase::Closing);
+        ModalPresentation {
+            read: plx_machine::machine::ModalRead {
+                input_covered: self.input_owner().is_some(),
+                host_cached: !holders.is_empty(),
+                closing_only,
+                veil: veil_of(&self.surfaces),
+            },
+            reflow: false,
+            dim: None,
+            key: ModalCacheKey { owner: self.presentation_owner.clone(),
+                layers: self.surfaces.iter().filter(|s| holders.contains(&s.entry.id))
+                    .map(|s| (s.entry.id, s.phase == Phase::Closing)).collect() },
         }
     }
 
@@ -662,10 +823,16 @@ impl<H: Host> ModalStack<H> {
 
     /// The topmost Opening|Open surface owns input.
     pub fn input_owner(&self) -> Option<InputOwner> {
+        self.input_owner_unless(|_| false)
+    }
+
+    /// [`input_owner`](Self::input_owner) with every surface `dismissed` names counted as already
+    /// closed: the owner a parked `Dismiss` is about to leave behind.
+    pub fn input_owner_unless(&self, dismissed: impl Fn(EntryId) -> bool) -> Option<InputOwner> {
         self.surfaces
             .iter()
             .rev()
-            .find(|s| matches!(s.phase, Phase::Opening | Phase::Open))
+            .find(|s| matches!(s.phase, Phase::Opening | Phase::Open) && !dismissed(s.entry.id))
             .map(|s| InputOwner::Entry(s.entry.id))
     }
 
@@ -700,7 +867,7 @@ impl<H: Host> ModalStack<H> {
     /// One frame: EVERY surface's motion steps — Closing ones unconditionally, whatever the host
     /// fold says — and an Opening surface whose spring settled becomes Open.
     ///
-    /// **Each surface's step runs in its OWN [`MotionScope`](plx_machine::idle::MotionScope)** (§4.4),
+    /// **Each surface's step runs in its OWN [`MotionScope`](plx_machine::motion::report::MotionScope)** (§4.4),
     /// the `plx_machine::idle` half of the `Present::set_scope(Surface)` the dispatcher already sets around
     /// it: a panel's appear spring is the PANEL's motion, never the host page's. The scope merges
     /// back, so it changes who the motion is attributed to and never whether it counts.
@@ -709,7 +876,12 @@ impl<H: Host> ModalStack<H> {
             if s.phase == Phase::Hidden {
                 continue;
             }
-            let _scope = plx_machine::idle::MotionScope::open();
+            let _scope = plx_machine::motion::report::MotionScope::open();
+            if s.phase == Phase::Opening {
+                if let Some(inst) = s.entry.inst.as_ref() {
+                    s.motion.choose(inst.screen.entry_motion());
+                }
+            }
             s.motion.tick(t, present);
             if s.phase == Phase::Opening && s.motion.settled() {
                 s.phase = Phase::Open;
@@ -775,28 +947,10 @@ impl<H: Host> ModalStack<H> {
         })
     }
 
-    /// **Every surface's modal dim, drawn INSIDE THE PAGE PASS** (spec §6.2, §8.3) — bottom to
-    /// top, so a later surface's dim recedes the one below it exactly as its panel does.
-    ///
-    /// It is here, and not at each surface's own `draw`, because of WHERE the dim has to land
-    /// rather than what it looks like. The scrim sits between the host page and the surface's
-    /// glass, so it is part of what that glass looks through — and the glass grabs its backdrop
-    /// off the framebuffer (or, for a dynamic backdrop, off a re-render of the page closure). A
-    /// dim drawn with the panel lands after that grab, and the frosted ground then comes out at
-    /// full page brightness inside a dimmed screen. That was `account_menu`'s reported bug,
-    /// and the fix was two hand-placed `draw_scrim()` calls in the loop's page closure — a list
-    /// exactly two modules long, which no third panel could join without editing the loop.
-    ///
-    /// **`Style::Opaque` is skipped, and that is the mechanism's one documented boundary rather
-    /// than a second mechanism.** An opaque surface REPLACES its host once its ground is drawn
-    /// (`surface_policy`), so on the frames that matter there is no page pass to draw into and no
-    /// snapshot for the dim to belong to: its dim is part of its own ground, composed with it, in
-    /// its own `draw`. Every style whose host is CACHED — Compact, Sheet, Alert — goes through
-    /// here, and so does `PlayerPanel`: its host is `(Live, Live)` and behind it is punch-through
-    /// alpha to a hardware plane, but the player's page pass (subtitles, transport) is a page pass
-    /// like any other, so a dim painted at its end covers the HUD and lies under the panel — the
-    /// z-order the panels used to hand-draw. Its dim is [`UnderlaySource::Flat`] — the neutral ink —
-    /// because the page, which GL cannot read there, has no light to inherit.
+    /// **Page-backed modal dims, drawn inside the page pass** (spec §6.2, §8.3), before any
+    /// surface samples its glass backdrop. An opaque surface draws its own ground. Scrims above
+    /// that ground are deferred to the surface walk, where the page can no longer paint over them.
+    /// Player panels still dim the page pass (subtitles and HUD) with flat ink over the video plane.
     ///
     /// **Each dim is the page's own light pushed down, not a black sheet**: it is painted through
     /// the stack's one [`ModalUnderlay`] field as `Role::Dim { weight: theme::underlay::TINT }`,
@@ -811,22 +965,24 @@ impl<H: Host> ModalStack<H> {
     /// `popover::host::live()` scope or a frozen page will refuse every fill.
     ///
     /// The dims only: a surface's LIFT (the element it was opened from) is drawn after every
-    /// surface, by the dispatcher's lift pass, so the panel's glass grows out from under it.
-    pub fn draw_scrims(&mut self, nav_page_alpha: f32) {
+    /// surface, by the dispatcher's lift pass, above the panel: whole for the item hold menu's
+    /// card, at the morph's `opener_alpha` for a morphing menu's opener (which the glass consumes).
+    pub fn draw_scrims(&mut self, nav_page_alpha: f32, present: &mut plx_machine::present::Present) {
+        let mut sink = GlDims::new(present);
         // Nothing is up: no dim to paint, and the field is not this frame's to touch.
         if self.surfaces.is_empty() {
             return;
         }
-        if plx_gfx::gfx::blur_source_pass() {
+        if plx_gfx::gfx::blur_source_pass() || crate::frame::backdrop::source_walk() {
             // Declaration/source traversals consume the published field. Only the visible
             // traversal may advance its capture/readback lifecycle or the held-ground ledger.
             let dims = self.scrims(nav_page_alpha);
             for (_, alpha) in &dims {
-                GlDims.dim(self.underlay.field(), *alpha);
+                sink.dim(self.underlay.field(), *alpha);
             }
             return;
         }
-        self.draw_scrims_on(nav_page_alpha, &mut GlDims);
+        self.draw_scrims_on(nav_page_alpha, &mut sink);
     }
 
     /// **The stack's latched underlay field**: the frozen ground a lifted opener's glass stands on
@@ -857,6 +1013,13 @@ impl<H: Host> ModalStack<H> {
         // surface on a frame that captured nothing still queues nothing.
         if !dims.is_empty() || source != Some(UnderlaySource::Page) || sink.captured() {
             plx_base::diag::spans::span("ulatch", || self.underlay.sync(source, sink));
+            // The field may have latched in that sync, after the head of the frame predicted the dim
+            // the frost body was baked for: tell the sink what the glass will composite under.
+            // Only a page-sourced dim has a frost under it: the player's flat dim is drawn on a frame
+            // that never bakes one, and a frost left standing must not wake it every frame.
+            if let Some(&(_, a)) = dims.first().filter(|_| source == Some(UnderlaySource::Page) && !sink.video_plane()) {
+                sink.dim_settled(Some(self.underlay.field().dim_of(crate::theme::underlay::TINT, a)));
+            }
         }
         for (id, a) in dims {
             let index = self.surfaces.iter().position(|s| s.entry.id == id).unwrap_or(0);
@@ -866,42 +1029,39 @@ impl<H: Host> ModalStack<H> {
         }
     }
 
-    /// Where the stack's field inherits from: the BOTTOM surface that declares a dim — it is the
-    /// one whose dim lies directly on the host, and every dim above it lies over the same page.
-    /// `None` when no surface declares one. Asked whatever the surface's appear; the READ waits for
-    /// the first frame a dim is painted (`draw_scrims_on`).
+    /// The first opaque ground cuts off page-backed scrims.
+    pub(crate) fn first_opaque(&self) -> Option<usize> {
+        self.surfaces.iter().position(|s| s.phase != Phase::Hidden
+            && matches!(s.style, Style::Opaque { .. }) && s.entry.inst.is_some())
+    }
+
+    fn page_surfaces(&self) -> impl Iterator<Item = &Surface<H>> {
+        self.surfaces.iter().take(self.first_opaque().unwrap_or(self.surfaces.len()))
+    }
+
+    /// **The frame's lowest modal dim as a value**: the first of [`scrims`](Self::scrims), resolved through
+    /// the stack's latched field exactly as [`draw_scrims_on`](Self::draw_scrims_on) paints it
+    /// (`underlay::UnderlayField::dim_of`, the one function both read), so the frost body baked from it
+    /// at the head of the frame is the body the glass composites under that paint. `None`: no surface
+    /// dims. Pure: reads the stack and its field, draws and samples nothing.
+    pub fn first_dim(&self, nav_page_alpha: f32) -> Option<crate::frame::backdrop::Dim> {
+        let (_, alpha) = *self.scrims(nav_page_alpha).first()?;
+        Some(self.underlay.field().dim_of(crate::theme::underlay::TINT, alpha))
+    }
+
+    /// The lowest page-backed dim determines which field to latch.
     fn underlay_source(&self) -> Option<UnderlaySource> {
-        self.surfaces
-            .iter()
-            .filter(|s| s.phase != Phase::Hidden && !matches!(s.style, Style::Opaque { .. }))
-            .filter_map(|s| s.entry.inst.as_ref())
-            .map(|inst| inst.screen.scrim())
+        self.page_surfaces().filter_map(Surface::scrim)
             .find(|scrim| scrim.alpha > 0.0)
             .map(|scrim| scrim.source)
     }
 
-    /// [`draw_scrims`](Self::draw_scrims)'s decision, without the paint: which surfaces owe their
-    /// host a dim this frame, at what alpha. Bottom to top.
-    ///
-    /// Split out so the rule is host-testable. A `cargo test --lib` run has no GL context — the
-    /// fixture screens register stops and paint nothing — so the two halves have to be separable
-    /// or neither the alpha ladder nor the draw ORDER could be graded at all. Every eligible
-    /// surface is ASKED (`Screen::scrim`) whatever its answer, which is what makes "the container
-    /// asked me, in the page pass" observable from a fixture that wants no dim.
+    /// Page-backed dim alphas and their owners, in stack order.
     pub fn scrims(&self, nav_page_alpha: f32) -> Vec<(EntryId, f32)> {
-        let mut out = Vec::new();
-        for s in &self.surfaces {
-            if s.phase == Phase::Hidden || s.faded() || matches!(s.style, Style::Opaque { .. }) {
-                continue;
-            }
-            let Some(inst) = s.entry.inst.as_ref() else { continue };
-            let scrim = inst.screen.scrim();
-            let a = scrim.alpha * s.motion.appear * nav_page_alpha;
-            if a > 0.0 {
-                out.push((s.entry.id, a));
-            }
-        }
-        out
+        self.page_surfaces().filter_map(|s| {
+            let alpha = s.scrim_alpha(nav_page_alpha);
+            (alpha > 0.0).then_some((s.entry.id, alpha))
+        }).collect()
     }
 
     /// A miss (a click beside every stop) against the top surface: consulted only while `Open`.
@@ -1001,6 +1161,25 @@ mod hide_tests {
         assert_eq!(ms.surface(id).unwrap().motion.appear, 0.0);
         let life = ms.prune();
         assert_eq!(life.len(), 2, "…and it retires on the next frame");
+    }
+
+    #[test]
+    fn deferred_dim_wakes_its_private_owner_not_the_worker_door() {
+        use plx_machine::present::Present;
+        let _serial = plx_base::testlock::serial();
+        let mut owner = Present::new();
+        let mut other = Present::new();
+        let mut worker = Present::global();
+        for p in [&mut owner, &mut other, &mut worker] { p.take(0); p.acknowledge(0); }
+        let mut dims = GlDims::new(&mut owner);
+        dims.in_flight(true);
+        dims.in_flight(false);
+        drop(dims);
+        assert!(owner.peek(1), "a deferred dim must schedule its addressed private-door owner");
+        assert!(!other.peek(1));
+        assert!(!worker.peek(1), "rendering cannot notify the process-global worker door");
+        assert!(!owner.page_damaged());
+        assert!(!owner.page_moving());
     }
 
     /// **The hold lasts until the host snapshot has left the GPU, not one frame.** The frame after
@@ -1186,5 +1365,128 @@ mod hide_tests {
         assert!(!ms.hide(EntryId(id.0 + 99)));
         assert_eq!(ms.surface(id).unwrap().phase, Phase::Open);
         assert!(ms.prune().is_empty());
+    }
+}
+
+/// **The entry dip** ([`EntryMotion::Dip`]): the 70 + 140 ms curve a surface that opts in arrives on,
+/// sampled frame by frame, and the guarantee that every other surface still rides the spring.
+#[cfg(test)]
+mod entry_dip_tests {
+    use super::*;
+    use plx_machine::present::Present;
+
+    /// 10 ms frames: 70 and 210 ms land exactly on a frame.
+    const DT_US: u32 = 10_000;
+
+    /// A motion opened toward 1 with the held capture frame already spent, as `ModalStack::present`
+    /// leaves it, advanced one tick at a time.
+    struct Rig {
+        motion: PopoverMotion,
+        present: Present,
+        ms: u32,
+    }
+    impl Rig {
+        fn opening(entry: EntryMotion) -> Self {
+            let mut motion = PopoverMotion::at(0.0);
+            motion.to(1.0);
+            motion.hold_one_frame();
+            motion.choose(entry);
+            let mut rig = Self { motion, present: Present::new(), ms: 0 };
+            rig.step(); // the held frame: appear stays 0, nothing of the entry has started
+            assert_eq!((rig.motion.appear, rig.motion.floor()), (0.0, 0.0));
+            rig
+        }
+        fn step(&mut self) {
+            self.ms += DT_US / 1000;
+            let mut ph = PresentHandle::of(&mut self.present);
+            self.motion.tick_gated(Tick { ms: self.ms, dt_us: DT_US }, &mut ph, false);
+        }
+        /// Advance to `ms` into the entry (past the held frame).
+        fn to(&mut self, ms: u32) -> (f32, f32) {
+            while self.ms - DT_US / 1000 < ms {
+                self.step();
+            }
+            (self.motion.appear, self.motion.floor())
+        }
+    }
+
+    fn smooth(t: f32) -> f32 {
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// **The curve**: the surface stays at 0 and the host dips for 70 ms, then `appear` runs the
+    /// smoothstep over 140 ms and lands exactly on 1; the floor rises over the first 70 ms, holds at
+    /// 1 under the fade-up and is 0 once the entry is over.
+    #[test]
+    fn the_dip_is_70_ms_out_then_140_ms_in() {
+        let mut rig = Rig::opening(EntryMotion::Dip);
+        let (a, f) = rig.to(40);
+        assert_eq!(a, 0.0, "nothing of the surface is visible while the host dips");
+        assert!((f - smooth(40.0 / 70.0)).abs() < 1e-4, "down the dip after 40 ms: {f}");
+        let (a, f) = rig.to(70);
+        assert_eq!((a, f), (0.0, 1.0), "at the floor, the surface not yet begun");
+        let (a, f) = rig.to(140);
+        assert!((a - 0.5).abs() < 1e-4, "half way up after 70 + 70 ms: {a}");
+        assert_eq!(f, 1.0, "the ground fades up OFF the floor");
+        let (a, f) = rig.to(210);
+        assert_eq!(a, 1.0, "lands exactly on the target");
+        assert_eq!(f, 0.0, "the floor is gone with the entry");
+        assert!(rig.motion.settled());
+    }
+
+    /// Every frame of the rise is the smoothstep of its own elapsed time and never goes backwards.
+    #[test]
+    fn the_rise_is_the_route_dips_smoothstep_and_monotone() {
+        let mut rig = Rig::opening(EntryMotion::Dip);
+        let mut last = 0.0;
+        for ms in (10..=210).step_by(10) {
+            let (a, _) = rig.to(ms);
+            let want = smooth(((ms as f32 - 70.0) / 140.0).clamp(0.0, 1.0));
+            assert!((a - want).abs() < 1e-4, "{ms} ms: {a} vs {want}");
+            assert!(a >= last, "{ms} ms went backwards");
+            last = a;
+        }
+        assert_eq!(last, 1.0);
+    }
+
+    /// **A dismissal mid-dip is the spring, from where it stands**: no floor over the host it is
+    /// leaving, and it runs down to 0 rather than snapping.
+    #[test]
+    fn a_dismissal_during_the_dip_runs_the_spring_down_with_no_floor() {
+        let mut rig = Rig::opening(EntryMotion::Dip);
+        rig.to(140);
+        let before = rig.motion.appear;
+        assert!(before > 0.0 && before < 1.0);
+        rig.motion.to(0.0);
+        assert_eq!(rig.motion.floor(), 0.0, "no floor on the way out");
+        rig.step();
+        let after = rig.motion.appear;
+        assert!(after < before && after > 0.0, "{before} -> {after}: a spring, not a cut");
+        for _ in 0..400 {
+            rig.step();
+        }
+        assert_eq!(rig.motion.appear, 0.0);
+        assert!(rig.motion.settled());
+    }
+
+    /// **Every other surface is unchanged**: with `EntryMotion::Spring` (the default) the motion is
+    /// the `APPEAR_K` spring frame for frame and never has a floor; and a late `choose` cannot retime
+    /// an entry that has begun.
+    #[test]
+    fn a_spring_surface_is_the_appear_spring_and_a_begun_entry_is_not_retimed() {
+        let mut rig = Rig::opening(EntryMotion::Spring);
+        let mut reference = crate::Spring::at(0.0);
+        // (the first 45 frames: past that the spring's own visual-rest snap takes over)
+        for i in 0..45 {
+            rig.step();
+            reference.step(1.0, APPEAR_K, DT_US as f32 / 1e6);
+            assert_eq!(rig.motion.appear, reference.pos, "frame {i}");
+            assert_eq!(rig.motion.floor(), 0.0);
+        }
+        rig.motion.choose(EntryMotion::Dip);
+        assert_eq!(rig.motion.floor(), 0.0, "a begun spring entry stays a spring");
+        rig.step();
+        reference.step(1.0, APPEAR_K, DT_US as f32 / 1e6);
+        assert_eq!(rig.motion.appear, reference.pos, "…and keeps stepping the spring");
     }
 }

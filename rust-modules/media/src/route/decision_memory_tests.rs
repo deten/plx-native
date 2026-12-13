@@ -73,7 +73,7 @@ fn offset_replayed_before_its_write_lands_is_restored() {
         "setup: the write has not landed, the worker is parked behind it"
     );
 
-    reset_track_selection(sid, "rk-replay", None);
+    reset_track_selection(&mut ps, sid, "rk-replay", None);
     assert_eq!(crate::player::subtitle_offset_ms(), 1_800, "the replay restores the pick the file does not have yet");
 
     parked.release();
@@ -137,7 +137,7 @@ fn an_offset_reset_to_original_is_forgotten_before_its_write_lands() {
     let parked = Parked::new();
     persist_subtitle_offset(&ps, 0);
     crate::player::set_subtitle_offset(0);
-    reset_track_selection(sid, "rk-forget", None);
+    reset_track_selection(&mut ps, sid, "rk-forget", None);
     assert_eq!(crate::player::subtitle_offset_ms(), 0, "Original is not restored as 900");
     assert_eq!(recall::<SubtitleOffsetEntry>("", &key("machine-forget", "rk-forget")), None);
     parked.release();
@@ -211,6 +211,30 @@ fn the_door_stamps_its_writes_adopts_legacy_records_and_drops_another_accounts()
     let rks: Vec<_> = stored[0].items.iter().map(|e| (e.rating_key.as_str(), e.offset_ms)).collect();
     assert_eq!(rks, [("rk-legacy", 700), ("rk-new", 1_800)]);
     assert_eq!(recall::<SubtitleOffsetEntry>("", &key("machine-so", "rk-new")).map(|e| e.offset_ms), Some(1_800));
+    tidy();
+}
+
+/// An older build stamped the offset with the token fingerprint. A restore for a roster that
+/// names the owner reads it under the owner stamp.
+#[test]
+fn a_restore_adopts_an_older_builds_token_stamp_for_the_same_owner() {
+    let _g = plx_base::testlock::serial();
+    let _session = session::TempSession::new("memory-owner-adopt");
+    unseed_memory_for_test::<SubtitleOffsetEntry>();
+    let legacy = plx_plex::plex::grant::account_key("acct");
+    let mut record = signed_in("acct");
+    record.home_users = vec![session::HomeUserRef {
+        id: 7, uuid: "owner-7".into(), title: "Synthetic".into(), admin: true, ..Default::default()
+    }];
+    record.prefs.subtitle_offsets = serde_json::from_value(serde_json::json!([
+        {"user": "", "account": legacy, "items": [{"machine_id": "m", "rating_key": "rk", "offset_ms": 450}]}
+    ])).unwrap();
+    assert_ne!(plx_plex::plex::session::account_stamp(&record), legacy);
+    session::save(&record);
+    _session.seated("", "acct");
+    restore_install_rows(&session::peek());
+    assert_eq!(recall::<SubtitleOffsetEntry>("", &key("m", "rk")).map(|e| e.offset_ms), Some(450),
+        "the mirror reads the older build's record under the owner stamp");
     tidy();
 }
 
@@ -379,7 +403,7 @@ fn a_write_after_revocation_is_refused_and_the_mirror_entry_is_invisible() {
     // A pick made after the sign-out is refused outright.
     assert!(!remember::<SubtitleOffsetEntry>("", key("machine-revoked", "rk-new"), |_| Some(offset("machine-revoked", "rk-new", 5))));
     assert_eq!(recall::<SubtitleOffsetEntry>("", &key("machine-revoked", "rk-new")), None);
-    reset_track_selection(sid, "rk-revoked", None);
+    reset_track_selection(&mut ps, sid, "rk-revoked", None);
     assert_eq!(crate::player::subtitle_offset_ms(), 0, "and a replay finds nothing while revoked");
 
     // A later sign-in proves the credentials again, but the mirror is not valid until a restore

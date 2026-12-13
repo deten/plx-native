@@ -46,6 +46,11 @@
 //!   of frame time later (per generation), rather than latching it forever.
 //! - [`clear`] (sign-out) drops the cached `Arc` immediately — it holds the very account/server
 //!   tokens sign-out means to get rid of.
+//! - **Except on a platform with no credential store** (`StoreMode::MemoryOnly` in
+//!   `plx_os::tv::secure`, see `session/memory_only.rs`): there the cache is the only authority,
+//!   writers read it and install into it, a write is `Ephemeral` rather than `Durable`, no
+//!   credential store is read or committed, and the install's own file (client id, language,
+//!   Interface resolution) is all that survives the process.
 //! - Other domains of the same record (consent) are not in this cache and their writes never
 //!   touch it. `async_persistence`'s own `CACHE`/`LOCKED_STATE` are a separate, currently-unwired
 //!   engine (see its doc) — when it is wired, its coordinator must install into and drop THIS
@@ -53,31 +58,35 @@
 use super::origin::Origin;
 use super::probe::Location;
 mod playback_options;
-pub use playback_options::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, SubtitleAutoSync};
+pub use playback_options::{DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, MarkerSkipMode, RemoteControl, SubtitleAutoSync, UriEngine};
 
-pub use prefs::{IntroSkipPref, CreditsSkipPref, DolbyVisionModePref, InstantDpadSeekingPref, HoldHintTaughtPref, effective, effective_hud, own_prefs, persist_profile_hud, persist_profile_pref, put_own, stored_effective, stored_effective_hud, tenure, HudSelectionPref, AudioEnhancementsPref,
+pub use prefs::{IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, persist_profile_watch_party_notice, put_own, stored_marker_grants, stored_server_catalog, stored_watch_party_notice, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref,
     DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipIntervalPref,
-    SubtitleAutoSyncPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, UiResolutionPref, UnderPostersPref};
+    SubtitleAutoSyncPref, SubtitleFontPref, SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
 use prefs::ProfileMemory;
+use plx_os::tv::authority::{authority as storage_authority, Authority};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Mutex;
 use std::collections::BTreeMap;
 use serde_json::Value;
+pub use plx_base::detail_parts::{DetailPart, DetailParts};
 
 /// The signed-in profile, in-memory for the UI (the Home profile chip reads this). Set by the boot
 /// gate (from the stored session) and on every profile switch, so it survives an offline boot.
 static CURRENT: Mutex<Option<std::sync::Arc<CurrentProfile>>> = Mutex::new(None);
+static CURRENT_PUBLICATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Immutable worker publication. Identity and its explicit owner-assigned generation are one
 /// record, so a reader that needs both can retain one snapshot across subsequent publications.
 pub struct CurrentProfile {
     pub user: Option<UserRef>,
     pub generation: u32,
-    /// `grant::account_key` of the account token the owner published this profile under: the half of
-    /// the [`Seat`] that says WHICH sign-in the profile belongs to. Empty before a sign-in and in a
-    /// publication recorded before the field existed.
+    /// `grant::account_key` of the account token the owner published this profile under, or the
+    /// owner stamp ([`account_stamp`]) once the roster names one: the half of the [`Seat`] that
+    /// says WHICH sign-in the profile belongs to. Empty before a sign-in and in a publication
+    /// recorded before the field existed.
     pub stamp: String,
 }
 
@@ -98,8 +107,10 @@ impl CurrentProfile {
 ///   change-profile, a sign-out, a dev token and a controlled replay. Nothing is restored for it and
 ///   nothing may be written for it.
 /// * [`Seat::Seated`] names the Plex Home user's `uuid` (`""` for the account owner) and the
-///   account stamp. Two seats are the same seat only when both match, so a re-login as the same
-///   person with a different token is a new seat.
+///   account stamp. Two seats are the same seat only when both match. The stamp is the owner's
+///   identity when the roster names one ([`account_stamp`]), so a re-login by the same owner is
+///   the same seat. A different owner, or a sign-in that cannot name its owner (the stamp falls
+///   back to the token fingerprint), is a different seat.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Seat {
     #[default]
@@ -183,7 +194,7 @@ impl ProfilePublisher {
         }
     }
     /// Publish `user` as the active profile under the owner's `generation` and the account `stamp`
-    /// (`grant::account_key` of the account token) the owner published it under.
+    /// ([`account_stamp`]) the owner published it under.
     pub fn publish(&mut self, user: Option<UserRef>, generation: u32, stamp: String) {
         #[cfg(any(test, feature = "test-support"))]
         self.publish_with(user, generation, stamp, |_, _| {});
@@ -203,8 +214,9 @@ impl ProfilePublisher {
             return;
         }
         {
-            *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::new(
-                CurrentProfile { user: user.clone(), generation, stamp }));
+            let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            *current = Some(std::sync::Arc::new(CurrentProfile { user: user.clone(), generation, stamp }));
+            CURRENT_PUBLICATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         warm(user, generation);
     }
@@ -484,7 +496,7 @@ impl TempSession {
             next.account_token = account_token.into();
             Some(next)
         }), "the fixture session takes the account token");
-        let stamp = super::grant::account_key(account_token);
+        let stamp = account_stamp(&peek());
         publish_seat_for_test(Some(UserRef { uuid: uuid.into(), ..Default::default() }),
             current_gen().wrapping_add(1), stamp.clone());
         stamp
@@ -504,7 +516,7 @@ impl Drop for TempSession {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct OpaqueExtensions(pub BTreeMap<String, Value>);
+pub struct OpaqueExtensions(pub BTreeMap<String, ::serde_json::Value>);
 
 impl OpaqueExtensions {
     fn is_empty(&self) -> bool {
@@ -525,8 +537,8 @@ pub struct Session {
     /// Install-wide UI language, applied on the next process launch. Absent means System, and
     /// System is not written, so a session that never chose a language serializes exactly as it
     /// did before localization — committed replay initials and the owner digest included.
-    #[serde(default, skip_serializing_if = "plx_platform::i18n::Preference::is_system")]
-    pub language: plx_platform::i18n::Preference,
+    #[serde(default, skip_serializing_if = "plx_os::i18n::Preference::is_system")]
+    pub language: plx_os::i18n::Preference,
     /// Stable `X-Plex-Client-Identifier` — generated once, reused forever (plex.tv binds the pin
     /// and the authorized-device entry to it).
     #[serde(default)]
@@ -620,7 +632,7 @@ pub struct Session {
     /// and display settings, and those settings' frozen top-level keys every profile
     /// falls back to (`trailer_autoplay` among them), `auto_sign_in`,
     /// `last_hero_blur`, `plaintext_consent`, `server_key_pins`, `last_library`,
-    /// `library_sorts`, `track_memory`, `subtitle_offsets`), flattened so the keys sit at the top level of the file under
+    /// `library_sorts`, `library_order`, `track_memory`, `subtitle_offsets`, `version_choices`, `recent_channels`), flattened so the keys sit at the top level of the file under
     /// the same keys they always had. Declared before [`Session::extensions`]:
     /// a flattened struct takes its keys first, so the unknown-key map sees only keys nobody models.
     #[serde(flatten)]
@@ -650,9 +662,9 @@ struct CanonicalSessionAuth {
 #[derive(Serialize, Deserialize)]
 struct CanonicalSessionPreferences {
     #[serde(default)]
-    language: plx_platform::i18n::Preference,
-    /// Every flattened preference key (playback and display settings, the A5 rows and the two memory-door
-    /// lists), flattened ahead of `extensions` so a flattened struct takes its keys first and
+    language: plx_os::i18n::Preference,
+    /// Every flattened preference key (playback and display settings, the A5 rows and every memory-door list:
+    /// `track_memory`, `subtitle_offsets`, `version_choices`, `recent_channels`), flattened ahead of `extensions` so a flattened struct takes its keys first and
     /// `extensions` still sees only unknown ones.
     #[serde(flatten)]
     prefs: Preferences,
@@ -673,7 +685,7 @@ struct CanonicalSessionPreferences {
 impl Default for CanonicalSessionPreferences {
     fn default() -> Self {
         Self {
-            language: plx_platform::i18n::Preference::System,
+            language: plx_os::i18n::Preference::System,
             prefs: Preferences { trailer_autoplay: true, ..Preferences::default() },
             extensions: BTreeMap::new(),
         }
@@ -688,7 +700,7 @@ impl Default for CanonicalSessionPreferences {
 #[allow(dead_code)] // Connected by the Stage B Session adapter.
 pub fn split_canonical(
     session: &Session,
-) -> Result<(plx_platform::storage::state::PublicPayload, String), ()> {
+) -> Result<(plx_os::storage::state::PublicPayload, String), ()> {
     // `profiles` in a v1 extension is opaque, never an active credential cache. Refuse an
     // ambiguous v2 write; only the typed field is permitted to carry active credentials.
     if session.extensions.0.contains_key("profiles") { return Err(()); }
@@ -707,7 +719,7 @@ pub fn split_canonical(
     Ok((split_public(session)?, auth))
 }
 
-fn split_public(session: &Session) -> Result<plx_platform::storage::state::PublicPayload, ()> {
+fn split_public(session: &Session) -> Result<plx_os::storage::state::PublicPayload, ()> {
     let mut preferences = serde_json::to_value(CanonicalSessionPreferences {
         language: session.language,
         prefs: session.prefs.clone(),
@@ -725,7 +737,7 @@ fn split_public(session: &Session) -> Result<plx_platform::storage::state::Publi
     }
     let pins = serde_json::to_value(&session.home_pins).map_err(|_| ())?;
     let recents = serde_json::to_value(&session.recent_searches).map_err(|_| ())?;
-    Ok(plx_platform::storage::state::PublicPayload {
+    Ok(plx_os::storage::state::PublicPayload {
             preferences,
             client_id: (!session.client_id.is_empty()).then(|| session.client_id.clone()),
             // Profile/server bootstrap metadata is personal and only useful together with its
@@ -747,7 +759,7 @@ fn split_public(session: &Session) -> Result<plx_platform::storage::state::Publi
 /// session would turn corruption into an authenticated state.
 #[allow(dead_code)] // Connected by the Stage B Session adapter.
 pub fn join_canonical(
-    public: &plx_platform::storage::state::PublicPayload,
+    public: &plx_os::storage::state::PublicPayload,
     protected: &str,
 ) -> Result<Session, ()> {
     let auth: CanonicalSessionAuth = serde_json::from_str(protected).map_err(|_| ())?;
@@ -784,7 +796,7 @@ pub fn join_canonical(
 }
 
 /// Public snapshot for a locked protected bundle. It deliberately contains no offline credentials.
-fn public_session(public: &plx_platform::storage::state::PublicPayload) -> Session {
+fn public_session(public: &plx_os::storage::state::PublicPayload) -> Session {
     let preferences = serde_json::from_value::<CanonicalSessionPreferences>(
         public.preferences.clone(),
     )
@@ -832,7 +844,7 @@ fn protected_fields_equal(left: &Session, right: &Session) -> bool {
     matches!((protected_fields(left), protected_fields(right)), (Ok(left), Ok(right)) if left == right)
 }
 fn protected_matches(session: &Session, protected: &str) -> bool {
-    join_canonical(&plx_platform::storage::state::PublicPayload::default(), protected)
+    join_canonical(&plx_os::storage::state::PublicPayload::default(), protected)
         .is_ok_and(|previous| protected_fields_equal(&previous, session))
 }
 
@@ -923,7 +935,7 @@ impl PlaybackQuality {
     /// Display text in the UI language with its regional digits; a log line names the rung by
     /// `{:?}` instead, so the log does not depend on the viewer's language.
     pub fn label(self) -> String {
-        use plx_platform::i18n::{current, msg};
+        use plx_os::i18n::{current, msg};
         let (lines, kbps): (i64, i64) = match self {
             PlaybackQuality::Auto => return msg::settings_playback_auto().to_owned(),
             PlaybackQuality::Original => return msg::widgets_quality_original().to_owned(),
@@ -969,15 +981,27 @@ impl PlaybackQuality {
 /// The persisted subtitle tones, lightest first. Like [`PlaybackQuality`] the spelling on disk is
 /// explicit: these strings are a file-format contract and must survive a variant rename.
 ///
-/// A ladder of GREYS rather than a colour wheel, because the job is brightness: over an HDR
+/// Mostly a ladder of GREYS rather than a colour wheel, because the job is brightness: over an HDR
 /// picture the panel maps graphics white far above where it sits in SDR, and the only thing that
-/// makes a caption comfortable there is less light. What each rung looks like is `ui::theme`'s
-/// (`subtitle_ink`); this type only names them.
+/// makes a caption comfortable there is less light. The one exception is a legibility colour,
+/// [`SubtitleTone::Yellow`] (a viewer asks for it for readability, discussion #1193). The greys
+/// are inks `ui::theme` tints a drawn caption with (`SUBTITLE_INKS`); a COLOUR rung has a text
+/// colour, [`SubtitleTone::text_rgb8`]: a synthesized text-subtitle header takes it as its primary
+/// colour (media cannot name `ui::theme`), and an authored ASS/SSA script takes it in the PrimaryColour of
+/// every pure-white style (`plx_media::player::ass_ink`), so a cue's own inline colours and a script's
+/// other-coloured styles are left alone, while the client's own drawn text takes the same colour from the matching
+/// `ui::theme::SUBTITLE_INKS` entry, which a test ties to it. Adding a colour is one variant, one
+/// `LADDER` rung, one arm of `text_rgb8` and that theme entry.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitleTone {
     #[default]
     #[serde(rename = "white")]
     White,
+    /// Added after the greys were persisted, so a build from before it reads `"yellow"` as a value
+    /// it cannot parse: the per-profile field falls back to the install's older value and the
+    /// install key to white (both are parsed softly), never a failed load.
+    #[serde(rename = "yellow")]
+    Yellow,
     #[serde(rename = "grey_85")]
     Silver,
     #[serde(rename = "grey_70")]
@@ -992,8 +1016,9 @@ pub enum SubtitleTone {
 
 impl SubtitleTone {
     /// Every rung, lightest first — the order the picker draws them in.
-    pub const LADDER: [SubtitleTone; 6] = [
+    pub const LADDER: [SubtitleTone; 7] = [
         SubtitleTone::White,
+        SubtitleTone::Yellow,
         SubtitleTone::Silver,
         SubtitleTone::LightGrey,
         SubtitleTone::Grey,
@@ -1006,6 +1031,7 @@ impl SubtitleTone {
     pub fn label(self) -> &'static str {
         match self {
             SubtitleTone::White => "White",
+            SubtitleTone::Yellow => "Yellow",
             SubtitleTone::Silver => "Silver",
             SubtitleTone::LightGrey => "Light gray",
             SubtitleTone::Grey => "Gray",
@@ -1023,35 +1049,102 @@ impl SubtitleTone {
     pub fn index(self) -> u8 {
         Self::LADDER.iter().position(|&t| t == self).unwrap_or(0) as u8
     }
+
+    /// The colour this rung paints text in, as 8-bit sRGB, or `None` for white and the greys (which
+    /// only dim: `ui::theme::SUBTITLE_INKS` tints with them). The colour code media's header reads;
+    /// see the type's own doc for the theme entry it is tied to.
+    pub const fn text_rgb8(self) -> Option<[u8; 3]> {
+        match self {
+            SubtitleTone::Yellow => Some([0xff, 0xe6, 0x1a]),
+            SubtitleTone::White
+            | SubtitleTone::Silver
+            | SubtitleTone::LightGrey
+            | SubtitleTone::Grey
+            | SubtitleTone::DarkGrey
+            | SubtitleTone::Charcoal => None,
+        }
+    }
 }
 
-/// The persisted subtitle text sizes, smallest first — one per PROFILE, like [`SubtitleTone`]: a
-/// legible caption size is as much about the viewer's eyes as the panel and the couch distance, and
-/// two people on one couch differ. A profile that has not picked reads the install's older key.
-/// Absence is `Medium`, which is the caption face every build before this
-/// preference drew (`appkit::player_hud`'s hardcoded `sz = 36`). Spelling on disk is explicit, like
-/// every other persisted ladder here.
+/// The persisted typeface of the client-rendered text subtitles — one per PROFILE, like
+/// [`SubtitleTone`]. The synthesized text-subtitle style names it (`media::player::text_style`'s
+/// `FontFace` holds each face's family, file and metrics); authored ASS/SSA keeps its own fonts and
+/// picture subtitles have none. Absence is `Inter`, the face every build before this preference
+/// drew. `LgDisplay` is the television's own system typeface, read from the set's font directory
+/// rather than shipped; a set without it draws Inter. `Arimo` (Arial's metrics, the classic subtitle
+/// look) is the one face the package ships for this, covering Latin, Greek, Cyrillic and Hebrew. A
+/// letter a face lacks is drawn in Inter or the Noto faces. Spelling on disk is explicit, like every
+/// other persisted ladder here.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubtitleSize {
-    #[serde(rename = "small")]
-    Small,
+pub enum SubtitleFont {
     #[default]
-    #[serde(rename = "medium")]
-    Medium,
-    #[serde(rename = "large")]
-    Large,
-    #[serde(rename = "extra_large")]
-    ExtraLarge,
+    #[serde(rename = "inter")]
+    Inter,
+    #[serde(rename = "lg_display")]
+    LgDisplay,
+    #[serde(rename = "arimo")]
+    Arimo,
+}
+
+impl SubtitleFont {
+    /// Every face, in the order the subtitle style page's Font row steps through them.
+    pub const LADDER: [SubtitleFont; 3] = [SubtitleFont::Inter, SubtitleFont::LgDisplay, SubtitleFont::Arimo];
+
+    /// An in-memory index back to a face (the live cell packs it): out of range is `Inter`, never a
+    /// neighbouring face, for the reason [`SubtitleTone::from_index`] gives.
+    pub fn from_index(i: u8) -> SubtitleFont {
+        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    }
+
+    pub fn index(self) -> u8 {
+        Self::LADDER.iter().position(|&f| f == self).unwrap_or(0) as u8
+    }
+}
+
+/// The persisted subtitle text size: the caption face's em in px of the 1920x1080 canvas (the size a
+/// font is set at), one per PROFILE, like [`SubtitleTone`]: a legible caption size is as much about
+/// the viewer's eyes as the panel and the couch distance, and two people on one couch differ. A
+/// profile that has not picked reads the install's older key. Absence is [`Self::Medium`], 36 px,
+/// the caption face every build before this preference drew (`appkit::player_hud`'s hardcoded
+/// `sz = 36`). A face other than Inter is set so its capitals stand as tall as Inter's at this size
+/// (`media::player::text_style::font_size_for`), so a size reads the same in every font.
+///
+/// The subtitle style page offers every [`Self::STEP_PX`] from [`Self::MIN_PX`] to [`Self::MAX_PX`];
+/// the player's Style menu offers the five named sizes. The named sizes keep their spelling on disk
+/// (`"small"` ... `"huge"`), so a pick of one of them reads back the same on an older build; any other
+/// size is written as its px, which an older build reads as Medium (the field is parsed softly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubtitleSize(u16);
+
+impl Default for SubtitleSize {
+    fn default() -> Self {
+        Self::Medium
+    }
+}
+
+#[allow(non_upper_case_globals)]
+impl SubtitleSize {
+    /// The five named sizes earlier builds offered, in px: the scales those builds drew them at
+    /// (0.78, 1, 1.25, 1.5 and 1.8 of the 36 px face) to the nearest px. Stored values keep their names.
+    pub const Small: SubtitleSize = SubtitleSize(28);
+    pub const Medium: SubtitleSize = SubtitleSize(36);
+    pub const Large: SubtitleSize = SubtitleSize(45);
+    pub const ExtraLarge: SubtitleSize = SubtitleSize(54);
     /// Added on top of the ladder rather than by moving the other rungs up, so no saved pick
     /// changes size. A build from before it reads `"huge"` as a value it cannot parse: the
     /// per-profile field falls back to the install's older value and the install key to `Medium`
     /// (both are parsed softly), never a failed load.
-    #[serde(rename = "huge")]
-    Huge,
-}
+    pub const Huge: SubtitleSize = SubtitleSize(65);
 
-impl SubtitleSize {
-    /// Every rung, smallest first — the order the picker lists them in.
+    /// The smallest and largest size the style page offers (half and twice Medium), in px.
+    pub const MIN_PX: u16 = 18;
+    pub const MAX_PX: u16 = 72;
+    /// One Left/Right step of the style page: the even px between the ends (a named size between two,
+    /// 45 or 65, steps to its neighbour in the step's direction).
+    pub const STEP_PX: u16 = 2;
+
+    /// The named sizes, smallest first. Any other px in range is a size set on Settings' subtitle
+    /// style page.
     pub const LADDER: [SubtitleSize; 5] = [
         SubtitleSize::Small,
         SubtitleSize::Medium,
@@ -1060,49 +1153,217 @@ impl SubtitleSize {
         SubtitleSize::Huge,
     ];
 
-    /// An in-memory index back to a rung — out of range is `Medium`, never a neighbouring rung,
-    /// for the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
+    /// The size `px`, clamped to [`Self::MIN_PX`]..=[`Self::MAX_PX`].
+    pub const fn from_px(px: u16) -> SubtitleSize {
+        let px = if px < Self::MIN_PX { Self::MIN_PX } else if px > Self::MAX_PX { Self::MAX_PX } else { px };
+        SubtitleSize(px)
+    }
+
+    /// The face's em, in px of the 1920x1080 canvas.
+    pub const fn px(self) -> u16 {
+        self.0
+    }
+
+    /// The size `steps` [`Self::STEP_PX`] rungs larger (smaller, for a negative count), clamped. The
+    /// rungs are the even px, so a named size between two lands on the nearer one in the step's
+    /// direction (45 up is 46, down 44).
+    pub fn stepped(self, steps: i32) -> SubtitleSize {
+        let (px, step) = (self.0 as i32, Self::STEP_PX as i32);
+        let rung = match steps.signum() {
+            1 => px.div_euclid(step),
+            -1 => (px + step - 1).div_euclid(step),
+            _ => return self,
+        };
+        Self::from_px(((rung + steps) * step).clamp(0, u16::MAX as i32) as u16)
+    }
+
+    /// Whether this is one of the five named sizes, the ones the player's Style menu lists.
+    pub fn is_named(self) -> bool {
+        Self::LADDER.contains(&self)
+    }
+
+    /// An in-memory index back to a named size — out of range is `Medium`, never a neighbouring
+    /// rung, for the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
     pub fn from_index(i: u8) -> SubtitleSize {
         Self::LADDER.get(i as usize).copied().unwrap_or(SubtitleSize::Medium)
     }
 
+    /// The named size's index on [`Self::LADDER`]; any other size reads as Medium's.
     pub fn index(self) -> u8 {
         Self::LADDER.iter().position(|&s| s == self).unwrap_or(1) as u8
     }
+
+    /// The on-disk spelling of the named sizes, which older builds parse.
+    fn legacy_name(self) -> Option<&'static str> {
+        match self {
+            Self::Small => Some("small"),
+            Self::Medium => Some("medium"),
+            Self::Large => Some("large"),
+            Self::ExtraLarge => Some("extra_large"),
+            Self::Huge => Some("huge"),
+            _ => None,
+        }
+    }
 }
 
-/// The persisted subtitle vertical placements, lowest first — one per profile, like [`SubtitleTone`].
-/// Absence is `Low`, which is where every build before this preference drew the caption
-/// (`media::player::text_style`'s fixed `SUB_BASE_Y` baseline, lifted to the HUD's `HudBand` ceiling). Only the plain-text caption draw
-/// moves with this; image (PGS/VobSub) captions and native ASS/SSA keep their own placement
-/// (`docs/ass-subtitles.md`).
-#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SubtitlePosition {
-    #[default]
-    #[serde(rename = "low")]
-    Low,
-    #[serde(rename = "middle")]
-    Middle,
-    #[serde(rename = "high")]
-    High,
+/// A named size keeps its spelling (`"small"` ... `"huge"`), so a pick of one of them reads back the
+/// same on an older build; any other size is written as its px, which an older build reads as
+/// Medium (the field is parsed softly).
+impl Serialize for SubtitleSize {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.legacy_name() {
+            Some(name) => s.serialize_str(name),
+            None => s.serialize_u16(self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubtitleSize {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Px(u64),
+        }
+        match Wire::deserialize(d)? {
+            Wire::Name(name) => match name.as_str() {
+                "small" => Ok(Self::Small),
+                "medium" => Ok(Self::Medium),
+                "large" => Ok(Self::Large),
+                "extra_large" => Ok(Self::ExtraLarge),
+                "huge" => Ok(Self::Huge),
+                _ => Err(serde::de::Error::unknown_variant(&name, &["small", "medium", "large", "extra_large", "huge"])),
+            },
+            // Outside the range is not a size this build drew: refused, so the soft parse reads the
+            // field's fallback rather than a clamp to an end of the range.
+            Wire::Px(px) if (Self::MIN_PX as u64..=Self::MAX_PX as u64).contains(&px) => Ok(Self(px as u16)),
+            Wire::Px(px) => Err(serde::de::Error::custom(format!("subtitle size {px} px is outside 18-72"))),
+        }
+    }
+}
+
+/// The persisted subtitle vertical placement: the gap, in logical px of the 1920x1080 canvas,
+/// between the bottom of the screen and the bottom of the caption block — one per profile, like
+/// [`SubtitleTone`]. The subtitle style page offers every [`Self::STEP_PX`] from [`Self::MIN_PX`] to
+/// [`Self::MAX_PX`], so a caption can sit below the old Low rung, right at the frame's bottom edge,
+/// as well as anywhere above it. Absence is [`Self::LOW`] (100 px), where every build before this
+/// preference drew the caption (`media::player::text_style`'s fixed `SUB_BASE_Y` baseline,
+/// lifted to the HUD's `HudBand` ceiling). The three rungs older builds offered keep their spelling on disk (`"low"`,
+/// `"middle"`, `"high"`), so a pick of one of them reads back the same on an older build; any other
+/// gap is written as its number of px, which an older build reads as Low (the field is parsed
+/// softly). Only the plain-text caption draw moves with this; image (PGS/VobSub) captions and
+/// native ASS/SSA keep their own placement (`docs/ass-subtitles.md`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SubtitlePosition(u16);
+
+impl Default for SubtitlePosition {
+    fn default() -> Self {
+        Self::LOW
+    }
 }
 
 impl SubtitlePosition {
-    /// Every rung, lowest first — the order the picker lists them in.
-    pub const LADDER: [SubtitlePosition; 3] = [
-        SubtitlePosition::Low,
-        SubtitlePosition::Middle,
-        SubtitlePosition::High,
-    ];
+    /// The lowest gap the subtitle style page offers: the caption's last line box ends this far above the
+    /// bottom of the screen.
+    pub const MIN_PX: u16 = 10;
+    /// The highest gap the subtitle style page offers: the old High rung.
+    pub const MAX_PX: u16 = 420;
+    /// The distance between two neighbouring rungs.
+    pub const STEP_PX: u16 = 10;
 
-    /// An in-memory index back to a rung — out of range is `Low`, never a neighbouring rung, for
-    /// the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
-    pub fn from_index(i: u8) -> SubtitlePosition {
-        Self::LADDER.get(i as usize).copied().unwrap_or(SubtitlePosition::Low)
+    /// The three rungs older builds offered, at the gaps they drew: Low lifted nothing above the
+    /// 100 px base, Middle 160 px and High 320 px.
+    pub const LOW: SubtitlePosition = SubtitlePosition(100);
+    pub const MIDDLE: SubtitlePosition = SubtitlePosition(260);
+    pub const HIGH: SubtitlePosition = SubtitlePosition(420);
+    /// The three named rungs, lowest first: what the player's Style > Position picker lists.
+    pub const PRESETS: [SubtitlePosition; 3] = [Self::LOW, Self::MIDDLE, Self::HIGH];
+
+    /// The rung `steps` [`Self::STEP_PX`] above this one (below, for a negative count), clamped to
+    /// the ladder.
+    pub fn stepped(self, steps: i32) -> SubtitlePosition {
+        let px = self.0 as i32 + steps * Self::STEP_PX as i32;
+        Self::from_gap_px(px.max(0) as u32)
     }
 
-    pub fn index(self) -> u8 {
-        Self::LADDER.iter().position(|&p| p == self).unwrap_or(0) as u8
+    /// How many rungs the ladder has.
+    pub const RUNGS: usize = ((Self::MAX_PX - Self::MIN_PX) / Self::STEP_PX + 1) as usize;
+
+    /// Every rung, lowest first — the order the subtitle style page steps through them.
+    pub const LADDER: [SubtitlePosition; Self::RUNGS] = {
+        let mut ladder = [SubtitlePosition(Self::MIN_PX); Self::RUNGS];
+        let mut i = 0;
+        while i < Self::RUNGS {
+            ladder[i] = SubtitlePosition(Self::MIN_PX + i as u16 * Self::STEP_PX);
+            i += 1;
+        }
+        ladder
+    };
+
+    /// The rung nearest `px`, clamped to the ladder: a stored gap this build does not offer reads
+    /// as its closest neighbour, never as an off-ladder value.
+    pub fn from_gap_px(px: u32) -> SubtitlePosition {
+        let px = px.clamp(Self::MIN_PX as u32, Self::MAX_PX as u32);
+        let step = Self::STEP_PX as u32;
+        let rung = (px - Self::MIN_PX as u32 + step / 2) / step;
+        Self::LADDER[(rung as usize).min(Self::RUNGS - 1)]
+    }
+
+    /// The gap under the caption block, in logical px.
+    pub const fn gap_px(self) -> u16 {
+        self.0
+    }
+
+    /// An in-memory index back to a rung — out of range is `LOW`, never a neighbouring rung, for
+    /// the reason [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
+    pub fn from_index(i: u8) -> SubtitlePosition {
+        Self::LADDER.get(i as usize).copied().unwrap_or(SubtitlePosition::LOW)
+    }
+
+    /// The rung's index on [`Self::LADDER`]. Every value is on the ladder (the field is private and
+    /// every constructor snaps), so this is exact.
+    pub const fn index(self) -> u8 {
+        ((self.0 - Self::MIN_PX) / Self::STEP_PX) as u8
+    }
+
+    /// The on-disk spelling of the three rungs older builds offered, which they still parse.
+    fn legacy_name(self) -> Option<&'static str> {
+        match self {
+            Self::LOW => Some("low"),
+            Self::MIDDLE => Some("middle"),
+            Self::HIGH => Some("high"),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for SubtitlePosition {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.legacy_name() {
+            Some(name) => s.serialize_str(name),
+            None => s.serialize_u16(self.0),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SubtitlePosition {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Px(u64),
+        }
+        match Wire::deserialize(d)? {
+            Wire::Name(name) => match name.as_str() {
+                "low" => Ok(Self::LOW),
+                "middle" => Ok(Self::MIDDLE),
+                "high" => Ok(Self::HIGH),
+                _ => Err(serde::de::Error::unknown_variant(&name, &["low", "middle", "high"])),
+            },
+            Wire::Px(px) => Ok(Self::from_gap_px(px.min(u32::MAX as u64) as u32)),
+        }
     }
 }
 
@@ -1232,12 +1493,13 @@ impl DeckPress {
     }
 }
 
-/// Which fact the details line under a focused poster carries (Settings > Libraries > Under
-/// posters > Details). plex's own enum, because plex does not name `ui`: `screens` maps it to the
-/// caption policy's `DetailsKind`. Absence, and any spelling this build does not know, is
-/// `YearLength`.
+/// **The retired single-choice ladder** the Details setting was before it became a set of parts
+/// (Under posters v3): kept only to READ an older profile's record and to WRITE the nearest rung
+/// beside the parts, so a build that predates the parts reads something sensible instead of losing
+/// the choice. plex's own enum, because plex does not name `ui`. Absence, and any spelling this
+/// build does not know, is `YearLength`.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnderPostersDetails {
+pub enum UnderPostersLadder {
     /// "2019 · 2h 14m" (the default).
     #[default]
     #[serde(rename = "year_length")]
@@ -1255,48 +1517,152 @@ pub enum UnderPostersDetails {
     None,
 }
 
-impl UnderPostersDetails {
-    /// Every option, the order the picker lists them in.
-    pub const LADDER: [UnderPostersDetails; 5] = [
-        UnderPostersDetails::YearLength,
-        UnderPostersDetails::Genre,
-        UnderPostersDetails::Video,
-        UnderPostersDetails::AgeRatingScore,
-        UnderPostersDetails::None,
+impl UnderPostersLadder {
+    /// Every rung the old picker listed.
+    pub const LADDER: [UnderPostersLadder; 5] = [
+        UnderPostersLadder::YearLength,
+        UnderPostersLadder::Genre,
+        UnderPostersLadder::Video,
+        UnderPostersLadder::AgeRatingScore,
+        UnderPostersLadder::None,
     ];
 
-    /// An in-memory index back to an option — out of range is the default, for the reason
-    /// [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
-    pub fn from_index(i: u8) -> UnderPostersDetails {
-        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    /// **The movie parts an old rung stands for** (the migration): Year · Length, Genre, Video
+    /// quality, Age rating · Score, Nothing.
+    pub fn movie_parts(self) -> DetailParts {
+        match self {
+            UnderPostersLadder::YearLength => DetailParts::MOVIE_DEFAULT,
+            UnderPostersLadder::Genre => DetailParts::of(&[DetailPart::Genre]),
+            UnderPostersLadder::Video => DetailParts::of(&[DetailPart::VideoQuality]),
+            UnderPostersLadder::AgeRatingScore => DetailParts::of(&[DetailPart::AgeRating, DetailPart::Score]),
+            UnderPostersLadder::None => DetailParts::NONE,
+        }
     }
 
-    pub fn index(self) -> u8 {
-        Self::LADDER.iter().position(|&m| m == self).unwrap_or(0) as u8
+    /// **The TV show parts an old rung stands for**: the same, except that a show has no video
+    /// quality, so the rung that was never a show's own (a stored `video`, which the old picker
+    /// could not write for a show and a pre-split profile could hold for both) reads as the show's
+    /// default, Year · Seasons, exactly as the old `for_shows` did.
+    pub fn show_parts(self) -> DetailParts {
+        match self {
+            UnderPostersLadder::YearLength | UnderPostersLadder::Video => DetailParts::SHOW_DEFAULT,
+            other => other.movie_parts().for_shows(),
+        }
+    }
+
+    /// **The nearest rung to a set of parts**, written beside the parts for a build that predates
+    /// them: no parts is Nothing, otherwise the first rung (in the old ladder's order) that any
+    /// ticked part belongs to.
+    pub fn nearest(parts: DetailParts) -> UnderPostersLadder {
+        let has = |ps: &[DetailPart]| ps.iter().any(|p| parts.contains(*p));
+        if parts.is_empty() {
+            UnderPostersLadder::None
+        } else if has(&[DetailPart::Year, DetailPart::Length, DetailPart::Seasons]) {
+            UnderPostersLadder::YearLength
+        } else if has(&[DetailPart::Genre]) {
+            UnderPostersLadder::Genre
+        } else if has(&[DetailPart::VideoQuality]) {
+            UnderPostersLadder::Video
+        } else {
+            UnderPostersLadder::AgeRatingScore
+        }
     }
 }
 
 /// **What sits under the focused poster** — one setting for every poster grid and row (Library,
-/// Collections, Home, Search, Watchlist): whether the title shows, which fact the details line
-/// carries, and whether a library grid sorted by something other than Title or Random shows the
-/// value it is sorted by on one line under every poster (`sort_value`). Per profile, like
-/// [`DeckPress`]. The default is no title, the year and length, and the sort value On.
+/// Collections, Home, Search, Watchlist): whether the title shows, which facts the details line
+/// carries (a SET of parts per kind of title, [`DetailParts`]), and whether a library grid sorted by
+/// something other than Title or Random shows the value it is sorted by on one line under every
+/// poster (`sort_value`). Per profile, like [`DeckPress`]. The default is no title, the year and
+/// length of a movie and the year and seasons of a show, and the sort value On.
 ///
-/// Each field is soft-parsed on its own, so a spelling a later build wrote for `details` costs the
-/// details alone and never the title. `sort_value` is stored as its OFF state only (the key is
-/// absent while it is On), so a profile that never chose it, and one that persisted the retired
-/// `show_sort_info` key of the earlier sort-information switch (ignored, never written), reads On.
+/// **Stored** as `title`, the two part lists (`detail_parts` for movies, `show_detail_parts` for
+/// shows: arrays of [`DetailPart::name`]) and `sort_value_off`, plus the nearest old rung under the
+/// old keys `details` / `show_details` ([`UnderPostersLadder::nearest`]) so an older build still
+/// reads a choice. **Read**: a part list that is present wins (unknown names and parts a kind does
+/// not offer are dropped, more than [`DetailParts::MAX`] keep the first four); one that is absent is
+/// migrated from the old key ([`UnderPostersLadder::movie_parts`] / [`UnderPostersLadder::show_parts`]),
+/// and a show list absent beside the movie's old key is that key read for shows.
+///
+/// Each field is soft-parsed on its own, so a spelling a later build wrote for one costs that one
+/// alone and never the title. `sort_value` is stored as its OFF state only (the key is absent while
+/// it is On), so a profile that never chose it, and one that persisted the retired `show_sort_info`
+/// key of the earlier sort-information switch (ignored, never written), reads On.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(default)]
+#[serde(from = "UnderPostersWire", into = "UnderPostersWire")]
 pub struct UnderPosters {
-    #[serde(deserialize_with = "de_soft_under_posters_title")]
     pub title: bool,
-    #[serde(deserialize_with = "de_soft_under_posters_details")]
-    pub details: UnderPostersDetails,
+    /// The parts of the details line under a MOVIE (and under a season or an episode, which have
+    /// always followed it), held to what a movie offers ([`DetailPart::MOVIE`]).
+    pub details: DetailParts,
+    /// The parts of the details line under a TV SHOW, held to what a show offers ([`DetailPart::SHOW`]).
+    pub show_details: DetailParts,
     /// A library grid sorted by something other than Title or Random shows the sort's value under
     /// every card (the Movies, TV Shows, Seasons and Episodes grids; the Library's `registry::sort_info`). On by default.
-    #[serde(rename = "sort_value_off", with = "sort_value_off", skip_serializing_if = "sort_value_off::is_on")]
     pub sort_value: bool,
+}
+
+/// What [`UnderPosters`] is read from and written as: each field soft-parsed on its own, and the
+/// fields a record may lack kept optional so absence can be told from a choice.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct UnderPostersWire {
+    #[serde(deserialize_with = "de_soft_under_posters_title")]
+    title: bool,
+    /// The old single choice (movies): read when `detail_parts` is absent, written as the nearest rung.
+    #[serde(deserialize_with = "de_soft_under_posters_ladder")]
+    details: UnderPostersLadder,
+    #[serde(deserialize_with = "de_soft_show_ladder", skip_serializing_if = "Option::is_none")]
+    show_details: Option<UnderPostersLadder>,
+    #[serde(deserialize_with = "de_soft_parts", skip_serializing_if = "Option::is_none")]
+    detail_parts: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_soft_parts", skip_serializing_if = "Option::is_none")]
+    show_detail_parts: Option<Vec<String>>,
+    #[serde(rename = "sort_value_off", with = "sort_value_off", skip_serializing_if = "sort_value_off::is_on")]
+    sort_value: bool,
+}
+
+impl Default for UnderPostersWire {
+    fn default() -> Self {
+        Self { title: false, details: UnderPostersLadder::default(), show_details: None, detail_parts: None, show_detail_parts: None, sort_value: true }
+    }
+}
+
+/// The parts a stored list names: unknown spellings are dropped.
+fn parts_named(names: &[String]) -> DetailParts {
+    DetailParts::of(&names.iter().filter_map(|n| DetailPart::from_name(n)).collect::<Vec<_>>())
+}
+
+fn names_of(parts: DetailParts) -> Vec<String> {
+    parts.iter().map(|p| p.name().to_owned()).collect()
+}
+
+impl From<UnderPostersWire> for UnderPosters {
+    fn from(w: UnderPostersWire) -> Self {
+        let details = match &w.detail_parts {
+            Some(names) => parts_named(names).for_movies(),
+            None => w.details.movie_parts(),
+        };
+        let show_details = match (&w.show_detail_parts, w.show_details) {
+            (Some(names), _) => parts_named(names).for_shows(),
+            (None, Some(rung)) => rung.show_parts(),
+            (None, None) => w.details.show_parts(),
+        };
+        UnderPosters { title: w.title, details, show_details, sort_value: w.sort_value }
+    }
+}
+
+impl From<UnderPosters> for UnderPostersWire {
+    fn from(v: UnderPosters) -> Self {
+        UnderPostersWire {
+            title: v.title,
+            details: UnderPostersLadder::nearest(v.details),
+            show_details: Some(UnderPostersLadder::nearest(v.show_details)),
+            detail_parts: Some(names_of(v.details)),
+            show_detail_parts: Some(names_of(v.show_details)),
+            sort_value: v.sort_value,
+        }
+    }
 }
 
 impl Default for UnderPosters {
@@ -1323,24 +1689,45 @@ fn de_soft_under_posters_title<'de, D: Deserializer<'de>>(d: D) -> Result<bool, 
     Ok(v.as_bool().unwrap_or(false))
 }
 
-fn de_soft_under_posters_details<'de, D: Deserializer<'de>>(d: D) -> Result<UnderPostersDetails, D::Error> {
-    let Ok(v) = Value::deserialize(d) else { return Ok(UnderPostersDetails::default()) };
-    Ok(serde_json::from_value::<UnderPostersDetails>(v).unwrap_or_default())
+fn de_soft_under_posters_ladder<'de, D: Deserializer<'de>>(d: D) -> Result<UnderPostersLadder, D::Error> {
+    let Ok(v) = Value::deserialize(d) else { return Ok(UnderPostersLadder::default()) };
+    Ok(serde_json::from_value::<UnderPostersLadder>(v).unwrap_or_default())
+}
+
+/// `show_details`: a spelling this build knows is a choice, anything else reads as absent, so the
+/// movie value seeds it.
+fn de_soft_show_ladder<'de, D: Deserializer<'de>>(d: D) -> Result<Option<UnderPostersLadder>, D::Error> {
+    let Ok(v) = Value::deserialize(d) else { return Ok(None) };
+    Ok(serde_json::from_value::<UnderPostersLadder>(v).ok())
+}
+
+/// A part list: an array reads as the names in it (a non-string entry is skipped), anything else
+/// as absent, so the old key stands in.
+fn de_soft_parts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let Ok(Value::Array(items)) = Value::deserialize(d) else { return Ok(None) };
+    Ok(Some(items.into_iter().filter_map(|i| i.as_str().map(str::to_owned)).collect()))
 }
 
 impl UnderPosters {
     /// The defaults, as a `const` for callers that compare against them.
-    pub const DEFAULT: UnderPosters = UnderPosters { title: false, details: UnderPostersDetails::YearLength, sort_value: true };
+    pub const DEFAULT: UnderPosters =
+        UnderPosters { title: false, details: DetailParts::MOVIE_DEFAULT, show_details: DetailParts::SHOW_DEFAULT, sort_value: true };
 
-    /// One byte for the live cell: title in bit 0, details in bits 1-3, "sort value Off" in bit 4
-    /// (so a zero byte is the default's On).
-    pub fn pack(self) -> u8 {
-        u8::from(self.title) | (self.details.index() << 1) | (u8::from(!self.sort_value) << 4)
+    /// Two bytes for the live cell: title in bit 0, "sort value Off" in bit 1, the movie parts in
+    /// bits 2-8 and the TV show parts in bits 9-15 (one bit per [`DetailPart`]).
+    pub const fn pack(self) -> u16 {
+        self.title as u16 | ((!self.sort_value as u16) << 1) | ((self.details.bits() as u16) << 2) | ((self.show_details.bits() as u16) << 9)
     }
 
-    /// The inverse of [`UnderPosters::pack`]; an out-of-range details index is the default.
-    pub fn unpack(b: u8) -> UnderPosters {
-        UnderPosters { title: b & 1 != 0, details: UnderPostersDetails::from_index((b >> 1) & 0b111), sort_value: b & 16 == 0 }
+    /// The inverse of [`UnderPosters::pack`]; each side is held to what its kind offers and to the
+    /// maximum ([`DetailParts::kept`]).
+    pub fn unpack(b: u16) -> UnderPosters {
+        UnderPosters {
+            title: b & 1 != 0,
+            sort_value: b & 2 == 0,
+            details: DetailParts::from_bits(((b >> 2) & 0x7F) as u8).for_movies(),
+            show_details: DetailParts::from_bits(((b >> 9) & 0x7F) as u8).for_shows(),
+        }
     }
 }
 
@@ -1377,7 +1764,7 @@ impl HoldHintTaught {
 /// on their own panel. Install-wide (not per profile) because the window is created once, before
 /// anyone is seated. Absence, and any spelling this build does not know, is `Auto`. The setting is
 /// offered, and the stored value honoured at boot, on webOS 1-3 only
-/// (`plx_platform::tv::device::offers_ui_resolution`); elsewhere the stored value is kept but unused.
+/// (`plx_os::tv::device::offers_ui_resolution`); elsewhere the stored value is kept but unused.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiResolution {
     #[default]
@@ -1901,9 +2288,11 @@ impl PlaintextChoice {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PlaintextConsent {
     pub machine_id: String,
-    /// The account that answered — `plex::grant::account_key`, a one-way fingerprint of its
-    /// plex.tv token. An entry is honoured only while that account is signed in; one with no
-    /// account (or another's) reads as never asked.
+    /// The account that answered — [`account_stamp`] of the session, which is
+    /// [`super::grant::account_key`] while the roster names no owner. An entry is honoured only
+    /// while that account is signed in; one with no account (or another's) reads as never asked.
+    /// A same-owner re-sign-in keeps it. A different owner, and an owner the roster cannot name
+    /// under a new token, is asked again.
     #[serde(default)]
     pub account: String,
     pub choice: PlaintextChoice,
@@ -1958,22 +2347,22 @@ impl NativeAudioRefusal {
     /// lesson; a named refusal keeps that behaviour. The `Facet::Video` arm returns `None`: video
     /// rows never persist (D6(c): a video facet never proves), and this row has no video fields to
     /// hold one.
-    pub fn of_facet(facet: &plx_platform::devcaps::Facet, firmware: &str, build: &str, proofs: Option<u32>) -> Option<Self> {
+    pub fn of_facet(facet: &plx_os::devcaps::Facet, firmware: &str, build: &str, proofs: Option<u32>) -> Option<Self> {
         match facet {
-            plx_platform::devcaps::Facet::Audio { codec, channels } => {
+            plx_os::devcaps::Facet::Audio { codec, channels } => {
                 if *channels == 0 && proofs.is_some() {
                     return None;
                 }
                 Some(NativeAudioRefusal {
                     firmware: firmware.to_owned(),
-                    codec: plx_platform::devcaps::audio_codec_id(codec).into_owned(),
+                    codec: plx_os::devcaps::audio_codec_id(codec).into_owned(),
                     channels: *channels,
                     build: build.to_owned(),
                     proofs,
                     extensions: Default::default(),
                 })
             }
-            plx_platform::devcaps::Facet::Video { .. } => None,
+            plx_os::devcaps::Facet::Video { .. } => None,
         }
     }
 
@@ -1988,8 +2377,8 @@ impl NativeAudioRefusal {
         self.build == other.build && self.codec == other.codec && self.channels == other.channels
     }
 
-    fn to_devcaps(&self) -> plx_platform::devcaps::Refusal {
-        plx_platform::devcaps::Refusal { codec: self.codec.clone(), channels: self.channels, build: self.build.clone() }
+    fn to_devcaps(&self) -> plx_os::devcaps::Refusal {
+        plx_os::devcaps::Refusal { codec: self.codec.clone(), channels: self.channels, build: self.build.clone() }
     }
 }
 
@@ -2076,8 +2465,49 @@ pub struct LibraryViews {
     pub extensions: OpaqueExtensions,
 }
 
-/// Everything one person chose in one library's view: the section, and what the Library screen's
-/// toolbar changed about it.
+/// One profile's chosen order of its favourite libraries. See [`Preferences::library_order`].
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct LibraryOrder {
+    /// The Plex Home user's `uuid`, or **empty for the account owner** — [`LastLibrary`]'s
+    /// convention, and for the same reason.
+    pub user: String,
+    /// The libraries in the order the profile put them, first shown first. Soft-parsed per
+    /// element. The rules that turn it into an order for a live table are
+    /// [`crate::plex::library_order`].
+    #[serde(deserialize_with = "de_soft_vec")]
+    pub libs: Vec<OrderedLib>,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub extensions: OpaqueExtensions,
+}
+
+/// One library in a [`LibraryOrder`], named the way [`PinnedLib`] names one: by the server's
+/// `machineIdentifier` and the section key, never by a table index or a registry slot.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct OrderedLib {
+    pub machine_id: String,
+    pub key: i64,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub extensions: OpaqueExtensions,
+}
+
+/// A page left open above the library grid.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryPage {
+    Collections,
+    Recommended,
+    #[default]
+    #[serde(other)]
+    Grid,
+}
+
+impl LibraryPage {
+    fn is_grid(&self) -> bool { *self == Self::Grid }
+}
+
+/// Everything one person chose in one library's view: the section, its open page and toolbar choices.
 ///
 /// `machine_id`, `key`, `sort` and `desc` are the entry's ORIGINAL fields, always written, so an
 /// older build reads the sort back from a file this one wrote; every field added since is omitted
@@ -2117,6 +2547,8 @@ pub struct LibraryView {
     /// The direction of `listing_sort`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub listing_desc: bool,
+    #[serde(skip_serializing_if = "LibraryPage::is_grid")]
+    pub page: LibraryPage,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
     pub extensions: OpaqueExtensions,
 }
@@ -2141,6 +2573,7 @@ impl LibraryView {
     pub fn is_default(&self) -> bool {
         self.sort.is_empty() && !self.desc && !self.unwatched && self.genre.is_empty()
             && self.listing.is_empty() && self.listing_sort.is_empty() && !self.listing_desc
+            && self.page.is_grid()
             && self.extensions.is_empty()
     }
     /// This view with every field a record may not carry dropped back to its default: a sort
@@ -2225,6 +2658,24 @@ pub struct SubtitleOffsetEntry {
     pub extensions: OpaqueExtensions,
 }
 
+/// One profile's remembered version choices: the file Resume and Play start for an item. See
+/// [`Preferences::version_choices`]. A tenant of the memory door ([`prefs::ProfileList`]).
+pub type VersionChoices = prefs::ProfileList<VersionChoiceEntry>;
+
+/// One item's remembered version: the PMS `Media.id` of the file the viewer selected, or that a
+/// playback ran as a specific version. An id, never a position (`plx_plex::plex::MediaId`'s own
+/// rule), keyed by the ITEM (a movie, or one episode: never a show), so it is not carried to the
+/// next episode.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct VersionChoiceEntry {
+    pub machine_id: String,
+    pub rating_key: String,
+    pub media_id: i64,
+    #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
+    pub extensions: OpaqueExtensions,
+}
+
 /// **One profile's FAVOURITE libraries** — the first-run route's record (`Shared Sources.dc.html`
 /// deliverable F), and what the Favorite libraries editor writes back when its one action commits.
 ///
@@ -2302,8 +2753,10 @@ pub struct UserRef {
     pub thumb: String,
     /// Per-(profile, server) PMS credential. Never send this to plex.tv.
     pub token: String,
-    /// The switched profile's plex.tv credential. Old, damaged, or empty values simply disable
-    /// optional account-service reads until the next successful online switch.
+    /// The switched profile's plex.tv credential. Old, damaged, or empty values disable optional
+    /// account-service reads and — for a selected admin seat, which never falls back to
+    /// [`Session::account_token`] — downgrade background server-roster refreshes to reachability
+    /// probes only until the next successful online switch.
     #[serde(default, deserialize_with = "de_soft_nonempty_string", skip_serializing_if = "Option::is_none")]
     pub plex_tv_token: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
@@ -2498,7 +2951,12 @@ impl Session {
     /// be honoured again while this one answers, and the file keeps only the live account's.
     pub fn with_plaintext_choice(&self, account: &str, machine_id: &str, choice: PlaintextChoice) -> Self {
         let mut next = self.clone();
-        next.prefs.plaintext_consent.retain(|c| c.account == account && c.machine_id != machine_id);
+        next.prefs.plaintext_consent.retain(|c| {
+            if c.machine_id == machine_id && c.account == account {
+                return false;
+            }
+            c.account == account || (!is_owner_stamp(account) && is_owner_stamp(&c.account))
+        });
         if choice != PlaintextChoice::Undecided && !machine_id.is_empty() && !account.is_empty() {
             next.prefs.plaintext_consent.push(PlaintextConsent {
                 machine_id: machine_id.to_owned(),
@@ -2607,23 +3065,21 @@ impl Session {
         self.prefs.audio_enhancements
     }
 
-    /// Interactive boot with a multi-user Plex Home shows the who's-watching picker unless
+    /// Boot with a multi-user Plex Home shows the who's-watching picker unless
     /// Automatically Sign In is on and a profile is already seated.
     ///
-    /// `force_pick` is `/tmp/plxnative-pickuser`: it wins even on an automated boot. An empty
+    /// Automation does not authorize a stored profile. `force_pick` may require the picker
+    /// even with automatic sign-in enabled. An empty
     /// `user.uuid` still raises the picker when the switch is on — that is the abandoned-at-picker
     /// session whose PMS token falls back to the owner. A uuid that is no longer in
     /// [`Session::home_users`] (removed Home user, stale roster) raises it too: the switch is an
     /// opt-in to skip the list for someone still on it, not a licence to boot leftover tokens.
-    pub fn boot_shows_picker(&self, automated: bool, force_pick: bool) -> bool {
+    pub fn boot_shows_picker(&self, force_pick: bool) -> bool {
         if !self.can_go_local() || self.home_users.len() <= 1 {
             return false;
         }
         if force_pick {
             return true;
-        }
-        if automated {
-            return false;
         }
         !(self.prefs.auto_sign_in && self.seated_in_roster())
     }
@@ -2679,20 +3135,20 @@ impl Session {
         }
     }
 
-    /// **Is the profile currently watching the one [`Session::account_token`] belongs to?**
+    /// **Does the currently watching profile have the Plex Home `admin` role (or was no Home
+    /// profile ever selected)?**
     ///
-    /// That token is the account OWNER's (the Plex Home admin's). It is written once, by the QR
-    /// sign-in, and a profile switch never replaces it. The switched user's plex.tv credential is
-    /// retained separately on [`UserRef::plex_tv_token`]. Anything asked of plex.tv with the
-    /// session account token is answered ABOUT THE OWNER: every `accessToken` that comes back is the owner's
-    /// per-(user, server) grant, and a restricted profile's answer would have been a shorter list.
-    /// A caller that installs those tokens while somebody else is watching has swapped identities
-    /// under them, which is why this exists as a gate rather than as a display fact.
+    /// This checks Home admin status only; it does **not** prove [`Session::account_token`]
+    /// belongs to the seated profile. `account_token` belongs to whichever plex.tv account signed
+    /// in — which may be a non-managed Plex Home member who later switched to the admin tile —
+    /// and a profile switch never replaces it. Callers choosing a plex.tv credential for a
+    /// selected seat therefore read [`UserRef::plex_tv_token`] (`auth::roster_refresh_credential`)
+    /// rather than treating this predicate as proof of account-holder identity.
     ///
-    /// `true` for the owner with or without Plex Home; `false` for a managed profile — **and false
-    /// when the roster cannot say.** "We cannot prove this is the owner" and "this is the owner"
-    /// must not be one value on a question whose wrong answer is another identity's credentials:
-    /// `home_users` is empty for "never fetched" as well as for "no Plex Home"
+    /// `true` for an unselected single-user session or a seated admin; `false` for a non-admin
+    /// profile — **and false when the roster cannot say.** "We cannot prove this is an admin" and
+    /// "this is an admin" must not be one value on a question whose wrong answer opens admin-only
+    /// mutations: `home_users` is empty for "never fetched" as well as for "no Plex Home"
     /// (see [`Session::account`]), so the two are only told apart by a uuid actually being set.
     pub fn active_profile_is_admin(&self) -> bool {
         if self.user.uuid.is_empty() {
@@ -2863,6 +3319,32 @@ impl Session {
         self.prefs.library_views.retain(|views| !views.libs.is_empty());
     }
 
+    /// One profile's chosen library order — `None` for a profile that never chose one, which reads
+    /// as the server order. An empty record is never kept, so `Some` always holds a list.
+    pub fn order_for(&self, user: &str) -> Option<&LibraryOrder> {
+        self.prefs.library_order.iter().find(|order| order.user == user)
+    }
+
+    /// Record one profile's library order, replacing its previous one and leaving every other
+    /// profile's alone. A library with no machine id cannot be named across a restart, so it is not
+    /// recorded ([`LastLibrary::set`]'s rule); a list left empty forgets the record. WHAT to store (an
+    /// offline server's entries carried, a record that says nothing dropped) is
+    /// `library_order::merged`'s decision, made before this is called.
+    pub fn set_order_for(&mut self, user: &str, libs: &[(String, i64)]) {
+        self.prefs.library_order.retain(|order| order.user != user);
+        let libs: Vec<OrderedLib> = libs.iter().filter(|(machine, _)| !machine.is_empty())
+            .map(|(machine_id, key)| OrderedLib { machine_id: machine_id.clone(), key: *key, extensions: Default::default() })
+            .collect();
+        if !libs.is_empty() {
+            self.prefs.library_order.push(LibraryOrder { user: user.to_string(), libs, extensions: Default::default() });
+        }
+    }
+
+    /// Forget one profile's library order (back to the server order).
+    pub fn clear_order_for(&mut self, user: &str) {
+        self.prefs.library_order.retain(|order| order.user != user);
+    }
+
     /// One profile's remembered subtitle sync-timing correction for one item, `None` for a
     /// profile that never tuned one (or a different item/server). Reads the profile's record
     /// whatever its account stamp: the player's read is [`prefs::ProfileMemory::get`] under the
@@ -2876,7 +3358,8 @@ impl Session {
     /// other profile's alone — [`Session::set_view_for`]'s reason. A profile whose last entry is
     /// forgotten loses its record entirely, so the list never carries empties. The in-memory
     /// half of the memory door's `upsert_with` ([`prefs::ProfileMemory`]), stamping the record with
-    /// this session's own account (`grant::account_key`; none without an account token).
+    /// this session's account ([`account_stamp`]; the token fingerprint while the roster names
+    /// no owner, and none without an account token).
     pub fn set_subtitle_offset_for(&mut self, user: &str, machine_id: &str, rating_key: &str, offset_ms: Option<i64>) {
         let entry = offset_ms.map(|offset_ms| SubtitleOffsetEntry {
             machine_id: machine_id.to_string(),
@@ -2885,7 +3368,8 @@ impl Session {
             extensions: Default::default(),
         });
         let key = (machine_id.to_string(), rating_key.to_string());
-        let account = super::grant::account_key(&self.account_token);
+        prefs::adopt_legacy_token_stamps(self);
+        let account = account_stamp(self);
         self.prefs.subtitle_offsets.upsert_with(user, &account, &key, |_| entry);
     }
 }
@@ -3045,8 +3529,9 @@ fn read_into_cache_locked(expected: Option<u64>) -> (std::sync::Arc<ReadState>, 
     let state = std::sync::Arc::new(CACHE_READ_FOR_TEST.with(|read| {
         read.get().unwrap_or(read_live_locked)()
     }));
-    #[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
-    plx_base::eventlog::log("session: authority read reason=miss");
+    if storage_authority() == Authority::Helper {
+        plx_base::eventlog::log("session: authority read reason=miss");
+    }
     if !replace_cache(cached_arm(state.clone()), expected, false) { return (state, false); }
     if let ReadState::Ready { session, .. } = &*state { publish_identities(session); }
     (state, true)
@@ -3113,14 +3598,14 @@ pub fn learn_hold_hint_taught(taught: HoldHintTaught) -> bool {
 /// once. See [`record_refusal_proof`] for the counted kind. Returns whether a write was queued (a set
 /// that cannot learn and an unstorable facet return false); what the write changes is decided when it
 /// lands, against the record then current.
-pub fn record_named_refusal(facet: &plx_platform::devcaps::Facet) -> bool {
+pub fn record_named_refusal(facet: &plx_os::devcaps::Facet) -> bool {
     record(facet, None)
 }
 
 /// **A conversion rescued a play and changed only the refused facet** (S2a's facet-clean proof):
 /// count one proof for `(this build, codec, channels)`; the row applies from
 /// [`LEARNED_REFUSAL_PROOFS`]. Returns whether a write was queued, as [`record_named_refusal`] does.
-pub fn record_refusal_proof(facet: &plx_platform::devcaps::Facet) -> bool {
+pub fn record_refusal_proof(facet: &plx_os::devcaps::Facet) -> bool {
     record(facet, Some(1))
 }
 
@@ -3134,8 +3619,8 @@ pub fn record_refusal_proof(facet: &plx_platform::devcaps::Facet) -> bool {
 /// is the store's property for every preference, not this one's: a write that does not land
 /// (unwritable storage) leaves the record as it was, and the next play loads the combination, is
 /// refused once more, and the ladder converts it, one refused Load slower.
-fn record(facet: &plx_platform::devcaps::Facet, proofs: Option<u32>) -> bool {
-    let Some((firmware, build)) = plx_platform::devcaps::learning_firmware() else {
+fn record(facet: &plx_os::devcaps::Facet, proofs: Option<u32>) -> bool {
+    let Some((firmware, build)) = plx_os::devcaps::learning_firmware() else {
         return false;
     };
     let Some(row) = NativeAudioRefusal::of_facet(facet, &firmware, &build, proofs) else {
@@ -3160,7 +3645,7 @@ impl Session {
     /// The stored native-audio rows in force, as `devcaps` takes them (a counted row below the
     /// threshold is stored and not applied). PURE: the play-start edge reads it from `peek()` and
     /// passes it to `devcaps::start_caps`, the one place a stored row narrows a capability value.
-    pub fn applied_refusals(&self) -> Vec<plx_platform::devcaps::Refusal> {
+    pub fn applied_refusals(&self) -> Vec<plx_os::devcaps::Refusal> {
         self.prefs.native_audio_refused.iter().filter(|r| r.applies()).map(NativeAudioRefusal::to_devcaps).collect()
     }
 }
@@ -3343,11 +3828,41 @@ static VISIBLE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub fn install_transient_for_test(locked: bool) {
     plx_base::testlock::assert_held("session read fixture");
     let _io = io();
-    install_locked(std::sync::Arc::new(if locked { ReadState::Locked { kept: install_preferences::Retained { language: plx_platform::i18n::saved_preference(), ..Default::default() } } } else { ReadState::Blocked }));
+    install_locked(std::sync::Arc::new(if locked { ReadState::Locked { kept: install_preferences::Retained { language: plx_os::i18n::saved_preference(), ..Default::default() } } } else { ReadState::Blocked }));
 }
 
 pub fn visible_generation() -> u64 {
     VISIBLE_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Host-only publication fence for retained screen inputs, including signed-out defaults.
+/// The cache revision is read under CACHE: replace_cache assigns its content, advances the
+/// counter, and projects keys before releasing that same lock. CURRENT is read separately
+/// to avoid lock-order coupling; a before/after pair fences both publications without allocation.
+pub fn screen_input_revision() -> (u64, u64) {
+    let cache_revision = {
+        let _cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        CACHE_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let profile_revision = {
+        let _current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        CURRENT_PUBLICATION.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    (cache_revision, profile_revision)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_cleared_for_test(ui_resolution: UiResolution) {
+    plx_base::testlock::assert_held("cleared screen input fixture");
+    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution };
+    set_cache_locked(Cached::Settled(std::sync::Arc::new(ReadState::Cleared { kept })));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn install_locked_defaults_for_test(ui_resolution: UiResolution) {
+    plx_base::testlock::assert_held("locked screen input fixture");
+    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution };
+    set_cache_locked(Cached::Transient { state: std::sync::Arc::new(ReadState::Locked { kept }) });
 }
 
 /// Per-consumer cursor for cached session-derived views. Poll on Tick, including while storage
@@ -3494,7 +4009,7 @@ mod cache_timing_tests {
     // serial fixture: a later test's time zero would otherwise wrap the keepalive arithmetic.
     struct ResetIdle;
     impl Drop for ResetIdle {
-        fn drop(&mut self) { plx_machine::idle::reset_for_test(); }
+        fn drop(&mut self) { plx_machine::motion::report::reset_for_test(); }
     }
 
     /// What a frame thread's landing step reads of the cache: whether the visible generation moved
@@ -3558,7 +4073,7 @@ mod cache_timing_tests {
             READ_RETURNED.store(true, std::sync::atomic::Ordering::SeqCst);
             ReadState::Ready { session: std::sync::Arc::new(test_support::signed_in()), plaintext: false, retry_canonical: false }
         })));
-        plx_machine::idle::reset_for_test();
+        plx_machine::motion::report::reset_for_test();
         let ticket = plx_base::storage_worker::submit_retained(refresh_cache_job(need.generation));
         CACHE_READ_FOR_TEST.with(|slot| slot.set(None));
         entered.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
@@ -3570,8 +4085,12 @@ mod cache_timing_tests {
         release.send(()).unwrap();
         assert_eq!(ticket.wait_blocking().unwrap(), CacheRefreshOutcome::Settled);
         plx_base::storage_worker::drain_for_test();
-        assert!(!plx_machine::idle::should_present(0), "the worker only publishes data");
-        assert_eq!(plx_machine::idle::take_local_damage(), 0, "the peeks raise no frame damage of their own");
+        let mut present = plx_machine::present::Present::new();
+        present.take(0);
+        present.acknowledge(0);
+        plx_machine::motion::report::collect_into(&mut present, 0);
+        assert!(!present.take(0), "the worker only publishes data");
+        assert!(!present.take(1), "the peeks raise no owned frame damage of their own");
         let _frame = plx_base::task::FrameScope::enter();
         assert!(frame_step.lands(), "the frame step observes the published session");
         assert_eq!(peek().client_id, "cid-1");
@@ -3699,19 +4218,27 @@ mod cache_timing_tests {
                 session: std::sync::Arc::new(test_support::signed_in()), plaintext: true, retry_canonical: false,
             }) as fn() -> ReadState, false),
         ] {
-            plx_machine::idle::reset_for_test();
-            plx_machine::idle::note_present(10_000);
+            plx_machine::motion::report::reset_for_test();
+            let mut present = plx_machine::present::Present::new();
+            present.take(10_000);
+            present.acknowledge(10_000);
             CACHE_READ_FOR_TEST.with(|slot| slot.set(Some(read)));
             let job = refresh_cache_job(CACHE_GENERATION.load(std::sync::atomic::Ordering::Relaxed));
             CACHE_READ_FOR_TEST.with(|slot| slot.set(None));
             drop(plx_base::storage_worker::submit_retained(job));
             plx_base::storage_worker::drain_for_test();
-            assert!(!plx_machine::idle::should_present(10_001), "workers cannot wake the UI");
-            assert_eq!(plx_machine::idle::take_local_damage(), 0);
+            plx_machine::motion::report::collect_into(&mut present, 10_001);
+            assert!(!present.take(10_001), "workers cannot wake the UI");
+            assert!(!present.take(10_001), "only the owned landing boundary can damage the gate");
             let _frame = plx_base::task::FrameScope::enter();
             assert_eq!(frame_step.lands(), landed);
             assert!(!frame_step.lands(), "one landing per change");
-            assert_eq!(plx_machine::idle::take_local_damage(), 0, "landing the cache raises no frame damage of its own");
+            assert!(!present.take(10_001), "landing the cache raises no owned damage of its own");
+            if landed {
+                plx_machine::machine::PresentHandle::of(&mut present).note(
+                    plx_machine::present::PresentEvent::Damage(plx_machine::present::Provenance::Lifecycle));
+            }
+            assert_eq!(present.take(10_001), landed, "the caller attributes the typed landing once");
         }
     }
 
@@ -3812,9 +4339,10 @@ const SECURE_FORMAT: &str = "plxnative-secure-session";
 struct SecureEnvelope {
     format: String,
     version: u8,
-    sealed: plx_platform::tv::secure::Sealed,
+    sealed: plx_os::tv::secure::Sealed,
 }
 
+#[derive(Clone)]
 enum ReadState {
     Missing,
     Ready {
@@ -3879,6 +4407,10 @@ fn read_locked(canonical: persistence::CanonicalRead) -> ReadState {
 fn read_live_locked() -> ReadState {
     #[cfg(any(test, feature = "test-support"))]
     READS_FOR_TEST.with(|c| c.set(c.get() + 1));
+    // Above every fixture redirect below: a platform with no credential store reads no store.
+    if memory_only::active() {
+        return memory_only::read_locked();
+    }
     #[cfg(any(test, feature = "test-support"))]
     if TEST_FILE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         // A redirected scratch path is an explicit host fixture. It is also deliberately not
@@ -3888,7 +4420,7 @@ fn read_live_locked() -> ReadState {
     }
     match read_canonical_locked() {
         persistence::CanonicalRead::Missing => migrate_missing_fallback_locked(read_legacy_locked()),
-        persistence::CanonicalRead::Blocked(plx_platform::storage::StoreError::HelperUnavailable) => {
+        persistence::CanonicalRead::Blocked(plx_os::storage::StoreError::HelperUnavailable) => {
             match read_legacy_filtered_locked(true) {
                 ReadState::Ready {
                     session, plaintext, ..
@@ -3977,7 +4509,7 @@ fn read_legacy_filtered_locked(fallback_only: bool) -> ReadState {
         }
         if let Ok(envelope) = serde_json::from_slice::<SecureEnvelope>(&bytes) {
             if envelope.format == SECURE_FORMAT && envelope.version == 1 {
-                let Some(plain) = plx_platform::tv::secure::open(&envelope.sealed) else {
+                let Some(plain) = plx_os::tv::secure::open(&envelope.sealed) else {
                     plx_base::eventlog::log("session: secure file is present but its device key is unavailable");
                     return ReadState::Locked { kept: install_preferences::load().unwrap_or_default() };
                 };
@@ -4055,17 +4587,16 @@ fn auto_quality_ready() -> bool {
 }
 
 /// **The telemetry/consent legacy-file sweep that follows a durable canonical clear**
-/// ([`clear_for_erase`]'s ARM arm): `telemetry` owns the files and sits above `plex`, so the app
-/// installs its `cleanup_after_account_clear` as a hook ([`install_account_clear_cleanup`];
-/// `app::boot::install_plex_seams`). It answers whether every candidate was retired. Unset there is
-/// nothing registered to retire, which reads as retired, so the "could not be retired" branch is
-/// never taken without a sweep that failed. Compiled where the sweep is: ARM, not the simulator,
-/// not a test build.
-#[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+/// ([`clear_for_erase`] where the storage helper is canonical): `telemetry` owns the files and sits
+/// above `plex`, so the app installs its `cleanup_after_account_clear` as a hook
+/// ([`install_account_clear_cleanup`]; `app::boot::install_plex_seams`). It answers whether every
+/// candidate was retired. Unset there is nothing registered to retire, which reads as retired, so
+/// the "could not be retired" branch is never taken without a sweep that failed. The sweep runs
+/// only where the platform states [`Authority::Helper`]; elsewhere the files it retires are not
+/// deferred to a sign-out, so an installed hook is never asked.
 static ACCOUNT_CLEAR_CLEANUP: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
 
 /// Install the sweep [`ACCOUNT_CLEAR_CLEANUP`] runs. Once; later calls are ignored.
-#[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
 pub fn install_account_clear_cleanup(sweep: fn() -> bool) {
     let _ = ACCOUNT_CLEAR_CLEANUP.set(sweep);
 }
@@ -4292,15 +4823,28 @@ pub fn update(edit: impl FnOnce(&Session) -> Option<Session>) -> bool {
 
 /// Blocking persistence seam; Language settings dispatches it on the storage worker.
 /// A next-launch promise requires the same confirmed durability as playback preferences.
-pub fn set_language(language: plx_platform::i18n::Preference) -> bool {
+pub fn set_language(language: plx_os::i18n::Preference) -> bool {
     let saved = update_with_outcome(|current| {
         let mut next = current.clone();
         next.language = language;
         Some(next)
-    }).is_some_and(|write| matches!(write.classify(),
-        async_persistence::CompletionOutcome::Durable(_)));
-    if saved { plx_platform::i18n::set_saved_preference(language); }
+    }).is_some_and(|write| kept_for_next_launch(&write));
+    if saved { plx_os::i18n::set_saved_preference(language); }
     saved
+}
+
+/// Whether `write` keeps its choice for the NEXT launch: a store's confirmed commit, or, on a
+/// platform with no credential store, the install's own file ([`memory_only`]), which is where
+/// the language and the Interface resolution live there. A write held in memory alone does not.
+fn kept_for_next_launch(write: &async_persistence::LiveWrite) -> bool {
+    match write.classify() {
+        async_persistence::CompletionOutcome::Durable(_) => true,
+        async_persistence::CompletionOutcome::Ephemeral => write.install_choices_kept(),
+        async_persistence::CompletionOutcome::Uncertain { .. }
+        | async_persistence::CompletionOutcome::Failed(_)
+        | async_persistence::CompletionOutcome::ProtectionUncertain(_)
+        | async_persistence::CompletionOutcome::Superseded => false,
+    }
 }
 
 /// Blocking persistence seam for the Interface resolution picker, dispatched on the storage
@@ -4312,7 +4856,7 @@ pub fn set_ui_resolution(mode: UiResolution) -> bool {
         (!already).then(|| current.with_ui_resolution(mode))
     });
     // Already the stored choice is a pick that landed; an unreadable or refused record is not.
-    already || write.is_some_and(|write| matches!(write.classify(), async_persistence::CompletionOutcome::Durable(_)))
+    already || write.is_some_and(|write| kept_for_next_launch(&write))
 }
 
 
@@ -4409,9 +4953,29 @@ pub fn replace_after_reauthentication_guarded_with_outcome(
     // never the token: a fresh QR sign-in always mints a new plex.tv token, so the same person
     // signing in again differs by token and must keep their pins, searches and library memory.
     // Unknown on either side (a roster not yet fetched, or one without a nameable admin) clears.
+    //
+    // The stamped account records follow the owner too, but they carry a stamp, so the rule is
+    // not "clear when unknown". A same owner moves records stamped with the stored token's
+    // fingerprint onto the owner stamp ([`account_stamp`]); records already on that stamp stay.
+    // A known different owner drops every stamped list ([`prefs::drop_stamped_account_records`]),
+    // so nothing of the previous account is left to read. An unnamed roster leaves them: moving
+    // them would hand them to whoever the unnamed token turns out to be, and dropping them would
+    // destroy the only copy. They stay unreadable under the new stamp until a write of a named
+    // owner prunes them.
+    if !cur.account_token.is_empty() && cur.account_token != next.account_token {
+        match (owner_identity(&cur.home_users), owner_identity(&next.home_users)) {
+            (Some(previous), Some(incoming)) if previous == incoming => {
+                prefs::rebind_account_records(&mut next, &super::grant::account_key(&cur.account_token));
+                prefs::adopt_legacy_token_stamps(&mut next);
+            }
+            (Some(_), Some(_)) => prefs::drop_stamped_account_records(&mut next),
+            _ => {}
+        }
+    }
     if !cur.account_token.is_empty() && !same_owner(&cur.home_users, &next.home_users) {
         next.prefs.last_library.clear();
         next.prefs.library_views.clear();
+        next.prefs.library_order.clear();
         next.home_pins.clear();
         next.recent_searches.clear();
     }
@@ -4433,6 +4997,39 @@ pub fn owner_identity(roster: &[HomeUserRef]) -> Option<String> {
 /// Do two rosters name the SAME account? Fails safe: an identity either side cannot name is "no".
 pub fn same_owner(a: &[HomeUserRef], b: &[HomeUserRef]) -> bool {
     matches!((owner_identity(a), owner_identity(b)), (Some(x), Some(y)) if x == y)
+}
+
+/// Prefix of a stamp derived from [`owner_identity`]. A token fingerprint is sixteen hex
+/// characters and never starts with this, so a write that does not yet know its owner can leave
+/// an owner-stamped record in place.
+pub const OWNER_STAMP_PREFIX: &str = "own:";
+
+/// Whether `stamp` was derived from an owner identity rather than from a token.
+pub fn is_owner_stamp(stamp: &str) -> bool {
+    stamp.starts_with(OWNER_STAMP_PREFIX)
+}
+
+/// **The stamp on account-bound records and on the published seat.**
+///
+/// When the roster names an owner this is [`OWNER_STAMP_PREFIX`] plus a one-way fingerprint of
+/// [`owner_identity`] (the roster admin's plex.tv id, the same id [`same_owner`] compares). A new
+/// sign-in token does not change it, so track memory, subtitle offsets, per-profile settings and
+/// plaintext consent stay readable. A Plex Home member's roster names that same admin, so the
+/// member shares the stamp: the boundary [`same_owner`] already draws for pins, searches and
+/// library memory. The session does not record which account the token itself belongs to, and
+/// naming that would take a new field.
+///
+/// When the roster names nobody, the stamp is [`super::grant::account_key`] of the token (empty
+/// without a token). Records written that way are adopted onto the owner stamp once the roster
+/// is known and the token still matches ([`prefs::adopt_legacy_token_stamps`], and a same-owner
+/// re-sign-in, which still holds the stored token). A different owner does not adopt them.
+pub fn account_stamp(session: &Session) -> String {
+    if let Some(identity) = owner_identity(&session.home_users) {
+        let mut stamp = String::from(OWNER_STAMP_PREFIX);
+        stamp.push_str(&super::grant::stamp_fingerprint("plx-owner:", &identity));
+        return stamp;
+    }
+    super::grant::account_key(&session.account_token)
 }
 
 /// What the routine-authority write actually did — the canonical verdict beside the
@@ -4500,23 +5097,27 @@ fn save_locked_with_authority(
     // Before the write, not after: a failed persist still means these names are live in THIS run,
     // and the log wants them redacted either way.
     publish_identities(s);
+    // Above the fixture redirect and the platform selection below: no credential store is written.
+    if memory_only::active() {
+        return memory_only::save_locked(s, authority, cache_generation);
+    }
     #[cfg(any(test, feature = "test-support"))]
     if TEST_FILE.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
         let legacy = save_legacy_locked(s);
         install_or_drop_after_write(s, legacy, authority, cache_generation);
         return async_persistence::LiveWrite::legacy(legacy);
     }
-    plx_platform::storage::wire::failure::clear();
+    plx_os::storage::wire::failure::clear();
     CANDIDATE_ERRNOS.with(|slot| slot.set([None; 8]));
     let protected_before = has_protected_authority();
     let commit = persistence::write_session_timed(s, authority);
     // Uncertain helper replies already own their evidence in CanonicalCommit. Only the older
     // StoreError-only failure variants still need this immediate thread-local snapshot.
     let helper_failure = match &commit {
-        persistence::CanonicalCommit::Failed(plx_platform::storage::StoreError::HelperUnavailable
-            | plx_platform::storage::StoreError::HelperAuthentication | plx_platform::storage::StoreError::HelperProtocol) =>
-            Some(plx_platform::storage::wire::failure::last().unwrap_or_else(||
-                plx_platform::storage::wire::failure::HelperFailure::new(plx_platform::storage::wire::failure::Stage::Unknown, None))),
+        persistence::CanonicalCommit::Failed(plx_os::storage::StoreError::HelperUnavailable
+            | plx_os::storage::StoreError::HelperAuthentication | plx_os::storage::StoreError::HelperProtocol) =>
+            Some(plx_os::storage::wire::failure::last().unwrap_or_else(||
+                plx_os::storage::wire::failure::HelperFailure::new(plx_os::storage::wire::failure::Stage::Unknown, None))),
         _ => None,
     };
     let durable = matches!(commit, persistence::CanonicalCommit::Durable { .. });
@@ -4617,7 +5218,7 @@ fn save_legacy_fallback_locked(
         plx_base::eventlog::log("session: preserving the existing protected record; refusing an unprotected downgrade");
         return None;
     }
-    if let Some(sealed) = plx_platform::tv::secure::seal(&serde_json::to_vec_pretty(s).ok()?) {
+    if let Some(sealed) = plx_os::tv::secure::seal(&serde_json::to_vec_pretty(s).ok()?) {
         let envelope = SecureEnvelope {
             format: SECURE_FORMAT.to_string(),
             version: 1,
@@ -4701,7 +5302,7 @@ fn save_legacy_locked(s: &Session) -> Option<bool> {
     let Ok(json) = serde_json::to_vec_pretty(s) else {
         return None;
     };
-    if let Some(sealed) = plx_platform::tv::secure::seal(&json) {
+    if let Some(sealed) = plx_os::tv::secure::seal(&json) {
         let envelope = SecureEnvelope {
             format: SECURE_FORMAT.to_string(),
             version: 1,
@@ -4735,7 +5336,7 @@ fn save_legacy_locked(s: &Session) -> Option<bool> {
 fn has_protected_authority() -> bool {
     match read_canonical_locked() {
         persistence::CanonicalRead::Locked { protection, .. } => protection.is_some_and(|outcome| {
-            !matches!(outcome.class, plx_platform::storage::wire::ProtectionClass::Db8AclOnly)
+            !matches!(outcome.class, plx_os::storage::wire::ProtectionClass::Db8AclOnly)
         }),
         _ => false,
     }
@@ -5088,7 +5689,7 @@ fn clear_cleanup_outcome(outcome: persistence::ClearCleanupOutcome) -> ClearOutc
 /// load. The old-path copy goes too, or the migration fallback would resurrect the stale session.
 /// **And commits an explicit Cleared record to the canonical authority** — the legacy-file sweep
 /// below only ever touches pre-DB8 candidates; on a build where `persistence::load`/`write_session`
-/// actually read/write the canonical store (DB8 or its host/ARM equivalent), that store is a
+/// actually read/write the canonical store (DB8 or its host equivalent), that store is a
 /// SEPARATE copy of the account token and roster, and clearing only the legacy files would leave a
 /// clean-looking sign-out that the canonical authority still hands back on the next boot.
 ///
@@ -5120,8 +5721,11 @@ pub struct Erasure {
 /// replace them with the defaults after the credentials themselves have already been cleared.
 pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
     let _io = io();
+    if memory_only::active() {
+        return memory_only::clear_locked(all_local, retry);
+    }
     let kept = retry.unwrap_or_else(|| Retained::of(&session_from_read(&read_live_locked())));
-    let native = cfg!(all(target_os = "linux", target_arch = "arm", not(feature = "hostsim"), not(any(test, feature = "test-support"))));
+    let native = storage_authority() == Authority::Helper;
     // File backends need a credential-free resource before the credential file disappears.
     let mut preference_failures = Vec::new();
     if !all_local && !native && !install_preferences::save(kept) {
@@ -5173,22 +5777,20 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
             // `auth_paths()` above only ever covered `paths::session_candidates()` — the legacy
             // sign-in file and its pre-relocation predecessor. The recognized migration source set
             // is bigger (`paths::session_migration_candidates()`, plus the pre-DB8 canonical JSON
-            // wrapper on ARM), and a candidate this sweep never visits is a live account token left
+            // wrapper where the helper is canonical), and a candidate this sweep never visits is a live account token left
             // on a rooted, world-readable install prefix after a sign-out that otherwise looked
             // clean. `cleanup_after_confirmed_clear` re-reads the authority to confirm it really is
             // Cleared before retiring anything, so this can only ever remove residue, never data a
             // concurrent re-login just wrote.
-            #[allow(unused_mut)] // only mutated on the ARM cfg arm below
             let mut outcome = clear_cleanup_outcome(persistence::cleanup_after_confirmed_clear());
             // Telemetry/consent's own legacy files are a SEPARATE candidate set from the session
             // auth-token sweep above (`persistence::cleanup_after_confirmed_clear` never touches
             // them — see `paths::telemetry_candidates` vs `paths::session_migration_candidates`).
-            // On ARM, `telemetry::persistence::forget_at` defers their removal to exactly this
-            // moment, once this canonical commit is confirmed durable (Copilot review on PR #105,
-            // finding 7; ported from `release/v0.6`'s `telemetry::cleanup_after_account_clear`,
-            // called here in that release).
-            #[cfg(all(target_os = "linux", target_arch = "arm", not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
-            if !ACCOUNT_CLEAR_CLEANUP.get().is_none_or(|sweep| sweep()) {
+            // Where the storage helper is canonical, `telemetry::persistence::forget_at` defers their
+            // removal to exactly this moment, once this canonical commit is confirmed durable
+            // (Copilot review on PR #105, finding 7; ported from `release/v0.6`'s
+            // `telemetry::cleanup_after_account_clear`, called here in that release).
+            if native && !ACCOUNT_CLEAR_CLEANUP.get().is_none_or(|sweep| sweep()) {
                 plx_base::eventlog::log(
                     "session: canonical clear is durable but a telemetry/consent legacy \
                      candidate could not be retired — it remains on disk and will be swept \
@@ -5234,7 +5836,7 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
         if let Some(bytes) = read_owned_regular(&path) {
             if let Ok(envelope) = serde_json::from_slice::<SecureEnvelope>(&bytes) {
                 if envelope.format == SECURE_FORMAT && envelope.version == 1 {
-                    plx_platform::tv::secure::remove(&envelope.sealed.backend, &envelope.sealed.key);
+                    plx_os::tv::secure::remove(&envelope.sealed.backend, &envelope.sealed.key);
                 }
             }
         }
@@ -5255,7 +5857,7 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
         if !reset { preference_failures.push("stored language preference could not be reset".into()); }
         preference_failures.extend(install_preferences::erase());
         if reset && preference_failures.is_empty() {
-            retained.language = plx_platform::i18n::Preference::System;
+            retained.language = plx_os::i18n::Preference::System;
             // The file backend's retained file is gone whole. Native ClearTenure keeps every other
             // public preference, and its Cleared state accepts the removal of `language` alone.
             if !native { retained.ui_resolution = UiResolution::Auto; }
@@ -5360,11 +5962,11 @@ fn retry_pending_revocation_removals_locked() -> bool {
             // Discard obsolete permission without touching the marker for a newer sign-out.
             true
         } else {
-            match plx_platform::storage::unlink(&marker) {
+            match plx_os::storage::unlink(&marker) {
                 Ok(()) => sync_retired_candidate_parent(&marker),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => sync_retired_candidate_parent(&marker),
                 // The same rule as `retire_session_candidate`: absence proven behind a refusal.
-                Err(error) => match plx_platform::storage::prove_absent_after_refused_unlink(&marker, error) {
+                Err(error) => match plx_os::storage::prove_absent_after_refused_unlink(&marker, error) {
                     Ok(()) => true,
                     Err(error) => {
                         plx_base::eventlog::log(&format!("session: revocation retirement failed errno={}",
@@ -5492,14 +6094,14 @@ fn sync_retired_candidate_parent(path: &std::path::Path) -> bool {
 /// lookup, and a neutralize open (no O_CREAT) answering ENOENT is the same proof. Only a name
 /// that exists, or cannot be looked at, stays a failure for the caller to retry.
 fn retire_session_candidate(path: &std::path::Path) -> bool {
-    let unlink = match plx_platform::storage::unlink(path) {
+    let unlink = match plx_os::storage::unlink(path) {
         Ok(()) => return sync_retired_candidate_parent(path),
         // May be the retry of our own unlink whose parent sync failed, so it syncs too.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return sync_retired_candidate_parent(path),
         Err(error) => error,
     };
     // A refusal changed nothing on disk, so absence proven behind it has nothing to flush.
-    let Err(unlink) = plx_platform::storage::prove_absent_after_refused_unlink(path, unlink) else { return true };
+    let Err(unlink) = plx_os::storage::prove_absent_after_refused_unlink(path, unlink) else { return true };
     match neutralize_session_candidate(path) {
         Ok(()) => true,
         // Opened without O_CREAT: the name vanished after the lookup above.
@@ -5687,10 +6289,15 @@ mod prefs_characterisation_tests;
 #[allow(dead_code)] // Stage B connects typed owner admission/completions.
 pub mod async_persistence;
 mod install_preferences;
+mod memory_only;
+#[cfg(test)]
+mod memory_only_tests;
 pub use install_preferences::Retained;
 pub mod prefs;
 #[cfg(test)]
 mod prefs_tests;
+#[cfg(test)]
+mod library_order_tests;
 #[cfg(test)]
 mod memory_tests;
 
@@ -5881,7 +6488,7 @@ mod ui_resolution_tests {
         let (public, protected) = split_canonical(&Session::default()).unwrap();
         let mut public = serde_json::to_value(&public).unwrap();
         public["preferences"]["ui_resolution"] = serde_json::json!("1080p");
-        let public: plx_platform::storage::state::PublicPayload = serde_json::from_value(public).unwrap();
+        let public: plx_os::storage::state::PublicPayload = serde_json::from_value(public).unwrap();
         assert_eq!(join_canonical(&public, &protected).unwrap().ui_resolution(), UiResolution::Auto);
     }
 
@@ -5889,10 +6496,10 @@ mod ui_resolution_tests {
     /// language, in the cached session `peek` serves and in the owned one a writer starts from.
     #[test]
     fn a_signed_out_read_carries_the_resolution_like_the_language() {
-        let kept = Retained { language: plx_platform::i18n::Preference::Be, ui_resolution: UiResolution::Sd540 };
+        let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Sd540 };
         for read in [ReadState::Cleared { kept }, ReadState::Locked { kept }] {
             for session in [session_from_read(&read), (*session_of(&read)).clone()] {
-                assert_eq!(session.language, plx_platform::i18n::Preference::Be);
+                assert_eq!(session.language, plx_os::i18n::Preference::Be);
                 assert_eq!(session.ui_resolution(), UiResolution::Sd540);
                 assert!(session.account_token.is_empty());
             }
@@ -5913,16 +6520,16 @@ mod ui_resolution_tests {
         redirect_candidates_for_test(Some(vec![dir.join("auth.json")]));
         let path = dir.join("auth.language.json");
         for (body, language, resolution) in [
-            (r#"{"version":1,"language":"be","ui_resolution":"8k"}"#, plx_platform::i18n::Preference::Be, UiResolution::Auto),
-            (r#"{"version":1,"language":"be","ui_resolution":"1080p"}"#, plx_platform::i18n::Preference::Be, UiResolution::Auto),
-            (r#"{"version":1,"language":"be"}"#, plx_platform::i18n::Preference::Be, UiResolution::Auto),
-            (r#"{"version":1,"language":"be","ui_resolution":"720p"}"#, plx_platform::i18n::Preference::Be, UiResolution::Hd720),
+            (r#"{"version":1,"language":"be","ui_resolution":"8k"}"#, plx_os::i18n::Preference::Be, UiResolution::Auto),
+            (r#"{"version":1,"language":"be","ui_resolution":"1080p"}"#, plx_os::i18n::Preference::Be, UiResolution::Auto),
+            (r#"{"version":1,"language":"be"}"#, plx_os::i18n::Preference::Be, UiResolution::Auto),
+            (r#"{"version":1,"language":"be","ui_resolution":"720p"}"#, plx_os::i18n::Preference::Be, UiResolution::Hd720),
         ] {
             std::fs::write(&path, body).unwrap();
             let loaded = install_preferences::load();
             assert_eq!(loaded, Some(Retained { language, ui_resolution: resolution }), "{body}");
         }
-        assert!(install_preferences::save(Retained { language: plx_platform::i18n::Preference::Be, ui_resolution: UiResolution::Auto }));
+        assert!(install_preferences::save(Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Auto }));
         assert!(!std::fs::read_to_string(&path).unwrap().contains("ui_resolution"), "Automatic is not written");
         redirect_candidates_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -6090,7 +6697,10 @@ mod audio_enhancements_tests {
                 .unwrap_or_else(|e| panic!("{}: {e}", manifest_path.display()));
             let manifest: serde_json::Value = serde_json::from_slice(&bytes)
                 .unwrap_or_else(|e| panic!("{}: {e}", manifest_path.display()));
-            let Some(committed) = manifest.pointer("/init/data/session/committed_credentials")
+            // A V6 recording nests the boot session under `session.boot` (`Initial::to_v6_value`).
+            let Some(committed) = manifest
+                .pointer("/init/data/session/committed_credentials")
+                .or_else(|| manifest.pointer("/init/data/session/boot/committed_credentials"))
             else {
                 continue;
             };
@@ -6139,7 +6749,7 @@ mod server_key_pin_tests {
         let _serial = plx_base::testlock::serial();
         let key = keypin::key_of("session-signed-in.invalid", 32400);
         let _scoped = keypin::Scoped::watch_machine("m-session-live", &key);
-        let language = plx_platform::i18n::Preference::En;
+        let language = plx_os::i18n::Preference::En;
         let live = || Cached::Settled(std::sync::Arc::new(ReadState::Ready {
             session: std::sync::Arc::new(Session::default()), plaintext: false, retry_canonical: false,
         }));
@@ -6307,17 +6917,17 @@ mod server_key_pin_tests {
 
     // ---- S2a: a refusal is learned from a facet-clean proof, counted, and applied at the threshold ----
 
-    fn dts6() -> plx_platform::devcaps::Facet {
-        plx_platform::devcaps::Facet::Audio { codec: "dca".into(), channels: 6 }
+    fn dts6() -> plx_os::devcaps::Facet {
+        plx_os::devcaps::Facet::Audio { codec: "dca".into(), channels: 6 }
     }
 
-    fn opus6() -> plx_platform::devcaps::Facet {
-        plx_platform::devcaps::Facet::Audio { codec: "opus".into(), channels: 6 }
+    fn opus6() -> plx_os::devcaps::Facet {
+        plx_os::devcaps::Facet::Audio { codec: "opus".into(), channels: 6 }
     }
 
     /// This thread's set: names its firmware and build, so it can record a refusal.
-    fn firmware_build(build: &str) -> plx_platform::devcaps::CapsGuard {
-        plx_platform::devcaps::firmware_on_this_thread_for_test("fw", build, plx_platform::devcaps::Caps::assumed())
+    fn firmware_build(build: &str) -> plx_os::devcaps::CapsGuard {
+        plx_os::devcaps::firmware_on_this_thread_for_test("fw", build, plx_os::devcaps::Caps::assumed())
     }
 
     fn row(codec: &str, channels: u32, build: &str, proofs: Option<u32>) -> NativeAudioRefusal {
@@ -6392,8 +7002,8 @@ mod server_key_pin_tests {
     }
 
     /// A set that announces Opus 5.1, so a recorded Opus refusal WOULD move `caps()` if anything wrote it.
-    fn opus_announcing_caps() -> plx_platform::devcaps::Caps {
-        plx_platform::devcaps::Caps { audio: "aac,ac3,eac3,opus".into(), ..plx_platform::devcaps::Caps::assumed() }
+    fn opus_announcing_caps() -> plx_os::devcaps::Caps {
+        plx_os::devcaps::Caps { audio: "aac,ac3,eac3,opus".into(), ..plx_os::devcaps::Caps::assumed() }
     }
 
     /// `devcaps` is write-once (#1047): a recorded refusal lands in the install's record and moves
@@ -6403,15 +7013,15 @@ mod server_key_pin_tests {
     fn caps_is_one_arc_across_a_recorded_refusal() {
         let _serial = plx_base::testlock::serial();
         let _session = test_support::TempSession::new("refusal-one-arc");
-        let _fw = plx_platform::devcaps::firmware_on_this_thread_for_test("fw", "B", opus_announcing_caps());
+        let _fw = plx_os::devcaps::firmware_on_this_thread_for_test("fw", "B", opus_announcing_caps());
         save(&test_support::signed_in());
-        let before = plx_platform::devcaps::caps();
+        let before = plx_os::devcaps::caps();
         assert!(before.audio_supports("opus", 6), "sanity: the set announces Opus 5.1");
         assert!(record_named_refusal(&opus6()));
         plx_base::storage_worker::drain_for_test();
         save(&peek());
         assert_eq!(peek().native_audio_refused().len(), 1, "the row is stored");
-        let after = plx_platform::devcaps::caps();
+        let after = plx_os::devcaps::caps();
         assert!(std::sync::Arc::ptr_eq(&before, &after), "the stored row moved caps(): opus ceiling {:?} -> {:?}", before.audio_channels.get("opus"), after.audio_channels.get("opus"));
     }
 
@@ -6466,7 +7076,7 @@ mod server_key_pin_tests {
             row("dts", 6, "B", Some(LEARNED_REFUSAL_PROOFS)),
             row("flac", 6, "B", Some(1)),
         ];
-        let refusal = |codec: &str| plx_platform::devcaps::Refusal { codec: codec.into(), channels: 6, build: "B".into() };
+        let refusal = |codec: &str| plx_os::devcaps::Refusal { codec: codec.into(), channels: 6, build: "B".into() };
         assert_eq!(session.applied_refusals(), [refusal("opus"), refusal("dts")]);
         assert!(Session::default().applied_refusals().is_empty());
     }
@@ -6475,7 +7085,7 @@ mod server_key_pin_tests {
     /// remove the whole codec. A named refusal keeps the unguarded behaviour.
     #[test]
     fn a_proof_of_unknown_width_is_not_stored() {
-        let unknown = plx_platform::devcaps::Facet::Audio { codec: "dts".into(), channels: 0 };
+        let unknown = plx_os::devcaps::Facet::Audio { codec: "dts".into(), channels: 0 };
         assert_eq!(NativeAudioRefusal::of_facet(&unknown, "fw", "B", Some(1)), None);
         assert!(NativeAudioRefusal::of_facet(&unknown, "fw", "B", None).is_some());
     }
@@ -6484,7 +7094,7 @@ mod server_key_pin_tests {
     /// attempt's alone, so the next play retries the raster once.
     #[test]
     fn a_video_facet_is_never_stored() {
-        let video = plx_platform::devcaps::Facet::Video { codec: "h264".into(), width: 3840, height: 2160 };
+        let video = plx_os::devcaps::Facet::Video { codec: "h264".into(), width: 3840, height: 2160 };
         assert_eq!(NativeAudioRefusal::of_facet(&video, "fw", "b", Some(1)), None);
         assert_eq!(NativeAudioRefusal::of_facet(&video, "fw", "b", None), None);
     }
@@ -6613,5 +7223,230 @@ mod server_key_pin_tests {
         plx_base::storage_worker::drain_for_test();
         let _ = peek();
         assert_eq!(plx_net::net::keypin::pin_for_test(&key), None, "the late probe did not repopulate it");
+    }
+}
+
+#[cfg(test)]
+mod screen_input_revision_tests {
+    use super::*;
+    #[test]
+    fn screen_input_revision_observes_cleared_defaults_without_a_visible_generation_change() {
+        let _serial = plx_base::testlock::serial();
+        let _session = test_support::TempSession::new("screen-revision-defaults");
+        install_cleared_for_test(UiResolution::Auto);
+        let before = screen_input_revision();
+        let visible = visible_generation();
+        install_cleared_for_test(UiResolution::Hd720);
+        assert_ne!(screen_input_revision().0, before.0);
+        assert_eq!(visible_generation(), visible);
+        assert_eq!(peek_settled().unwrap().ui_resolution(), UiResolution::Hd720);
+    }
+    #[test]
+    fn screen_input_revision_waits_for_the_cache_publication_lock() {
+        let _serial = plx_base::testlock::serial();
+        let _session = test_support::TempSession::new("screen-revision-lock");
+        let expected = screen_input_revision();
+        let cache = CACHE.lock().unwrap();
+        let (started, start) = std::sync::mpsc::channel();
+        let (answer, result) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            answer.send(screen_input_revision()).unwrap();
+        });
+        start.recv().unwrap();
+        assert!(matches!(result.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        drop(cache);
+        assert_eq!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), expected);
+        reader.join().unwrap();
+    }
+}
+
+/// Extract the Cloud PubSub credentials `(user_id, client_id, plex_tv_token)` purely from a
+/// [`Session`] snapshot (zero global reads).
+pub fn companion_pubsub_credentials(session: &Session) -> Option<(i64, String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let (user_id, token) = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (session.user.id, token)
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (admin_row.id, token)
+    };
+    Some((user_id, session.client_id.clone(), token.to_owned()))
+}
+
+/// Extract `(client_id, plex_tv_token)` for `POST https://plex.tv/devices/{clientId}`
+/// registration purely from a [`Session`] snapshot (zero global reads).
+///
+/// Uses the same seated-user / admin-only token selection discipline as
+/// [`companion_pubsub_credentials`], never falling back to `account_token` for non-admin
+/// managed profiles.
+pub fn companion_device_registration_credentials(session: &Session) -> Option<(String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let token = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let _admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    };
+    Some((session.client_id.clone(), token.to_owned()))
+}
+
+#[cfg(test)]
+mod companion_pubsub_credentials_tests {
+    use super::*;
+
+    fn home_user(id: i64, uuid: &str, admin: bool) -> HomeUserRef {
+        HomeUserRef {
+            id,
+            uuid: uuid.to_owned(),
+            title: uuid.to_owned(),
+            thumb: String::new(),
+            protected: false,
+            admin,
+            extensions: OpaqueExtensions::default(),
+        }
+    }
+
+    #[test]
+    fn seated_admin_uses_user_token_or_account_token_and_non_admin_never_falls_back() {
+        let mut s = Session::default();
+        s.client_id = "cid-1".into();
+        s.account_token = "acct-admin".into();
+        s.home_users = vec![
+            home_user(10, "admin-uuid", true),
+            home_user(20, "kid-uuid", false),
+        ];
+
+        // Seated admin without user.plex_tv_token falls back to account_token.
+        s.user.id = 10;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((10, "cid-1".into(), "acct-admin".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "acct-admin".into()))
+        );
+
+        // Seated non-admin with user.plex_tv_token uses its own token.
+        s.user.id = 20;
+        s.user.uuid = "kid-uuid".into();
+        s.user.plex_tv_token = Some("kid-tv-tok".into());
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((20, "cid-1".into(), "kid-tv-tok".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "kid-tv-tok".into()))
+        );
+
+        // Seated non-admin without user.plex_tv_token must NEVER fall back to account_token.
+        s.user.plex_tv_token = None;
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Seated user with uuid set and id == 0 must NEVER fall through to Case B admin row!
+        s.user.id = 0;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+    }
+
+    #[test]
+    fn unswitched_boot_selects_unique_positive_admin_and_rejects_ambiguous_or_dev_token() {
+        let mut s = Session::default();
+        s.client_id = "cid-2".into();
+        s.account_token = "acct-owner".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true), home_user(43, "guest-uuid", false)];
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((42, "cid-2".into(), "acct-owner".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-2".into(), "acct-owner".into()))
+        );
+
+        // Ambiguous multiple admin rows -> None
+        s.home_users.push(home_user(44, "admin-2", true));
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Dev-token boot (no home_users / no account_token) -> None
+        s.home_users.clear();
+        s.account_token.clear();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Missing client_id -> None
+        s.client_id.clear();
+        s.account_token = "acct".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true)];
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
     }
 }

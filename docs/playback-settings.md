@@ -1,11 +1,44 @@
 # Playback settings
 
-Settings has **Video & playback** and **Audio & subtitles** pages. The Video & playback
-settings (quality, Direct Play, subtitle size and position, next episode, Continue Watching
-and skip interval) are saved on this television, **per profile**: each Plex Home profile keeps
-its own picks, and a profile that has not chosen yet starts from the value the television held
-before profiles had their own. The page names the profile it shows ("Playback settings for
-Maya") and follows a profile switch (Settings itself closes on one). Settings is reached
+Settings has **Video & playback** and **Audio & subtitles** pages. **Video & playback** holds
+Video (quality, Direct Play, Dolby Vision, Playback engine), Player (skip interval, D-pad seeking, HDR overlay,
+intro and credits skip, Player HUD) and Up next (next episode, Continue Watching). Subtitle position,
+size, font and color live in the Style group of **Audio & subtitles**, on one **Subtitle style** page (its row there
+is **Style editor**, the name the player's menu gives it too): this app's own settings, kept per profile and
+never sent to the account. The page (also opened by the Style editor row of the player's Subtitles > Style menu,
+which pauses the playback first; that menu's own Size, Position, Color and Font pickers are the quick way,
+`docs/player-submenus.md`) fills the screen with a
+sample picture and draws a two-line sample subtitle over it exactly as the player draws a plain-text cue. At
+the top right stands a list panel, the shared menu (`ui::menu::Host::Page`): frosted live glass over the
+page's own picture, under the header `‹ SUBTITLE STYLE` (its back mark, like BACK, leaves the page). Its
+rows are steppers (`RowKind::Stepper`): **Position**, **Size**, **Font** and **Color**, then a **Preview**
+section with **Scene** (Auto, the default, shows the three bundled 1920x1080 pictures, Day, Night and Dusk,
+in turn through the shared `widgets::ArtCycle`, each held and then crossfaded into the next as the HUD preview
+cycles; or one of them held; or Neutral, a plain ground drawn in code, `theme::SUBTITLE_SAMPLE_GROUND`) and **Aspect** (16:9, 1.85:1, 2.00:1, 2.39:1, 4:3, the
+picture letterboxed or pillarboxed to it), which only change the picture and are never saved. Up and Down
+move between the rows; Left and Right step the focused row's value (a held key walks it), and OK steps a
+list (Font, Color, Scene, Aspect) forward; the sample follows at once. The focused row wears a `‹` and a `›`
+around its value, the one toward the end of a range dimmed.
+**Position** is the gap between the caption's last line and the screen's bottom edge, 10 to 420 px in
+10 px steps (the named Low, Middle and High are 100, 260 and 420); **Size** is the caption's px size,
+18 to 72 px in 2 px steps (the named Small to Huge are 28, 36, 45, 54 and 65 px); **Font** is Inter (the
+default), the television's own LG Display, or Arimo, a free font shipped with the app
+(`THIRD-PARTY-NOTICES.md` 2.3). A font that lacks the letters of the account's subtitle language says so
+in a note under the Font row ("No Arabic letters, shown in Noto"): the player draws those letters in the
+bundled Noto faces (`docs/ass-subtitles.md`). What LG Display draws is read from the set's own font file at
+boot, so a set sold with other letters in it is judged by its own file; when the file cannot be read nothing
+is said. A change to the four settings is saved as it is made (the page has no save button; BACK leaves), and a write that
+fails says so in a note under the four settings until the next one lands. **Subtitle color** is White (the
+default, the look of every earlier build), Yellow (a bright yellow for readability) or one of five grays
+that only dim the caption for HDR. A color
+(yellow) is the default color of text subtitles (SubRip, WebVTT and the other text codecs), so a
+cue's own inline colors still win (except an explicit white `<font color="#ffffff">`, which many SubRip files
+wrap every cue in: that is the file's default ink spelled out, so the pick still applies); styled ASS/SSA scripts keep their own colors, except that text in a style whose color is pure white (the default ink) follows the pick (signs drawn in white too), and picture subtitles (PGS, VobSub) never take a color, only a gray dims them. The style page has no subtitle on screen to judge, so it offers every color; the player's Subtitles menu, which knows the active track, says on its Style page and dims in its Color picker what that track does not take (the stored pick stays). The dark outline stays under every color. These settings are saved on this television, **per profile**: each
+Plex Home profile keeps its own picks, and a profile that has not chosen yet starts from the value
+the television held before profiles had their own. The page follows a profile switch (Settings itself closes on one). Each row states its own
+explanation beside the table; the page's fallback sentence ("Playback settings for Maya.", naming
+the seated profile) shows only while the Player HUD row, or another row with no sentence of its
+own, has focus, or while nobody is seated. Settings is reached
 through a profile, so a normal session always has one seated; where none is (a developer-token
 run or a controlled replay; `Seat` in `plex/session.rs` lists the unseated states) the rows show
 those starting values read-only, with the line "Choose a profile to change this", because
@@ -28,12 +61,47 @@ Entering Force requires an explicit acknowledgement, initially focused on Cancel
 names missing sound, incorrect pictures, freezes, crashes and the possibility that the app
 cannot recover gracefully. It instructs the user to enable Force only if they know how to
 restart the app and return to Auto. An enabled-state warning remains visible in Settings
-(on the Video & playback page the explanation names the profile, "Playback settings for Maya.",
-and the warning follows it in the same paragraph);
-the quality controls explain that the saved quality is overridden. Returning to Auto or
+(on the Video & playback page the warning follows the page's fallback sentence in the same
+paragraph); while Force is on, Default quality reads "Overridden" and its sentence says the saved
+quality is overridden. Returning to Auto or
 Disabled needs no confirmation.
 
-Audio passthrough remains the television's Digital Sound Output setting.
+Audio passthrough remains the television's Digital Sound Output setting; if Atmos or E-AC3 audio
+comes out slow or deep on a soundbar, see [the troubleshooting note](troubleshooting.md#audio-is-slow-deep-or-drifting-out-of-sync-on-a-soundbar).
+
+## Playback engine
+
+**Playback engine** (Video group) chooses which engine fetches and decodes direct-play videos, per
+profile: **Standard** (the default) is this app's own player, which feeds the stream to the TV;
+**Experimental** is an opt-in that hands the file's URL to the TV's own media pipeline (the URI engine,
+`docs/uri-first-migration.md`). This app's own player screen and controls stay in both: only fetching
+and decoding move. The opt-in is the viewer's own qualification of a URI source for that profile only:
+nobody who has not turned it on is routed to URI, and the row is visible to everyone in every shipped
+language.
+
+With Experimental on, only a direct play of the original file can go to the TV's pipeline, and only
+one Standard would itself direct-play on this television. Standard's own verdicts decide that
+(`StandardDirectPlay`, carried on `OriginalRequest`): a video whose codec or size the set cannot show,
+a Dolby Vision file the set and the Dolby Vision setting refuse (a Profile 5 file on a set without Dolby
+Vision, with the setting on Auto), an audio track the set's own decoder cannot play (also one this
+app would decode itself) and a container Standard has the server remux (anything but .mkv, .mp4 and .m4v)
+stay in Standard, where the server converts what the TV cannot show or play. The TV's pipeline would play
+such a file with wrong colours or no sound and report no failure, so the handoff to Standard would never
+fire. Those are Standard's verdicts and no more: the server's own decision is not one of them, because the
+URI offer is made before the server is asked, so a file that clears these checks but that the server would
+still convert can go to the TV's pipeline. A video your Plex server converts (remux, transcode or HLS), any file
+that carries a subtitle stream (whether or not a subtitle is switched on) or a burned or client-drawn
+subtitle, a trailer preview, a non-1x speed, a relay link and Auto quality away from the LAN also still
+play in Standard. On webOS 5+, originals with multiple audio tracks also stay in Standard
+because the TV service can order tracks differently from Plex. Which sets reach the TV's pipeline at all
+is decided per firmware major: webOS 4.x through ACB, and firmware majors 5 to 10 (every release of each) through the TV's exported window (the PRODUCT runs are
+the 5.6.2 and the 9.2.4 / 10.3.1 rows of `docs/uri-mode.md`, for majors 5 and 10; majors 6, 7, 8 and 9 are admitted as bracketed by them, with no tester run); every other major (11 and up) plays Standard until `EXPORTED_STRATA` admits it under the rule in `docs/uri-mode.md`. An Experimental failure takes at most one handoff per play: the video restarts in Standard
+(`route::backend_policy`). On webOS 4.x the Experimental engine binds the screen through ACB and waits for each
+release's completion callback before the next title; when that never arrives the plane stays
+quarantined until the app restarts, the next title's Experimental bind is refused and that title takes the
+handoff to Standard. When a play stays on Standard with Experimental on, the event log names the reason
+in one line, `uri: original declined (<reason>)` (`docs/uri-mode.md`, "Why a play stayed in Standard"); that line
+is local and nothing about this setting is sent to telemetry or diagnostics.
 
 ## Plex account preferences
 
@@ -111,10 +179,15 @@ Host tests cannot establish DTS sound, synchronization, resource allocation or D
 acceptance. Those require the synthetic DTS fixture and server-backed playback on the television.
 A muted device run proves pipeline behavior, not audible output.
 
-Auto keeps the measured DTS channel ceiling: DTS-HD sources reporting more channels than that
-ceiling (including 7.1 on the six-channel dev set), or no usable channel count, still convert on
-the server. Stripping an HD extension alone does not prove the remaining core fits the decoder;
-this change does not advertise all DTS-HD streams as directly playable. PMS reports DTS as
+Auto holds a DTS track's CORE to the measured DTS channel ceiling: the pipeline is fed the core
+alone (the demuxer strips an HD or ES extension), and a DTS core is 5.1 at most, so on a set whose
+DTS row allows six channels a 7.1 DTS-HD MA plays as its 5.1 core in Auto as it does under Force
+(issue #1537, an LG B9 on webOS 4.10.2; `devcaps::DTS_CORE_CHANNELS`), and the direct-play ask's
+profile states that row's `dca` bound as 8 (`devcaps::profile_audio_channels`) so the server agrees.
+The TV's own player reads a stream whole, so the Experimental engine's original and an encoder
+session's profile keep the row's bound on the track's own layout (`Caps::audio_layout_supports`):
+a 7.1 DTS-HD MA stays in Standard there. A row narrower than the core (a learned stereo ceiling), or
+no usable channel count, still converts on the server. PMS reports DTS as
 `dca`; Auto and Force treat it as `dts`, and the profile sends `dca`. Force skips the channel
 ceiling for DTS and, where the device table lists no DTS decoder (webOS 10+) or the install learned that
 the set's decoder refuses a layout, decodes the DTS core of a track with one or two channels in the app instead
@@ -156,28 +229,40 @@ PMS propagation measurement is still outstanding.
 
 ## Intro and credits skipping
 
-Requested in [discussion #826](https://github.com/GLinnik21/plx-native/discussions/826).
+Requested in [discussion #826](https://github.com/plyn-tv/plyn/discussions/826).
 
 Playback settings offers **Skip intros** and **Skip credits** separately for a viewer whose
 Plex account feature list grants the corresponding capability. These are per-profile choices:
 **Manual** is the default, **Disabled** hides the skip button, and **Automatic** offers a
-**Watch Intro** or **Watch Credits** button with a five-second countdown fill. Where the existing
-player offers **Watch Credits + Next Episode**, both controls stay available and the five-second
-fill appears on Next Episode. Watch Credits cancels that countdown while leaving Next Episode
-available to press. BACK dismisses the offer; choosing a standalone Watch button dismisses its
-single-button offer too.
+pair of buttons with a five-second countdown fill, and both timed prompts follow one rule: the
+**filled** button is the action the countdown will perform, pressing it performs it now, and the
+unfilled **Watch** button to its left cancels the countdown. For an intro that is **Watch Intro** +
+**Skip Intro** (filled); for credits with a mid-item marker **Watch Credits** + **Skip Credits**; where the
+existing player offers the next episode, **Watch Credits** + **Next Episode** (filled). Initial focus is the filled
+button. Watch cancels the countdown, and for the pair leaves Next Episode available to press. BACK dismisses the
+offer; choosing the Watch button of any Automatic skip prompt dismisses that offer too.
 
 Only time with an actionable, presented Watch button and advancing playback counts. Pause,
 buffering freeze the remaining opportunity. The pair retains its existing cancellation behavior:
-moving away from Next Episode or opening a panel cancels its countdown. A panel covering a
-standalone Watch button freezes its countdown. Seeking or leaving the
+moving away from Next Episode or opening a panel cancels its countdown. Moving the ring to the Watch button of
+any Automatic skip prompt cancels its countdown; a panel covering it freezes its countdown. Seeking or leaving the
 marker resets it. Intro and intermediate credits expiry seek to the marker end; final credits
 use the existing playback-finished path, respecting the Next episode preference. Automatic final
-credits use five presented seconds on the Up Next controls wherever that pair is available; other
-final-credits offers keep their standalone Watch control. Disabled and Manual retain
+credits use five presented seconds on the Up Next controls wherever that pair is available; the
+other final-credits offers (no queued successor, or Next episode set to After credits or Off) are the
+same Watch + filled Skip pair as an intro: no Automatic skip prompt has a standalone Watch control. Disabled and Manual retain
 Next episode's independent policy, and synthetic end-of-item tails never auto-skip.
 
-The app checks the **viewer’s** `intro-markers` and `credits-markers` grants; a shared server
-owner's subscription is not evidence of viewer eligibility. An unavailable, expired or denied
-grant hides the new settings and uses the existing manual controls. Saved choices remain intact.
+The app checks the **viewer’s** `intro-markers` and `credits-markers` grants, and `pass` in the same
+viewer-credential list (the Plex Pass plex.tv reports for the viewer) grants both; a shared server
+owner's subscription is not evidence of viewer eligibility. **One exception, by the owner's
+decision (2026-11-11):** a seated Plex Home profile that is not the administrator (a managed
+profile) has no Plex Pass of its own, so when its own list leaves either grant out, its Home
+administrator's feature list is read as well and what it grants is added; the administrator's
+`pass` therefore covers the household's profiles. Nothing else about the household's account is
+used. A seat with neither stored `marker_grants` nor a live answer yet, or whose latest landed
+answer lacks the grant, hides the new settings and uses the existing manual controls; a returning
+seat starts from its persisted `marker_grants` as soon as it is seated (which immediately initiates a
+fresh plex.tv check), and a stale answer or failed re-read keeps the last settled grants, so a row
+never drops away while the viewer sits on it. Saved choices remain intact.
 No Plex viewing-history write is needed to change these local settings.
