@@ -114,6 +114,9 @@ pub enum PickerKind {
     CreditsSkip = 19,
     /// Whether Plex Companion remote-control listeners and remote commands are enabled.
     RemoteControl = 20,
+    /// How long without a press before a TV episode is stopped or let finish and Up Next stops
+    /// advancing on its own (Off / 1 / 2 / 3 hours).
+    PassoutProtection = 21,
 }
 
 impl SettingsPage {
@@ -187,7 +190,7 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub fn parent(self) -> SettingsPage {
         match self {
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RemoteControl => SettingsPage::Playback,
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::PassoutProtection | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RemoteControl => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles => SettingsPage::AudioSubtitles,
             PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }

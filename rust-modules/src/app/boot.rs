@@ -1532,6 +1532,7 @@ pub(crate) unsafe fn construct(
         home_one_poster,
         platform,
         last_input,
+        passout_noted: false,
         loop_t,
         iters_ct,
         loop_shown,

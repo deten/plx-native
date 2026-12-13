@@ -19,6 +19,7 @@ fn press(app: &mut App, req: PlayerReq) {
         &mut app.repause_at,
         vec![req],
         0,
+        app.last_input,
         &mut app.refresh_hubs,
         &mut app.pages,
         &mut app.runtime.bridge(&mut app.bridge),
@@ -98,6 +99,7 @@ fn skip_intro_and_auto_skip_seek_through_the_room() {
         &mut app.refresh_hubs,
         &mut app.pages,
         &mut app.runtime.bridge(&mut app.bridge),
+        Advance::Pressed,
     );
     assert!(!finished);
     assert_eq!(presses_the_room_got(&mut app), 1);
@@ -178,6 +180,7 @@ fn a_guest_without_control_has_skip_intro_and_auto_skip_off() {
             &mut app.refresh_hubs,
             &mut app.pages,
             &mut app.runtime.bridge(&mut app.bridge),
+            Advance::automatic(0, app.last_input),
         );
         assert_eq!(presses_the_room_got(&mut app), reaches_the_room, "{control}");
     }

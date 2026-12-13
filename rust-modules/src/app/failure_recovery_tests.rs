@@ -74,7 +74,7 @@ fn press(app: &mut App, req: PlayerReq) -> Seen {
     let publishes = route::publishes_for_test::<DirectPlayModePref>();
     let damage = app.pages.present.page_damage_epoch();
     crate::app::playback::player_requests(
-        &mut app.player, &mut app.adapters.player, &mut app.repause_at, vec![req], 0,
+        &mut app.player, &mut app.adapters.player, &mut app.repause_at, vec![req], 0, app.last_input,
         &mut app.refresh_hubs, &mut app.pages, &mut app.runtime.bridge(&mut app.bridge),
     );
     seen(app, publishes, damage)

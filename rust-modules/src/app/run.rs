@@ -263,7 +263,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         // The container runs its frame: the pending navigation's commit (at `PageDip`'s floor),
         // then the owned screens' inputs, ticks, timers and effects. `app/bridge.rs` is the seam.
         let App { runtime, bridge: retained, rec, player, adapters, menu_play_await,
-            repause_at, refresh_hubs, ptr, boot_initial, theme_music, pages, inputs, running, .. } = &mut *app;
+            repause_at, refresh_hubs, ptr, boot_initial, theme_music, pages, inputs, running, last_input, .. } = &mut *app;
         let mut bridge = runtime.bridge(retained);
         let supplied = match rec.replay_results(|id| bridge.recorded_client(id)) {
             Ok(results) => results,
@@ -282,7 +282,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
             adapters, menu_play_await,
             playback: &mut super::playback::LivePlaybackResources,
             repause_at, refresh_hubs, ptr,
-            rec, boot_initial, theme_music };
+            rec, boot_initial, theme_music, last_input: *last_input };
         let (_word, tree_report) = if let Some(results) = supplied {
             let mut stores = std::collections::BTreeSet::new();
             for (address, _) in &results {
@@ -622,7 +622,7 @@ fn publish_resources(app: &mut App, fr: &mut Frame) {
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
                 ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
-                theme_music: &mut app.theme_music },
+                theme_music: &mut app.theme_music, last_input: app.last_input },
             fr.now, &mut report);
         fr.underlay_moving |= report.underlay_moving;
     }
@@ -2543,6 +2543,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                 &mut app.refresh_hubs,
                 &mut app.pages,
                 &mut app.runtime.bridge(&mut app.bridge),
+                super::playback::Advance::automatic(fr.now, app.last_input),
             );
             // dev: REPLAY AFTER COMPLETION (#46) — `crate::dev::scenarios::maybe_replay_after_eos`.
             // `finish_playback`'s return, not `app.route()`: `exit_player`'s `PopTo` only PARKS
@@ -2573,20 +2574,44 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             super::playback::retire_outgoing_ephemerals(prior, None);
         }
         // Up Next countdown elapsed → start the queued episode on its own. Beside the EOS
-        // handoff so the whole auto-advance chain reads in one place.
+        // handoff so the whole auto-advance chain reads in one place. Both are the player's own
+        // advances, so both carry the time since the viewer's last press (`app.last_input`) for
+        // Passout protection to judge (`playback::passout_holds_back`).
         if playback_may_run(app)
             && matches!(fr.ctrl, plx_appkit::player_hud::ControlSlot::UpNext(_))
             && super::bridge::player(&app.pages).is_some_and(|p| p.up_next.expired(fr.now))
         {
-            if !play_up_next(&mut app.player.session,
+            super::playback::countdown_elapsed(&mut app.player,
                 &mut app.adapters.player,
-                HUD_LINGER_MS,
+                &mut app.repause_at,
+                &mut app.refresh_hubs,
                 &mut app.pages,
                 &mut app.runtime.bridge(&mut app.bridge),
-            ) {
-                super::bridge::send_player_message(&mut app.pages,
-                    plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
-            }
+                super::playback::Advance::automatic(fr.now, app.last_input),
+            );
+        }
+        // Passout protection's watch over the episode playing (`playback::passout_watch`): once
+        // nobody has pressed anything for the chosen limit, a long stretch left stops the episode
+        // now, as Back does, and a short one plays to the end that the two advances above then hold
+        // back. After them, so a frame that already left the player (its attempt stopped) is not
+        // asked again, and only over a running attempt (either backend) on the player page, not a
+        // preview's or an end's.
+        if playback_may_run(app)
+            && app.adapters.player.playback_needs_teardown(&app.player.session)
+            && super::bridge::player(&app.pages).is_some()
+            && !plx_media::route::is_preview(&app.player.session)
+            && plx_media::player::ended(&app.player.session) != Some(true)
+        {
+            let is_episode = app.runtime.metadata_view().now_playing().is_some_and(|n| n.is_real_episode);
+            super::playback::passout_watch(&mut app.player,
+                &mut app.adapters.player,
+                &mut app.repause_at,
+                &mut app.refresh_hubs,
+                &mut app.pages,
+                is_episode,
+                super::playback::idle_ms(fr.now, app.last_input),
+                &mut app.passout_noted,
+            );
         }
         // The return hold (`playback::ReturnHold`): armed for an exit that reported a stop, ended
         // by a fresh key press or click. That press is NOT delivered this frame: the page that
@@ -4948,6 +4973,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             home_one_poster: false,
             platform,
             last_input: Default::default(),
+            passout_noted: false,
             loop_t: Default::default(),
             iters_ct: Default::default(),
             loop_shown: Default::default(),
@@ -8356,7 +8382,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
                 ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
-                theme_music: &mut app.theme_music },
+                theme_music: &mut app.theme_music, last_input: app.last_input },
             32, &mut report);
         assert_eq!(app.pages.frame_index(), turn, "continuation is not another frame");
         assert!(report.steps_post <= plx_ui::dispatch::MAX_STEPS_POST);
@@ -8430,7 +8456,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                         playback: &mut super::playback::LivePlaybackResources,
                         repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
                         ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
-                        theme_music: &mut app.theme_music },
+                        theme_music: &mut app.theme_music, last_input: app.last_input },
                     now, &mut report, &mut passive);
                 assert_eq!((passive.ticks, passive.focus, passive.states, passive.presents, passive.done), (1,1,1,1,1),
                     "the passive caller survives owned recording and the POST continuation");
@@ -8586,7 +8612,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs,
                 ptr: &mut app.ptr, rec: &mut app.rec, boot_initial: &mut app.boot_initial,
-                theme_music: &mut app.theme_music },
+                theme_music: &mut app.theme_music, last_input: app.last_input },
             32, &mut report);
         assert_eq!(report.steps_post, plx_ui::dispatch::MAX_STEPS_POST);
         assert_eq!(super::super::bridge::player(&app.pages).unwrap().hud.until,
@@ -8606,7 +8632,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
         frame(&mut app, 16);
         let before = super::super::bridge::player(&app.pages).unwrap().hud.until;
         player_requests(&mut app.player, &mut app.adapters.player, &mut app.repause_at,
-            vec![plx_screens::registry::PlayerReq::ExtendHud(5000)], 1_000_000,
+            vec![plx_screens::registry::PlayerReq::ExtendHud(5000)], 1_000_000, app.last_input,
             &mut app.refresh_hubs, &mut app.pages, &mut app.runtime.bridge(&mut app.bridge));
         assert_eq!(super::super::bridge::player(&app.pages).unwrap().hud.until, before);
         frame(&mut app, 32);
@@ -11129,7 +11155,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
 
         player_requests(
             &mut rig.app.player, &mut rig.app.adapters.player, &mut rig.app.repause_at,
-            vec![plx_screens::registry::PlayerReq::Exit], fr.now, &mut rig.app.refresh_hubs,
+            vec![plx_screens::registry::PlayerReq::Exit], fr.now, rig.app.last_input, &mut rig.app.refresh_hubs,
             &mut rig.app.pages, &mut rig.app.runtime.bridge(&mut rig.app.bridge),
         );
         frame(&mut rig.app, 48);
@@ -11169,6 +11195,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             &mut rig.app.repause_at,
             vec![plx_screens::registry::PlayerReq::Recover(plx_media::player::Recovery::RetrySame)],
             fr.now,
+            rig.app.last_input,
             &mut rig.app.refresh_hubs,
             &mut rig.app.pages,
             &mut rig.app.runtime.bridge(&mut rig.app.bridge),
@@ -11247,6 +11274,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             &mut rig.app.repause_at,
             vec![plx_screens::registry::PlayerReq::Exit],
             fr.now,
+            rig.app.last_input,
             &mut rig.app.refresh_hubs,
             &mut rig.app.pages,
             &mut rig.app.runtime.bridge(&mut rig.app.bridge),
@@ -13790,6 +13818,505 @@ pub(in crate::app) mod lifecycle_regression_tests {
                 assert!(app.inputs.is_empty());
             });
         }
+    }
+
+    // ---- Passout protection: the player's own advances stop after a long stretch without a press --
+
+    /// Puts Passout protection back whatever the test did.
+    struct PassoutGuard(plx_plex::plex::session::PassoutProtection);
+    impl PassoutGuard {
+        fn set(protection: plx_plex::plex::session::PassoutProtection) -> Self {
+            let prior = plx_media::route::passout_protection();
+            plx_media::route::restore_passout_protection(protection);
+            Self(prior)
+        }
+    }
+    impl Drop for PassoutGuard {
+        fn drop(&mut self) {
+            plx_media::route::restore_passout_protection(self.0);
+        }
+    }
+
+    const HOUR_MS: u32 = 3_600_000;
+
+    /// The event log lines `f` wrote on this thread.
+    fn logged_lines(f: impl FnOnce()) -> String {
+        plx_base::eventlog::with_private_log(|| {
+            f();
+            std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default()
+        })
+    }
+
+    /// **Passout protection at the countdown.** The rig of
+    /// `countdown_requests_the_successor_from_inside_the_credits`, with the last press an hour
+    /// before the countdown runs out under a one-hour limit: nothing is requested, the episode ends
+    /// and the player is left as under Next episode: Off, and the event log says why in one line.
+    #[test]
+    fn passout_protection_ends_the_episode_at_the_countdown_instead_of_advancing() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_ends_the_episode_at_the_countdown_instead_of_advancing: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let lines = logged_lines(|| {
+            let mut t = playing_inside_final_credits(&mut rig);
+            assert!(matches!(
+                Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view()).ctrl,
+                plx_appkit::player_hud::ControlSlot::UpNext(_)
+            ), "premise: the Up Next tile is counting down");
+            rig.hold_answers();
+            t += plx_appkit::up_next::COUNTDOWN_MS;
+            // `step` runs its frame 16 ms on: the last press is an hour before that frame.
+            rig.app.last_input = t.wrapping_add(16).wrapping_sub(HOUR_MS);
+            step(&mut rig.app, &mut t, vec![]);
+            assert!(!plx_media::route::play_pending(), "an hour without a press must not start the successor");
+            settle(&mut rig.app, &mut t);
+            assert!(super::super::bridge::player(&rig.app.pages).is_none(), "the player was left");
+        });
+        assert_eq!(
+            lines.lines().filter(|l| l.contains("up next: passout")).count(), 1,
+            "one passout line:\n{lines}",
+        );
+        assert!(
+            lines.lines().any(|l| l.contains("up next: passout after 60m idle (limit 1h), not advancing")),
+            "the passout line names the idle time and the limit:\n{lines}",
+        );
+    }
+
+    /// The same rig and limit with the last press a minute inside the hour: the countdown starts the
+    /// successor as it always has.
+    #[test]
+    fn a_press_inside_the_passout_limit_lets_the_countdown_advance() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_press_inside_the_passout_limit_lets_the_countdown_advance: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let mut t = playing_inside_final_credits(&mut rig);
+        rig.hold_answers();
+        t += plx_appkit::up_next::COUNTDOWN_MS;
+        rig.app.last_input = t.wrapping_add(16).wrapping_sub(HOUR_MS - 60_000);
+        step(&mut rig.app, &mut t, vec![]);
+        assert!(plx_media::route::play_pending(), "inside the limit the countdown requests the successor");
+    }
+
+    /// **Off never holds anything back**: five hours without a press, and the countdown still starts
+    /// the successor.
+    #[test]
+    fn passout_protection_off_lets_the_countdown_advance_after_any_idle_time() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_off_lets_the_countdown_advance_after_any_idle_time: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Off);
+        let mut t = playing_inside_final_credits(&mut rig);
+        rig.hold_answers();
+        t += plx_appkit::up_next::COUNTDOWN_MS;
+        rig.app.last_input = t.wrapping_add(16).wrapping_sub(5 * HOUR_MS);
+        let lines = logged_lines(|| step(&mut rig.app, &mut t, vec![]));
+        assert!(plx_media::route::play_pending(), "Off: the countdown requests the successor");
+        assert!(!lines.contains("passout"), "Off logs nothing:\n{lines}");
+    }
+
+    /// **A pressed Next Episode always advances**, even after five hours without any other press
+    /// under a one-hour limit: only the player's own advances are held back.
+    #[test]
+    fn a_next_episode_press_advances_after_any_idle_time() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_next_episode_press_advances_after_any_idle_time: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let t = playing_inside_final_credits(&mut rig);
+        let slot = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view()).ctrl;
+        assert!(matches!(slot, plx_appkit::player_hud::ControlSlot::UpNext(_)), "premise: the Up Next tile is up");
+        rig.app.last_input = t.wrapping_sub(5 * HOUR_MS);
+        rig.hold_answers();
+        let app = &mut rig.app;
+        super::super::playback::activate_ctrl_row(
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            slot,
+            &mut app.refresh_hubs,
+            plx_appkit::up_next::BTN_NEXT,
+            &mut app.pages,
+            &mut app.runtime.bridge(&mut app.bridge),
+        );
+        assert!(plx_media::route::play_pending(), "Next Episode starts the successor");
+    }
+
+    /// **A countdown held back by Passout protection finishes the episode it ends**, as Up Next
+    /// would have on leaving for the next one: the stop at 30 s of 60 s marks it watched.
+    #[test]
+    fn a_countdown_held_back_by_passout_protection_scrobbles_the_episode_it_ends() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_countdown_held_back_by_passout_protection_scrobbles_the_episode_it_ends: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 30_000);
+        let mut fr = rig.expire_countdown_on_mounted_player();
+        rig.app.last_input = fr.now.wrapping_sub(2 * HOUR_MS);
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+        assert!(!plx_media::route::play_pending(), "the countdown requested nothing");
+
+        let (stopped, scrobbled) = e1_stop_requests(&rig);
+        let stopped = stopped.expect("E1's `stopped` report reached the server");
+        assert!(
+            scrobbled.is_some_and(|s| s > stopped),
+            "E1 is marked watched after its `stopped` report: {:?}",
+            rig.requests.lock().unwrap(),
+        );
+    }
+
+    /// **Passout protection at the end of the stream** (Next episode: After credits, so the end is
+    /// the advance): two hours without a press under a one-hour limit leaves the player for the
+    /// page the session was launched from, exactly as Off does, with nothing requested.
+    #[test]
+    fn passout_protection_at_the_end_of_an_episode_returns_to_the_detail_page() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving(true) else {
+            eprintln!("SKIPPED passout_protection_at_the_end_of_an_episode_returns_to_the_detail_page: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::AfterCredits);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        super::super::bridge::open_detail(&mut rig.app.pages, &mut rig.app.runtime.bridge(&mut rig.app.bridge), rig.sid, "1", None, None);
+        settle(&mut rig.app, &mut t);
+        let origin = play_with_a_landing_inside_the_dip(&mut rig, &mut t);
+        assert!(plx_media::route::up_next(&rig.app.player.session).is_some(), "premise: a successor is queued");
+        let lines = logged_lines(|| {
+            end_the_stream(&mut rig.app, &mut t);
+            rig.app.last_input = t.wrapping_sub(2 * HOUR_MS);
+            settle(&mut rig.app, &mut t);
+        });
+        assert!(!plx_media::route::play_pending(), "passout must not request the successor");
+        assert!(
+            rig.app.route().same_instance(&detail_arg(rig.sid)),
+            "end of stream landed on {:?}, not the detail page",
+            rig.app.route().id(),
+        );
+        assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(origin));
+        assert!(
+            lines.lines().any(|l| l.contains("up next: passout after 120m idle (limit 1h), not advancing")),
+            "the passout line:\n{lines}",
+        );
+    }
+
+    /// **A key press resets the clock.** The rig of
+    /// `after_credits_requests_no_successor_until_the_stream_ends`, two hours without a press under
+    /// a one-hour limit, then one real key press through the loop's own input ingest: the end of
+    /// the stream plays the next episode as it always has.
+    #[test]
+    fn a_key_press_resets_the_passout_clock_and_the_end_of_the_stream_advances() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_key_press_resets_the_passout_clock_and_the_end_of_the_stream_advances: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::AfterCredits);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let mut t = playing_inside_final_credits(&mut rig);
+        t += 1_000;
+        rig.app.last_input = t.wrapping_sub(2 * HOUR_MS);
+        clock::set_replay(t);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        fr.now = t;
+        rig.app.ev = encode_key(crate::app::events::host_flavor(), plx_ui::consts::SDLK_DOWN, 0, true);
+        event(&mut rig.app, &mut fr, SDL_KEYDOWN);
+        assert_eq!(rig.app.last_input, t, "the press stamped the idle clock");
+
+        deliver_stream_end(&mut rig.app.player.session);
+        fr.now = t + 16;
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+        assert!(plx_media::route::play_pending(), "the end of the stream plays the next episode");
+    }
+
+    // ---- Passout protection's watch over a playing episode: stop a long stretch, finish a short one --
+
+    const MINUTE_MS: i64 = 60_000;
+
+    /// The Info card's descriptor for what plays: a real episode, or (`episode: false`) a movie.
+    fn now_playing_for_passout(app: &mut App, episode: bool) {
+        assert!(app.runtime.bridge(&mut app.bridge).metadata_run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(plx_data::metadata::NowPlaying {
+            is_episode: episode,
+            is_real_episode: episode,
+            is_movie: !episode,
+            title: "Show".into(),
+            ep_title: if episode { "First".into() } else { String::new() },
+            season: i64::from(episode),
+            index: i64::from(episode),
+            summary: String::new(),
+            year: 0,
+            dur_ms: 0,
+            rating: String::new(),
+            thumb: String::new(),
+            detail_rk: "1".into(),
+        }))));
+    }
+
+    /// The live Engine's length and playhead, in minutes: the Feed's own clock (which the pump
+    /// reads back each frame) and the attempt's readout the watch reads.
+    fn passout_playhead(rig: &mut Rig, duration_min: i64, position_min: i64) {
+        plx_play_feed::shared::FEED_SHARED.duration_ns.store(duration_min * MINUTE_MS * 1_000_000, Ordering::Relaxed);
+        plx_play_feed::shared::FEED_SHARED.playpos_ns.store(position_min * MINUTE_MS * 1_000_000, Ordering::Relaxed);
+        publish_feed_fixture_facts(&mut rig.app.player.session, |facts| {
+            facts.duration_ns = Some(duration_min * MINUTE_MS * 1_000_000);
+            facts.position_ns = Some(position_min * MINUTE_MS * 1_000_000);
+        });
+    }
+
+    /// One playback tick at `now`, the last press `idle` before it.
+    fn passout_tick(rig: &mut Rig, now: u32, idle: u32) {
+        rig.app.last_input = now.wrapping_sub(idle);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        fr.now = now;
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+    }
+
+    /// **Thirty-five minutes left when the limit is reached: the episode stops now**, exactly as
+    /// Back would. A real Engine over a 45-minute episode at 10 minutes, two hours without a press
+    /// under a one-hour limit: the player is left, the stop reports the playhead (the resume point)
+    /// and the episode is not marked watched, nothing is requested, and one line says why.
+    #[test]
+    fn passout_protection_stops_a_long_episode_at_once_keeping_its_resume_point() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_stops_a_long_episode_at_once_keeping_its_resume_point: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 10 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 10);
+        now_playing_for_passout(&mut rig.app, true);
+        assert!(super::super::bridge::player(&rig.app.pages).is_some(), "premise: the player is up");
+        let lines = logged_lines(|| passout_tick(&mut rig, 5_000, 2 * HOUR_MS));
+        assert!(!rig.app.adapters.player.is_live(), "the episode was stopped");
+        assert!(rig.app.refresh_hubs, "the exit ritual ran (it arms the hub refresh)");
+        assert!(!plx_media::route::play_pending(), "nothing is requested");
+        let mut t = 5_000;
+        settle(&mut rig.app, &mut t);
+        assert!(super::super::bridge::player(&rig.app.pages).is_none(), "the player was left");
+
+        let (stopped, scrobbled) = e1_stop_requests(&rig);
+        let stopped = stopped.expect("E1's `stopped` report reached the server");
+        let seen = rig.requests.lock().unwrap().clone();
+        assert!(seen[stopped].contains("time=600000"), "the stop reports the playhead: {}", seen[stopped]);
+        assert!(scrobbled.is_none(), "a stopped episode is not marked watched: {seen:?}");
+        assert_eq!(lines.lines().filter(|l| l.contains("passout")).count(), 1, "one passout line:\n{lines}");
+        assert!(
+            lines.lines().any(|l| l.contains("passout: 120m idle (limit 1h), 35m left, stopping")),
+            "the passout line names the idle time, the limit and what was left:\n{lines}",
+        );
+    }
+
+    /// **The same stop leaves for the page the episode was played from**, the Back ritual's own
+    /// return: the detail page, with nothing requested.
+    #[test]
+    fn passout_protection_stopping_an_episode_returns_to_the_detail_page() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving(true) else {
+            eprintln!("SKIPPED passout_protection_stopping_an_episode_returns_to_the_detail_page: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Off);
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        super::super::bridge::open_detail(&mut rig.app.pages, &mut rig.app.runtime.bridge(&mut rig.app.bridge), rig.sid, "1", None, None);
+        settle(&mut rig.app, &mut t);
+        let origin = play_with_a_landing_inside_the_dip(&mut rig, &mut t);
+        assert!(rig.app.adapters.player.is_live(), "premise: an Engine plays");
+        passout_playhead(&mut rig, 45, 10);
+        now_playing_for_passout(&mut rig.app, true);
+        plx_media::route::restore_passout_protection(plx_plex::plex::session::PassoutProtection::Hours1);
+        t += 16;
+        passout_tick(&mut rig, t, 2 * HOUR_MS);
+        assert!(!rig.app.adapters.player.is_live(), "the episode was stopped");
+        settle(&mut rig.app, &mut t);
+        assert!(!plx_media::route::play_pending(), "nothing is requested");
+        assert!(
+            rig.app.route().same_instance(&detail_arg(rig.sid)),
+            "the stop landed on {:?}, not the detail page",
+            rig.app.route().id(),
+        );
+        assert_eq!(rig.app.pages.nav.top_page().map(|e| e.id), Some(origin));
+    }
+
+    /// **Fifteen minutes left when the limit is reached: the episode plays to its end**, with one
+    /// line saying so however many frames follow, and that end then does not advance (Next
+    /// episode: After credits, so the end is the advance).
+    #[test]
+    fn passout_protection_lets_a_nearly_done_episode_finish_and_then_holds_the_advance() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_lets_a_nearly_done_episode_finish_and_then_holds_the_advance: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::AfterCredits);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 30 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 30);
+        now_playing_for_passout(&mut rig.app, true);
+        let lines = logged_lines(|| {
+            for now in [5_000, 5_016, 5_032] {
+                passout_tick(&mut rig, now, 2 * HOUR_MS);
+                assert!(rig.app.adapters.player.is_live(), "a nearly done episode plays on");
+            }
+        });
+        assert_eq!(lines.lines().filter(|l| l.contains("passout")).count(), 1, "one passout line:\n{lines}");
+        assert!(
+            lines.lines().any(|l| l.contains("passout: 120m idle (limit 1h), 15m left, ending after this episode")),
+            "the passout line names the idle time, the limit and what is left:\n{lines}",
+        );
+        assert!(super::super::bridge::player(&rig.app.pages).is_some(), "the player is still up");
+
+        // The end of the stream, the room still quiet: the advance is held back.
+        rig.hold_answers();
+        let lines = logged_lines(|| {
+            deliver_stream_end(&mut rig.app.player.session);
+            passout_tick(&mut rig, 5_048, 2 * HOUR_MS);
+        });
+        assert!(!plx_media::route::play_pending(), "the end must not request the successor");
+        assert!(
+            lines.lines().any(|l| l.contains("up next: passout after 120m idle (limit 1h), not advancing")),
+            "the hold line at the end:\n{lines}",
+        );
+    }
+
+    /// **Exactly twenty minutes left is still a nearly done episode**: it plays on.
+    #[test]
+    fn passout_protection_lets_an_episode_with_exactly_twenty_minutes_left_finish() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_lets_an_episode_with_exactly_twenty_minutes_left_finish: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 25 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 25);
+        now_playing_for_passout(&mut rig.app, true);
+        let lines = logged_lines(|| passout_tick(&mut rig, 5_000, HOUR_MS));
+        assert!(rig.app.adapters.player.is_live(), "twenty minutes left plays on");
+        assert!(lines.contains("passout: 60m idle (limit 1h), 20m left, ending after this episode"), "{lines}");
+    }
+
+    /// **A movie is never stopped**, however long the room was quiet and however much is left, and
+    /// nothing is logged for it.
+    #[test]
+    fn passout_protection_never_stops_a_movie() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_never_stops_a_movie: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 10 * MINUTE_MS);
+        passout_playhead(&mut rig, 120, 10);
+        now_playing_for_passout(&mut rig.app, false);
+        let lines = logged_lines(|| passout_tick(&mut rig, 5_000, 5 * HOUR_MS));
+        assert!(rig.app.adapters.player.is_live(), "the movie plays on");
+        assert!(!lines.contains("passout"), "nothing is logged for a movie:\n{lines}");
+    }
+
+    /// **Off never stops an episode**, after any idle time.
+    #[test]
+    fn passout_protection_off_never_stops_an_episode() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_off_never_stops_an_episode: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Off);
+        playing_live_at(&mut rig, 10 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 10);
+        now_playing_for_passout(&mut rig.app, true);
+        let lines = logged_lines(|| passout_tick(&mut rig, 5_000, 5 * HOUR_MS));
+        assert!(rig.app.adapters.player.is_live(), "Off: the episode plays on");
+        assert!(!lines.contains("passout"), "Off logs nothing:\n{lines}");
+    }
+
+    /// **A key press resets the clock for the watch too**: two quiet hours, then one real key press
+    /// through the loop's own input ingest, and a long episode plays on.
+    #[test]
+    fn a_key_press_resets_the_passout_clock_and_a_long_episode_plays_on() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_key_press_resets_the_passout_clock_and_a_long_episode_plays_on: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 10 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 10);
+        now_playing_for_passout(&mut rig.app, true);
+        let t: u32 = 5_000;
+        rig.app.last_input = t.wrapping_sub(2 * HOUR_MS);
+        clock::set_replay(t);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        fr.now = t;
+        rig.app.ev = encode_key(crate::app::events::host_flavor(), plx_ui::consts::SDLK_DOWN, 0, true);
+        event(&mut rig.app, &mut fr, SDL_KEYDOWN);
+        assert_eq!(rig.app.last_input, t, "the press stamped the idle clock");
+        fr.now = t + 16;
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+        assert!(rig.app.adapters.player.is_live(), "a press a moment ago keeps the episode playing");
+    }
+
+    /// **A paused episode is stopped at the limit whatever is left**: five minutes from the end,
+    /// paused, it would never reach that end on its own.
+    #[test]
+    fn passout_protection_stops_a_paused_episode_at_the_limit() {
+        let _serial = plx_base::testlock::serial();
+        let _transport = TransportPaused::keep();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_stops_a_paused_episode_at_the_limit: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        playing_live_at(&mut rig, 40 * MINUTE_MS);
+        passout_playhead(&mut rig, 45, 40);
+        now_playing_for_passout(&mut rig.app, true);
+        assert!(
+            plx_media::player::transport::set_transport_paused(&mut rig.app.player.session,
+                &mut rig.app.adapters.player, true),
+            "the fixture's pause is accepted"
+        );
+        assert!(super::super::lifecycle::viewer_paused_for(&rig.app.player.session, &rig.app.adapters.player),
+            "premise: the viewer paused");
+        let lines = logged_lines(|| passout_tick(&mut rig, 5_000, 2 * HOUR_MS));
+        assert!(!rig.app.adapters.player.is_live(), "the paused episode was stopped");
+        assert!(lines.contains("passout: 120m idle (limit 1h), 5m left, paused, stopping"), "{lines}");
+        let (stopped, scrobbled) = e1_stop_requests(&rig);
+        assert!(stopped.is_some(), "the stop reached the server");
+        assert!(scrobbled.is_none(), "and did not mark the episode watched");
     }
 }
 

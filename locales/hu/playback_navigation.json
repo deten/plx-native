@@ -13,5 +13,12 @@
   "settings.playback.remote_control": "Távvezérlés",
   "settings.playback.remote_control.copy": "Lehetővé teszi, hogy a hálózaton vagy fiókban lévő Plex-alkalmazások felismerjék ezt a TV-t és vezéreljék a lejátszást. A Ki leállítja az észlelést és a távoli parancsokat.",
   "settings.playback.remote_control.on": "Be",
-  "settings.playback.remote_control.off": "Ki"
+  "settings.playback.remote_control.off": "Ki",
+  "settings.playback.passout_protection": "Elalvásvédelem",
+  "settings.playback.passout_protection.copy": "Ha ennyi ideig nem nyomtak meg gombot, a legfeljebb 20 perccel a vége előtt járó epizód végigmegy, minden más azonnal leáll, és a következő nem indul el.",
+  "settings.playback.passout_protection.off": "Ki",
+  "settings.playback.passout_protection.hours": {
+    "one": "{count} óra után",
+    "other": "{count} óra után"
+  }
 }

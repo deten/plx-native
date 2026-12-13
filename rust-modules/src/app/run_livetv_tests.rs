@@ -69,7 +69,7 @@ fn background_after_leaving_live_keeps_the_page_the_viewer_chose() {
     };
     tuned_live(&mut rig);
     player_requests(&mut rig.app.player, &mut rig.app.adapters.player, &mut rig.app.repause_at,
-        vec![plx_screens::registry::PlayerReq::Exit], 32, &mut rig.app.refresh_hubs,
+        vec![plx_screens::registry::PlayerReq::Exit], 32, rig.app.last_input, &mut rig.app.refresh_hubs,
         &mut rig.app.pages, &mut rig.app.runtime.bridge(&mut rig.app.bridge));
     let mut now = 32;
     settle(&mut rig.app, &mut now);

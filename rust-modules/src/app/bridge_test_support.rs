@@ -115,7 +115,7 @@ impl TestCommandResources {
             adapters: &mut self.adapters, menu_play_await: &mut self.menu_play_await, playback: &mut self.playback,
                         repause_at: &mut self.repause_at, refresh_hubs: &mut self.refresh_hubs, ptr: &mut self.ptr,
                         rec: &mut self.rec, boot_initial: &mut self.boot_initial,
-                        theme_music: &mut self.theme_music }
+                        theme_music: &mut self.theme_music, last_input: 0 }
     }
 }
 

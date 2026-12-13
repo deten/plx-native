@@ -13,5 +13,12 @@
   "settings.playback.remote_control": "Kontrolli në distancë",
   "settings.playback.remote_control.copy": "Lejon aplikacionet Plex në rrjetin ose llogarinë tënde ta zbulojnë këtë televizor dhe të kontrollojnë luajtjen. Joaktiv ndal zbulimin dhe komandat në distancë.",
   "settings.playback.remote_control.on": "Aktiv",
-  "settings.playback.remote_control.off": "Joaktiv"
+  "settings.playback.remote_control.off": "Joaktiv",
+  "settings.playback.passout_protection": "Mbrojtje nga gjumi",
+  "settings.playback.passout_protection.copy": "Pas kaq kohe pa shtypur asnjë buton, një episod me 20 minuta ose më pak të mbetura luhet deri në fund, çdo tjetër ndalet menjëherë dhe i radhës nuk fillon.",
+  "settings.playback.passout_protection.off": "Joaktiv",
+  "settings.playback.passout_protection.hours": {
+    "one": "Pas {count} ore",
+    "other": "Pas {count} orësh"
+  }
 }

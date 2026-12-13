@@ -13,5 +13,14 @@
   "settings.playback.remote_control": "Дыстанцыйнае кіраванне",
   "settings.playback.remote_control.copy": "Дазваляе праграмам Plex у вашай сетцы або ўліковым запісе выяўляць гэты тэлевізар і кіраваць прайграваннем. «Выключана» спыняе выяўленне і аддаленыя каманды.",
   "settings.playback.remote_control.on": "Уключана",
-  "settings.playback.remote_control.off": "Выключана"
+  "settings.playback.remote_control.off": "Выключана",
+  "settings.playback.passout_protection": "Ахова ад засынання",
+  "settings.playback.passout_protection.copy": "Калі столькі часу не націскалася ніводная кнопка, серыя, да канца якой засталося 20 хвілін ці менш, дайграе да канца, любая іншая адразу спыніцца, а наступная не пачнецца.",
+  "settings.playback.passout_protection.off": "Выкл.",
+  "settings.playback.passout_protection.hours": {
+    "one": "Праз {count} гадзіну",
+    "few": "Праз {count} гадзіны",
+    "many": "Праз {count} гадзін",
+    "other": "Праз {count} гадзіны"
+  }
 }

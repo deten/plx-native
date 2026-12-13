@@ -16,6 +16,7 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
         subtitle_position: Some(SubtitlePosition::HIGH), subtitle_tone: Some(SubtitleTone::Yellow),
         subtitle_font: Some(SubtitleFont::Arimo),
         hdr_overlay_brightness: Some(HdrOverlayBrightness::Half), next_episode_mode: Some(NextEpisodeMode::Off),
+        passout_protection: Some(PassoutProtection::Hours2),
         uri_engine: Some(UriEngine::On), dolby_vision_mode: Some(DolbyVisionMode::Off),
         instant_dpad_seeking: Some(InstantDpadSeeking::On), remote_control: Some(RemoteControl::Off), ..Default::default()
     }), ..Default::default() };
@@ -29,6 +30,7 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
     assert_eq!(page_a.look, (SubtitleSize::Large, SubtitlePosition::HIGH, SubtitleTone::Yellow, SubtitleFont::Arimo, HdrOverlayBrightness::Half));
     assert_eq!(page_a.state.direct_play, DirectPlayMode::Disabled);
     assert_eq!(page_a.next_episode, NextEpisodeMode::Off);
+    assert_eq!(page_a.passout_protection, PassoutProtection::Hours2);
     assert_eq!(page_a.uri_engine, UriEngine::On);
     assert_eq!(page_a.dolby_vision, DolbyVisionMode::Off);
     assert_eq!(page_a.instant_dpad_seeking, InstantDpadSeeking::On);
@@ -36,6 +38,7 @@ fn census_f1_page_and_picker_use_independent_retained_values() {
     for (field, want) in [
         (PickerKind::HdrOverlay, Value::HdrOverlay(HdrOverlayBrightness::Half)),
         (PickerKind::NextEpisode, Value::NextEpisode(NextEpisodeMode::Off)),
+        (PickerKind::PassoutProtection, Value::PassoutProtection(PassoutProtection::Hours2)),
         (PickerKind::RemoteControl, Value::RemoteControl(RemoteControl::Off)),
         (PickerKind::UriEngine, Value::UriEngine(UriEngine::On)),
         (PickerKind::DolbyVision, Value::DolbyVision(DolbyVisionMode::Off)),
@@ -196,7 +199,7 @@ fn every_field_row_pushes_its_picker_and_nothing_else() {
     let mut playback = PreferencesPage::new(EntryId(0), Kind::Playback, &crate::registry::capture_fixture());
     let mut audio = loaded_audio_page(&account);
     for (page, fields) in [
-        (&mut playback, vec![PickerKind::Quality, PickerKind::DirectPlay, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::DolbyVision, PickerKind::UriEngine]),
+        (&mut playback, vec![PickerKind::Quality, PickerKind::DirectPlay, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::DolbyVision, PickerKind::UriEngine]),
         (&mut audio, vec![PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]),
     ] {
         for field in fields {
@@ -410,7 +413,7 @@ fn playback_rows_are_read_only_while_no_profile_is_seated() {
     let mut page = PreferencesPage::new(EntryId(0), Kind::Playback, &crate::registry::capture_fixture());
     assert_eq!(page.copy, plx_os::i18n::msg::settings_playback_unseated(), "the page says to choose a profile");
     for field in [PickerKind::Quality, PickerKind::DirectPlay, PickerKind::HdrOverlay,
-        PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::DolbyVision, PickerKind::UriEngine] {
+        PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::RemoteControl, PickerKind::DolbyVision, PickerKind::UriEngine] {
         let key = RowId::Field(field).key().0;
         let row = page.form.index_of(&RowId::Field(field)).expect("the row is still listed");
         assert!(disabled_rows(&page)[row], "{field:?}: disabled");
@@ -530,7 +533,7 @@ fn groups_listed(inputs: &FieldListInputs<'_>) -> Vec<(String, Vec<PickerKind>)>
 
 /// **Video & playback is three groups**: Video (Default quality, Direct Play, Dolby Vision), Player
 /// (Skip interval, Instant D-pad seeking, HDR overlay, the marker skips when granted, and the Player HUD
-/// row after them) and Up next (Next episode, Continue Watching). Subtitle size and position are gone.
+/// row after them) and Up next (Next episode, Passout protection, Continue Watching). Subtitle size and position are gone.
 #[test]
 fn video_and_playback_lists_video_player_and_up_next() {
     use plx_os::i18n::msg;
@@ -541,12 +544,12 @@ fn video_and_playback_lists_video_player_and_up_next() {
     assert_eq!(fields_of(&all), vec![
         PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine,
         PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl,
-        PickerKind::NextEpisode, PickerKind::DeckPress,
+        PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress,
     ]);
     let groups = groups_listed(&all);
     assert_eq!(groups.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>(),
         [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next()]);
-    assert_eq!(groups[2].1, vec![PickerKind::NextEpisode, PickerKind::DeckPress], "Up next");
+    assert_eq!(groups[2].1, vec![PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress], "Up next");
     assert_eq!(["Video", "Player", "Up next"], [msg::settings_playback_group_video(), msg::settings_playback_group_player(), msg::settings_playback_group_up_next()]);
 }
 
@@ -558,7 +561,7 @@ fn intro_and_credits_skip_rows_follow_their_grants_in_the_player_group() {
     let none = inputs_of(Kind::Playback, None);
     assert_eq!(fields_of(&none), vec![
         PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine,
-        PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::RemoteControl, PickerKind::NextEpisode, PickerKind::DeckPress]);
+        PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::RemoteControl, PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress]);
     let intro = FieldListInputs { marker_prefs: MarkerPrefsView { scope: 2, intro_granted: true, ..Default::default() }, ..inputs_of(Kind::Playback, None) };
     assert_eq!(fields_of(&intro).iter().filter(|f| matches!(f, PickerKind::IntroSkip | PickerKind::CreditsSkip)).collect::<Vec<_>>(), [&PickerKind::IntroSkip]);
     let both = FieldListInputs { marker_prefs: MarkerPrefsView { scope: 2, intro_granted: true, credits_granted: true, ..Default::default() }, ..inputs_of(Kind::Playback, None) };

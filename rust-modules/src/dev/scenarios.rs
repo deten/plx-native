@@ -1350,6 +1350,7 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         "picker-detail-autoplay" => SettingsPage::Picker(PickerKind::DetailAutoplay),
         "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
         "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
+        "picker-passout-protection" => SettingsPage::Picker(PickerKind::PassoutProtection),
         "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
         "picker-skip-interval" => SettingsPage::Picker(PickerKind::SkipInterval),
         "picker-remote-control" => SettingsPage::Picker(PickerKind::RemoteControl),

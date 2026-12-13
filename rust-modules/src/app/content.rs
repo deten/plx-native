@@ -31,6 +31,9 @@ pub(crate) struct CommandResources<'a> {
     pub(crate) rec: &'a mut super::recorder::Recplay,
     pub(crate) boot_initial: &'a mut Option<super::bootstrap::Initial>,
     pub(crate) theme_music: &'a mut super::theme_music::ThemeMusicController,
+    /// `App::last_input`: when the viewer last pressed anything, for an automatic advance's
+    /// Passout protection check (`playback::Advance::automatic`).
+    pub(crate) last_input: u32,
 }
 
 struct ScreenCommandApp<'a, 'owners> {

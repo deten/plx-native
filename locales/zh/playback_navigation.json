@@ -13,5 +13,11 @@
   "settings.playback.remote_control": "远程控制",
   "settings.playback.remote_control.copy": "允许你网络中或账户下的 Plex 应用发现此电视并控制播放。关闭后会禁用发现和远程命令。",
   "settings.playback.remote_control.on": "开",
-  "settings.playback.remote_control.off": "关"
+  "settings.playback.remote_control.off": "关",
+  "settings.playback.passout_protection": "防睡着保护",
+  "settings.playback.passout_protection.copy": "超过此时长未按任何按键时，剩余 20 分钟或更短的剧集会播放到结束，其他剧集立即停止，且不会自动开始下一集。",
+  "settings.playback.passout_protection.off": "关",
+  "settings.playback.passout_protection.hours": {
+    "other": "{count} 小时后"
+  }
 }
