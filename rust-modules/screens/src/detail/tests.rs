@@ -220,6 +220,7 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         spot_facts: SpotFacts::default(),
         hold_hint: plx_ui::hold_hint::HoldHint::new(),
         shield: false,
+        shield_open: 1.0,
     };
     screen.sync_keys(test_store().view());
     screen

@@ -11,14 +11,22 @@
 //!   summary and the credit line ("Directed by ..."), over the header's ground (the item's UltraBlur
 //!   wash and its backdrop at the right, dissolving left and down).
 //! - **The action row** is the Standard row's controls in the layout's shapes (`plx_ui::shield_detail`):
-//!   a white pill that names what it plays ("Resume • 36m left", "Watch S1 E2"), then 64 circles on a
-//!   96 pitch, with the media chips right-aligned on the same line. *More* opens the page's own item
-//!   menu, which the layout presents as the right-side panel titled *More Actions*.
+//!   a pill that names what it plays ("Resume • 36m left", "Watch S1 E2"), then 64 discs on a 96
+//!   pitch, white 10% at rest and white with black ink focused, with the media chips right-aligned
+//!   on the same line (the audio and subtitle chips led by their glyphs). While focus is elsewhere
+//!   on the page the pill collapses to a disc and the others close up behind it: the dress's spring,
+//!   which the row's places follow as its paint does ([`DetailScreen::hero_rect`]). *More* opens the
+//!   page's own item menu, which the layout presents as the right-side panel titled *More Actions*.
 //! - **The sections** (seasons, episodes, cast, extras, collection, related, about) are the Standard
 //!   sections, starting 48 under the row and standing at the column's left edge, [`SECTION_DX`] right
 //!   of where the flow lays them out: every place, group extent and seat passes through
 //!   [`shifted`] / [`unshifted`]. A section brought into view rests its top at
-//!   `shield_detail::REVEAL_Y`, so the head of the page stays in sight above it.
+//!   `shield_detail::REVEAL_Y`, so the head of the page stays in sight above it. Cast & Crew and the
+//!   poster shelves wear the layout's shelves (`shield_detail::{CAST, POSTER}`: 240 circles, 240x360
+//!   posters, a 272 pitch, the white ring), each card captioned under it.
+//!
+//! The rail beside the page and the side panel behind LEFT are the application's
+//! (`Rig::page_chrome`, `Rig::edge_surface`).
 //!
 //! **Standard is untouched**: the wrapper is mounted only while the layout is Shield, the page's
 //! `shield` latch is false everywhere else, and neither the latch nor the dress is part of the
@@ -26,22 +34,50 @@
 
 use std::ffi::CString;
 
+use plx_ui::cards::Shelf;
+use plx_ui::icons::Icon;
 use plx_ui::shield_detail as geo;
 use plx_ui::shield_header::{self, HeaderFacts};
+use plx_ui::Spring;
 
 use super::*;
 
 pub use plx_ui::shield_detail::SECTION_DX;
 
-/// The dress's own paint state: the header's ground, keyed from the page's item.
+/// The dress's own paint state: the header's ground, keyed from the page's item, and how far the
+/// row's pill is open (1 while focus is on the row).
 pub struct Dress {
     ground: shield_header::Ground,
+    open: Spring,
 }
 
 impl Dress {
     fn new() -> Self {
-        Self { ground: shield_header::Ground::new() }
+        Self { ground: shield_header::Ground::new(), open: Spring::at(1.0) }
     }
+}
+
+/// A Shield poster shelf's settled block: the heading's band, the poster, its caption and the
+/// focused card's growth below it.
+pub(super) fn poster_block_h() -> f32 {
+    shelf_block_h(&geo::POSTER, related::LABEL_H)
+}
+
+/// The Shield Cast & Crew block, as [`poster_block_h`].
+pub(super) fn cast_block_h() -> f32 {
+    shelf_block_h(&geo::CAST, cast::LABEL_H)
+}
+
+fn shelf_block_h(style: &plx_ui::cards::RowStyle, label_h: f32) -> f32 {
+    label_h + style.h + geo::CAPTION_REACH + style.h * (style.focus_scale - 1.0) * 0.5
+}
+
+/// Put `shelf` in `style`, its cards' labels reaching `cull` under them.
+fn redress(shelf: &mut Shelf, style: plx_ui::cards::RowStyle, cull: f32) {
+    let entry = shelf.entry();
+    let old = std::mem::replace(shelf, Shelf::new(entry, style));
+    *shelf = old.label_cull(cull);
+    shelf.restyle(style, 0);
 }
 
 /// Where the column's blocks stand for `d` (none yet: the bare column).
@@ -117,22 +153,54 @@ pub(super) fn pill_label(d: Option<&Detail>, set: hero::HeroSet) -> CString {
     label.and_then(|l| CString::new(l).ok()).unwrap_or_else(|| hero::hero_pill_label(set.restart).to_owned())
 }
 
-/// The media chips: the picture's resolution and range as it will play, the audio track and the
-/// subtitle track the item opens with.
-fn chips(d: &Detail) -> Vec<String> {
+/// The media chips: the picture's resolution and codec as it will play ("1080p (H.264)") and its
+/// range, the audio track ("English (AAC 5.1)") and the subtitle track the item opens with, those two
+/// led by their glyphs.
+fn chips(d: &Detail) -> Vec<(Option<Icon>, String)> {
     let played = plx_media::route::detail_played_video(d);
-    let track = |s: &plx_data::metadata::Stream| {
+    let track = |s: &plx_data::metadata::Stream, extra: Option<&str>| {
         let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown().to_owned() } else { s.lang.clone() };
-        if s.codec.is_empty() { lang } else { format!("{lang} ({})", s.codec.to_uppercase()) }
+        let codec = [Some(s.codec.to_uppercase()).filter(|c| !c.is_empty()), extra.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if codec.is_empty() { lang } else { format!("{lang} ({codec})") }
     };
     let audio = d.audio.iter().find(|s| s.selected).or_else(|| d.audio.iter().find(|s| s.default)).or(d.audio.first());
     let sub = d.subs.iter().find(|s| s.selected);
-    played.as_ref().and_then(|f| plx_ui::fmt::resolution(f.resolution, f.width, f.height))
+    let picture = played.as_ref().and_then(|f| {
+        let res = plx_ui::fmt::resolution(f.resolution, f.width, f.height)?;
+        Some(match video_codec(f.vcodec) {
+            Some(codec) => format!("{res} ({codec})"),
+            None => res.to_string(),
+        })
+    });
+    picture
         .into_iter()
         .chain(played.as_ref().and_then(|f| plx_ui::fmt::dynamic_range(f.range())).map(str::to_owned))
-        .chain(audio.map(track))
-        .chain(sub.map(track))
+        .map(|chip| (None, chip))
+        .chain(audio.map(|s| (Some(Icon::Speaker), track(s, channels(s.channels)))))
+        .chain(sub.map(|s| (Some(Icon::Cc), track(s, None))))
         .collect()
+}
+
+/// A video codec as a picture chip names it.
+fn video_codec(codec: &str) -> Option<String> {
+    match codec.to_ascii_lowercase().as_str() {
+        "" => None,
+        "h264" | "avc" | "avc1" => Some("H.264".to_owned()),
+        "hevc" | "h265" => Some("HEVC".to_owned()),
+        other => Some(other.to_uppercase()),
+    }
+}
+
+/// An audio track's channel layout as a chip names it ("5.1"), for the layouts that have a name.
+fn channels(n: i64) -> Option<&'static str> {
+    match n {
+        1 => Some("1.0"),
+        2 => Some("2.0"),
+        3 => Some("2.1"),
+        6 => Some("5.1"),
+        8 => Some("7.1"),
+        _ => None,
+    }
 }
 
 /// The header's facts row for `d`: its date, its length (or a show's extent), its first genre.
@@ -146,7 +214,17 @@ impl DetailScreen {
     pub(super) fn set_shield(&mut self, on: bool) {
         if self.shield != on {
             self.shield = on;
+            self.shield_open = 1.0;
             self.layout.set(None);
+            // The shelves the dress restyles, and how far their always-drawn labels reach.
+            let (poster, cast_style, poster_cull, cast_cull) = if on {
+                (geo::POSTER, geo::CAST, geo::CAPTION_REACH, geo::CAPTION_REACH)
+            } else {
+                (*cards::Which::Related.style(), *cards::Which::Cast.style(), 0.0, cast::UNDER_H)
+            };
+            redress(&mut self.related, poster, poster_cull);
+            redress(&mut self.collection, poster, poster_cull);
+            redress(&mut self.cast, cast_style, cast_cull);
         }
     }
 
@@ -171,7 +249,7 @@ impl DetailScreen {
         controls[..n]
             .iter()
             .map(|ctl| match ctl {
-                hero::HeroCtl::Play => geo::pill_w(measure.width(&pill_label(self.detail(meta), set), geo::PILL_SIZE, true)),
+                hero::HeroCtl::Play => geo::pill_w_at(geo::pill_w(measure.width(&pill_label(self.detail(meta), set), geo::PILL_SIZE, true)), self.shield_open),
                 hero::HeroCtl::Alt => geo::pill_w(measure.width(hero::alt_label(), geo::PILL_SIZE, true)),
                 _ => geo::ROW_H,
             })
@@ -198,22 +276,32 @@ impl DetailScreen {
         hero::hero_row_rect(set, y, widths)
     }
 
+    /// **One Shield row control** in `rect`, focused `t`: the pill (Play's, Also available's) or a disc.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_shield_ctl(&self, p: Painter, ctl: hero::HeroCtl, rect: Rect, t: f32, enabled: bool, pill: &std::ffi::CStr,
+        measure: &dyn plx_machine::machine::Measure) {
+        match ctl {
+            hero::HeroCtl::Play => geo::draw_pill(p, rect, Icon::Play, &pill.to_string_lossy(), t, self.shield_open, enabled, measure),
+            hero::HeroCtl::Alt => geo::draw_pill(p, rect, hero::ALT_ICON, &hero::alt_label().to_string_lossy(), t, 1.0, enabled, measure),
+            ctl => geo::draw_disc(p, rect, self.disc_icon(ctl), t, enabled),
+        }
+    }
+
     /// **The Shield head**: the ground (fixed), then the column and the action row riding the page's
-    /// scroll and the hero's fade.
+    /// scroll at full strength until they leave the screen (the Android TV app does not fade them).
     pub(super) fn draw_shield_head<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(
         &self,
         f: &mut DrawFrame<'_, '_, H>,
         dress: &mut Dress,
         d: Option<&Detail>,
-        hero_vis: f32,
     ) {
         let meta = H::metadata(f.cx);
         let measure = f.cx.measure;
         dress.ground.draw(f.painter);
-        if hero_vis <= 0.01 {
+        if self.scroll.pos >= column_of(d).row_y + geo::ROW_H {
             return;
         }
-        let page = f.painter.translate(0.0, -self.scroll.pos).alpha(hero_vis);
+        let page = f.painter.translate(0.0, -self.scroll.pos);
         let prose = page.alpha(self.preview_chrome * self.preview_prose);
         let (sid, logo) = match d {
             Some(d) => (d.sid, d.logo.as_deref().unwrap_or(&d.rk)),
@@ -295,7 +383,19 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
         }
         let handled = self.inner.step(ev, cx, fx);
         if let ScreenEvent::Tick(t) = ev {
-            self.inner.tick_shield_ground(&mut self.dress, H::metadata(cx), t.dt());
+            let meta = H::metadata(cx);
+            self.inner.tick_shield_ground(&mut self.dress, meta, t.dt());
+            // The pill is open while focus is on the row and closes to a disc while it is anywhere
+            // else on the page.
+            let on_row = cx
+                .focus
+                .current
+                .filter(|k| k.entry == self.inner.entry)
+                .is_some_and(|k| matches!(self.inner.locate(k.elem, meta), Some(Located::Hero(_))));
+            let target = f32::from(on_row);
+            self.dress.open.step(target, plx_ui::consts::K_SCALE, t.dt());
+            self.dress.open.land_if_still(target, t.dt());
+            self.inner.shield_open = self.dress.open.pos;
         }
         handled
     }

@@ -104,6 +104,7 @@ fn body(entry: EntryId, rk: &str) -> DetailScreen {
         spot_facts: SpotFacts::default(),
         hold_hint: plx_ui::hold_hint::HoldHint::new(),
         shield: false,
+        shield_open: 1.0,
     }
 }
 struct Mount;

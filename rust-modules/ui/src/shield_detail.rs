@@ -11,15 +11,22 @@
 //!   under it, and the action row 24 under the last of those.
 //! - **The action row** ([`ctl_rect`]): 64 tall from the content's left edge, the white pill its
 //!   label plus [`PILL_LEAD`] and [`PILL_TRAIL`], every other control a 64 circle, 32 apart.
+//!   While focus is elsewhere on the page the pill collapses to a circle ([`pill_w_at`]) and the
+//!   circles close up behind it. Every control is a filled disc (white 10% at rest, white with
+//!   black ink focused: [`draw_pill`], [`draw_disc`]).
 //! - **The chips** ([`draw_chips`]): the media facts, 32-tall dark plates right-aligned on the row
-//!   to [`CHIPS_RIGHT`], 20 apart. Read-outs, never stops.
+//!   to [`CHIPS_RIGHT`], 20 apart, an audio or subtitle chip led by its glyph. Read-outs, never stops.
 //! - **The sections** start [`SECTION_GAP`] under the row ([`content_top`]) and stand at the
-//!   content's left edge, [`SECTION_DX`] right of the Standard margin.
+//!   content's left edge, [`SECTION_DX`] right of the Standard margin. Cast & Crew is a row of 240
+//!   circles on a 272 pitch ([`CAST`]) and the poster shelves are the layout's ringed posters
+//!   ([`POSTER`]), each card captioned under it ([`CAPTION_REACH`]).
 
 use std::ffi::CString;
 use std::os::raw::c_int;
 
+use crate::card_row::{RowScroll, RowStyle, TileLabel};
 use crate::consts::MARGIN_X;
+use crate::icons::{self, Icon};
 use crate::label::{HAlign, Label};
 use crate::shield_rows::CONTENT_X;
 use crate::text_view::TextView;
@@ -52,14 +59,41 @@ pub const PILL_LEAD: f32 = 60.0;
 pub const PILL_TRAIL: f32 = 28.0;
 /// The pill's label rung.
 pub const PILL_SIZE: c_int = theme::size::LABEL;
+/// A control's glyph: 32 in its 64 disc; the pill's sits 20 in from its left edge.
+pub const GLYPH: f32 = 32.0;
+pub const PILL_GLYPH_X: f32 = 20.0;
 
-/// The chips: 32-tall plates, their label plus 12 a side, 20 apart, the last ending at 1822.
+/// The chips: 32-tall plates 22 under the row's top, their label plus 8 a side (a glyph and 6 more
+/// before an audio or subtitle label), 20 apart, the last ending at 1822.
+pub const CHIP_DY: f32 = 22.0;
 pub const CHIP_H: f32 = 32.0;
-pub const CHIP_PAD: f32 = 12.0;
+pub const CHIP_PAD: f32 = 8.0;
+pub const CHIP_GLYPH: f32 = 24.0;
+pub const CHIP_GLYPH_GAP: f32 = 6.0;
 pub const CHIP_GAP: f32 = 20.0;
 pub const CHIPS_RIGHT: f32 = 1822.0;
 pub const CHIP_RADIUS: f32 = 6.0;
 pub const CHIP_SIZE: c_int = theme::size::CAPTION;
+
+/// **Cast & Crew**: 240 circles on a 272 pitch, the focused one grown to about 252 inside the
+/// layout's ring. Laid out at the Standard margin like every Detail shelf: the page draws its
+/// sections [`SECTION_DX`] right of the flow.
+pub const CAST: RowStyle = RowStyle {
+    w: 240.0,
+    h: 240.0,
+    radius: 120.0,
+    focus_scale: 252.0 / 240.0,
+    circular: true,
+    margin_x: MARGIN_X,
+    scroll: RowScroll::FixedLeft,
+    ..crate::shield_rows::POSTER
+};
+/// **A poster shelf** (Related, the collection's members): the layout's ringed 240x360 poster on a
+/// 272 pitch, at the Standard margin like [`CAST`].
+pub const POSTER: RowStyle = RowStyle { margin_x: MARGIN_X, ..crate::shield_rows::POSTER };
+/// How far a card's caption reaches under it: the title box 12 under the card and the second line
+/// (a year, a role) 44 under it, 24 tall (`shield_browse`'s caption).
+pub const CAPTION_REACH: f32 = crate::shield_browse::CAPTION_REACH;
 
 /// The air between the action row and the first section's heading.
 pub const SECTION_GAP: f32 = 48.0;
@@ -100,6 +134,56 @@ pub fn pill_w(label_w: f32) -> f32 {
     (PILL_LEAD + label_w + PILL_TRAIL).max(ROW_H)
 }
 
+/// The pill's width `open` (0..1) of the way from the collapsed circle to its full `w`.
+pub fn pill_w_at(w: f32, open: f32) -> f32 {
+    ROW_H + (w - ROW_H).max(0.0) * open.clamp(0.0, 1.0)
+}
+
+/// A control's plate and ink `t` (0..1) of the way to focused: white 10% under white ink at rest,
+/// white under black ink focused; a disabled control keeps the rest plate under the disabled ink.
+pub fn ctl_face(t: f32, enabled: bool) -> ([f32; 4], [f32; 4]) {
+    let t = if enabled { t.clamp(0.0, 1.0) } else { 0.0 };
+    let fill = theme::cross(theme::SHIELD_CHIP_FILL, theme::SHIELD_FOCUS_FILL, t);
+    let ink = if enabled { theme::cross(theme::SHIELD_TAB_INK, theme::SHIELD_FOCUS_INK, t) } else { theme::INK_DISABLED };
+    (fill, ink)
+}
+
+/// **The pill** in `r` (its width at the row's live opening, [`pill_w_at`]), focused `t`: the plate,
+/// the glyph 20 in from its left edge (centred in the circle once collapsed), and the label after it,
+/// which goes with the first part of the collapse and is cut to what the plate still holds.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pill(p: Painter, r: Rect, glyph: Icon, label: &str, t: f32, open: f32, enabled: bool, measure: &dyn Measure) {
+    let (fill, ink) = ctl_face(t, enabled);
+    p.rect(r, r.h * 0.5, fill, fill, 0.0);
+    let open = open.clamp(0.0, 1.0);
+    let gx = r.x + (ROW_H - GLYPH) * 0.5 + (PILL_GLYPH_X - (ROW_H - GLYPH) * 0.5) * open;
+    icons::draw(p, glyph, Rect::new(gx, r.cy() - GLYPH * 0.5, GLYPH, GLYPH), ink);
+    let alpha = ((open - 0.5) * 2.0).clamp(0.0, 1.0);
+    let room = r.w - PILL_LEAD - PILL_TRAIL;
+    if alpha <= 0.01 || room <= 0.0 {
+        return;
+    }
+    let fit = measure.fit_line(label, room, PILL_SIZE, true);
+    let ty = plx_gfx::text::text_vcenter_y(PILL_SIZE, 1, r.cy());
+    p.alpha(alpha).text(fit.as_ptr(), r.x + PILL_LEAD, ty, PILL_SIZE, ink, 0, 1);
+}
+
+/// **A round control** in `r`, focused `t`: the disc and its 32 glyph.
+pub fn draw_disc(p: Painter, r: Rect, glyph: Icon, t: f32, enabled: bool) {
+    let (fill, ink) = ctl_face(t, enabled);
+    p.rect(r, r.h * 0.5, fill, fill, 0.0);
+    let g = GLYPH * r.h / ROW_H;
+    icons::draw(p, glyph, Rect::new(r.cx() - g * 0.5, r.cy() - g * 0.5, g, g), ink);
+}
+
+/// **A card's caption** under its drawn rect `card` (popped by `s`): `title` 12 under it and `sub`
+/// 44 under it, as the layout's Browse grid captions its posters.
+pub fn draw_caption(p: Painter, card: Rect, s: f32, title: &str, sub: &str, focused: bool, measure: &dyn Measure) {
+    let line = |t: &str| (!t.is_empty()).then(|| std::ffi::CString::new(t).ok()).flatten();
+    let label = TileLabel { title: line(title), caption: line(sub), ..TileLabel::default() };
+    crate::shield_browse::draw_caption(p, card, s, &label, focused, measure);
+}
+
 /// Control `i`'s frame in a row whose controls are `widths` wide (a pill's [`pill_w`], a circle's
 /// [`ROW_H`]), the row's top at `y`.
 pub fn ctl_rect(widths: &[f32], i: usize, y: f32) -> Rect {
@@ -136,11 +220,12 @@ pub fn draw_credit(p: Painter, lead: &str, names: &str, y: f32, measure: &dyn Me
     }
 }
 
-/// The chips' frames for labels `widths` wide, right-aligned on a row at `row_y` and kept right of
-/// `min_x` (the row's last control plus its gap): the chips that would cross it are dropped, the
-/// first ones first, so the last chip always stands at [`CHIPS_RIGHT`].
+/// The chips' frames for contents `widths` wide (a label, and its glyph when it has one:
+/// [`chip_content_w`]), right-aligned on a row at `row_y` and kept right of `min_x` (the row's last
+/// control plus its gap): the chips that would cross it are dropped, the first ones first, so the
+/// last chip always stands at [`CHIPS_RIGHT`].
 pub fn chip_rects(widths: &[f32], row_y: f32, min_x: f32) -> Vec<Option<Rect>> {
-    let y = row_y + (ROW_H - CHIP_H) * 0.5;
+    let y = row_y + CHIP_DY;
     let mut right = CHIPS_RIGHT;
     let mut out = vec![None; widths.len()];
     for (i, w) in widths.iter().enumerate().rev() {
@@ -154,14 +239,25 @@ pub fn chip_rects(widths: &[f32], row_y: f32, min_x: f32) -> Vec<Option<Rect>> {
     out
 }
 
-/// The media chips `labels`, right-aligned on the row at `row_y`, right of `min_x`.
-pub fn draw_chips(p: Painter, labels: &[String], row_y: f32, min_x: f32, measure: &dyn Measure) {
-    let widths: Vec<f32> = labels.iter().map(|l| measure.width_str(l, CHIP_SIZE, false)).collect();
-    for (label, r) in labels.iter().zip(chip_rects(&widths, row_y, min_x)) {
+/// A chip's contents' width: its label `label_w` wide, after its glyph when it has one.
+pub fn chip_content_w(glyph: bool, label_w: f32) -> f32 {
+    if glyph { CHIP_GLYPH + CHIP_GLYPH_GAP + label_w } else { label_w }
+}
+
+/// The media chips (`glyph`, label), right-aligned on the row at `row_y`, right of `min_x`.
+pub fn draw_chips(p: Painter, chips: &[(Option<Icon>, String)], row_y: f32, min_x: f32, measure: &dyn Measure) {
+    let widths: Vec<f32> = chips.iter().map(|(g, l)| chip_content_w(g.is_some(), measure.width_str(l, CHIP_SIZE, false))).collect();
+    for ((glyph, label), r) in chips.iter().zip(chip_rects(&widths, row_y, min_x)) {
         let Some(r) = r else { continue };
         p.rect(r, CHIP_RADIUS, theme::SHIELD_DETAIL_CHIP_FILL, theme::SHIELD_DETAIL_CHIP_FILL, 0.0);
+        let mut text = Rect::new(r.x + CHIP_PAD, r.y, r.w - 2.0 * CHIP_PAD, r.h);
+        if let Some(glyph) = glyph {
+            icons::draw(p, *glyph, Rect::new(text.x, r.cy() - CHIP_GLYPH * 0.5, CHIP_GLYPH, CHIP_GLYPH), theme::SHIELD_DETAIL_CHIP_INK);
+            text.x += CHIP_GLYPH + CHIP_GLYPH_GAP;
+            text.w -= CHIP_GLYPH + CHIP_GLYPH_GAP;
+        }
         if let Ok(c) = CString::new(label.as_str()) {
-            Label::new(c.as_ptr(), CHIP_SIZE, theme::SHIELD_DETAIL_CHIP_INK).h(HAlign::Center).draw(p, r);
+            Label::new(c.as_ptr(), CHIP_SIZE, theme::SHIELD_DETAIL_CHIP_INK).h(HAlign::Center).draw(p, text);
         }
     }
 }
@@ -207,8 +303,33 @@ mod tests {
         let (a, b) = (rects[0].unwrap(), rects[1].unwrap());
         assert_eq!(b.x + b.w, CHIPS_RIGHT);
         assert_eq!(b.x - (a.x + a.w), CHIP_GAP);
-        assert_eq!(b.y, 564.0 + 16.0);
+        assert_eq!(b.y, 564.0 + 22.0, "the measured 586");
         let tight = chip_rects(&[40.0, 100.0], 564.0, b.x - 1.0);
         assert!(tight[0].is_none() && tight[1].is_some());
+        assert_eq!(chip_content_w(true, 100.0), 130.0, "a glyph and its gap lead the label");
+    }
+
+    /// The pill collapses to the row's circle and opens back to its width; the circles behind it
+    /// close up on the 96 pitch from the content edge.
+    #[test]
+    fn the_pill_collapses_to_a_circle() {
+        assert_eq!(pill_w_at(248.0, 0.0), ROW_H);
+        assert_eq!(pill_w_at(248.0, 1.0), 248.0);
+        assert_eq!(pill_w_at(248.0, 0.5), 156.0);
+        let widths = [pill_w_at(248.0, 0.0), ROW_H, ROW_H];
+        assert_eq!((ctl_rect(&widths, 1, 0.0).x, ctl_rect(&widths, 2, 0.0).x), (CONTENT_X + 96.0, CONTENT_X + 192.0),
+            "the measured 224 and 320 once collapsed");
+        assert_eq!(ctl_face(1.0, true), (theme::SHIELD_FOCUS_FILL, theme::SHIELD_FOCUS_INK));
+        assert_eq!(ctl_face(1.0, false).0, theme::SHIELD_CHIP_FILL, "a disabled control never takes the focused plate");
+    }
+
+    /// The shelves: 240 circles on a 272 pitch, 240x360 posters on the same pitch, both from the
+    /// Standard margin (the page draws them the column's offset right).
+    #[test]
+    fn the_shelves_are_the_measured_ones() {
+        assert_eq!((CAST.w, CAST.h, CAST.w + CAST.gap, CAST.margin_x), (240.0, 240.0, 272.0, MARGIN_X));
+        assert!(CAST.circular);
+        assert_eq!((POSTER.w, POSTER.h, POSTER.w + POSTER.gap, POSTER.margin_x), (240.0, 360.0, 272.0, MARGIN_X));
+        assert_eq!(CAPTION_REACH, 68.0, "the second line ends 68 under the card");
     }
 }

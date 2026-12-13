@@ -391,6 +391,10 @@ pub struct DetailScreen {
     /// mounts it, latched per event. Its geometry only (the hero row, the column, where the sections
     /// stand); never hashed, so a Standard page and its fixtures do not see it.
     shield: bool,
+    /// How far the Shield row's pill is open (0 collapsed to a circle, 1 at its width): the dress's
+    /// spring, copied in on every tick (`shield::ShieldDetail`). Paint and geometry only, never
+    /// hashed; 1 everywhere the dress is not worn.
+    shield_open: f32,
 }
 
 /// Snapshot of every metadata-dependent read [`DetailScreen::spot`] needs, taken while a real
@@ -635,6 +639,7 @@ impl DetailScreen {
             spot_facts: SpotFacts::default(),
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
             shield: false,
+            shield_open: 1.0,
         }
     }
 
@@ -1007,7 +1012,8 @@ impl DetailScreen {
             // copy, drawn exactly where and how the row draws it (the row's scroll, fade and chrome
             // alpha, the focus spring the frozen page holds) at the alpha the morph says.
             Some(Located::Hero(ctl)) => {
-                let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
+                // The Shield head does not fade as the page scrolls (`shield::draw_shield_head`).
+                let hero_vis = if self.shield { 1.0 } else { hero_alpha(self.scroll.pos, HERO_FADE) };
                 if hero_vis > 0.01 {
                     let y = self.btn_y(measure, meta);
                     let p = f.painter.translate(0.0, -self.scroll.pos).alpha(hero_vis).alpha(self.preview_chrome);
@@ -1041,7 +1047,7 @@ impl DetailScreen {
 
     /// Shelf `which`'s cards over the published item `d` and the page's key projections.
     fn cards<'a>(&'a self, which: cards::Which, d: &'a Detail) -> cards::Cards<'a> {
-        Self::cards_of(&self.key_by_local, &self.local_by_key, which, d, self.caption_policy)
+        Self::cards_of(&self.key_by_local, &self.local_by_key, which, d, self.caption_policy, self.shield)
     }
 
     /// [`cards`](Self::cards) without borrowing the whole screen, for a call that also borrows a
@@ -1052,8 +1058,9 @@ impl DetailScreen {
         which: cards::Which,
         d: &'a Detail,
         policy: plx_ui::caption_policy::CaptionPolicy,
+        shield: bool,
     ) -> cards::Cards<'a> {
-        cards::Cards::new(which, d, policy, key_by_local, local_by_key)
+        cards::Cards::new(which, d, policy, key_by_local, local_by_key).shielded(shield)
     }
 
     fn detail<'a>(&self, meta: plx_data::metadata::MetadataView<'a>) -> Option<&'a Detail> {
@@ -1134,10 +1141,14 @@ impl DetailScreen {
         section: i32,
         d: &Detail,
         measure: &dyn plx_machine::machine::Measure,
+        shield: bool,
     ) -> f32 {
         match section {
             1 => season::ROW_H,
             2 => episodes::block_h(d, measure),
+            // The Shield dress's shelves caption every card under it (`shield::poster_block_h`).
+            3 | 7 if shield => shield::poster_block_h(),
+            4 if shield => shield::cast_block_h(),
             3 => related::block_h(0.0),
             7 => collection::block_h(0.0),
             4 => cast::block_h(),
@@ -1153,7 +1164,11 @@ impl DetailScreen {
     /// owner saw as the gap between Extras and Related refusing to close.
     fn band_open(&self, section: i32) -> f32 {
         // Cast is deliberately absent: it prints a name under every headshot, so its band is
-        // occupied whether or not it holds focus (`cast::block_h`).
+        // occupied whether or not it holds focus (`cast::block_h`). So are the Shield dress's poster
+        // shelves, which caption every card.
+        if self.shield && matches!(section, 3 | 7) {
+            return 0.0;
+        }
         let Some(shelf) = self.shelf_of(section).filter(|_| section != section::SectionId::Cast.raw()) else { return 0.0 };
         // …by the band the shelf's OWN policy opens to: the Under posters setting's on the two poster
         // shelves (Related, the collection's members: 0 / 40 / 72 px), the legacy block under the
@@ -1208,7 +1223,7 @@ impl DetailScreen {
                 top[si] = y;
                 seen |= 1 << si;
             }
-            let h = Self::section_block_h(sec, d, measure);
+            let h = Self::section_block_h(sec, d, measure, self.shield);
             if si < section::SLOTS {
                 block[si] = h;
             }
@@ -1343,7 +1358,7 @@ impl DetailScreen {
         if (1..section::SLOTS).contains(&si) && c.seen & (1 << si) != 0 {
             return c.block[si] + self.band_open(section);
         }
-        Self::section_block_h(section, d, measure) + self.band_open(section)
+        Self::section_block_h(section, d, measure, self.shield) + self.band_open(section)
     }
 
     fn locate(&self, elem: u32, meta: plx_data::metadata::MetadataView<'_>) -> Option<Located> {
@@ -2384,7 +2399,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
         // scroll and let-go ride the Tick, its placement the FocusMoved). What a card DOES stays
         // in `activate` below.
         if let Some(d) = self.detail(meta) {
-            let related = Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Related, d, self.caption_policy);
+            let related = Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Related, d, self.caption_policy, self.shield);
             let wanted = matches!(self.related.on(ev, cx, &related, fx), Some(ui_cards::CardEvent::Want(_)));
             if matches!(ev, ScreenEvent::Tick(_)) && !d.related_tail.hubs.is_empty() {
                 // The row is the head and a window of the tail. The shelf's leading edge is the
@@ -2407,9 +2422,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                     )));
                 }
             }
-            self.collection.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Collection, d, self.caption_policy), fx);
-            self.extras.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Extras, d, self.caption_policy), fx);
-            self.cast.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Cast, d, self.caption_policy), fx);
+            self.collection.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Collection, d, self.caption_policy, self.shield), fx);
+            self.extras.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Extras, d, self.caption_policy, self.shield), fx);
+            self.cast.on(ev, cx, &Self::cards_of(&self.key_by_local, &self.local_by_key, cards::Which::Cast, d, self.caption_policy, self.shield), fx);
         }
         match ev {
             ScreenEvent::Mount => {
@@ -2987,7 +3002,7 @@ impl DetailScreen {
         let d = self.detail(meta);
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
         if let Some(dress) = dress {
-            self.draw_shield_head(f, dress, d, hero_vis);
+            self.draw_shield_head(f, dress, d);
         } else {
             self.draw_backdrop(p, d, f.measure, preview, meta);
             if hero_vis > 0.01 {
@@ -3480,7 +3495,8 @@ impl DetailScreen {
             && matches!(pass, ButtonPass::Page { .. })
             && !p.is_recording()
             && may_sample_control_ground(nav_page_alpha, hero_alpha(self.scroll.pos, HERO_FADE));
-        let palette = if picture {
+        // The Shield row's controls are flat discs that sample no ground (`shield_detail::ctl_face`).
+        let palette = if picture || self.shield {
             ControlPalette::default()
         } else {
             plx_gfx::gfx::sample_control_ground(row, may_read)
@@ -3498,6 +3514,10 @@ impl DetailScreen {
             }
             let rect = self.hero_rect(set, i, y, cx.measure, meta);
             let fill = self.ctl_pop.focus(i);
+            if self.shield {
+                self.draw_shield_ctl(p, ctl, rect, fill, hero::focusable(ctl, drawn), &pill, cx.measure);
+                continue;
+            }
             let scale = self.ctl_pop.scale(i, cx.press);
             match ctl {
                 hero::HeroCtl::Play => Button::new(
@@ -3524,16 +3544,7 @@ impl DetailScreen {
                         .draw(&Env::inert(), p)
                 }
                 ctl => {
-                    let icon = match ctl {
-                        hero::HeroCtl::Restart | hero::HeroCtl::Trailer | hero::HeroCtl::GoToShow | hero::HeroCtl::Version
-                        | hero::HeroCtl::AudioSubtitles => hero::face(ctl).map(|f| f.0).unwrap_or_else(|| unreachable!()),
-                        hero::HeroCtl::More => plx_ui::icons::Icon::More,
-                        hero::HeroCtl::MarkWatched => plx_ui::icons::Icon::Check,
-                        hero::HeroCtl::MarkUnwatched => plx_ui::icons::Icon::Minus,
-                        // At either rest the plain face; only a flip in flight layers the fill.
-                        hero::HeroCtl::Watchlist => plx_appkit::watchlist_disc::paint(self.watchlist.pos()).0,
-                        _ => unreachable!(),
-                    };
+                    let icon = self.disc_icon(ctl);
                     let mut button = CircleButton::new(c"".as_ptr())
                         .icon(icon)
                         .frame(rect)
@@ -3554,6 +3565,20 @@ impl DetailScreen {
                     button.draw(&Env::inert(), p);
                 }
             }
+        }
+    }
+
+    /// A round hero control's glyph.
+    fn disc_icon(&self, ctl: hero::HeroCtl) -> plx_ui::icons::Icon {
+        match ctl {
+            hero::HeroCtl::Restart | hero::HeroCtl::Trailer | hero::HeroCtl::GoToShow | hero::HeroCtl::Version
+            | hero::HeroCtl::AudioSubtitles => hero::face(ctl).map(|f| f.0).unwrap_or_else(|| unreachable!()),
+            hero::HeroCtl::More => plx_ui::icons::Icon::More,
+            hero::HeroCtl::MarkWatched => plx_ui::icons::Icon::Check,
+            hero::HeroCtl::MarkUnwatched => plx_ui::icons::Icon::Minus,
+            // At either rest the plain face; only a flip in flight layers the fill.
+            hero::HeroCtl::Watchlist => plx_appkit::watchlist_disc::paint(self.watchlist.pos()).0,
+            _ => unreachable!(),
         }
     }
 
@@ -4017,7 +4042,7 @@ impl DetailScreen {
             else if sec == SectionId::Cast.raw() { Some(cards::Which::Cast) }
             else { None };
         if let Some(which) = which {
-            let len = Self::cards_of(&self.key_by_local, &self.local_by_key, which, d, self.caption_policy).count();
+            let len = Self::cards_of(&self.key_by_local, &self.local_by_key, which, d, self.caption_policy, self.shield).count();
             let shelf = match which {
                 cards::Which::Related => &mut self.related,
                 cards::Which::Collection => &mut self.collection,

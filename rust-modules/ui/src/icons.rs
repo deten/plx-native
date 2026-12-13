@@ -265,6 +265,8 @@ pub enum Icon {
     Tv,
     /// A gear: the Settings entry.
     Gear,
+    /// A loudspeaker sounding: the Shield layout's audio-track chip on Detail.
+    Speaker,
     /// Permanent deletion, distinct from the reversible Remove actions' X.
     Trash,
 }
@@ -396,6 +398,7 @@ fn src(id: Icon) -> &'static str {
         Icon::Film => include_str!("../../../assets/icons/film.svg"),
         Icon::Tv => include_str!("../../../assets/icons/tv.svg"),
         Icon::Gear => include_str!("../../../assets/icons/gear.svg"),
+        Icon::Speaker => include_str!("../../../assets/icons/speaker.svg"),
     }
 }
 

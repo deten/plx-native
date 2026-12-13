@@ -61,6 +61,9 @@ pub(super) struct Cards<'a> {
     row_y: f32,
     entry: EntryId,
     press: PressRead<u32>,
+    /// The page wears the Shield dress: every poster and headshot is captioned under it
+    /// ([`plx_ui::shield_detail::draw_caption`]) and no focused label block is drawn.
+    shield: bool,
 }
 
 impl<'a> Cards<'a> {
@@ -91,7 +94,7 @@ impl<'a> Cards<'a> {
         key_by_local: &'a HashMap<u32, u32>,
         local_by_key: &'a HashMap<u32, u32>,
     ) -> Self {
-        let mut cards = Self { policy, which, d, key_by_local, local_by_key, len: 0, row_y: 0.0, entry: EntryId(0), press: PressRead::default() };
+        let mut cards = Self { policy, which, d, key_by_local, local_by_key, len: 0, row_y: 0.0, entry: EntryId(0), press: PressRead::default(), shield: false };
         let n = match which {
             Which::Related => d.related.len(),
             Which::Collection => collection::len(d),
@@ -106,6 +109,12 @@ impl<'a> Cards<'a> {
         let keyed = |i: usize| cards.local(i).is_some_and(|local| key_by_local.contains_key(&local));
         cards.len = if n == 0 || keyed(n - 1) { n } else { (0..n).take_while(|&i| keyed(i)).count() };
         cards
+    }
+
+    /// The cards as the Shield dress draws them ([`Cards::shield`]).
+    pub(super) fn shielded(mut self, on: bool) -> Self {
+        self.shield = on;
+        self
     }
 
     /// Where the shelf's tiles are drawn (`row_y`, in the painter's space) and the frame's press,
@@ -185,6 +194,10 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     }
 
     fn label(&self, i: usize) -> TileLabel {
+        if self.shield && self.which != Which::Extras {
+            // captioned under every card (`overlay`), not as the focused block
+            return TileLabel::default();
+        }
         match self.which {
             // a poster: the one Under posters builder (a missing index is the nameless tile)
             Which::Related | Which::Collection => match self.movies().get(i) {
@@ -236,6 +249,19 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     }
 
     fn overlay(&self, p: Painter, i: usize, tile: &Tile, measure: &dyn Measure) {
+        if self.shield {
+            let caption = match self.which {
+                Which::Related | Which::Collection => self.movies().get(i).map(|m| {
+                    (Cow::Borrowed(m.title.as_str()), if m.year > 0 { Cow::Owned(m.year.to_string()) } else { Cow::Borrowed("") })
+                }),
+                Which::Cast => self.d.credit(i).map(|c| (Cow::Borrowed(c.tag.as_str()), Cow::Borrowed(self.d.credit_role(i).unwrap_or("")))),
+                Which::Extras => None,
+            };
+            if let Some((title, sub)) = caption {
+                plx_ui::shield_detail::draw_caption(p, tile.rect, tile.scale, &title, &sub, tile.focused, measure);
+            }
+            return;
+        }
         if self.which != Which::Cast {
             return;
         }

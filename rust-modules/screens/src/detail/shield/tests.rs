@@ -77,17 +77,21 @@ fn the_dressed_page_draws_its_stops_where_it_places_them() {
     let measure = plx_ui::fixture::FixtureMeasure;
     let context = cx(&measure, None);
     let mut page = ShieldDetail { inner: dressed(&guard, "film"), dress: Dress::new() };
-    let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
-    plx_ui::screen::record_stops_while_recording(|| {
-        plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut page, &mut f));
-    });
-    let stops = f.into_stops();
-    let card = cast_card(&page.inner, 0);
-    assert!(stops.iter().any(|s| s.key.elem == hero::ELEM_PLAY), "the pill is a stop");
-    assert!(stops.iter().any(|s| s.key.elem == card), "the first cast card is a stop");
-    for stop in &stops {
-        let placed = Focusable::<TestHost>::place(&page, &stop.key.elem, &context, At::Drawn).expect("a drawn stop is placed");
-        assert_eq!(stop.rect, placed.rect, "elem {}", stop.key.elem);
+    // the row open (focus on it) and collapsed (focus anywhere else)
+    for open in [1.0, 0.0, 0.4] {
+        page.inner.shield_open = open;
+        let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
+        plx_ui::screen::record_stops_while_recording(|| {
+            plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut page, &mut f));
+        });
+        let stops = f.into_stops();
+        let card = cast_card(&page.inner, 0);
+        assert!(stops.iter().any(|s| s.key.elem == hero::ELEM_PLAY), "the pill is a stop");
+        assert!(stops.iter().any(|s| s.key.elem == card), "the first cast card is a stop");
+        for stop in &stops {
+            let placed = Focusable::<TestHost>::place(&page, &stop.key.elem, &context, At::Drawn).expect("a drawn stop is placed");
+            assert_eq!(stop.rect, placed.rect, "elem {} open {open}", stop.key.elem);
+        }
     }
     clear();
 }
@@ -186,4 +190,55 @@ fn the_dress_words_fit_in_every_language() {
         }
     }
     assert!(out.is_empty(), "{out:#?}");
+}
+
+/// **Off the row the pill is a disc** and the row closes up behind it on the 96 pitch (the measured
+/// 128, 224, 320); back on the row it opens to its width again.
+#[test]
+fn the_pill_collapses_while_focus_is_off_the_row() {
+    let guard = install(film());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let mut page = dressed(&guard, "film");
+    let meta = test_store().view();
+    let (controls, _) = hero::hero_ctls(page.hero_set(meta));
+    let open = Focusable::<TestHost>::place(&page, &hero::ELEM_PLAY, &context, At::Drawn).expect("placed").rect;
+    assert!(open.w > geo::ROW_H, "open, the pill holds its words");
+    page.shield_open = 0.0;
+    let play = Focusable::<TestHost>::place(&page, &hero::ELEM_PLAY, &context, At::Drawn).expect("placed").rect;
+    let next = Focusable::<TestHost>::place(&page, &controls[1].elem(), &context, At::Drawn).expect("placed").rect;
+    assert_eq!((play.x, play.w), (CONTENT_X, geo::ROW_H));
+    assert_eq!(next.x, CONTENT_X + 96.0);
+    clear();
+}
+
+/// **The layout's shelves**: Cast & Crew in 240 circles and the poster shelves in the ringed
+/// posters, each block holding its captions; Standard's styles come back with the latch.
+#[test]
+fn the_dress_wears_the_layouts_shelves() {
+    let guard = install(film());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let mut page = dressed(&guard, "film");
+    assert!(*page.cast.style() == geo::CAST && *page.related.style() == geo::POSTER && *page.collection.style() == geo::POSTER);
+    let d = test_store().view().current().cloned().expect("the film landed");
+    assert_eq!(page.block_h(section::SectionId::Cast.raw(), &d, &measure), cast_block_h());
+    assert_eq!(page.block_h(section::SectionId::Related.raw(), &d, &measure), poster_block_h());
+    assert!(cast_block_h() >= cast::LABEL_H + 240.0 + geo::CAPTION_REACH, "the names and roles are inside the block");
+    page.set_shield(false);
+    assert!(*page.cast.style() == *cards::Which::Cast.style() && *page.related.style() == *cards::Which::Related.style());
+    clear();
+}
+
+/// **The chips name the picture, the sound and the subtitles** the item plays with, the last two led
+/// by their glyphs.
+#[test]
+fn the_chips_name_the_tracks_with_their_glyphs() {
+    let stream = |lang: &str, codec: &str, channels: i64| plx_data::metadata::Stream {
+        lang: lang.into(), codec: codec.into(), channels, selected: true, ..Default::default()
+    };
+    let d = Detail { audio: vec![stream("English", "aac", 6)], subs: vec![stream("English", "srt", 0)], ..film() };
+    let chips = chips(&d);
+    assert!(chips.contains(&(Some(Icon::Speaker), "English (AAC 5.1)".to_owned())), "{chips:?}");
+    assert!(chips.contains(&(Some(Icon::Cc), "English (SRT)".to_owned())), "{chips:?}");
+    assert_eq!(video_codec("h264").as_deref(), Some("H.264"));
 }
