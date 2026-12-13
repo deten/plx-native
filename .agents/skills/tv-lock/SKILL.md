@@ -33,6 +33,8 @@ starts.
 ```bash
 tools/tv-lock.sh status                             # who has it, and is anybody on it unlocked
 make                                               # build FIRST — never under the lease
+# Preflight host-side inputs BEFORE acquiring: src/config.local.h, tests/manifest.local.json,
+# scene `mock` block, `--filter` target, and `ARM_PROFILE` (inspect guarded scripts via `grep`).
 tools/tv-lock.sh acquire --ttl 30 --why "verify HUD change"  # take it (add --wait 540 to queue)
   … ONE run: make deploy, tools/tv-session.sh up, keys, shots / ./tests/run.py --filter … …
 tools/tv-session.sh down                            # hand the APP back (interactive boot)
@@ -201,8 +203,8 @@ command and is the only source for a relative script path or a `cd "$W"`.
   second worktree, the second Mac, or the colleague on the sofa. Under `/tmp` because a TV reboot
   is the one event that also makes every holder's session meaningless.
 - The name deliberately does **not** start with `plxnative-`: for the stable install the app's
-  runtime root *is* `/tmp`, and any file there with that prefix marks the boot as automated and
-  suppresses the who's-watching picker (`dev::any_trigger_present`). It is also outside the glob
+  runtime root *is* `/tmp`, and any trusted regular file there with that prefix marks the boot as automated
+  (suppressing onboarding prompts; `dev::any_trigger_present`). It is also outside the glob
   `make run` and `tests/run.py` clear, so a teardown cannot drop somebody's lease.
 - **Every timestamp is the host's.** pmlog's wall clock on this set runs ~3 h off, so a lease
   minted from the TV's own `date` would expire in the past or three hours late.

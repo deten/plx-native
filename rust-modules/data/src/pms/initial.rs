@@ -106,11 +106,14 @@ impl Initial {
             srcs: Vec::new(),
             seen: self.seen,
             seen_facts: self.seen_facts,
+            seen_clients: ClientKeys::default(),
+            scope_pins: Vec::new(),
             hub_gen: self.generation,
             last_sections_gen: self.sections_generation,
             catalog_gen: self.catalog_generation,
             fanout: Default::default(),
             deck_ask: None,
+            deck_epoch: 0,
             hold: (0, super::HOLD_ROWS - 1),
             staged_gen: 0,
             publish_memo: None,
@@ -158,7 +161,7 @@ impl Initial {
             w.boolean(last.is_some());
             if let Some(last) = last { source_build(last, w); }
         }
-        let HomeCatalog { items, hubs, heroes } = catalog;
+        let HomeCatalog { items, hubs, heroes, live_tv_at: _ } = catalog;
         movies(items, w);
         w.u64(hubs.len() as u64);
         for h in hubs {
@@ -179,7 +182,7 @@ fn source_build(b: &SourceBuild, w: &mut impl Sink) {
     for shelf in shelves {
         // `row` is paging state a row only has after a user asked for more; a boot capture has none,
         // so the canonical encoding (and every recorded hash) stays what it was.
-        let Shelf { title, hub_id, key, items, positions, total, offset, end, more, shown: _, row: _, epoch: _ } = shelf;
+        let Shelf { title, hub_id, key, items, positions, total, offset, end, more, shown: _, row: _, epoch: _, library: _ } = shelf;
         for text in [title, hub_id, key] { w.text(text); }
         movies(items, w);
         w.u64(positions.len() as u64); for position in positions { w.u64(*position as u64); }
@@ -198,10 +201,12 @@ fn movie(m: &PmsMovie, w: &mut impl Sink) {
         ep_index, unwatched, watched, aired, child_count, guid, show_guid,
         // CONTRACT FREEZE: the caption facts are not in the canonical encoding yet, so every
         // recorded hash stays what it was. P2 decides whether to hash them (which re-records).
-        subtype: _, smart: _, genre: _, video_resolution: _, hdr: _, audience_rating: _,
+        subtype: _, smart: _, genre: _, secondary_genre: _, video_resolution: _, hdr: _, dolby_vision: _, audience_rating: _,
         leaf_count: _, viewed_leaf_count: _, added_at: _,
         // a listing's versions only feed the item menu's row, which the menu captures at open
-        versions: _, edition: _, sort_info: _ } = m;
+        versions: _, edition: _, sort_info: _,
+        // The logo version is paint state. Keep the canonical hash of existing recordings.
+        logo: _ } = m;
     w.u32(sid.raw().into()); w.u64(*sec as u64); w.text(title); w.u32(*year as u32);
     w.text(rating); w.u64(*dur_ns as u64);
     for text in [part, thumb, still, art, summary, rk, vcodec, acodec] { w.text(text); }

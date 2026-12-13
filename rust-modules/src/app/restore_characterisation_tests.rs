@@ -14,15 +14,15 @@
 //! * `bridge::follow_auth_landing`, at every credentials handoff (`Ready`), which a profile switch
 //!   ends in;
 //! * the doors that pick a value (`route::select_subtitle_size`, `route::set_direct_play_mode`,
-//!   `playback::play_automatically`), which wrote the record's top-level key.
+//!   `playback::perform_recovery(Recovery::PlayAutomatically)`), which wrote the record's top-level key.
 //!
 //! Now the cells hold the SEATED profile's values: boot restores `Unseated` (the fallback), the
 //! seat trigger (`bridge::SeatWatch`) restores at every seat change and nowhere else, and the doors
 //! save the seated profile's own record and never the top-level key.
 //!
-//! `hostsim` only, and as a correctness gate: `boot::restore_player_preferences` reads
+//! `sim` only, and as a correctness gate: `boot::restore_player_preferences` reads
 //! `dev::playback_quality_override()`, which reads `/tmp/plxnative-quality`. `PLXNATIVE_RUNTIME_DIR`
-//! is honoured only in a `hostsim` build, so only there can the run promise "no dev override"
+//! is honoured only in a `sim` build, so only there can the run promise "no dev override"
 //! instead of grading whatever file another process left in the shared `/tmp`.
 
 use super::*;
@@ -71,7 +71,7 @@ const DEFAULTS: Cells = Cells {
     quality: PlaybackQuality::Original,
     direct_play: DirectPlayMode::Auto,
     size: SubtitleSize::Medium,
-    position: SubtitlePosition::Low,
+    position: SubtitlePosition::LOW,
     next_episode: NextEpisodeMode::Countdown,
     skip: SkipInterval::Seconds10,
     deck_press: DeckPress::Details,
@@ -84,7 +84,7 @@ const STORED: Cells = Cells {
     quality: PlaybackQuality::P1080High,
     direct_play: DirectPlayMode::Forced,
     size: SubtitleSize::Large,
-    position: SubtitlePosition::High,
+    position: SubtitlePosition::HIGH,
     next_episode: NextEpisodeMode::AfterCredits,
     skip: SkipInterval::Seconds30,
     deck_press: DeckPress::Play,
@@ -100,7 +100,7 @@ const SCRAMBLED: Cells = Cells {
     quality: PlaybackQuality::P720Low,
     direct_play: DirectPlayMode::Disabled,
     size: SubtitleSize::ExtraLarge,
-    position: SubtitlePosition::Middle,
+    position: SubtitlePosition::MIDDLE,
     next_episode: NextEpisodeMode::Off,
     skip: SkipInterval::Seconds60,
     deck_press: DeckPress::Details,
@@ -114,7 +114,7 @@ const OTHER: Cells = Cells {
     quality: PlaybackQuality::P1080,
     direct_play: DirectPlayMode::Disabled,
     size: SubtitleSize::Small,
-    position: SubtitlePosition::Middle,
+    position: SubtitlePosition::MIDDLE,
     next_episode: NextEpisodeMode::Off,
     skip: SkipInterval::Seconds5,
     deck_press: DeckPress::Play,
@@ -209,10 +209,27 @@ struct Fixture {
     _session: session::TempSession,
 }
 
+/// The memory door's mirrors are process-global and keyed only by tenure and account stamp.
+/// `restore_install_rows` leaves a mirror that was already seeded under that stamp, because in the
+/// app the mirror is ahead of the file by the writes still queued. These fixtures all share
+/// `a0c-account`, so one test's boot (`dev_token_boot_is_unseated_and_reads_the_fallback` restores
+/// an empty recent list) would otherwise make the next test keep that empty mirror and show no
+/// stored channels. Drop the door here, the same way the profile-prefs mirror is dropped.
+fn unseed_memory_door() {
+    use plx_media::route::unseed_memory_for_test;
+    use plx_plex::plex::session::prefs::{RecentChannelEntry, TrackMemoryEntry};
+    use plx_plex::plex::session::{SubtitleOffsetEntry, VersionChoiceEntry};
+    unseed_memory_for_test::<RecentChannelEntry>();
+    unseed_memory_for_test::<TrackMemoryEntry>();
+    unseed_memory_for_test::<SubtitleOffsetEntry>();
+    unseed_memory_for_test::<VersionChoiceEntry>();
+}
+
 impl Fixture {
     fn new(tag: &str, record: &Session) -> Self {
         plx_plex::plex::reset_servers_for_test();
         plx_media::route::unseed_profile_prefs_for_test();
+        unseed_memory_door();
         let session = session::TempSession::new(tag);
         session::save(record);
         put(SCRAMBLED);
@@ -224,6 +241,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         put(DEFAULTS);
         plx_media::route::unseed_profile_prefs_for_test();
+        unseed_memory_door();
         plx_plex::plex::reset_servers_for_test();
     }
 }
@@ -250,14 +268,19 @@ fn drain(rig: &mut Bridge, d: &mut Dispatcher<AppHost>, records: Vec<SessionEnve
 }
 
 /// **The stored-session boot, up to the handoff `follow_auth_landing` consumes.** `ResumeStored`
-/// (boot.rs) seats the stored profile and emits `Ready`.
-fn resume(stored: &Session) -> (Bridge, Dispatcher<AppHost>) {
-    let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+/// (boot.rs) seats the stored profile and emits `Ready`. These fixtures exercise the
+/// handoff after an authorized boot, so opt in to automatic sign-in for multi-user records.
+fn resume(stored: &Session) -> (crate::app::runtime_owners::Harness, Dispatcher<AppHost>) {
+    let mut stored = stored.clone();
+    stored.prefs.auto_sign_in = true;
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     execute_session_command(&mut d, SessionCmd::ResumeStored);
     drain(&mut rig, &mut d, Vec::new(), 1);
     assert_eq!(rig.auth_read().0.phase, Phase::Ready);
-    (rig, d)
+    (harness, d)
 }
 
 /// The offline profile switch: the real worker policy with a plex.tv that cannot be reached, so the
@@ -340,7 +363,8 @@ fn boot_and_the_auth_landing_set_the_same_nine_cells_for_a_managed_profile_and_f
 
             // The landing: the stored-resume `Ready`, then the restore `follow_auth_landing` runs.
             put(SCRAMBLED);
-            let (mut rig, mut d) = resume(&stored);
+            let (mut harness, mut d) = resume(&stored);
+            let mut rig = harness.bridge();
             follow_auth_landing(&mut d, &mut rig);
             let at_landing = cells();
 
@@ -362,14 +386,17 @@ fn boot_and_the_auth_landing_set_the_same_nine_cells_for_a_managed_profile_and_f
 #[test]
 fn stored_boot_restores_the_seated_profiles_own_values() {
     let _serial = plx_base::testlock::serial();
-    let stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    let mut stored = with_own_values(record("managed-kid", &["managed-other"]), "managed-kid", STORED);
+    stored.prefs.auto_sign_in = true;
     let _fixture = Fixture::new("a0c-stored-boot-own", &stored);
     assert_eq!(session::peek().prefs.subtitle_size, SubtitleSize::Medium, "the legacy key chose nothing");
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
     assert_eq!(cells(), DEFAULTS, "process start is unseated: the fallback, here the defaults");
 
-    let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     let ready = crate::app::boot::resume_stored(&mut d, &mut rig, &mut NoTap);
     assert!(ready.is_some(), "ResumeStored ended in the Ready handoff");
@@ -396,7 +423,8 @@ fn boot_sets_the_fallback_and_the_landing_sets_the_seated_profiles_own_values() 
         let at_boot = cells();
 
         put(SCRAMBLED);
-        let (mut rig, mut d) = resume(&stored);
+        let (mut harness, mut d) = resume(&stored);
+        let mut rig = harness.bridge();
         follow_auth_landing(&mut d, &mut rig);
         let at_landing = cells();
 
@@ -432,7 +460,8 @@ fn profile_switch_restores_the_new_profiles_values() {
         "profile-b", OTHER);
     let _fixture = Fixture::new("a0c-switch", &stored);
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     assert_eq!(cells(), STORED, "A seated: the seat change restored A's own values, before any landing");
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
@@ -479,7 +508,8 @@ fn profile_picks_are_each_profiles_own_and_play_automatically_on_b_leaves_a_alon
         assert!(session::update(move |s| Some(Session { user: user(&uuid), ..s.clone() })));
     };
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");
@@ -512,8 +542,11 @@ fn profile_picks_are_each_profiles_own_and_play_automatically_on_b_leaves_a_alon
     let mut adapter = plx_media::player::adapter::PlayerAdapter::new(unsafe {
         plx_base::task::MainThread::assume()
     });
-    assert!(!crate::app::playback::play_automatically(&mut player.session, &mut adapter, rig.metadata_mut()),
-        "there is no reusable Plex request to retry, so only the preference moves");
+    failed_under_force(&mut player);
+    assert_eq!(crate::app::playback::perform_recovery(&mut player.session, &mut adapter, rig.metadata_mut(),
+        plx_media::player::Recovery::PlayAutomatically),
+        crate::app::playback::Recovered::Started, "the failed request is resolved again under Auto");
+    plx_media::route::cancel_play(&mut player.session);
     assert_eq!(plx_media::route::direct_play_mode(), DirectPlayMode::Auto, "B's live cell moved at once");
     plx_base::storage_worker::drain_for_test();
     assert_eq!(stored_value::<DirectPlayModePref>("profile-b"), Some(DirectPlayMode::Auto), "...and B's record");
@@ -542,7 +575,8 @@ fn play_automatically_publishes_direct_play_auto_once() {
     let stored = record("profile-a", &[]);
     let _fixture = Fixture::new("a0c-play-auto-once", &stored);
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");
@@ -554,11 +588,26 @@ fn play_automatically_publishes_direct_play_auto_once() {
         plx_base::task::MainThread::assume()
     });
     let before = publishes_for_test::<DirectPlayModePref>();
-    crate::app::playback::play_automatically(&mut player.session, &mut adapter, rig.metadata_mut());
+    failed_under_force(&mut player);
+    crate::app::playback::perform_recovery(&mut player.session, &mut adapter, rig.metadata_mut(),
+        plx_media::player::Recovery::PlayAutomatically);
+    plx_media::route::cancel_play(&mut player.session);
     plx_base::storage_worker::drain_for_test();
     assert_eq!(publishes_for_test::<DirectPlayModePref>() - before, 1, "published exactly once");
     assert_eq!(plx_media::route::direct_play_mode(), DirectPlayMode::Auto);
     assert_eq!(stored_value::<DirectPlayModePref>("profile-a"), Some(DirectPlayMode::Auto), "and persisted behind it");
+}
+
+/// A playback that asked for item `m1` and FAILED under Force Direct Play (the dev trigger's `policy` arm, captured
+/// the way a frame captures it), so the read-out's row offers *Play automatically*. The recovery needs a failure that
+/// offers it and a request to repeat; neither says anything about the profile the tests below are about.
+fn failed_under_force(player: &mut plx_media::player::machine::Player) {
+    plx_media::route::seed_request_for_test(&mut player.session, "m1");
+    plx_media::player::observe_failure(
+        &mut player.session,
+        plx_media::player::FailureTrigger { arm: Some("policy"), armed: false },
+        plx_media::player::report::attempt_id(),
+    );
 }
 
 // ---- the seat trigger: what each way of arriving at a seat restores -----------------------------
@@ -587,16 +636,54 @@ fn boot_auto_sign_in_restores_the_seated_profile() {
     let _serial = plx_base::testlock::serial();
     let mut stored = with_own_values(record("profile-b", &["profile-a"]), "profile-b", OTHER);
     stored.prefs.auto_sign_in = true;
-    assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+    assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
     let _fixture = Fixture::new("a0c-boot-auto", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
     assert_eq!(cells(), DEFAULTS, "process start: nobody is seated");
-    let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     assert!(crate::app::boot::resume_stored(&mut d, &mut rig, &mut NoTap).is_some());
-    assert_eq!(rig.seat_watch.restored, seat_of("profile-b"));
+    assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-b"));
     assert_eq!(cells(), OTHER, "the stored profile's own values, before Home mounts");
+}
+
+/// **A profile publication alone gives Live TV its Recent row.** The seat arrives through the real
+/// `SessionFx::PublishProfile` (`ResumeStored`), the memory door is seeded the way the handoff's
+/// restore seeds it (after the publication, as `follow_auth_landing` does), and nothing is tuned: the
+/// step's input reads the door's list when it is built, so the stored channels show. A list copied at
+/// the publication would have read the door before it was seeded, and shown nothing until the next tune.
+#[test]
+fn a_profile_publication_shows_the_stored_recent_row_with_no_tune() {
+    use plx_plex::plex::session::prefs::{MemoryEntry, ProfileMemory, RecentChannelEntry};
+    let _serial = plx_base::testlock::serial();
+    let mut stored = record("", &[]);
+    let stamp = plx_plex::plex::grant::account_key(&stored.account_token);
+    for n in ["1", "2"] {
+        let e = RecentChannelEntry::new(MACHINE, "7", &format!("C{n}"));
+        stored.prefs.recent_channels.upsert_with("", &stamp, &e.key(), e.noted());
+    }
+    let _fixture = Fixture::new("a0c-recent-publication", &stored);
+    let sid = plx_plex::plex::register_for_test(MACHINE, "127.0.0.1", 9, "synthetic", "fixture");
+    let (mut harness, _d) = resume(&stored);
+    let rig = harness.bridge();
+    assert_eq!(rig.retained.seat_watch.restored, seat_of(""), "the publication seated the owner");
+    // What the handoff's restore leaves: the process-global seat, and the door seeded from the record.
+    seat_globally("");
+    plx_media::route::restore_install_rows(&session::load());
+    let channel = |n: &str| plx_data::livetv::Channel { sid, dvr: "7".into(), channel: format!("C{n}"), vcn: n.into(),
+        name: format!("Channel {n}"), thumb: String::new(),
+        airings: plx_data::livetv::Airings::default() };
+    crate::app::adapters::stores::refill_client_keys(&mut rig.retained.client_keys);
+    // One step to register the roster's sources, then the lineup they would publish, then the step whose
+    // input carries the list.
+    rig.stores.livetv_pump(&rig.retained.livetv_input(&rig.retained.client_keys));
+    rig.stores.livetv.install_for_test(vec![channel("1"), channel("2"), channel("3")]);
+    rig.stores.livetv_pump(&rig.retained.livetv_input(&rig.retained.client_keys));
+    let row: Vec<_> = rig.livetv_view().recent.iter().map(|c| c.vcn.clone()).collect();
+    assert_eq!(row, ["2", "1"], "the stored channels, newest first, with no tune and no refresh");
 }
 
 /// **Case 2: the boot picker (plan 3.8.5a).** Auto sign-in off on a Home with two profiles:
@@ -618,25 +705,27 @@ fn boot_picker_restores_only_after_the_pick() {
     let _serial = plx_base::testlock::serial();
     let stored = with_own_values(with_own_values(record("profile-a", &["profile-b"]), "profile-a", STORED),
         "profile-b", OTHER);
-    assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+    assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
     let _fixture = Fixture::new("a0c-boot-picker", &stored);
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
     assert_eq!(cells(), DEFAULTS, "process start: nobody is seated");
-    let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     execute_session_command(&mut d, SessionCmd::StartSwitch(Picker::Boot));
     drain(&mut rig, &mut d, Vec::new(), 1);
     assert_eq!(rig.auth_read().0.phase, Phase::Profiles, "Who's watching? is up");
-    assert!(rig.session_ready.is_none(), "and no handoff was released: Home has not mounted");
+    assert!(rig.retained.session_ready.is_none(), "and no handoff was released: Home has not mounted");
     let published = rig.session_adapter.fixture_resources().profile.as_ref()
         .and_then(|p| p.profile.as_ref().map(|u| u.uuid.clone()));
     assert_eq!(published.as_deref(), Some("profile-a"), "the owner seats the stored profile behind the picker");
-    assert_eq!(rig.seat_watch.restored, seat_of("profile-a"));
+    assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-a"));
     assert_eq!(cells(), STORED, "...and its own values are in the cells, which nothing reads yet");
 
     pick(&mut rig, &mut d, 1, 3000);
-    assert_eq!(rig.seat_watch.restored, seat_of("profile-b"));
+    assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-b"));
     assert_eq!(cells(), OTHER, "the pick seated profile-b: its own values, restored before Ready is consumed");
 }
 
@@ -653,13 +742,15 @@ fn first_login_single_user_seats_the_owner() {
 
     crate::app::boot::restore_player_preferences(&session::load(), false);
     put(SCRAMBLED); // so only the seat can put the owner's fallback in the cells
-    let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     assert!(crate::app::boot::resume_stored(&mut d, &mut rig, &mut NoTap).is_some());
     let publication = rig.session_adapter.fixture_resources().profile.clone().expect("the owner was published");
     assert_eq!(publication.profile.as_ref().map(|u| u.uuid.as_str()), Some(""), "as a user, not as nobody");
     assert_eq!(publication.stamp, stamp_of("a0c-account"), "under the stamp of the account token");
-    assert_eq!(rig.seat_watch.restored, seat_of(""), "so the owner is seated");
+    assert_eq!(rig.retained.seat_watch.restored, seat_of(""), "so the owner is seated");
     assert_eq!(cells(), DEFAULTS, "a new install's owner reads the fallback");
 
     // Its own pick lands in ITS record, under that stamp.
@@ -681,18 +772,26 @@ fn dev_token_boot_is_unseated_and_reads_the_fallback() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
-        let mut rig = Bridge::for_session_test(crate::app::boot::captured_session_for_boot(
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(crate::app::boot::captured_session_for_boot(
             stored.clone(), Some(server("dev-token")), Vec::new()));
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         rig.session_adapter.fixture_resources().disk = stored.clone();
         let mut d = Dispatcher::<AppHost>::new();
         execute_session_command(&mut d, SessionCmd::ActivateDevBootstrap);
         drain(&mut rig, &mut d, Vec::new(), 1);
         assert_eq!(rig.auth_read().0.phase, Phase::Ready, "the dev token reached Ready");
 
-        assert_eq!(rig.seat_watch.restored, plx_plex::plex::session::Seat::Unseated, "and nobody was seated");
+        assert_eq!(rig.retained.seat_watch.restored, plx_plex::plex::session::Seat::Unseated, "and nobody was seated");
         assert_eq!(cells(), Cells { enhancements: loudness, ..STORED },
             "the legacy keys, not the owner's own values; only the armed enhancement differs");
         plx_base::storage_worker::drain_for_test();
@@ -717,7 +816,13 @@ fn audioenh_arm_writes_the_seated_profile() {
     let loudness = AudioEnhancements { boost_dialog: false, normalize_loudness: true };
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("audioenh"), "loudness").unwrap();
+        let p = plx_base::devtrig::path("audioenh");
+        std::fs::write(&p, "loudness").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         // Boot, with nobody seated.
         crate::app::boot::restore_player_preferences(&session::load(), false);
         crate::dev::scenarios::arm_audio_enhancements();
@@ -728,8 +833,9 @@ fn audioenh_arm_writes_the_seated_profile() {
         // The stored boot seats the guest. The fixture adapter keeps its publication to itself, so the
         // process global the write door captures is seated as the live publisher would.
         seat_globally("guest");
-        let (mut rig, mut d) = resume(&stored);
-        assert_eq!(rig.seat_watch.restored, seat_of("guest"));
+        let (mut harness, mut d) = resume(&stored);
+        let mut rig = harness.bridge();
+        assert_eq!(rig.retained.seat_watch.restored, seat_of("guest"));
         assert_eq!(plx_media::player::audio_enhancements(), loudness);
         plx_base::storage_worker::drain_for_test();
         assert_eq!(stored_value::<AudioEnhancementsPref>("guest"), Some(loudness),
@@ -743,7 +849,7 @@ fn audioenh_arm_writes_the_seated_profile() {
         open_picker(&mut rig, &mut d, 2000);
         seat_globally("profile-b");
         pick(&mut rig, &mut d, 1, 3000);
-        assert_eq!(rig.seat_watch.restored, seat_of("profile-b"));
+        assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-b"));
         assert_eq!(plx_media::player::audio_enhancements(), STORED.enhancements, "profile-b reads its own");
         plx_base::storage_worker::drain_for_test();
         assert_eq!(stored_value::<AudioEnhancementsPref>("profile-b"), Some(STORED.enhancements), "the arm ran once");
@@ -765,7 +871,13 @@ fn trackmemory_arm_forgets_the_first_seated_profiles_shows() {
     let held = |uuid: &str| plx_media::route::recall_all::<TrackMemoryEntry>(uuid).len();
 
     plx_base::devtrig::with_private_triggers(|| {
-        std::fs::write(plx_base::devtrig::path("trackmemory"), "clear").unwrap();
+        let p = plx_base::devtrig::path("trackmemory");
+        std::fs::write(&p, "clear").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
         crate::app::boot::restore_player_preferences(&session::load(), false);
         // Something remembered before the boot's seat, as an earlier case's pick would have left it.
         seat_globally("guest");
@@ -775,8 +887,9 @@ fn trackmemory_arm_forgets_the_first_seated_profiles_shows() {
             move |_| Some(entry.clone())));
         assert_eq!(held("guest"), 1, "setup: the guest remembered a show");
 
-        let (rig, _d) = resume(&stored);
-        assert_eq!(rig.seat_watch.restored, seat_of("guest"), "the stored boot seated the guest");
+        let (mut harness, _d) = resume(&stored);
+        let rig = harness.bridge();
+        assert_eq!(rig.retained.seat_watch.restored, seat_of("guest"), "the stored boot seated the guest");
         assert_eq!(held("guest"), 0, "and the seat trigger ran the clear for the profile it seated");
         plx_base::storage_worker::drain_for_test();
         assert!(session::load().prefs.track_memory.iter().all(|list| list.items.is_empty()),
@@ -795,20 +908,21 @@ fn same_seat_republication_restores_nothing() {
     let stored = with_own_values(with_own_values(record("profile-a", &["profile-b"]), "profile-a", STORED),
         "profile-b", OTHER);
     let _fixture = Fixture::new("a0c-same-seat", &stored);
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");
-    assert_eq!(rig.seat_watch.restored, seat_of("profile-a"));
+    assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-a"));
 
     // A picks a size; before the write comes back, the same seat is published again.
     plx_media::route::select_subtitle_size(SubtitleSize::Small, None);
     let before = size_publishes();
-    assert!(!rig.seat_watch.arrive(seat_of("profile-a")), "the same seat again is not a change");
+    assert!(!rig.retained.seat_watch.arrive(seat_of("profile-a")), "the same seat again is not a change");
     assert_eq!(size_publishes(), before, "so nothing was published");
     assert_eq!(plx_media::route::subtitle_size(), SubtitleSize::Small, "and the pick stands");
 
-    assert!(rig.seat_watch.arrive(seat_of("profile-b")), "another seat is a change");
+    assert!(rig.retained.seat_watch.arrive(seat_of("profile-b")), "another seat is a change");
     assert_eq!(size_publishes(), before + 1, "and restores once");
     assert_eq!(cells(), OTHER);
 }
@@ -825,7 +939,8 @@ fn seat_change_on_switch_restores_once() {
     let start = size_publishes();
     let since = || size_publishes() - start;
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     assert_eq!((since(), cells()), (1, STORED), "ResumeStored seats A");
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
@@ -854,7 +969,8 @@ fn size_picked_by_profile_a_is_not_seen_by_profile_b() {
     let _serial = plx_base::testlock::serial();
     let stored = record("profile-a", &["profile-b"]);
     let _fixture = Fixture::new("a0c-size-a-not-b", &stored);
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");
@@ -887,7 +1003,8 @@ fn play_automatically_resets_the_active_profiles_direct_play_only() {
     put_own::<DirectPlayModePref>(&mut stored.prefs.profile_prefs, "profile-b", &stamp, DirectPlayMode::Disabled);
     let _fixture = Fixture::new("a0c-play-auto-active", &stored);
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");
@@ -897,7 +1014,10 @@ fn play_automatically_resets_the_active_profiles_direct_play_only() {
     let mut adapter = plx_media::player::adapter::PlayerAdapter::new(unsafe {
         plx_base::task::MainThread::assume()
     });
-    crate::app::playback::play_automatically(&mut player.session, &mut adapter, rig.metadata_mut());
+    failed_under_force(&mut player);
+    crate::app::playback::perform_recovery(&mut player.session, &mut adapter, rig.metadata_mut(),
+        plx_media::player::Recovery::PlayAutomatically);
+    plx_media::route::cancel_play(&mut player.session);
     plx_base::storage_worker::drain_for_test();
     assert_eq!(plx_media::route::direct_play_mode(), DirectPlayMode::Auto);
     assert_eq!(stored_value::<DirectPlayModePref>("profile-a"), Some(DirectPlayMode::Auto), "A's record moved");
@@ -916,7 +1036,8 @@ fn forced_mode_does_not_follow_a_profile_switch() {
         DirectPlayMode::Forced);
     let _fixture = Fixture::new("a0c-forced-no-follow", &stored);
 
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     assert_eq!(plx_media::route::direct_play_mode(), DirectPlayMode::Forced);
@@ -980,33 +1101,37 @@ fn trailer_decision_follows_the_seat() {
     {
         let mut stored = with_own_trailer(record("profile-b", &["profile-a"]), "profile-b", false, true);
         stored.prefs.auto_sign_in = true;
-        assert!(!stored.boot_shows_picker(false, false), "auto sign-in on and seated in the roster: no picker");
+        assert!(!stored.boot_shows_picker(false), "auto sign-in on and seated in the roster: no picker");
         let _fixture = Fixture::new("p1c-boot-auto", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: nobody is seated, the TV's key says on");
-        let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         let mut d = Dispatcher::<AppHost>::new();
         assert!(crate::app::boot::resume_stored(&mut d, &mut rig, &mut NoTap).is_some());
-        assert_eq!(rig.seat_watch.restored, seat_of("profile-b"));
+        assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-b"));
         assert!(!hero_may_autoplay(), "case 1: the stored profile's own off, before Home mounts");
     }
 
     // 2. The boot picker.
     {
         let stored = with_own_trailer(record("profile-a", &["profile-b"]), "profile-b", false, true);
-        assert!(stored.boot_shows_picker(false, false), "auto sign-in off on a multi-user Home: the picker");
+        assert!(stored.boot_shows_picker(false), "auto sign-in off on a multi-user Home: the picker");
         let _fixture = Fixture::new("p1c-boot-picker", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(hero_may_autoplay(), "process start: the TV's on");
-        let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         let mut d = Dispatcher::<AppHost>::new();
         execute_session_command(&mut d, SessionCmd::StartSwitch(Picker::Boot));
         drain(&mut rig, &mut d, Vec::new(), 1);
         assert_eq!(rig.auth_read().0.phase, Phase::Profiles, "Who's watching? is up");
-        assert!(rig.session_ready.is_none(), "and no handoff was released: Home has not mounted");
+        assert!(rig.retained.session_ready.is_none(), "and no handoff was released: Home has not mounted");
         assert!(hero_may_autoplay(), "the stored profile behind the picker has no value of its own: on");
         pick(&mut rig, &mut d, 1, 3000);
-        assert_eq!(rig.seat_watch.restored, seat_of("profile-b"));
+        assert_eq!(rig.retained.seat_watch.restored, seat_of("profile-b"));
         assert!(!hero_may_autoplay(), "case 2: the chosen profile's own off, restored before Ready is consumed");
     }
 
@@ -1018,10 +1143,12 @@ fn trailer_decision_follows_the_seat() {
         crate::app::boot::restore_player_preferences(&session::load(), false);
         assert!(!hero_may_autoplay(), "process start: the TV's off");
         plx_media::player::preview::restore_trailer_autoplay(true); // so only the seat can put it back
-        let mut rig = Bridge::for_session_test(SessionInit::captured(stored.clone()));
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(SessionInit::captured(stored.clone()));
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         let mut d = Dispatcher::<AppHost>::new();
         assert!(crate::app::boot::resume_stored(&mut d, &mut rig, &mut NoTap).is_some());
-        assert_eq!(rig.seat_watch.restored, seat_of(""), "the owner is seated");
+        assert_eq!(rig.retained.seat_watch.restored, seat_of(""), "the owner is seated");
         assert!(!hero_may_autoplay(), "case 3: the owner has no value of its own: the TV's off, restored by the seat");
     }
 
@@ -1030,14 +1157,16 @@ fn trailer_decision_follows_the_seat() {
         let stored = with_own_trailer(record("", &[]), "", true, false);
         let _fixture = Fixture::new("p1c-dev-token", &stored);
         crate::app::boot::restore_player_preferences(&session::load(), false);
-        let mut rig = Bridge::for_session_test(crate::app::boot::captured_session_for_boot(
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(crate::app::boot::captured_session_for_boot(
             stored.clone(), Some(server("dev-token")), Vec::new()));
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         rig.session_adapter.fixture_resources().disk = stored.clone();
         let mut d = Dispatcher::<AppHost>::new();
         execute_session_command(&mut d, SessionCmd::ActivateDevBootstrap);
         drain(&mut rig, &mut d, Vec::new(), 1);
         assert_eq!(rig.auth_read().0.phase, Phase::Ready, "the dev token reached Ready");
-        assert_eq!(rig.seat_watch.restored, plx_plex::plex::session::Seat::Unseated, "and nobody was seated");
+        assert_eq!(rig.retained.seat_watch.restored, plx_plex::plex::session::Seat::Unseated, "and nobody was seated");
         assert!(!hero_may_autoplay(), "case 4: the TV's off, not the owner's own on");
     }
 }
@@ -1052,7 +1181,8 @@ fn trailer_off_on_profile_a_is_not_seen_by_b() {
     let mut stored = record("profile-a", &["profile-b"]);
     stored.prefs.trailer_autoplay = true;
     let _fixture = Fixture::new("p1c-trailer-a-not-b", &stored);
-    let (mut rig, mut d) = resume(&stored);
+    let (mut harness, mut d) = resume(&stored);
+    let mut rig = harness.bridge();
     follow_auth_landing(&mut d, &mut rig);
     settle(&mut rig, &mut d, 100);
     seat_globally("profile-a");

@@ -19,9 +19,10 @@ GPL_SHA256 = "fb981668c18a279e285fc4d83fba1e836cc84dd4daa73c9697d3cfd2d8aca6e0"
 ROOT_FILES = {'Makefile', 'LICENSE', 'LICENSING.md', 'THIRD-PARTY-NOTICES.md',
               'README.md', 'CONTRIBUTING.md', 'DCO', 'PRIVACY.md', 'SECURITY.md',
               'TRADEMARKS.md', '.gitignore', 'AGENTS.md', 'CLAUDE.md'}
-ROOT_DIRS = {'src', 'include', 'rust-modules', 'assets', 'ci', 'tools', 'docs', 'tests', 'licenses', 'locales', '.agents'}
-PKG_FILES = {'OFL.txt', 'appfont.ttf', 'appfont-bold.ttf', 'appfont-cjk.ttf', 'appfont-emoji.ttf', 'le-roots.pem',
+ROOT_DIRS = {'src', 'include', 'rust-modules', 'assets', 'ci', 'tools', 'docs', 'tests', 'licenses', 'locales', '.agents', 'mk', 'tizen'}
+PKG_FILES = {'OFL.txt', 'OFL-subtitle-fonts.txt', 'appfont.ttf', 'appfont-bold.ttf', 'appfont-cjk.ttf', 'appfont-emoji.ttf', 'le-roots.pem',
              'appfont-arabic.ttf', 'appfont-arabic-bold.ttf', 'appfont-hebrew.ttf', 'appfont-hebrew-bold.ttf',
+             'subfont-arimo-bold.ttf', 'subscene-day.jpg', 'subscene-night.jpg', 'subscene-dusk.jpg',
              'appinfo.json', 'icon.png', 'icon160.png', 'icon320.png', 'icon400.png',
              'largeIcon.png', 'splash.png', 'telemetry.local.json.example'}
 # `tv-host`/`tv-mac` (no dot) are the per-user copies of the first two (tools/tv-config.sh,
@@ -68,6 +69,12 @@ def allowed(name):
         return False
     if name in {'ipkroot/ctl/control', '.agents/skills/wake-tv/wake-tv.sh'} or name.startswith('.claude/hooks/'):
         return True
+    if p.parts[0] == 'tizen' and (p.suffix.lower() in {'.p12', '.pfx', '.key', '.tpk'}
+            or p.parts[1:2] in {('out',), ('sdl-build',)}
+            or (p.parts[:3] == ('tizen', 'host', 'PlxHost')
+                and p.parts[3:4] in {('bin',), ('obj',), ('lib',), ('res',), ('shared',)})
+            or p.name in {'dev-boot.json', 'log-host.txt'}):
+        return False
     if name in ROOT_FILES or p.parts[0] in ROOT_DIRS:
         return not any(part in {'target', '__pycache__'} for part in p.parts)
     if p.parts[0] == 'pkg':
@@ -149,6 +156,11 @@ PUBLIC_SAMPLE_FILES = {
         (PRIVATE_KEY_PATTERN, 'be6a429443a8687241f20f9bd2511614b9b8a150e52ed89e445960fbd2ae1906'),
     'cargo-vendor/rcgen/src/certificate.rs':
         (PRIVATE_KEY_PATTERN, '04d367a1ffb3a4c6f74154b68721690fef8e319fe591118211eb039a672963a1'),
+    # The unit-test PEM keys in `ed25519-compact` 2.6.0's `ed25519_tests` module: the verify-only
+    # dependency of the signed HUD registry index (Cargo.lock pins the crate's checksum). They sign
+    # nothing the app ships or trusts; the registry's keys are public keys compiled in as bytes.
+    'cargo-vendor/ed25519-compact/src/pem.rs':
+        (PRIVATE_KEY_PATTERN, 'ba3b0792845a9f5819ef4f52fb6ddf780ea84953a06fe69c916bc4c17e20145c'),
 }
 
 def scan(data, name, private_values=(), depth=0, budget=None):

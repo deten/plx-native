@@ -7,6 +7,107 @@ use super::test_support::*;
 use super::test_support::{frame, frame_with_results};
 
 #[test]
+fn mixed_remaining_commands_admit_in_fifo_order_and_reply_before_the_next_head() {
+    use plx_machine::machine::AppCommandOutcome;
+    use plx_screens::registry::{PreferenceCmd, PlayerReq};
+    struct Observe { receipt: std::sync::mpsc::Receiver<bool>, checked: bool }
+    impl plx_ui::dispatch::Tap<AppHost> for Observe {
+        fn effect(&mut self, _: u64, effect: &plx_machine::machine::Stamped<AppHost>) {
+            if matches!(effect.fx, Fx::App(AppFx::Catalog(_))) {
+                assert_eq!(self.receipt.try_recv(), Ok(false),
+                    "the preceding preference refusal must complete before Catalog admission");
+                self.checked = true;
+            }
+        }
+    }
+    let _guard = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("mixed-remaining-fifo");
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut rig = harness.bridge();
+    let mut d = Dispatcher::<AppHost>::new();
+    let (reply, receipt) = std::sync::mpsc::channel();
+    let mut observer = Observe { receipt, checked: false };
+    let effects = [
+        (MachineId::Nav, AppFx::Preferences(PreferenceCmd::ChooseMarker {
+            kind: plx_data::metadata::MarkerKind::Intro,
+            mode: plx_plex::plex::session::MarkerSkipMode::Manual, scope: 0, reply })),
+        (MachineId::Nav, AppFx::Catalog(plx_screens::catalog::CatalogOut::Add { hex: [0; 12] })),
+        (MachineId::Nav, AppFx::Player(PlayerReq::CommitSeek(123))),
+        (MachineId::Session, AppFx::SessionEffect(plx_session::auth::owner::SessionFx::Pump)),
+        (MachineId::Nav, AppFx::Loop(LoopReq::OnboardDone)),
+    ];
+    for (from, effect) in effects { d.emit(from, Fx::App(effect)); }
+    super::frame_with_tap(&mut d, &mut rig, Tick::default(), vec![], &mut observer);
+    assert!(observer.checked);
+    let receipts = rig.retained.screen_command_receipts[..5].to_vec();
+    assert_eq!(receipts.iter().map(|(_, from, outcome)| (*from, *outcome)).collect::<Vec<_>>(),
+        vec![(MachineId::Nav, AppCommandOutcome::Completed), (MachineId::Nav, AppCommandOutcome::Completed),
+            (MachineId::Nav, AppCommandOutcome::Completed), (MachineId::Session, AppCommandOutcome::Completed),
+            (MachineId::Nav, AppCommandOutcome::Completed)]);
+    assert!(receipts.windows(2).all(|pair| pair[0].0.0 < pair[1].0.0));
+    super::frame(&mut d, &mut rig, Tick { ms: 16, dt_us: 16_000 }, vec![]);
+    for (id, _, _) in receipts {
+        assert_eq!(rig.retained.screen_command_receipts.iter().filter(|receipt| receipt.0 == id).count(), 1);
+    }
+}
+
+#[test]
+fn controlled_remaining_commands_refuse_before_any_resource_execution() {
+    use plx_machine::machine::AppCommandOutcome;
+    use plx_screens::registry::{PreferenceCmd, PlayerReq};
+    let _guard = plx_base::testlock::serial();
+    let mt = unsafe { plx_base::task::MainThread::assume() };
+    let initial = super::super::bootstrap::Initial::synthetic_home(17, 32517, None).unwrap();
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::controlled_home(|| 0, crate::app::platform::Platform::HOST_TEST.shell, &initial, &mt, true);
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
+    let before = rig.session_subhash();
+    let mut d = Dispatcher::<AppHost>::new();
+    let (reply, receipt) = std::sync::mpsc::channel();
+    for effect in [AppFx::Preferences(PreferenceCmd::Load { reply }),
+        AppFx::Loop(LoopReq::AccountSignOut), AppFx::Player(PlayerReq::RepairSandbox),
+        AppFx::Catalog(plx_screens::catalog::CatalogOut::Add { hex: [0; 12] }),
+        AppFx::SessionEffect(plx_session::auth::owner::SessionFx::Coordinator(
+            plx_session::auth::owner::CoordinatorAction::CloseTelemetry))] {
+        d.emit(MachineId::Nav, Fx::App(effect));
+    }
+    super::frame(&mut d, &mut rig, Tick::default(), vec![]);
+    assert_eq!(rig.session_subhash(), before);
+    assert_eq!(rig.retained.screen_command_receipts.len(), 5);
+    assert!(rig.retained.screen_command_receipts.iter().all(|(_, _, outcome)| *outcome == AppCommandOutcome::Refused));
+    assert!(matches!(receipt.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+    assert!(rig.take_observed_loop_commands().is_empty());
+    assert!(rig.controlled_failure().is_some());
+    assert!(d.top_arg().is_none());
+}
+
+#[test]
+fn remaining_main_thread_commands_yield_before_resource_execution() {
+    let _guard = plx_base::testlock::serial();
+
+    for effect in [AppFx::Loop(LoopReq::OnboardDone),
+        AppFx::Player(plx_screens::registry::PlayerReq::CommitSeek(123))] {
+        assert!(matches!(plx_machine::machine::AppEffect::route(effect), plx_machine::machine::EffectDisposition::External(_)),
+            "MainThread commands must execute at their FIFO head, not park a family queue");
+    }
+}
+
+#[test]
+fn remaining_bridge_io_commands_yield_before_resource_execution() {
+    let _guard = plx_base::testlock::serial();
+
+    let (reply, _receipt) = std::sync::mpsc::channel();
+    for effect in [
+        AppFx::SessionEffect(plx_session::auth::owner::SessionFx::Pump),
+        AppFx::Preferences(plx_screens::registry::PreferenceCmd::Load { reply }),
+        AppFx::Catalog(plx_screens::catalog::CatalogOut::Add { hex: [0; 12] }),
+    ] {
+        assert!(matches!(plx_machine::machine::AppEffect::route(effect), plx_machine::machine::EffectDisposition::External(_)),
+            "resource admission must yield outside the dispatcher step, before the FIFO tail");
+    }
+}
+
+#[test]
 fn browse_tab_generation_is_owned_and_chrome_never_replays_a_stale_shape() {
     let _guard = plx_base::testlock::serial();
     let session = plx_plex::plex::session::TempSession::new("bridge-browse-tabs");
@@ -16,29 +117,30 @@ fn browse_tab_generation_is_owned_and_chrome_never_replays_a_stale_shape() {
         "bridge-tabs-own", "127.0.0.1", 9, "synthetic", "fixture");
     let shared = plx_plex::plex::register_for_test(
         "bridge-tabs-shared", "127.0.0.1", 10, "synthetic", "fixture");
-    let mut rig = Bridge::for_test(|| 0);
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut rig = harness.bridge();
     rig.stores.browse.borrow_mut().seed_registered_table_for_test([own, shared]);
     let mut pages = Dispatcher::<AppHost>::new();
     rig.capture_views(&mut pages);
     rig.capture_chrome(&mut pages);
-    let before = rig.chrome.labels();
+    let before = rig.retained.chrome.labels();
     assert!(before.faces.iter().any(|face| matches!(face, plx_ui::widgets::TabFace::Label(l) if l == "TV Shows")));
     let before_gen = before.generation;
 
     rig.stores.browse.borrow_mut().run_for_test(
-        plx_data::stores::browse::BrowseCmd::ApplyPins(vec![(1, false)]));
+        plx_data::stores::browse::BrowseCmd::ApplyPins { libs: vec![(1, false)], live_tv: None });
     rig.capture_views(&mut pages);
     rig.capture_chrome(&mut pages);
-    let changed = rig.chrome.labels();
+    let changed = rig.retained.chrome.labels();
     assert!(changed.generation > before_gen);
     assert!(!changed.faces.iter().any(|face| matches!(face, plx_ui::widgets::TabFace::Label(l) if l == "TV Shows")));
     let changed_gen = changed.generation;
 
     rig.capture_views(&mut pages);
     rig.capture_chrome(&mut pages);
-    assert_eq!(rig.chrome.labels().generation, changed_gen,
+    assert_eq!(rig.retained.chrome.labels().generation, changed_gen,
         "capturing again must not republish the owner's old tab generation");
-    assert!(!rig.chrome.labels().faces.iter().any(|face| matches!(face, plx_ui::widgets::TabFace::Label(l) if l == "TV Shows")));
+    assert!(!rig.retained.chrome.labels().faces.iter().any(|face| matches!(face, plx_ui::widgets::TabFace::Label(l) if l == "TV Shows")));
     plx_plex::plex::reset_servers_for_test();
 }
 
@@ -85,23 +187,35 @@ fn production_bridges_do_not_share_browse_state_or_landings() {
         "bridge-browse-own", "127.0.0.1", 9, "synthetic", "fixture");
     let shared = plx_plex::plex::register_for_test(
         "bridge-browse-shared", "127.0.0.1", port as i32, "synthetic", "fixture");
-    let mut first = Bridge::for_test(|| 0);
-    let mut second = Bridge::for_test(|| 0);
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut first = harness.bridge();
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut second = harness.bridge();
     first.stores.browse.borrow_mut().seed_registered_table_for_test([own, shared]);
     first.stores.browse.borrow_mut().prepare_page_for_test(shared);
     let mut pages = Dispatcher::<AppHost>::new();
     frame(&mut pages, &mut first, AppArg::Library, tick(0), vec![]);
     // The pump the frame's `StoreWork::Browse` runs: the keys the step decides from, the step, and
     // the page read it left, started by the runner (which resolves the key and starts the worker).
-    crate::app::adapters::stores::refill_client_keys(&mut first.client_keys);
-    let _ = first.stores.browse.borrow_mut().pump_with_gate(&first.stores.landgate, &first.client_keys, &plx_plex::plex::session::peek());
+    crate::app::adapters::stores::refill_client_keys(&mut first.retained.client_keys);
+    first.stores.browse.borrow().observe_pin_write();
+    let input = plx_data::browse::BrowseRosterInput { tenure: 0,
+        keys: &first.retained.client_keys, session: &plx_plex::plex::session::peek(),
+        visible_generation: plx_plex::plex::session::visible_generation(),
+        settled: plx_plex::plex::session::peek_settled().is_some(),
+        profile_key: &plx_plex::plex::session::current_profile_key(),
+        seat: &plx_plex::plex::session::current_seat(),
+        live_tv_channels: 0,
+        live_tv_source: None,
+    };
+    let _ = first.stores.browse.borrow_mut().pump_with_gate(&first.stores.landgate, &input);
     first.start_store_jobs_of(StoreId::Browse);
     accepted_rx.recv_timeout(std::time::Duration::from_secs(2))
         .expect("production page request reached loopback");
     let _ = first.stores.take_notices();
     let before = first.stores.gen(StoreId::Browse);
     second.capture_views(&mut pages);
-    assert_eq!(second.directory.view().current(), None,
+    assert_eq!(second.retained.directory.view().current(), None,
         "a command and its later worker landings belong only to the addressed Bridge store");
     release_tx.send(()).unwrap();
     server.join().unwrap();
@@ -153,7 +267,9 @@ fn session_boot_picker_publishes_captured_profile_without_ready_handoff() {
         home_users: vec![plx_plex::plex::session::HomeUserRef { uuid: "synthetic-user".into(),
             title: "A".into(), protected: true, ..Default::default() }], ..Default::default()
     };
-    let mut rig = Bridge::for_session_test(plx_session::auth::SessionInit::captured(stored));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(plx_session::auth::SessionInit::captured(stored));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     let mut d = Dispatcher::<AppHost>::new();
     execute_session_command(&mut d, plx_session::auth::SessionCmd::StartSwitch(plx_session::auth::Picker::Boot));
     d.frame_with(&mut rig, Tick::default(), Vec::new(), Vec::new(), &mut NoTap, false);
@@ -178,7 +294,9 @@ fn session_stored_boot_publishes_before_handoff_without_saving_credentials() {
             ..Default::default() }, ..Default::default()
     };
     assert!(stored.can_go_local());
-    let mut rig = Bridge::for_session_test(plx_session::auth::SessionInit::captured(stored));
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(plx_session::auth::SessionInit::captured(stored));
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     // Stored boot installs the captured authority; it must not rewrite a more recent
     // file merely to publish the initial profile and restore its granted registry.
     rig.session_adapter.fixture_resources().disk.account_token = "synthetic-new-disk-token".into();
@@ -220,7 +338,9 @@ fn session_current_negative_commit_reply_unblocks_independent_carried_work() {
             admission: AdmissionState::Awaiting(AdmissionId(req)) });
     }
     let expected = plx_session::auth::SessionIdentity::of(&init.persisted);
-    let mut rig = Bridge::for_session_test(init);
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(init);
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
     rig.session_adapter.launch(RequestId(1), a_key, true, |job| { job(); true }, |output| {
         assert!(output.complete(LoginProgress::SignedIn { epoch: 1,
             server: plx_plex::plex::session::ServerRef { machine_id: "synthetic-server".into(),
@@ -272,12 +392,16 @@ fn session_cancel_preserves_carried_receipts_until_unique_discard() {
     let mut init = plx_session::auth::SessionInit::captured(plx_plex::plex::session::Session {
         client_id: "synthetic-client".into(), ..Default::default()
     });
+    init.phase = plx_session::auth::Phase::Discovering;
     let key = SessionWorkKey { epoch: 1, op: SessionOp::Login };
     init.next_req = 1;
     init.pending.insert(1, Pending { key, expected: Identity::of(&init.persisted),
         lifecycle: None, last_arrival: None, phase: StreamPhase::Running, capture: None,
         admission: AdmissionState::Awaiting(AdmissionId(1)) });
-    let mut rig = Bridge::for_session_test(init);
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(init);
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut rig = harness.bridge();
+    assert!(rig.session.work_is_current(1, key, AdmissionId(1)), "rig: the discovering attempt owns this carried work");
     rig.session_adapter.launch(RequestId(1), key, true, |job| { job(); true }, |output| {
         assert!(output.progress(AuthProgress::Registry(RegistryProgress::Install {
             epoch: 1, expected: None, sources: Vec::new(), primary: None,
@@ -336,14 +460,18 @@ fn two_session_bridges_dispatch_without_global_capture_or_a_serial_lock() {
     let init = || SessionInit::captured(plx_plex::plex::session::Session {
         client_id: "synthetic-client".into(), ..Default::default()
     });
-    let mut a = Bridge::for_session_test(init());
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(init());
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut a = harness.bridge();
     let mut b_init = init();
     b_init.phase = Phase::Waiting;
     b_init.pin_code = "BBBB".into();
     b_init.qr_png = vec![2, 3, 4];
     b_init.qr_gen = 7;
     b_init.next_qr = 7;
-    let mut b = Bridge::for_session_test(b_init);
+    let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(b_init);
+    let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+    let mut b = harness.bridge();
     let retained_b = b.session.publication();
     let before_b = b.session.subhash();
     let mut da = Dispatcher::<AppHost>::new();
@@ -400,7 +528,9 @@ fn session_registry_then_terminal_waits_for_queued_commit_replies() {
         init.pending.insert(1, Pending { key, expected: Identity::of(&init.persisted),
             lifecycle: None, last_arrival: None, phase: StreamPhase::Running, capture: None,
             admission: AdmissionState::Awaiting(AdmissionId(1)) });
-        let mut rig = Bridge::for_session_test(init);
+        let (runtime, retained) = crate::app::bridge::BridgeRetained::for_session_test(init);
+        let mut harness = crate::app::runtime_owners::Harness::from_parts(runtime, retained);
+        let mut rig = harness.bridge();
         rig.session_adapter.launch(RequestId(1), key, true, |job| { job(); true }, move |output| {
             for _ in 0..2 {
                 assert!(output.progress(AuthProgress::Registry(RegistryProgress::Install {
@@ -479,7 +609,8 @@ fn session_replies_cross_the_production_queued_drain_with_exact_correlation() {
     // This existing constructor captures other global store publications. This test is
     // dispatch evidence, not the still-owed lock-free two-Bridge fixture proof.
     let _guard = plx_base::testlock::serial();
-    let mut rig = Bridge::for_test(|| 0);
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut rig = harness.bridge();
     let mut dispatcher = Dispatcher::<AppHost>::new();
     let mut replies = Replies(Vec::new());
     for command in [
@@ -501,9 +632,10 @@ fn session_replies_cross_the_production_queued_drain_with_exact_correlation() {
 fn session_frame_read_borrows_the_bridge_publication() {
     use plx_screens::registry::AuthLike;
     let _guard = plx_base::testlock::serial();
-    let mut rig = Bridge::for_test(|| 0);
+    let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+    let mut rig = harness.bridge();
     let retained = rig.session.publication();
-    let parts = CxParts { tick: Tick::default(), press: Default::default(),
+    let parts = CxParts { modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(), tick: Tick::default(), press: Default::default(),
         focus: Default::default(), owner: InputOwner::Entry(EntryId(0)) };
     let split = rig.split();
     let cx = parts.cx::<AppHost>(split.views, split.measure);
@@ -517,9 +649,17 @@ fn endpoint_outcomes_cross_central_dispatch_machine_bridge_and_boot() {
     let a = plx_plex::plex::register_for_test("endpoint-a", "127.0.0.1", 9, "synthetic", "cid");
     let b = plx_plex::plex::register_for_test("endpoint-b", "127.0.0.1", 10, "synthetic", "cid");
     plx_plex::plex::describe_server(a, "Synthetic", "Synthetic share", plx_plex::plex::GrantEvidence::outside());
-    let expected = [b, a]; // Home's own-first observation order, deliberately not slot order.
+    // Home's observation order is its roster's, `browse::source_rank`: Browse's household verdict first,
+    // then the slot. Until Browse has classified the sources (every step before its discovery step reads
+    // a directory that holds no verdict) both are unclassified, which ranks them in slot order and never
+    // guesses a verdict from the handle (the roster used to put the handle-less `b` first here). Once
+    // Browse's table holds them (its discovery step, at the end), the household's own `b` leads the
+    // share `a`: deliberately not slot order. The order the roster observes is the order dispatched.
+    let expected = [a, b];
+    let classified = [b, a];
     crate::app::adapters::stores::with_refused_hubs_launches_for_test(|| {
-        let mut rig = Bridge::for_test(|| 0);
+        let mut harness = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut rig = harness.bridge();
         // A refused launch is settled by the NEXT Hubs step: the refetch's refusals by the retry,
         // the retry's by whatever steps Hubs after it.
         for (cmd, settles) in [(plx_data::stores::hubs::HubsCmd::RefetchHubs, false),
@@ -533,7 +673,7 @@ fn endpoint_outcomes_cross_central_dispatch_machine_bridge_and_boot() {
                 if settles { expected.to_vec() } else { Vec::new() });
             assert_eq!(rig.stores.take_notices(), [(StoreId::Hubs, generation + 1)]);
         }
-        let parts = CxParts { tick: Tick::default(), press: Default::default(),
+        let parts = CxParts { modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(), tick: Tick::default(), press: Default::default(),
             focus: Default::default(), owner: InputOwner::Entry(EntryId(0)) };
         let mut present = plx_machine::present::Present::default();
         let mut out = Vec::new();
@@ -546,9 +686,9 @@ fn endpoint_outcomes_cross_central_dispatch_machine_bridge_and_boot() {
         let mut next = Vec::new();
         let mut fx = Effects::new(&mut next, MachineId::Session, &mut present);
         for stamped in out {
-            let Fx::App(command @ AppFx::Session(_)) = stamped.fx
+            let Fx::App(AppFx::Session(command)) = stamped.fx
                 else { panic!("recovery was not translated into a Session command") };
-            rig.app_fx(stamped.from, command, &parts, &mut fx);
+            rig.app_fx(stamped.from, plx_screens::registry::InlineAppFx::Session(command), &parts, &mut fx);
         }
         drop(fx);
         for stamped in next {
@@ -601,8 +741,9 @@ fn endpoint_outcomes_cross_central_dispatch_machine_bridge_and_boot() {
         rig.deliver(MachineId::Store(StoreId::Hubs.ord()), &AppMsg::HubsResult(result), &parts, &mut fx);
         drop(fx);
         assert_eq!(out.len(), 1);
+        // the test landing is the roster's FIRST source's (`queue_test_landing` reads `srcs[0]`)
         assert!(matches!(out[0].fx, Fx::App(AppFx::Session(
-            plx_session::auth::SessionCmd::RequestEndpoint { sid })) if sid == b));
+            plx_session::auth::SessionCmd::RequestEndpoint { sid })) if sid == expected[0]));
         {
             let client = plx_plex::plex::client_for(a).unwrap();
             rig.stores.browse.borrow_mut().queue_discovery_for_test(
@@ -637,7 +778,7 @@ fn endpoint_outcomes_cross_central_dispatch_machine_bridge_and_boot() {
             assert_eq!(after.iter().map(|e| match &e.fx {
                 Fx::App(AppFx::Session(plx_session::auth::SessionCmd::RequestEndpoint { sid })) => *sid,
                 _ => panic!("the settled refusals were not translated into Session commands"),
-            }).collect::<Vec<_>>(), expected);
+            }).collect::<Vec<_>>(), classified);
         }
     });
     plx_plex::plex::reset_servers_for_test();

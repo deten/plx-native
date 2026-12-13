@@ -18,6 +18,14 @@ use plx_ui::widgets::ControlPalette;
 
 use super::registry::{AppFx, AppMsg, DirectoryLike};
 
+/// Which kind of title an Under posters details picker words (Settings v2 split the one Details
+/// setting in two: a TV show has no single video quality).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PosterKind {
+    Movie,
+    Show,
+}
+
 /// A page of the surface's own stack (§6.2: root → Privacy | Legal | Favourites → Document).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SettingsPage {
@@ -25,10 +33,14 @@ pub enum SettingsPage {
     Root,
     /// Install-wide language choice, applied next launch.
     Language,
+    /// Settings > Libraries > Library order: the order of the favorite libraries on Home and in the
+    /// Library header, moved one library at a time (`settings_library_order`).
+    LibraryOrder,
     /// Settings > Libraries > Under posters: what the focused poster's caption band shows.
     UnderPosters,
-    /// Settings > Libraries > Under posters > Details: the picker of the one details line.
-    UnderPostersDetails,
+    /// Settings > Libraries > Under posters > Movie details / TV show details: the picker of the
+    /// details line under one kind of poster.
+    UnderPostersDetails(PosterKind),
     /// Translation contribution guide with an offline QR link.
     Contribute,
     /// Playback settings: each profile's own picks (a profile that has not chosen reads the install's older value). The page names the seated profile; while nobody is seated its rows are read-only.
@@ -53,8 +65,21 @@ pub enum SettingsPage {
     ConsentStage(u8),
     /// One playback / account preference's choice list, pushed from Playback or Audio & Subtitles.
     Picker(PickerKind),
+    /// Diagnostics (Settings v2): the playback-trace switch, the saved-log button and Delete, one level
+    /// below the root's single Diagnostics row.
+    Diagnostics,
     /// The Player HUD page: the installed packages, the drop folder and the chosen HUD (`hud_settings`).
     PlayerHud,
+    HudGallery,
+    HudDetail(plx_data::hudpacks::Sha),
+    HudAbout(plx_data::hudpacks::Sha),
+    HudPreview(plx_data::hudpacks::Sha),
+    /// Settings > Audio & Subtitles > Subtitle style (and the player's Subtitles > Style): the one
+    /// full-screen page where every caption look is set, over sample pictures of several aspect ratios
+    /// (`preferences::subtitle_style`).
+    SubtitleStyle,
+    WatchParty,
+    WatchPartyJoin,
 }
 
 /// Which preference a [`SettingsPage::Picker`] edits. The parent page (`Playback` for the local ones,
@@ -62,42 +87,100 @@ pub enum SettingsPage {
 /// the NAME of the field lives here because the parent pushes it through this vocabulary rather
 /// than through the module that implements it (the module doc's rule).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The discriminants are explicit because the replay canon writes them (`SettingsPage::Picker`'s
+/// `*kind as u8`): 2, 3 and 4 were the retired Subtitle size, position and color pickers (all three
+/// are set on [`SettingsPage::SubtitleStyle`] now), and removing them renumbers nothing else.
 pub enum PickerKind {
-    Quality,
-    DirectPlay,
-    SubtitleSize,
-    SubtitlePosition,
-    HdrOverlay,
-    NextEpisode,
-    SkipInterval,
-    DeckPress,
-    AudioLanguage,
-    SubtitleMode,
-    SubtitleLanguage,
-    ForcedSubtitles,
+    Quality = 0,
+    DirectPlay = 1,
+    HdrOverlay = 5,
+    NextEpisode = 6,
+    SkipInterval = 7,
+    DeckPress = 8,
+    AudioLanguage = 9,
+    SubtitleMode = 10,
+    SubtitleLanguage = 11,
+    ForcedSubtitles = 12,
     /// Settings > System > Interface resolution (install-wide; pushed from the Settings root).
-    UiResolution,
+    UiResolution = 13,
+    DetailAutoplay = 14,
     /// Optional immediate D-pad jumps.
-    InstantDpadSeeking,
+    InstantDpadSeeking = 15,
+    /// The viewer's opt-in to the URI engine (Standard / Experimental).
+    UriEngine = 16,
     /// Manual Dolby Vision override (Auto / Off).
-    DolbyVision,
-    /// How long without a press before Up Next stops advancing on its own (Off / 1 / 2 / 3 hours).
-    PassoutProtection,
-    IntroSkip,
-    CreditsSkip,
+    DolbyVision = 17,
+    IntroSkip = 18,
+    CreditsSkip = 19,
+    /// Whether Plex Companion remote-control listeners and remote commands are enabled.
+    RemoteControl = 20,
+    /// How long without a press before a TV episode is stopped or let finish and Up Next stops
+    /// advancing on its own (Off / 1 / 2 / 3 hours).
+    PassoutProtection = 21,
 }
 
 impl SettingsPage {
+    /// **Does this page hold its narrative column under a push?** (Settings v2, brief
+    /// `settings-v2-motion`.) When BOTH pages of a push do, the surface draws them at the plain
+    /// entrance with a [`plx_ui::route_screen::PushFrame`]: the title area, sentence, picture slot and
+    /// action band stay where they are and cross-fade their content, and only the table travels
+    /// (`DrawFrame::narrative_painter` / `list_painter`, which `table_screen`'s parts read). Any
+    /// other pair is drawn whole through the painter's translate, exactly as before.
+    ///
+    /// A page may answer `true` only if everything it draws is the narrative column
+    /// (`Header`/`BandPart`) or the list (`TablePart`, `DocumentPart`) of a `TableScreen` /
+    /// `DocumentScreen`, or is painted through `DrawFrame::narrative_painter` / `list_painter`
+    /// itself, because a page that paints anything else with `f.painter` would not travel with the
+    /// push. Every Settings page does except three: the Player HUD's full-screen preview
+    /// ([`SettingsPage::HudPreview`]) and the Subtitle style page ([`SettingsPage::SubtitleStyle`]) are
+    /// no two-column pages (their scene fills the screen and their own controls are drawn over it), and
+    /// the first-run consent stage is not a Settings page at all
+    /// (its own family never pushes a [`PushFrame`](plx_ui::route_screen::PushFrame)).
+    pub fn holds_narrative(self) -> bool {
+        // exhaustive on purpose: a new page must choose
+        match self {
+            SettingsPage::Root
+            | SettingsPage::Language
+            | SettingsPage::LibraryOrder
+            | SettingsPage::UnderPosters
+            | SettingsPage::UnderPostersDetails(_)
+            | SettingsPage::Contribute
+            | SettingsPage::Playback
+            | SettingsPage::AudioSubtitles
+            | SettingsPage::Favourites
+            | SettingsPage::LibraryFavourites
+            | SettingsPage::Privacy
+            | SettingsPage::Legal
+            | SettingsPage::About
+            | SettingsPage::Document(_)
+            | SettingsPage::Preview(_)
+            | SettingsPage::Picker(_)
+            | SettingsPage::Diagnostics
+            | SettingsPage::PlayerHud
+            | SettingsPage::HudGallery
+            | SettingsPage::HudDetail(_)
+            | SettingsPage::HudAbout(_)
+            | SettingsPage::WatchParty
+            | SettingsPage::WatchPartyJoin => true,
+            SettingsPage::HudPreview(_) | SettingsPage::SubtitleStyle | SettingsPage::ConsentStage(_) => false,
+        }
+    }
+
     /// The pages a boot target asks the surface to stand on, root first: `plxnative-settings=picker-…` and
-    /// `player-hud` name root → Playback → the page (root → the picker for a root row's), the stack an interactive visit
+    /// `player-hud` name root → Playback → the page (root → the picker for a root row's; root → Under posters → a
+    /// `under-posters-movie` / `-show` details picker), the stack an interactive visit
     /// builds. `RouteSurface::new` issues one request per page and the inner stack keeps only the newest request, so
     /// what stands is the LAST page alone and BACK from it dismisses the surface instead of popping to its parent
-    /// (seen for the Player HUD page and two pickers). Every other page is booted as the surface's root.
+    /// (seen for the Player HUD page and two pickers). The Subtitle style page stands alone the same way, which the
+    /// player's Style relies on: its BACK returns to the player. Every other page is booted as the surface's root.
     pub fn boot_trail(self) -> Vec<SettingsPage> {
         match self {
             SettingsPage::Picker(kind) if kind.parent() == SettingsPage::Root => vec![SettingsPage::Root, self],
             SettingsPage::Picker(kind) => vec![SettingsPage::Root, kind.parent(), self],
             SettingsPage::PlayerHud => vec![SettingsPage::Root, SettingsPage::Playback, self],
+            SettingsPage::UnderPostersDetails(_) => vec![SettingsPage::Root, SettingsPage::UnderPosters, self],
+            SettingsPage::SubtitleStyle => vec![SettingsPage::Root, SettingsPage::AudioSubtitles, self],
+            SettingsPage::WatchPartyJoin => vec![SettingsPage::WatchParty, self],
             page => vec![page],
         }
     }
@@ -107,9 +190,9 @@ impl PickerKind {
     /// The page that lists this field (its picker is pushed from there and returns there).
     pub fn parent(self) -> SettingsPage {
         match self {
-            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::DolbyVision | PickerKind::PassoutProtection | PickerKind::IntroSkip | PickerKind::CreditsSkip => SettingsPage::Playback,
+            PickerKind::Quality | PickerKind::DirectPlay | PickerKind::HdrOverlay | PickerKind::NextEpisode | PickerKind::PassoutProtection | PickerKind::DeckPress | PickerKind::SkipInterval | PickerKind::InstantDpadSeeking | PickerKind::UriEngine | PickerKind::DolbyVision | PickerKind::IntroSkip | PickerKind::CreditsSkip | PickerKind::RemoteControl => SettingsPage::Playback,
             PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles => SettingsPage::AudioSubtitles,
-            PickerKind::UiResolution => SettingsPage::Root,
+            PickerKind::UiResolution | PickerKind::DetailAutoplay => SettingsPage::Root,
         }
     }
 }
@@ -126,7 +209,8 @@ impl ScreenArg for SettingsPage {
             SettingsPage::Language => 110,
             SettingsPage::Contribute => 111,
             SettingsPage::UnderPosters => 113,
-            SettingsPage::UnderPostersDetails => 114,
+            SettingsPage::LibraryOrder => 122,
+            SettingsPage::UnderPostersDetails(_) => 114,
             SettingsPage::Favourites => 101,
             SettingsPage::LibraryFavourites => 116,
             SettingsPage::Privacy => 102,
@@ -137,6 +221,14 @@ impl ScreenArg for SettingsPage {
             SettingsPage::ConsentStage(_) => 107,
             SettingsPage::Picker(_) => 112,
             SettingsPage::PlayerHud => 115,
+            SettingsPage::HudGallery => 117,
+            SettingsPage::HudDetail(..) => 118,
+            SettingsPage::HudAbout(..) => 119,
+            SettingsPage::HudPreview(..) => 120,
+            SettingsPage::SubtitleStyle => 125,
+            SettingsPage::Diagnostics => 121,
+            SettingsPage::WatchParty => 123,
+            SettingsPage::WatchPartyJoin => 124,
         })
     }
     fn title(&self) -> Option<&str> {
@@ -156,18 +248,23 @@ impl ScreenArg for SettingsPage {
 /// would silently hash two different documents as one, which is exactly the class of miss the
 /// recorder exists to catch.
 ///
-/// The kind is [`ScreenArg::id`]'s number rather than a second numbering of the same question —
-/// that is already the id the container keys page KIND on. The index is written for EVERY variant,
-/// `0` where there is none, so a payload-less variant that later grows one cannot keep hashing
-/// identically to its old self.
+/// The kind is [`ScreenArg::id`]'s number, the container's own page kind. Document and picker pages
+/// append their index; HUD detail pages append their archive digest; payload-less pages append zero.
+/// A page's destination payload always participates in its identity.
 impl LogicalState for SettingsPage {
     fn write(&self, w: &mut Canon) {
         w.discriminant(ScreenArg::id(self).0);
+        match self {
+            SettingsPage::HudDetail(sha) | SettingsPage::HudAbout(sha) | SettingsPage::HudPreview(sha) => {
+                w.str(&sha.hex()); return;
+            }
+            _ => (),
+        }
         w.u8(match self {
             SettingsPage::Root
             | SettingsPage::Language
+            | SettingsPage::LibraryOrder
             | SettingsPage::UnderPosters
-            | SettingsPage::UnderPostersDetails
             | SettingsPage::Contribute
             | SettingsPage::Playback
             | SettingsPage::AudioSubtitles
@@ -176,9 +273,16 @@ impl LogicalState for SettingsPage {
             | SettingsPage::Privacy
             | SettingsPage::Legal
             | SettingsPage::PlayerHud
+            | SettingsPage::HudGallery
+            | SettingsPage::Diagnostics
+            | SettingsPage::SubtitleStyle
+            | SettingsPage::WatchParty
+            | SettingsPage::WatchPartyJoin
             | SettingsPage::About => 0,
             SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) => *i,
             SettingsPage::Picker(kind) => *kind as u8,
+            SettingsPage::UnderPostersDetails(kind) => *kind as u8,
+            SettingsPage::HudDetail(..) | SettingsPage::HudAbout(..) | SettingsPage::HudPreview(..) => unreachable!("written above"),
         });
     }
     fn probe(&self, out: &mut String) {
@@ -186,8 +290,9 @@ impl LogicalState for SettingsPage {
             SettingsPage::Root => "root",
             SettingsPage::Language => "language",
             SettingsPage::Contribute => "contribute",
+            SettingsPage::LibraryOrder => "library-order",
             SettingsPage::UnderPosters => "under-posters",
-            SettingsPage::UnderPostersDetails => "under-posters-details",
+            SettingsPage::UnderPostersDetails(_) => "under-posters-details",
             SettingsPage::Playback => "playback",
             SettingsPage::AudioSubtitles => "audio-subtitles",
             SettingsPage::Favourites => "favourites",
@@ -200,11 +305,22 @@ impl LogicalState for SettingsPage {
             SettingsPage::ConsentStage(_) => "stage",
             SettingsPage::Picker(_) => "picker",
             SettingsPage::PlayerHud => "player-hud",
+            SettingsPage::HudGallery => "hud-gallery",
+            SettingsPage::HudDetail(..) => "hud-detail",
+            SettingsPage::HudAbout(..) => "hud-about",
+            SettingsPage::HudPreview(..) => "hud-preview",
+            SettingsPage::SubtitleStyle => "subtitle-style",
+            SettingsPage::Diagnostics => "diagnostics",
+            SettingsPage::WatchParty => "watch-party",
+            SettingsPage::WatchPartyJoin => "watch-party-join",
         });
         if let SettingsPage::Document(i) | SettingsPage::Preview(i) | SettingsPage::ConsentStage(i) = self {
             out.push_str(&format!("[{i}]"));
         }
         if let SettingsPage::Picker(kind) = self {
+            out.push_str(&format!("[{}]", *kind as u8));
+        }
+        if let SettingsPage::UnderPostersDetails(kind) = self {
             out.push_str(&format!("[{}]", *kind as u8));
         }
     }
@@ -218,10 +334,11 @@ pub struct InnerHost;
 pub struct InnerViews<'a> {
     pub directory: plx_data::stores::browse::DirectoryView<'a>,
     pub marker_prefs: plx_appkit::skip_policy::MarkerPrefsView,
+    pub inputs: &'a crate::registry::ScreenInputs,
 }
-impl<'a> From<plx_data::stores::browse::DirectoryView<'a>> for InnerViews<'a> {
-    fn from(directory: plx_data::stores::browse::DirectoryView<'a>) -> Self {
-        Self { directory, marker_prefs: Default::default() }
+impl<'a> InnerViews<'a> {
+    pub fn new(directory: plx_data::stores::browse::DirectoryView<'a>, inputs: &'a crate::registry::ScreenInputs) -> Self {
+        Self { directory, inputs, marker_prefs: Default::default() }
     }
 }
 
@@ -246,6 +363,10 @@ impl Host for InnerHost {
     type Memory = ();
 }
 
+impl crate::registry::ScreenInputsLike for InnerHost {
+    fn screen_inputs<'a>(cx: &Cx<'a, Self>) -> &'a crate::registry::ScreenInputs { cx.views.inputs }
+}
+
 impl DirectoryLike for InnerHost {
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a> {
         cx.views.directory
@@ -260,10 +381,13 @@ impl DirectoryLike for InnerHost {
 /// borrow to hand it to a `DrawFrame`.
 pub fn inner_cx<'o, 'a: 'o, H: DirectoryLike>(cx: &Cx<'a, H>) -> Cx<'o, InnerHost> {
     Cx {
-        views: InnerViews { directory: H::directory(cx), marker_prefs: H::marker_prefs(cx) },
+        views: InnerViews { directory: H::directory(cx), marker_prefs: H::marker_prefs(cx), inputs: H::screen_inputs(cx) },
         tick: cx.tick,
         measure: cx.measure,
         press: cx.press,
+        modal: cx.modal,
+        page_image: cx.page_image,
+        hold_hint: cx.hold_hint,
         focus: cx.focus.clone(),
         owner: cx.owner,
     }
@@ -272,13 +396,18 @@ pub fn inner_cx<'o, 'a: 'o, H: DirectoryLike>(cx: &Cx<'a, H>) -> Cx<'o, InnerHos
 /// Seat a form-backed page's table on the engine's focus: a row key parks the selection on that row
 /// and lights the list; the elem is a row's [`RowKey`] number, not its index. A key the form does
 /// not know (the band, the alert, a row that left) dims the list. Every page answers `FocusMoved`
-/// with this, so the drawn selection and the engine never disagree.
+/// with this, so the drawn selection and the engine never disagree. A key the form binds but whose
+/// row is no stop right now (a row that waits while another is held, `Row::selectable`) is not a
+/// place focus lands: the selection stays where it is.
 pub fn form_focus<Id, A, Dest>(form: &mut FormTable<Id, A, Dest>, elem: u32)
 where
     Id: PartialEq + Clone,
     A: Clone,
     Dest: Clone,
 {
+    if form.index_of_key(RowKey(elem)).is_some() && !form.lands_on(RowKey(elem)) {
+        return;
+    }
     let on_table = form.index_of_key(RowKey(elem)).filter(|_| elem < super::registry::BAND);
     form.note_engine_key(on_table.map(|_| RowKey(elem)));
     match on_table {
@@ -358,8 +487,9 @@ mod tests {
         let pages = [
             SettingsPage::Root,
             SettingsPage::Language,
+            SettingsPage::LibraryOrder,
             SettingsPage::UnderPosters,
-            SettingsPage::UnderPostersDetails,
+            SettingsPage::UnderPostersDetails(PosterKind::Movie),
             SettingsPage::Contribute,
             SettingsPage::Playback,
             SettingsPage::AudioSubtitles,
@@ -373,11 +503,30 @@ mod tests {
             SettingsPage::ConsentStage(0),
             SettingsPage::Picker(PickerKind::Quality),
             SettingsPage::PlayerHud,
+            SettingsPage::Diagnostics,
+            SettingsPage::HudGallery,
+            SettingsPage::HudDetail(plx_data::hudpacks::Sha::of(b"test")),
+            SettingsPage::HudAbout(plx_data::hudpacks::Sha::of(b"test")),
+            SettingsPage::HudPreview(plx_data::hudpacks::Sha::of(b"test")),
+            SettingsPage::SubtitleStyle,
+            SettingsPage::WatchParty,
+            SettingsPage::WatchPartyJoin,
         ];
         let mut ids: Vec<u32> = pages.iter().map(|p| plx_ui::screen::ScreenArg::id(p).0).collect();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), pages.len(), "two SettingsPage variants must not share a ScreenId");
+    }
+
+    /// A boot target for an Under posters details picker stands on root → Under posters → the picker, the
+    /// stack an interactive visit builds, exactly as a Playback picker's trail does through its parent.
+    #[test]
+    fn an_under_posters_details_boot_trail_runs_through_its_parent() {
+        for kind in [PosterKind::Movie, PosterKind::Show] {
+            let page = SettingsPage::UnderPostersDetails(kind);
+            assert_eq!(page.boot_trail(), [SettingsPage::Root, SettingsPage::UnderPosters, page]);
+        }
+        assert_eq!(SettingsPage::UnderPosters.boot_trail(), [SettingsPage::UnderPosters]);
     }
 
     /// `Document`/`Preview`/`ConsentStage` carry an index that does not change WHICH kind of page

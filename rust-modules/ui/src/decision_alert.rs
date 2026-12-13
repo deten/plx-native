@@ -55,7 +55,8 @@ use std::borrow::Cow;
 use crate::consts::{K_SCROLL, SAFE};
 use crate::hstack::{Align as StackAlign, HStack, Item as HItem};
 use crate::vstack::{Anchor, VFlow, VStack};
-use plx_machine::machine::Measure;
+use crate::a11y::{A11y, A11yPath, Role, Seg};
+use plx_machine::machine::{GroupId, Measure};
 use crate::popover::Popover;
 use crate::text_view::TextView;
 use crate::widgets::{Button, ControlStyle, CtlPop, StatusOverlay};
@@ -206,6 +207,7 @@ pub struct DecisionAlert {
     /// [`Tone::Destructive`], so every alert built before this field existed looks exactly as it
     /// did.
     tone: Tone,
+    last_is_note: bool,
     /// The panel's material: the page under the alert, latched ONCE per open from the framebuffer
     /// at the head of [`draw_scrim`](Self::draw_scrim), before the alert's own dim touches it —
     /// the same field `containers::modal::ModalUnderlay` latches for a surface, owned here because
@@ -234,6 +236,7 @@ impl DecisionAlert {
             scroll_target: 0.0,
             answers: Answers::Two,
             tone: Tone::Destructive,
+            last_is_note: false,
             field: crate::underlay::UnderlayField::new(),
         }
     }
@@ -241,6 +244,12 @@ impl DecisionAlert {
     /// what the alert is FOR, not something that changes frame to frame.
     pub fn set_tone(&mut self, tone: Tone) {
         self.tone = tone;
+    }
+    pub fn set_last_is_note(&mut self, note: bool) {
+        self.last_is_note = note;
+    }
+    pub fn last_is_note(&self) -> bool {
+        self.last_is_note
     }
     pub fn is_open(&self) -> bool {
         self.pop.is_open()
@@ -306,7 +315,7 @@ impl DecisionAlert {
         // The body determines the panel's size. A cached ground can contain the OLD outline;
         // dropping it here lets all hosts redraw the measured panel, even inside an own scope.
         crate::popover::host::ground_invalidate();
-        plx_machine::idle::invalidate();
+        // The addressed reconcile/input boundary owns content damage.
         true
     }
     /// One answer or two, as last opened or reconciled.
@@ -325,7 +334,7 @@ impl DecisionAlert {
         // A fresh open is a fresh page under it: re-latch at the next `draw_scrim`.
         self.field.reset();
         self.pop.open();
-        plx_machine::idle::invalidate();
+        // Opening is selected by the owning navigation/input effect.
     }
     /// Measure retained content through the caller's capability, before paint or during replay.
     fn measured(&self, measure: &dyn Measure) -> Layout {
@@ -346,7 +355,7 @@ impl DecisionAlert {
         self.scroll_target = (self.scroll_target + delta as f32 * theme::size::BODY as f32 * 6.0)
             .clamp(0.0, max);
         let _own = crate::popover::own_motion();
-        plx_machine::idle::invalidate();
+        // The input boundary selects this change; update reports the scroll spring.
         self.scroll_target.to_bits()
     }
     pub fn scroll_target_bits(&self) -> u32 { self.scroll_target.to_bits() }
@@ -361,6 +370,18 @@ impl DecisionAlert {
             .h(theme::alert::TEXT_ALIGN)
             .break_long_words()
     }
+    pub fn note_view(text: &str) -> TextView<'_> {
+        TextView::new(text, theme::size::BODY, theme::TEXT_SECONDARY)
+            .h(theme::alert::TEXT_ALIGN)
+            .break_long_words()
+    }
+    fn paragraph_view<'a>(&self, index: usize, text: &'a str) -> TextView<'a> {
+        if self.last_is_note && index + 1 == self.body.len() {
+            Self::note_view(text)
+        } else {
+            Self::body_view(text)
+        }
+    }
     pub fn question_view(text: &str) -> TextView<'_> {
         TextView::new(text, theme::size::TITLE, theme::TEXT_PRIMARY)
             .bold()
@@ -370,12 +391,12 @@ impl DecisionAlert {
     /// Instant hide — see [`Popover::close`]. Interactive answers take [`dismiss`](Self::dismiss).
     pub fn close(&mut self) {
         self.pop.close();
-        plx_machine::idle::invalidate();
+        // The closing effect owns discrete damage.
     }
     /// The shared exit choreography, in reverse of the entry (`Popover::dismiss`).
     pub fn dismiss(&mut self) {
         self.pop.dismiss();
-        plx_machine::idle::invalidate();
+        // The dismiss effect owns damage; update reports the exit animation.
     }
     /// Open or still fading out — the DRAW gate, never the input gate.
     pub fn visible(&self) -> bool {
@@ -389,7 +410,7 @@ impl DecisionAlert {
     }
     pub fn set_choice(&mut self, choice: Choice) {
         self.choice = self.valid_choice(choice);
-        plx_machine::idle::invalidate();
+        // Selection is an owned input effect, not ambient cache damage.
     }
     pub fn update(&mut self, dt: f32) {
         if !self.visible() {
@@ -405,7 +426,8 @@ impl DecisionAlert {
             dt,
         );
     }
-    pub fn draw_scrim(&mut self) {
+    pub fn draw_scrim<H: plx_machine::machine::Host>(&mut self, f: &mut crate::screen::DrawFrame<'_, '_, H>) {
+        let nav = f.route_navigation();
         if self.visible() {
             // Live over the frozen host — and the first `live` of a frame is what takes the
             // snapshot, before this scrim lands on it. See `popover::host::live`.
@@ -413,21 +435,23 @@ impl DecisionAlert {
             // The panel's field, from the page as it stands before the dim below touches it —
             // idempotent once latched; until the read lands, and on a refusal (the video plane),
             // the flat sheet.
-            let _ = self.field.latch_from_frame(
+            if f.is_visible_pass() && self.field.latch_from_frame(
                 crate::underlay::Grade::Dim,
                 crate::popover::host::page_tex(),
-            );
+            ) == crate::underlay::FrameLatch::Pending { f.request_frame(); }
             // The DECISION role's weight, as the flat ink (`Popover::scrim`): this alert is a
             // `Popover` drawn from inside its page (consent, and the player's repair alert over the
             // video plane), not a `ModalStack` surface, so its DIM has no container field to inherit.
-            self.pop.scrim(theme::underlay::DIM_DECISION);
+            self.pop.scrim(theme::underlay::DIM_DECISION, nav);
         }
     }
-    pub fn draw(
+    pub fn draw<K: Copy>(
         &mut self,
         cancel: &core::ffi::CStr,
         destructive: &core::ffi::CStr,
         measure: &dyn Measure,
+        nav: crate::screen::NavPresentation,
+        press: plx_machine::machine::PressRead<K>,
     ) {
         if !self.visible() {
             return;
@@ -435,7 +459,7 @@ impl DecisionAlert {
         // Everything below is LIVE over the frozen host page — see `popover::host::live`.
         let _live = crate::popover::host::live();
         let l = self.measured(measure);
-        let p = self.pop.content_painter(Popover::RISE);
+        let p = self.pop.content_painter(Popover::RISE, nav);
         crate::profile::phase("da.panel", || self.pop.panel(p, l.panel, theme::ALERT_PANEL_RAD, Some(&self.field), crate::widgets::Ground::Sheet));
         crate::profile::phase("da.text", || {
             let scroll = self.scroll.pos.clamp(0.0, l.scroll_max);
@@ -443,8 +467,8 @@ impl DecisionAlert {
             let text_painter = p.translate(0.0, -scroll);
             Self::question_view(self.question).with_measure(measure).draw(text_painter, l.question);
             let mut paras = VFlow::new(l.body.y, PARA_GAP);
-            for para in &self.body {
-                let view = Self::body_view(para).with_measure(measure);
+            for (index, para) in self.body.iter().enumerate() {
+                let view = self.paragraph_view(index, para).with_measure(measure);
                 let h = view.measure_h(BODY_W);
                 if let Some(at) = paras.push(HItem::new(h)) {
                     view.draw(text_painter, Rect::new(l.body.x, at.y, l.body.w, at.h));
@@ -462,7 +486,7 @@ impl DecisionAlert {
         crate::profile::phase("da.ctl", || {
         Button::new(cancel.as_ptr(), theme::size::BODY, l.cancel)
             .focused(self.choice == Choice::Cancel)
-            .scale(self.controls.scale(0))
+            .scale(self.controls.scale(0, press))
             .draw(&env, p);
         if self.answers == Answers::One {
             return;
@@ -474,7 +498,7 @@ impl DecisionAlert {
         Button::new(destructive.as_ptr(), theme::size::BODY, l.destructive)
             .style(destructive_style)
             .focused(self.choice == Choice::Destructive)
-            .scale(self.controls.scale(1))
+            .scale(self.controls.scale(1, press))
             .draw(&env, p);
         });
     }
@@ -484,6 +508,136 @@ impl DecisionAlert {
 /// 0.0 — the no-body geometry — when there are none.
 fn body_h(heights: &[f32]) -> f32 {
     VStack::heights(heights, PARA_GAP, Anchor::Top(0.0)).height()
+}
+
+/// **An alert's buttons as an accessibility id names them**: `<prefix>.<cancel>` and
+/// `<prefix>.<affirm>` (the prefix is `alert` unless [`AlertAnswers::under`] renames it), both
+/// [`Role::Button`], in the one group the alert's answers form.
+///
+/// A host of a [`DecisionAlert`] knows its answers' group and element ids, and answers the
+/// `Focusable` a11y hooks from them while the alert is OPEN (the answers are then the only
+/// elements the page has, the page beneath a modal being no owner's), so the projection is written
+/// once, here, and not once per host. The names are the answers' verbs, so a test presses
+/// `alert.connect` or `alert.delete`, never a position.
+///
+/// A host whose alert changes what it asks (the sign-in screen's report card is a one-answer card
+/// or a two-answer one; the same sheet is also the plaintext question) builds this per call from
+/// the sheet that is up, with [`AlertAnswers::counted`] taking the alert's own
+/// [`DecisionAlert::answers`]: with [`Answers::One`] the affirm slot does not exist, so it has no
+/// id, is not listed and is not found.
+#[derive(Clone, Copy, Debug)]
+pub struct AlertAnswers {
+    group: GroupId,
+    cancel: u32,
+    affirm: u32,
+    names: [&'static str; 2],
+    prefix: &'static str,
+    answers: Answers,
+}
+
+impl AlertAnswers {
+    /// The two answers in `group`, with the host's element ids and each answer's static name,
+    /// under `alert`.
+    pub const fn new(group: GroupId, cancel: u32, affirm: u32, cancel_name: &'static str, affirm_name: &'static str) -> Self {
+        Self { group, cancel, affirm, names: [cancel_name, affirm_name], prefix: "alert", answers: Answers::Two }
+    }
+
+    /// The same answers with how many the alert offers right now ([`DecisionAlert::answers`]).
+    pub const fn counted(mut self, answers: Answers) -> Self {
+        self.answers = answers;
+        self
+    }
+
+    /// The same answers under a first segment other than `alert` (the player's repair
+    /// confirmation is `repair.cancel` / `repair.confirm`).
+    pub const fn under(mut self, prefix: &'static str) -> Self {
+        self.prefix = prefix;
+        self
+    }
+
+    /// The element ids the alert offers now: the cancel slot, and the affirm slot when there are two.
+    fn offered(&self) -> impl Iterator<Item = (u32, &'static str)> {
+        let two = self.answers == Answers::Two;
+        [(self.cancel, self.names[0])]
+            .into_iter()
+            .chain(two.then_some((self.affirm, self.names[1])))
+    }
+
+    /// `Focusable::a11y` for one element: an answer's button, else `None`.
+    pub fn a11y(&self, elem: u32) -> Option<A11y<'static>> {
+        let (_, name) = self.offered().find(|(e, _)| *e == elem)?;
+        Some(A11y::new(A11yPath::new().name(self.prefix).name(name), Role::Button))
+    }
+
+    /// `Focusable::a11y_elems`: the answers for their own group, nothing for any other.
+    pub fn elems(&self, g: GroupId, out: &mut Vec<u32>) {
+        if g == self.group {
+            out.extend(self.offered().map(|(e, _)| e));
+        }
+    }
+
+    /// `Focusable::a11y_find`: the answer a path names.
+    pub fn find(&self, path: &A11yPath) -> Option<u32> {
+        let mut segs = path.segs();
+        match (segs.next(), segs.next(), segs.next()) {
+            (Some(Seg::Name(p)), Some(Seg::Name(n)), None) if p == self.prefix => {
+                self.offered().find(|(_, name)| *name == n).map(|(e, _)| e)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod a11y_tests {
+    use super::*;
+
+    const ANSWERS: AlertAnswers = AlertAnswers::new(GroupId(2), 70, 71, "not_now", "connect");
+
+    fn path(id: &str) -> A11yPath {
+        A11yPath::parse_relative(id).expect("a relative path")
+    }
+
+    /// **The answers are `alert.<verb>` buttons**, listed for their own group and no other, and a
+    /// path finds exactly the element its key projects.
+    #[test]
+    fn the_answers_project_list_and_find_each_other() {
+        let mut elems = Vec::new();
+        ANSWERS.elems(GroupId(2), &mut elems);
+        assert_eq!(elems, [70, 71]);
+        elems.clear();
+        ANSWERS.elems(GroupId(3), &mut elems);
+        assert!(elems.is_empty(), "a foreign group lists nothing");
+        for (elem, id) in [(70, "alert.not_now"), (71, "alert.connect")] {
+            let a = ANSWERS.a11y(elem).expect("an answer projects");
+            assert_eq!(a.path, path(id));
+            assert_eq!(a.role, Role::Button);
+            assert_eq!(ANSWERS.find(&path(id)), Some(elem));
+        }
+        assert!(ANSWERS.a11y(72).is_none(), "a key that is not an answer projects nothing");
+        for stray in ["alert", "alert.other", "alert.connect.0", "row.0"] {
+            assert_eq!(ANSWERS.find(&path(stray)), None, "{stray} names no answer");
+        }
+    }
+
+    /// **One answer is only the cancel slot**: the affirm slot of a one-answer card has no id, is
+    /// not listed and is not found, and a host's own prefix replaces `alert`.
+    #[test]
+    fn one_answer_offers_only_the_cancel_slot_and_a_prefix_renames_the_ids() {
+        let one = AlertAnswers::new(GroupId(2), 70, 71, "cancel", "send").counted(Answers::One);
+        let mut elems = Vec::new();
+        one.elems(GroupId(2), &mut elems);
+        assert_eq!(elems, [70]);
+        assert_eq!(one.a11y(70).map(|a| a.path), Some(path("alert.cancel")));
+        assert!(one.a11y(71).is_none());
+        assert_eq!(one.find(&path("alert.cancel")), Some(70));
+        assert_eq!(one.find(&path("alert.send")), None);
+
+        let repair = AlertAnswers::new(GroupId(6), 40, 41, "cancel", "confirm").under("repair");
+        assert_eq!(repair.a11y(41).map(|a| a.path), Some(path("repair.confirm")));
+        assert_eq!(repair.find(&path("repair.cancel")), Some(40));
+        assert_eq!(repair.find(&path("alert.cancel")), None, "the prefix replaces `alert`");
+    }
 }
 
 #[cfg(test)]
@@ -505,9 +659,9 @@ mod tests {
     fn belarusian_delete_question_and_complete_scope_wrap_at_the_existing_text_sizes() {
         let _guard = plx_base::testlock::serial();
         let measure = DisclosureMeasure;
-        let locale = plx_platform::i18n::LocaleContext::resolve(plx_platform::i18n::Preference::Be, None, None, None, None);
-        let question = plx_platform::i18n::msg::settings_consent_delete_question_in(&locale);
-        let body = plx_platform::i18n::msg::settings_consent_delete_scope_in(&locale);
+        let locale = plx_os::i18n::LocaleContext::resolve(plx_os::i18n::Preference::Be, None, None, None, None);
+        let question = plx_os::i18n::msg::settings_consent_delete_question_in(&locale);
+        let body = plx_os::i18n::msg::settings_consent_delete_scope_in(&locale);
         assert!(body.contains("серверы Plex") && body.contains("Sentry") && body.contains("PostHog"));
         let question_view = DecisionAlert::question_view(question).with_measure(&measure);
         let body_view = DecisionAlert::body_view(body).with_measure(&measure);
@@ -516,7 +670,7 @@ mod tests {
         assert!(question_view.measure_h(BODY_W) > measure.line_h(theme::size::TITLE));
         assert!(body_view.measure_h(BODY_W) > 4.0 * measure.line_h(theme::size::BODY));
         let mut alert = DecisionAlert::new();
-        alert.open_with_body(plx_platform::i18n::msg::settings_consent_delete_question_c_in(&locale), body);
+        alert.open_with_body(plx_os::i18n::msg::settings_consent_delete_question_c_in(&locale), body);
         let l = alert.measured(&measure);
         assert_eq!(alert.choice(), Choice::Cancel);
         assert_eq!(l.question.w, 564.0);
@@ -564,15 +718,15 @@ mod tests {
         for _ in 0..90 { alert.update(1.0 / 60.0); }
         assert!(alert.settled());
         let appear = alert.pop.appear();
-        let users = crate::popover::host_users_for_test();
+        let visible = alert.pop.visible();
         assert!(alert.reconcile_card(c"Details", vec!["receipt".into()], Answers::Two));
         assert_eq!(alert.body_for_test(), ["receipt"]);
         assert_eq!(alert.choice(), Choice::Destructive);
         assert_eq!(alert.pop.appear(), appear, "content must not restart the entrance");
-        assert_eq!(crate::popover::host_users_for_test(), users);
-        plx_machine::idle::take_local_damage();
+        assert_eq!(alert.pop.visible(), visible);
+        plx_machine::motion::report::take_local_motion();
         assert!(!alert.reconcile_card(c"Details", vec!["receipt".into()], Answers::Two));
-        assert_eq!(plx_machine::idle::take_local_damage(), 0, "a settled card must stay idle");
+        assert_eq!(plx_machine::motion::report::take_local_motion(), 0, "a settled card must stay idle");
         assert!(alert.reconcile_card(c"Details", vec!["receipt".into()], Answers::One));
         assert_eq!(alert.choice(), Choice::Cancel, "the removed answer hands focus to Close");
         alert.set_choice(Choice::Destructive);
@@ -727,6 +881,30 @@ mod tests {
     }
 
     /// Paragraphs stack [`PARA_GAP`] apart, and none is the no-body geometry.
+    #[test]
+    fn a_note_is_the_last_paragraph_at_the_body_size_in_the_secondary_ink() {
+        let draw = |note: bool| {
+            let mut alert = DecisionAlert::new();
+            alert.set_last_is_note(note);
+            alert.open_card(c"Question", vec![Cow::Borrowed("First"), Cow::Borrowed("Second"), Cow::Borrowed("Note")], Answers::Two);
+            alert.update(5.0);
+            let runs = crate::record_walk(|| crate::draw_census::capture_runs(|| {
+                alert.draw(c"No", c"Yes", &crate::fixture::FixtureMeasure, crate::screen::NavPresentation::default(),
+                    plx_machine::machine::PressRead::<u32>::default());
+            }));
+            (runs, alert.frames(&crate::fixture::FixtureMeasure))
+        };
+        let (plain, plain_frames) = draw(false);
+        let (noted, noted_frames) = draw(true);
+        let ink = |runs: &[crate::draw_census::Run], text: &str| runs.iter().find(|run| run.text == text).map(|run| (run.size, run.ink));
+        for text in ["First", "Second"] {
+            assert_eq!(ink(&noted, text), Some((theme::size::BODY, theme::TEXT_READING)), "{text}");
+        }
+        assert_eq!(ink(&plain, "Note"), Some((theme::size::BODY, theme::TEXT_READING)));
+        assert_eq!(ink(&noted, "Note"), Some((theme::size::BODY, theme::TEXT_SECONDARY)), "one size, the ink alone sets the note apart");
+        assert_eq!(plain_frames, noted_frames, "a note moves nothing");
+    }
+
     #[test]
     fn paragraphs_stack_one_rung_apart() {
         assert_eq!(body_h(&[]), 0.0);

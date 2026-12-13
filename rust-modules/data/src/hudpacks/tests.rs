@@ -158,6 +158,7 @@ impl Rig {
                 }
             }
             let answer = match effect {
+                HudEffect::Catalog(_) | HudEffect::FetchRegistry { .. } => panic!("registry work requires the catalog rig"),
                 HudEffect::ScanDir { tag, at } => {
                     let dir = at.path();
                     let names = self
@@ -237,6 +238,8 @@ impl Rig {
 
 fn line(effect: &HudEffect) -> String {
     match effect {
+        HudEffect::Catalog(e) => format!("catalog {e:?}"),
+        HudEffect::FetchRegistry { package, .. } => format!("registry {}", package.sha256),
         HudEffect::ScanDir { at, .. } => format!("scan {}", at.path().display()),
         HudEffect::ReadFile { at, .. } => format!("read {}", at.path().display()),
         HudEffect::WriteFile { at, .. } => format!("write {}", at.path().display()),
@@ -269,7 +272,7 @@ fn tag_of(effect: &HudEffect) -> Tag {
         | HudEffect::WriteFile { tag, .. }
         | HudEffect::Fetch { tag, .. }
         | HudEffect::Validate { tag, .. } => *tag,
-        other => panic!("{other:?} carries no tag"),
+        other @ (HudEffect::Catalog(_) | HudEffect::FetchRegistry { .. } | HudEffect::Delete { .. } | HudEffect::Selection { .. } | HudEffect::Notice(_)) => panic!("{other:?} carries no tag"),
     }
 }
 
@@ -1373,4 +1376,194 @@ fn a_fetched_higher_version_replaces_the_installed_one() {
     assert_eq!(r.send(HudEvent::InstallOffer { sha: new_sha, now: 5 }), Handled::Yes);
     assert_eq!(r.entry("org.example.hud").sha, Some(new_sha));
     assert!(!r.files.contains_key(&pack_path(0, old_sha)), "the replaced pack is deleted");
+}
+
+// ---- re-fetch a dev source (PR15) ----
+
+const DEV_URL: &str = "http://192.168.1.20:8123/hud.plxhud";
+
+/// Fetch `text` and confirm the offer, the way the Settings page does.
+fn fetch_and_confirm(r: &mut Rig, text: &str, bytes: &[u8], now: u64) {
+    assert_eq!(r.send(HudEvent::Fetch { address: address(text) }), Handled::Yes);
+    assert_eq!(r.send(HudEvent::InstallOffer { sha: Sha::of(bytes), now }), Handled::Yes);
+    assert!(!r.m.busy());
+}
+
+/// The address a package came from is recorded for a development source only: the `http://` address of a
+/// machine on the home network. A published address, a drop file and the registry record none, and the
+/// index a store writes without a development source is the one it always wrote.
+#[test]
+fn an_install_from_a_dev_source_records_its_address_and_no_other_install_does() {
+    let dev = pack("org.example.dev", "1.0.0");
+    let published = pack("org.example.published", "1.0.0");
+    let dropped = pack("org.example.dropped", "1.0.0");
+    let registry = pack("org.example.registry", "1.0.0");
+    let mut r = Rig::new();
+    r.network.insert(DEV_URL.to_owned(), Ok(dev.clone()));
+    r.network.insert(HUD_URL.to_owned(), Ok(published.clone()));
+    r.refresh();
+    fetch_and_confirm(&mut r, "gh:org/hud", &published, 5);
+    fetch_and_confirm(&mut r, DEV_URL, &dev, 6);
+    r.install(&dropped, Source::Drop, 7);
+    r.install(&registry, Source::Registry, 8);
+
+    assert_eq!(r.entry("org.example.dev").dev_source, Some(address(DEV_URL)));
+    for id in ["org.example.published", "org.example.dropped", "org.example.registry"] {
+        assert_eq!(r.entry(id).dev_source, None, "{id}");
+    }
+    assert_eq!(r.entry(BUILTIN_CLASSIC).dev_source, None);
+    let packs = packs_of(&r, 0);
+    assert_eq!(packs["org.example.dev"]["from"], DEV_URL);
+    for id in ["org.example.published", "org.example.dropped", "org.example.registry"] {
+        assert!(packs[id].get("from").is_none(), "{id} carries no address: {:?}", packs[id]);
+    }
+}
+
+/// The address is state like the rest of the record: a store that starts from the disk it left lists the
+/// package with it, and fetching that address asks the network lane for the recorded URL, again.
+#[test]
+fn the_recorded_address_is_read_back_and_fetches_the_next_build() {
+    let first = pack("org.example.dev", "1.0.0");
+    let next = pack("org.example.dev", "1.0.1");
+    let mut r = Rig::new();
+    r.network.insert(DEV_URL.to_owned(), Ok(first.clone()));
+    r.refresh();
+    fetch_and_confirm(&mut r, DEV_URL, &first, 5);
+
+    // A restart: a new store over the files the first one wrote.
+    let mut again = Rig::new();
+    again.files = r.files.clone();
+    again.network.insert(DEV_URL.to_owned(), Ok(next.clone()));
+    again.refresh();
+    let recorded = again.entry("org.example.dev").dev_source.expect("the address survives a restart");
+    assert_eq!((recorded.url(), recorded.host(), recorded.dev_source()), (DEV_URL, "192.168.1.20", true));
+
+    let mark = again.log.len();
+    assert_eq!(again.send(HudEvent::Fetch { address: recorded }), Handled::Yes);
+    assert_eq!(again.lines(mark), [format!("fetch {DEV_URL}"), format!("validate {}", Sha::of(&next).hex())]);
+    assert!(again.m.offer().is_some_and(|offer| offer.meta.version == "1.0.1" && offer.source == Source::Address));
+    assert_eq!(again.entry("org.example.dev").sha, Some(Sha::of(&first)), "nothing is installed before the viewer confirms");
+    assert_eq!(again.send(HudEvent::InstallOffer { sha: Sha::of(&next), now: 9 }), Handled::Yes);
+    let entry = again.entry("org.example.dev");
+    assert_eq!((entry.sha, entry.meta.map(|m| m.version)), (Some(Sha::of(&next)), Some("1.0.1".to_owned())));
+    assert_eq!(entry.dev_source, Some(address(DEV_URL)), "the next build is still the development one");
+}
+
+/// A package that a later install replaces from somewhere else is no longer a development one.
+#[test]
+fn an_install_from_elsewhere_forgets_the_dev_address() {
+    let dev = pack("org.example.hud", "1.0.0");
+    let released = pack("org.example.hud", "2.0.0");
+    let mut r = Rig::new();
+    r.network.insert(DEV_URL.to_owned(), Ok(dev.clone()));
+    r.network.insert(HUD_URL.to_owned(), Ok(released.clone()));
+    r.refresh();
+    fetch_and_confirm(&mut r, DEV_URL, &dev, 5);
+    assert!(r.entry("org.example.hud").dev_source.is_some());
+    fetch_and_confirm(&mut r, "gh:org/hud", &released, 6);
+    assert_eq!(r.entry("org.example.hud").dev_source, None);
+    assert!(packs_of(&r, 0)["org.example.hud"].get("from").is_none());
+}
+
+/// The store trusts the disk it reads, and fails closed on an address it would not have recorded: one
+/// that is not a development source, or that sits on a record from another source, or that is no address.
+/// The package is listed all the same, and the index stays writable.
+#[test]
+fn an_address_the_store_would_not_have_recorded_is_not_a_dev_source() {
+    let a = pack("org.example.a", "1.0.0");
+    let sha = Sha::of(&a).hex();
+    let index = |source: &str, from: &str| {
+        format!(r#"{{"v":1,"packs":{{"org.example.a":{{"sha":"{sha}","source":"{source}","at":1,"package_format":"1.0","hud_format":"1.0","from":{from}}}}}}}"#)
+    };
+    let dev = format!("\"{DEV_URL}\"");
+    let cases = [
+        ("address", dev.clone(), true),
+        ("address", format!("\"{HUD_URL}\""), false),
+        ("address", "\"http://8.8.8.8/hud.plxhud\"".to_owned(), false),
+        ("address", "\"http://printer.local/hud.plxhud\"".to_owned(), false),
+        ("address", "\"not an address\"".to_owned(), false),
+        ("address", "\"\"".to_owned(), false),
+        ("registry", dev.clone(), false),
+        ("drop", dev, false),
+    ];
+    for (source, from, expect) in cases {
+        let mut r = rig_with_index(index(source, &from), &a);
+        r.refresh();
+        let entry = r.entry("org.example.a");
+        assert_eq!(entry.dev_source.is_some(), expect, "{source} {from}");
+        assert_eq!(entry.sha.map(|s| s.hex()), Some(sha.clone()), "the package is listed: {source} {from}");
+        let other = pack("org.example.b", "1.0.0");
+        r.install(&other, Source::Drop, 2);
+        assert!(r.entry("org.example.b").sha.is_some(), "the index is not read-only: {source} {from}");
+    }
+}
+
+fn registry_fixture(bytes: &[u8], revoked: bool) -> Vec<u8> {
+    let meta = match validator(bytes) { Verdict::Loadable(meta) => meta, Verdict::Unloadable(..) | Verdict::Invalid => panic!("fixture") };
+    let sha = Sha::of(bytes).hex();
+    let art = "b".repeat(64);
+    let base = catalog::ORIGIN;
+    serde_json::to_vec(&serde_json::json!({"format":1,"serial":1000,"entries":[{
+        "id":meta.id,"name":meta.name,"version":meta.version,"package_format":"1.0","hud_format":"1.0",
+        "author":"Author","license":"CC0-1.0","app":{},"sha256":sha,"bytes":bytes.len(),
+        "url":format!("{base}/p/{sha}.plxhud"),"unfit":[],
+        "previews":[{"state":"compact","lang":"en","file":format!("{art}.png"),"sha256":art,
+            "url":format!("{base}/previews/{sha}/{art}.png")}]
+    }],"revoked":if revoked {serde_json::json!([{"sha256":sha,"reason":"Withdrawn layout"}])} else {serde_json::json!([])}})).unwrap()
+}
+
+fn publish_catalog(store: &mut HudStore, bytes: Vec<u8>) -> Vec<HudEffect> {
+    let mut fx=vec![];
+    store.step(HudEvent::Catalog(catalog::Event::Open {candidates:vec![],now:10}),&mut fx);
+    let tag=fx.iter().find_map(|e| match e {HudEffect::Catalog(catalog::CatalogEffect::Get {tag,..})=>Some(*tag),HudEffect::Catalog(_) | HudEffect::FetchRegistry { .. } | HudEffect::ScanDir { .. } | HudEffect::ReadFile { .. } | HudEffect::WriteFile { .. } | HudEffect::Delete { .. } | HudEffect::Fetch { .. } | HudEffect::Validate { .. } | HudEffect::Selection { .. } | HudEffect::Notice(_) => None}).unwrap();
+    fx.clear();
+    let signed=catalog::testing::sign(&bytes);
+    store.step(HudEvent::Catalog(catalog::Event::Reply {tag,result:Ok(catalog::Reply::http(200,None,&signed,&catalog::testing::keys()))}),&mut fx);
+    fx
+}
+
+#[test]
+fn revoked_hash_disables_every_install_source_and_survives_later_disk_listing() {
+    let bytes=pack("com.example.revoked","1.0.0");let sha=Sha::of(&bytes);
+    for source in [Source::Drop,Source::Address,Source::Registry] {
+        let mut rig=Rig::with(&[(&bytes,source,&[0])]);
+        // Cache first, then the installed pack: neither order may re-enable the selected hash.
+        publish_catalog(&mut rig.m,registry_fixture(&bytes,true));
+        rig.refresh_selecting("com.example.revoked");
+        assert_eq!(rig.m.resolved(),BUILTIN_CLASSIC);
+        assert_eq!(rig.m.selected(),BUILTIN_CLASSIC);
+        assert_eq!(rig.m.entries()[1].loadable,Err(Unloadable::Revoked));
+        assert_eq!(rig.send(HudEvent::Selected {id:"com.example.revoked".into()}),Handled::No);
+        rig.install(&bytes,source,20);
+        assert_eq!(rig.notices.last(),Some(&Notice::Refused {sha,reason:Refusal::Unloadable(Unloadable::Revoked)}));
+    }
+    let mut rig=Rig::with(&[(&bytes,Source::Drop,&[0])]);rig.refresh_selecting("com.example.revoked");
+    let fx=publish_catalog(&mut rig.m,registry_fixture(&bytes,true));
+    assert!(fx.contains(&HudEffect::Selection {id:BUILTIN_CLASSIC.into()}));
+    assert_eq!(rig.m.resolved(),BUILTIN_CLASSIC);
+}
+
+#[test]
+fn registry_fetch_binds_download_bytes_and_manifest_before_offering_and_never_selects_on_install() {
+    let bytes=pack("com.example.registry","1.0.0");let sha=Sha::of(&bytes);
+    for changed in [false,true] {
+        let mut rig=Rig::new();rig.refresh();publish_catalog(&mut rig.m,registry_fixture(&bytes,false));
+        let mut fx=vec![];
+        rig.m.step(HudEvent::FetchRegistry {sha,app:"0.10.0".into(),language:"en".into()},&mut fx);
+        let tag=match &fx[0] {HudEffect::FetchRegistry {tag,package,..}=> {assert_eq!(package.sha(),sha);*tag},HudEffect::Catalog(_) | HudEffect::ScanDir { .. } | HudEffect::ReadFile { .. } | HudEffect::WriteFile { .. } | HudEffect::Delete { .. } | HudEffect::Fetch { .. } | HudEffect::Validate { .. } | HudEffect::Selection { .. } | HudEffect::Notice(_) => panic!("registry GET")};
+        let mut answer=vec![];
+        rig.m.step(HudEvent::Fetched {tag,result:Ok(if changed {pack("com.example.other","1.0.0")} else {bytes.clone()})},&mut answer);
+        if changed {
+            assert!(rig.m.offer().is_none());assert!(!rig.m.busy());
+            assert!(matches!(answer.as_slice(),[HudEffect::Notice(Notice::Refused {reason:Refusal::Changed,..})]));
+        } else {
+            rig.run(answer);
+            let offer=rig.m.offer().expect("validated offer");assert_eq!(offer.source,Source::Registry);
+            assert_eq!(rig.m.entries().len(),1,"confirmation must precede the first write");
+            rig.send(HudEvent::InstallOffer {sha,now:20});
+            assert_eq!(rig.m.entries()[1].trust,Trust::Registry);
+            assert_eq!(rig.m.selected(),BUILTIN_CLASSIC,"install is distinct from Use HUD");
+            assert_eq!(rig.send(HudEvent::Selected {id:"com.example.registry".into()}),Handled::Yes);
+        }
+    }
 }

@@ -2,13 +2,14 @@
 //! Button, CircleButton, TabPill, TransportButton, PageDots, Badge, plus the shared art-card
 //! core (`card`/`draw_card`) and the poster-resolve helper. (Multi-line text wrapping
 //! now lives in the `TextView` primitive in `text_view.rs`.)
+use crate::art_fit::{place, ArtFit, Derive, Ink, Placement};
 use crate::hstack::{Align as StackAlign, HStack, Item as HItem};
 use crate::vstack::{Anchor as VAnchor, VStack};
 use crate::label::{HAlign, Label, VAlign};
 use crate::text_view::TextView;
 use crate::theme;
 use crate::tile::{TileFacts, TileKind};
-use crate::{Env, Painter, Rect, Spring, View};
+use crate::{Env, GroundInk, Painter, Rect, Spring, View};
 use plx_gfx::text::{InkClip, InkShape, Keep};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -138,13 +139,22 @@ pub fn declare_chrome_glass_for_test(p: Painter, rects: &[Rect]) {
 /// Which ground a popover panel stands on — the caller's explicit, per-call choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ground {
-    /// A MENU (Sort & Filter, the account menu, the item hold menu): glass on the frozen ground
-    /// (`popover_glass`: the latched field and the host snapshot), the latched-field ground only
-    /// when there is nothing frozen to stand on.
+    /// A MENU (Sort & Filter, the account menu, the item hold menu, Live TV's number entry): glass on the frozen ground
+    /// (`popover_glass`: a frost of the host snapshot, the latched field as its fallback body, and
+    /// the snapshot itself for the rim), the latched-field ground only when there is nothing frozen
+    /// to stand on.
     Menu,
     /// Everything else that stands on a panel (alerts, About, Tracks, the person bio, the decision
     /// alert): the pre-DS6 ground, the latched underlay field under the frost. Never glass.
     Sheet,
+    /// A panel standing IN a page whose own picture is under it (`ui::menu`'s `Host::Page`: Settings > Subtitle
+    /// style's list beside the sample frame the page draws). There is no host snapshot to freeze, the page IS
+    /// the ground, so it is LIVE glass over the page (`Glass::DYNAMIC_BACKDROP` from the page's own draw, the
+    /// hold hint's path) wearing the panel material's frost (`page_glass_face`). The picture
+    /// under it changes only when the viewer steps a value, so its source is re-taken once a step and costs
+    /// nothing at rest; the rows drawn over it are above it in the walk and never re-source it. With the walk
+    /// refusing glass (no live blur) it is the flat sheet. Only `ui::menu` names it.
+    Page,
 }
 
 /// **A popover panel's GROUND — the page under it, carried into it, WHERE it is.**
@@ -170,14 +180,16 @@ pub enum Ground {
 /// Never a blank, and never the frost alone — [`theme::PANEL_FROST_TOP`] is only legal over the
 /// field it is frosting.
 ///
-/// **DS6 put glass back on MENUS, and only menus** (owner decision, wave 2 review): the caller
-/// states which ground it wants with a [`Ground`], per call, and there is no global switch.
+/// **DS6 put glass back on MENUS, and only menus** (owner decision, wave 2 review; Live TV's number entry joined them
+/// on 2026-11-27, glass while on the GUI): the caller states which ground it wants with a [`Ground`], per call, and
+/// there is no global switch. A menu is never glass on a video-plane frame (`popover_glass::draw_shadowed`).
 /// [`Ground::Menu`] runs `popover_glass::draw` first and wins whenever the field is latched; that
-/// glass stands on the same frozen pictures (this field, and the host snapshot for its rim) and
-/// reads no framebuffer either. Everything described above is the ground of [`Ground::Sheet`]
+/// glass stands on frozen pictures (the host's frost of the page for its body, this field as the
+/// body's fallback, and the host snapshot for its rim) and reads no framebuffer either. Everything described above is the ground of [`Ground::Sheet`]
 /// (alerts, About, Tracks, the person bio, the decision alert) and the FALLBACK ground of a menu
 /// with nothing frozen to stand on. The chrome (the top bar's track, the profile chip's capsule,
-/// the hold hint) is the only live-blur user.
+/// the hold hint) is the only live-blur user, with one panel beside it: [`Ground::Page`], a
+/// list standing in a page over the page's own picture (Settings > Subtitle style), where nothing frozen exists to stand on.
 pub fn panel_ground(
     p: Painter,
     r: Rect,
@@ -185,23 +197,48 @@ pub fn panel_ground(
     field: Option<&crate::underlay::UnderlayField>,
     ground: Ground,
 ) {
-    panel_ground_shadowed(p, r, radius, field, ground, 1.0);
+    panel_ground_shadowed(p, r, r, radius, field, ground, 1.0, plx_gfx::gfx::GlassMorph::NONE);
 }
 
 /// [`panel_ground`] with a menu glass's drop shadow at `shadow` of the painter's opacity
-/// ([`crate::popover_glass::draw_shadowed`]); the field ground casts none, so it is unchanged.
+/// ([`crate::popover_glass::draw_shadowed`]) and a morph's join (`morph`, which only the glass wears:
+/// the field ground casts no shadow and has no join, so it is unchanged).
+#[allow(clippy::too_many_arguments)]
 pub fn panel_ground_shadowed(
     p: Painter,
     r: Rect,
+    settled: Rect,
     radius: f32,
     field: Option<&crate::underlay::UnderlayField>,
     ground: Ground,
     shadow: f32,
+    morph: plx_gfx::gfx::GlassMorph,
 ) {
     // DS6: a menu is glass on the frozen ground (`popover_glass`); the field ground below is the
     // fallback when there is nothing frozen to stand on. A sheet never takes this branch.
     if ground == Ground::Menu
-        && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed(p, r, radius, field, shadow))
+        && crate::profile::phase("panel.glass", || crate::popover_glass::draw_shadowed(p, r, settled, radius, field, shadow, morph))
+    {
+        return;
+    }
+    // A page's panel: live glass over the page it stands in, BOTH halves of the panel material (its wider
+    // sample and its frost, `theme::Material`): the live blur has no ceiling the way a menu's frozen frost has
+    // (`theme::FROST_BODY_CEILING`), so the frost the inks are graded against over a white ground is the face.
+    // Only the tint rides the painter's cascade, so the face fades with the page's dip by hand, as the hold
+    // hint's does.
+    if ground == Ground::Page
+        && crate::profile::phase("panel.glass", || {
+            Glass::DYNAMIC_BACKDROP.backdrop(
+                p,
+                r,
+                0.0,
+                radius,
+                [1.0, 1.0, 1.0, 1.0],
+                plx_gfx::gfx::GlassRim::Standing,
+                chip_face(page_glass_face(), p.opacity()),
+                panel_material(),
+            )
+        })
     {
         return;
     }
@@ -251,6 +288,14 @@ fn panel_tint_sweep() -> Option<f32> {
 /// and `/tmp/plxnative-panelfrost=<a>` still overrides the density alone for a finer sweep.
 fn panel_material() -> theme::Material {
     material_sweep().unwrap_or(theme::PANEL_MATERIAL)
+}
+
+/// The face of a [`Ground::Page`] panel's live glass: the frosted sheet's gradient at the panel material's
+/// frost ([`panel_frost`], the pair `underlay_tests` grades the inks against over a white and a black ground)
+/// with the menu glass's rim and lit edge.
+fn page_glass_face() -> plx_gfx::gfx::GlassFace {
+    let (scrim_top, scrim_bot) = panel_frost();
+    plx_gfx::gfx::GlassFace { scrim_top, scrim_bot, ..crate::popover_glass::FROST_FACE }
 }
 
 fn panel_frost() -> ([f32; 4], [f32; 4]) {
@@ -331,7 +376,7 @@ pub fn warm_tex_on(
     h: c_int,
     png: c_int,
 ) -> crate::tex::Warm {
-    crate::tex::warm_on(srv, path, w, h, png != 0)
+    crate::tex::warm_on(srv, path, w, h, png != 0, None)
 }
 
 /// Source art for a [`card`]: a catalog poster (resolved 250×375, dark gradient skeleton), any
@@ -372,21 +417,202 @@ pub enum Art<'a> {
         key: &'a str,
         res: (c_int, c_int),
     },
+    /// **A Live TV channel's tile**: its logo, contained on a flat plate with the channel number
+    /// at the corner (`channel_tile`). The logo is a transparent PNG, so it is asked for as one
+    /// ([`ArtRequest::png`]); `name` is what stands in the logo's place when the channel has none.
+    /// `sid` is the raw id of the server that holds the logo, as every variant carries.
+    Channel {
+        sid: u16,
+        logo: &'a str,
+        number: &'a str,
+        name: &'a str,
+    },
 }
 
 impl Art<'_> {
-    fn motion_identity(&self) -> Option<crate::card_motion::Identity> {
+    /// A credential-free PNG whose filename is its SHA-256. Resolved by the shared image cache,
+    /// never through a media server; the source verifies both network responses and disk hits.
+    pub fn content_png(url: &str) -> Art<'_> {
+        Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key: url, res: (1920, 1080) }
+    }
+
+    /// A picture shipped in the app's own install directory, named by its full key
+    /// ([`crate::tex::BUNDLED_PREFIX`] and the filename). Resolved by the shared image cache from disk.
+    pub fn bundled(key: &str) -> Art<'_> {
+        Art::Thumb { sid: crate::tex::CONTENT_SOURCE, key, res: (1920, 1080) }
+    }
+
+    fn motion_identity_for(&self, resolved: Option<(u16, &str)>) -> Option<crate::card_motion::Identity> {
         use std::hash::{Hash, Hasher};
         let (owner, sid, key, kind) = match self {
             Self::Poster(Some(m)) => (m.owner, m.src, m.thumb, 0u8),
-            Self::Still(Some(m)) => (m.owner, m.src, still_key(m), 1),
+            Self::Still(Some(m)) => {
+                let (srv, path) = resolved.unwrap_or_else(|| (m.src, still_key(m)));
+                (m.owner, srv, path, 1)
+            }
             Self::Thumb { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 2),
             Self::Person { sid, key, .. } => (key.as_ptr() as usize, *sid, *key, 3),
+            Self::Channel { sid, logo, .. } => (logo.as_ptr() as usize, *sid, *logo, 4),
             Self::Poster(None) | Self::Still(None) => return None,
         };
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         (sid, key, kind).hash(&mut hash);
         Some(crate::card_motion::Identity { owner, asset: hash.finish() })
+    }
+}
+
+/// A display-only cycle of equivalent pictures: content-addressed PNGs, or pictures shipped in the app (an
+/// [`Art::bundled`] key names the same art). The owner supplies the frames and Tick time; image requests still use the shared card source. Holds are quiet, hidden
+/// owners pause, and a slow next image never replaces the current picture with a skeleton.
+#[derive(Default)]
+pub struct ArtCycle {
+    frames: Vec<String>,
+    current: usize,
+    clock: plx_machine::motion::Ramp,
+    mix: f32,
+    fading: bool,
+    ready: std::cell::Cell<bool>,
+}
+
+impl ArtCycle {
+    const HOLD_MS: u32 = 6000;
+    const FADE_MS: u32 = 1200;
+
+    /// Return discrete resource replacement for the owner's typed UI effect.
+    pub fn set_frames(&mut self, frames: &[&str]) -> bool {
+        let mut unique = Vec::new();
+        for frame in frames {
+            if !unique.contains(frame) { unique.push(*frame); }
+        }
+        if self.frames.iter().map(String::as_str).eq(unique.iter().copied()) { return false; }
+        self.frames = unique.into_iter().map(str::to_owned).collect();
+        self.current = 0;
+        self.clock = plx_machine::motion::Ramp::default();
+        self.mix = 0.0;
+        self.fading = false;
+        self.ready.set(false);
+        // Resource replacement is landed by the owning UI/result boundary.
+        true
+    }
+
+    pub fn is_empty(&self) -> bool { self.frames.is_empty() }
+
+    /// Pause at the lifecycle event itself; no ticks are required while suspended.
+    pub fn pause(&mut self, t: plx_machine::machine::Tick) { self.clock.pause(t); }
+
+    pub fn tick(&mut self, t: plx_machine::machine::Tick, active: bool,
+        present: &mut plx_machine::machine::PresentHandle<'_>) {
+        if !active || self.frames.len() < 2 || !self.ready.get() {
+            self.clock.pause(t);
+            return;
+        }
+        self.clock.resume(t);
+        if self.clock.len_ms == 0 { self.clock.start(t, Self::HOLD_MS); }
+        if !self.fading {
+            if self.clock.sample(t) < 1.0 { return; }
+            self.fading = true;
+            self.clock.start(t, Self::FADE_MS);
+        }
+        self.mix = self.clock.advance(t, present);
+        if self.mix >= 1.0 {
+            self.current = (self.current + 1) % self.frames.len();
+            self.clock = plx_machine::motion::Ramp::default();
+            self.mix = 0.0;
+            self.fading = false;
+            self.ready.set(false);
+            present.note(plx_machine::present::PresentEvent::Motion);
+        }
+    }
+
+    pub fn draw(&self, p: Painter, r: Rect, radius: f32) {
+        let Some(url) = self.frames.get(self.current) else { return };
+        let art = Art::content_png(url);
+        if p.is_recording() {
+            card(p, r, art, radius, false, 1.0, 0.0);
+            return;
+        }
+        let image = resolve_card_art(p, r, &art);
+        let next_url = &self.frames[(self.current + 1) % self.frames.len()];
+        let next_art = Art::content_png(next_url);
+        let next = if self.frames.len() > 1 { resolve_card_art(p, r, &next_art) } else { image };
+        let ready = image.tex != 0 && next.tex != 0 && image.w == next.w && image.h == next.h;
+        self.ready.set(ready);
+        if self.fading && ready && p.tex_carded_blend(image.tex, next.tex,
+            crate::xfade::smooth(self.mix), art_uv(&art, image.w, image.h, r), r, radius) { return; }
+        card_named_led(p, r, art, None, radius, false, 1.0, 0.0, Some(image));
+    }
+}
+
+#[cfg(test)]
+mod art_cycle_tests {
+    use super::ArtCycle;
+    use plx_machine::machine::{PresentHandle, Tick};
+    use plx_machine::present::Present;
+
+    fn tick(ms: u32) -> Tick { Tick { ms, dt_us: 16_000 } }
+
+    fn presented(present: &mut Present) -> bool {
+        let admitted = present.take(0);
+        if admitted { present.acknowledge(0); }
+        admitted
+    }
+
+    #[test]
+    fn equivalent_frames_cycle_without_changing_the_owners_scene() {
+        let _g = plx_base::testlock::serial();
+        let mut cycle = ArtCycle::default();
+        let mut present = Present::new();
+        cycle.set_frames(&["coast", "painted", "city"]);
+        cycle.ready.set(true);
+        let _ = presented(&mut present);
+        cycle.tick(tick(16), true, &mut PresentHandle(&mut present));
+        cycle.tick(tick(5000), true, &mut PresentHandle(&mut present));
+        assert_eq!(cycle.current, 0);
+        assert!(!cycle.fading);
+        assert!(!presented(&mut present), "the hold must not redraw at 60 FPS");
+        cycle.tick(tick(6000), true, &mut PresentHandle(&mut present));
+        assert!(cycle.fading);
+        assert!(presented(&mut present), "the first fade frame must wake the idle gate");
+        for frame in 1..60 {
+            cycle.tick(tick(6000 + frame * 16), true, &mut PresentHandle(&mut present));
+            assert!(presented(&mut present), "every overlapping frame must be presented");
+        }
+        cycle.tick(tick(7300), true, &mut PresentHandle(&mut present));
+        assert_eq!(cycle.current, 1);
+        assert!(!cycle.fading);
+        assert!(presented(&mut present), "the final frame must be presented too");
+        cycle.ready.set(true);
+        cycle.tick(tick(7316), true, &mut PresentHandle(&mut present));
+        assert!(!presented(&mut present));
+    }
+
+    #[test]
+    fn slow_images_hidden_owners_and_single_frames_never_animate() {
+        let _g = plx_base::testlock::serial();
+        let mut cycle = ArtCycle::default();
+        let mut present = Present::new();
+        cycle.set_frames(&["one", "two"]);
+        let _ = presented(&mut present);
+        cycle.tick(tick(1000), true, &mut PresentHandle(&mut present));
+        assert_eq!(cycle.clock.len_ms, 0);
+        assert!(!presented(&mut present));
+        cycle.ready.set(true);
+        cycle.tick(tick(1016), true, &mut PresentHandle(&mut present));
+        cycle.pause(tick(1100));
+        cycle.tick(tick(20000), false, &mut PresentHandle(&mut present));
+        cycle.tick(tick(21000), true, &mut PresentHandle(&mut present));
+        assert!(!cycle.fading, "suspension must not consume the hold");
+        assert!(!presented(&mut present));
+        cycle.set_frames(&["one", "one"]);
+        let _ = presented(&mut present);
+        cycle.ready.set(true);
+        cycle.tick(tick(100000), true, &mut PresentHandle(&mut present));
+        assert_eq!(cycle.frames.len(), 1);
+        assert!(!presented(&mut present));
+        cycle.set_frames(&["two", "three"]);
+        assert_eq!(cycle.current, 0);
+        assert_eq!(cycle.clock.len_ms, 0);
+        assert!(!cycle.ready.get(), "a new pack cannot inherit readiness");
     }
 }
 
@@ -398,7 +624,7 @@ impl Art<'_> {
 /// `f` (the shelves compute it from their per-cell spring; the episode/chapters strips from `scale`).
 /// The size a landscape still is transcoded at — [`crate::card_row::RowStyle::EPISODE`]'s tile,
 /// so the server scales once and the texture is 1:1 on the panel.
-const STILL_RES: (c_int, c_int) = (420, 236);
+pub const STILL_RES: (c_int, c_int) = (420, 236);
 /// The box a portrait poster card asks the transcoder for. The collection fan baker requests its
 /// members at this box too, so a member already fetched for a card is a disk hit, not a refetch.
 pub const POSTER_RES: (c_int, c_int) = (250, 375);
@@ -412,7 +638,14 @@ pub const POSTER_RES: (c_int, c_int) = (250, 375);
 /// whole tile exists to replace. Falling back to it at all is still right for the last resort: a
 /// poster, cover-cropped to the tile ([`art_uv`]), answers "which show" even when it cannot answer
 /// "which episode".
+///
+/// **A facts value that opted in to the deck card's artwork** ([`TileFacts::deck`] is `Some`) is
+/// walked by [`crate::card_art::pick`] instead: Plex's cover, our composite, then the Type rung's
+/// plain art in the deck order. The chain above is what every other card draws, unchanged.
 pub fn still_key<'a>(m: &TileFacts<'a>) -> &'a str {
+    if let Some(art) = crate::card_art::pick(m, &crate::card_art::TexProbe) {
+        return art.path;
+    }
     if !m.still.is_empty() {
         m.still
     } else if !m.thumb.is_empty() {
@@ -428,98 +661,55 @@ pub fn still_key<'a>(m: &TileFacts<'a>) -> &'a str {
     }
 }
 
-/// **The state label a landscape STILL wears on its scrim** — up to TWO lines, drawn directly on
-/// the artwork with no capsule behind it. Draw [`art_scrim`] first; that is what makes text on a
-/// picture safe.
+/// **The two-line state label a landscape STILL wears on its scrim** — the SHELF shape: up to TWO
+/// lines, drawn directly on the artwork with no capsule behind it. Draw [`art_scrim`] first; that is
+/// what makes text on a picture safe.
 ///
 /// `label` is the upper line (`size::LABEL` bold, primary) and `sub` the lower one
-/// (`size::CAPTION`, `TEXT_SECONDARY`) with the action glyph at its head. **The hierarchy is size
+/// (`size::CAPTION`, `TEXT_SECONDARY`), with the watched tick at its head. **The hierarchy is size
 /// and ink rather than position**, which is what makes the pair read as one label instead of two
 /// things — `Library Screens.dc.html` E, revised 2026-09-05, and secondary rather than tertiary
 /// because 24px at ten feet needs the contrast.
 ///
-/// An empty `label` collapses the pair to the sub line alone, which is not a degenerate case but
-/// the detail filmstrip's own shape: it is inside one season of one show, in order, under the
-/// show's name in 72px type, so it has nothing to disambiguate and prints only its runtime.
+/// An empty `label` collapses the pair to the sub line alone.
 ///
-/// `has_bar` lifts the whole block from 14px off the bottom to 22 so a resume bar keeps its own
-/// band clear. It is a parameter and not a look at the item, because [`still_overlay`] is the one
-/// place that knows whether a bar is about to be drawn.
+/// `has_bar` lifts the whole block from 14px off the bottom to 22 so a full-bleed resume bar keeps
+/// its own band clear. It is a parameter and not a look at the item, because [`still_overlay`] is the
+/// one place that knows whether a bar is about to be drawn.
 ///
-/// It was `detail::ep_state_line`, private to the episode filmstrip, until the Library grew a shelf
-/// of the same object. Promoted rather than copied — `ui/CLAUDE.md`'s improve-don't-fork rule, and
-/// the same reasoning that made the resume bar `card_row::resume_bar`'s: two screens drawing "how
-/// far into this am I" as two different objects is exactly the drift this system exists to kill.
-///
-/// **The callers pass different LABELS by SURFACE and that is the design, not drift** — name the
-/// rule rather than counting them, because the count has already gone stale once. The detail
-/// filmstrip's line carries the runtime (`▶ 48 min`), because on a page that already names the show
-/// in 72px type the missing fact is how long the episode is. Every SHELF surface — the Library's
-/// episode shelves and Search's episode tiles — carries the SHOW NAME instead, because there a
-/// still is the one tile in the app with no title of its own: a poster prints its show's name inside
-/// the artwork, so the still must too, or the shelf is a row of anonymous frames of television
-/// (`Library Screens.dc.html` E).
+/// **Who draws this shape and who draws the one-line footer** ([`crate::still_footer`]): this pair is
+/// what every SHELF surface wears, because there a still is the one tile in the app with no title of
+/// its own — the Library's episode shelves and Search's episode tiles carry the SHOW NAME above the
+/// episode's address (`Library Screens.dc.html` E). The Continue Watching deck and the detail page's
+/// episode strip wear the one-line footer instead; [`StillFooter`] is how [`still_overlay`] chooses.
+/// A shelf's tile NAVIGATES to the episode, so it draws no play indicator at all, and no still
+/// anywhere draws the amber triangle any more (nobody read it as "playback starts"): the cue that
+/// OK plays is the footer's white play glyph on the focused Continue Watching card.
 ///
 /// `card` is the rect actually DRAWN — the scaled one while the tile is popped — so the line rides
 /// the focus pop without resizing.
 ///
-/// **`press_plays` is the whole of the app's play-indicator rule, at this one draw**, and
-/// [`still_glyph`] is the rule itself: the amber ▶ is a PROMISE — this press starts the video — so
-/// it is drawn on a surface whose press does that and on no other. The detail page's episode
-/// filmstrip always plays, and a Continue Watching deck plays only while the Playback setting says
-/// OK plays it (`DeckPress::Play`; by default OK opens the page and the deck draws no triangle,
-/// so its caller passes `press_plays = false`); a discovery shelf ("Recently Released Episodes", "Recently
-/// Added…") and a Search result NAVIGATE to the episode, so they draw no triangle and the line is
-/// the show's name alone.
-///
-/// The other two marks are not promises. `✓` is a STATE — this episode is finished — and the resume
-/// BAR is a fact about how far in you are, drawn wherever there is progress to report, on a shelf
-/// that plays and a shelf that does not: hiding it would hide something true, and it was never the
-/// thing that read as "this will play". The triangle beside it was. Which is exactly why the bar
-/// cannot stand IN for the triangle either — see [`still_glyph`] for the cell where it tried to.
-/// The leading glyph on a [`still_line`], as a pure decision — one slot, two things that want it.
-///
-/// Both are plain masks in ONE box, and the tick takes the line's own ink rather than a hue:
-/// a watched line is a statement about the past while an unstarted one is an invitation, and only
-/// the invitation earns the amber.
-///
-/// **The ACTION wins the slot when there is one**, which is the rule the owner asked for on
-/// 2026-09-05 stated as a biconditional: *a play indicator means the press plays, a progress bar
-/// means progress, and a card with no play indicator navigates.* This function used to hand the
-/// slot to `PosterMark` first and consult `press_plays` only in the `None` arm — so an IN-PROGRESS
-/// tile drew no glyph at all, and on a shelf that plays (the Library's Continue Watching deck,
-/// where nearly every tile is in progress) that is a card announcing nothing and then playing. The
-/// resume bar under it is not the announcement: that bar is drawn on shelves that navigate too,
-/// which is exactly the conflation being removed.
-///
-/// **`Watched` is the one exception and it is bounded rather than forgotten.** The tick is the only
-/// carrier of "you have seen this" — the bar is absent by definition and the dimmed run is a hint,
-/// not a statement — so it keeps the slot even where the press plays. The residual is a watched
-/// tile on a playing shelf showing no ▶, and it is reachable on exactly one surface: the detail /
-/// season episode filmstrip, where EVERY row plays and no navigating card is drawn beside it, so
-/// there is no pair for a viewer to confuse. On the surface that does mix the two kinds — the
-/// Library, deck shelf above discovery shelf — a watched item in Continue Watching is not a state
-/// the server produces.
-fn still_glyph(mark: PosterMark, press_plays: bool) -> Option<(crate::icons::Icon, [f32; 4])> {
+/// **The watched tick is a STATE, not a promise**: this episode is finished. The resume BAR is a fact
+/// about how far in you are, drawn wherever there is progress to report.
+fn still_glyph(mark: PosterMark) -> Option<(crate::icons::Icon, [f32; 4])> {
     match mark {
-        // the bounded exception, above the action: see the note above
         PosterMark::Watched => Some((crate::icons::Icon::Check, theme::TEXT_SECONDARY)),
-        // the invitation, wherever the press accepts it — progress does not withdraw it
-        _ if press_plays => Some((crate::icons::Icon::Play, theme::RESUME_FILL)),
         PosterMark::None | PosterMark::InProgress => None,
     }
 }
 
-pub fn still_line(
+/// **The label stack of a still's line**: the show's name (`size::LABEL`, bold, primary, elided to
+/// the tile's own right inset) standing one pair gap above the line whose cap band ends at `bottom`.
+/// Returns the TEXT ORIGIN y of the line under it (its cap band's top less `sct`), which the caller
+/// draws at. The one placement both [`still_line`] and [`crate::still_footer::draw_footer`] use, so
+/// the show's name sits the same distance over either line.
+pub(crate) fn still_label_over(
     p: Painter,
     card: Rect,
-    mark: PosterMark,
     label: &str,
-    sub: &str,
-    press_plays: bool,
-    has_bar: bool,
+    bottom: f32,
     measure: &dyn plx_machine::machine::Measure,
-) {
+) -> f32 {
     // The pair is one bottom-anchored VStack of cap bands, because that is what the two insets are
     // about: the sub line's baseline sits at the tile's own bottom inset and the label stacks above
     // it. The band heights come from the cap bands (a font swap cannot silently close the pair up); a
@@ -530,32 +720,46 @@ pub fn still_line(
     let (lsz, ssz) = (theme::size::LABEL, theme::size::CAPTION);
     let (sct, scb) = plx_gfx::text::text_cap_band(ssz, 0);
     let (lct, lcb) = plx_gfx::text::text_cap_band(lsz, 1);
+    let pair = [
+        if label.is_empty() { HItem::absent() } else { HItem::new(lcb - lct) },
+        HItem::new(scb - sct).before(STILL_PAIR_GAP + 2.0 * sct),
+    ];
+    let pair = VStack::new(&pair, STILL_PAIR_GAP, VAnchor::Bottom(bottom));
+    let sy = pair.span(1).map_or(0.0, |(y, _)| y) - sct;
+    // The SHOW, above: LABEL bold in primary ink, elided to the tile's own right inset.
+    if let Some((y, _)) = pair.span(0) {
+        let x0 = card.x + STILL_LINE_INSET;
+        let run = measure.fit_line(label, card.x + card.w - STILL_LINE_INSET - x0, lsz, true);
+        p.text(run.as_ptr(), x0, y - lct, lsz, theme::TEXT_PRIMARY, 0, 1);
+    }
+    sy
+}
+
+pub fn still_line(
+    p: Painter,
+    card: Rect,
+    mark: PosterMark,
+    label: &str,
+    sub: &str,
+    has_bar: bool,
+    measure: &dyn plx_machine::machine::Measure,
+) {
+    let ssz = theme::size::CAPTION;
+    let (sct, scb) = plx_gfx::text::text_cap_band(ssz, 0);
     let bot = if has_bar {
         STILL_LINE_BOT_BAR
     } else {
         STILL_LINE_BOT
     };
-    let pair = [
-        if label.is_empty() { HItem::absent() } else { HItem::new(lcb - lct) },
-        HItem::new(scb - sct).before(STILL_PAIR_GAP + 2.0 * sct),
-    ];
-    let pair = VStack::new(&pair, STILL_PAIR_GAP, VAnchor::Bottom(card.y + card.h - bot));
-    let sy = pair.span(1).map_or(0.0, |(y, _)| y) - sct;
+    let sy = still_label_over(p, card, label, card.y + card.h - bot, measure);
     let x0 = card.x + STILL_LINE_INSET;
     let right = card.x + card.w - STILL_LINE_INSET;
 
-    // The SHOW, above: LABEL bold in primary ink, elided to the tile's own right inset.
-    if let Some((y, _)) = pair.span(0) {
-        let ly = y - lct;
-        let run = measure.fit_line(label, right - x0, lsz, true);
-        p.text(run.as_ptr(), x0, ly, lsz, theme::TEXT_PRIMARY, 0, 1);
-    }
-
-    // …and the IDENTIFIER under it, with the action glyph at its head. One flow: the glyph stands
+    // …and the IDENTIFIER under it, with the watched tick at its head. One flow: the glyph stands
     // by its INK (so STILL_LINE_GAP is the gap the eye reads, not the gap to the asset's empty
     // margin), and the sub line one gap after it. The sub's own width is not needed to place it.
     let mut flow = crate::hstack::Flow::new(x0, STILL_LINE_GAP);
-    let glyph = still_glyph(mark, press_plays);
+    let glyph = still_glyph(mark);
     let glyph_span =
         flow.push(glyph.map_or(crate::hstack::Item::absent(), |(icon, _)| crate::hstack::Item::glyph(icon, STILL_GLYPH_D)));
     if let (Some((icon, tint)), Some(span)) = (glyph, glyph_span) {
@@ -568,6 +772,21 @@ pub fn still_line(
     let lx = flow.push(crate::hstack::Item::new(0.0)).map_or(x0, |s| s.x);
     let run = measure.fit_line(sub, right - lx, ssz, false);
     p.text(run.as_ptr(), lx, sy, ssz, theme::TEXT_SECONDARY, 0, 0);
+}
+
+/// **Which footer a landscape still wears** ([`still_overlay`]'s choice).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StillFooter {
+    /// The two-line shelf shape ([`still_line`]): the show's name over the episode's address, and a
+    /// full-bleed resume bar. The Library's episode shelves and Search's episode tiles.
+    Shelf,
+    /// The Continue Watching card's one-line footer ([`crate::still_footer`]): `S2 E4 · 38m left`
+    /// and the amber bar, with the focus cue of what OK does — `cue` — opening with the card's focus
+    /// pop `pop` (`cards::Tile::pop`). **It stands BELOW the art** ([`crate::still_footer::Place::Below`]:
+    /// the art above it is clean, four rounded corners, no scrim) and carries no show name: a deck
+    /// card ([`TileFacts::deck`]) has its title in its cover, its composite or, with neither, in type
+    /// ([`crate::card_art::needs_type_title`], drawn by [`still_overlay`]), and the footer never repeats it.
+    Continue { cue: crate::still_footer::Cue, pop: f32 },
 }
 
 /// A landscape still's labels and resume bar. [`Art::Still`] supplies their ground as part of the
@@ -587,18 +806,24 @@ pub fn still_line(
 /// nor to an FPS scene, which never opens the popover. One function is the fix that generalises;
 /// remembering harder is not.
 ///
+/// The bar belongs to the card's own bottom EDGE and goes LAST only for [`StillFooter::Shelf`]; a
+/// [`StillFooter::Continue`] still draws its bar inside its one footer line (`still_footer`).
+///
 /// `rad` is the tile's OWN radius at its current scale (`RowStyle::tile_radius`), not a constant:
 /// `card_row` scales the corner with the focus pop, so a fixed 14 clips the scrim to a different
 /// silhouette than the artwork under it at 1.09.
 ///
 /// The label is the SHOW's name, falling back to the item's own title when the server sent none —
-/// see [`still_line`] for why a shelf surface names the show rather than the episode.
+/// see [`still_line`] for why a shelf surface names the show rather than the episode. **Except on a
+/// card that opted in to the deck's art walk** ([`TileFacts::deck`]): its title is in its art (the
+/// cover, the composite, or in type at the logo slot when neither exists: drawn here, once, by
+/// [`crate::hero_logo::draw_title`]) and both footers carry only the address, the status and the bar.
 pub fn still_overlay(
     p: Painter,
     m: &TileFacts<'_>,
     card: Rect,
     rad: f32,
-    press_plays: bool,
+    footer: StillFooter,
     measure: &dyn plx_machine::machine::Measure,
 ) {
     let show = if m.show_title.is_empty() {
@@ -606,19 +831,69 @@ pub fn still_overlay(
     } else {
         m.show_title
     };
-    let bar = m.resume.map(|r| r.frac);
-    still_line(
-        p,
-        card,
-        poster_mark(m),
-        show,
-        &crate::fmt::episode_address(m.season_index as i64, m.ep_index as i64),
-        press_plays,
-        bar.is_some(),
-        measure,
-    );
-    if let Some(frac) = bar {
-        crate::card_row::resume_bar(p, card, frac, rad);
+    // **A deck card's title is drawn ONCE, and in its art.** Plex's cover and our composite carry
+    // it in the picture; with neither (the Type rung) it is drawn here in type, at the slot a logo
+    // would stand in, and never by a live logo. Either way the footer below carries no title of its
+    // own: only a card that did not opt in (a bare still or poster) keeps the show's name above it.
+    // A Continue card that did not opt in (a frame between a publication and its projection) has
+    // neither a deck's art nor a footer line on the art to hold its name, so the name is set in type
+    // at the same slot, on the scrim that card's art keeps ([`crate::card_art::art_is_clean`]).
+    let label = if m.deck.is_some() { "" } else { show };
+    let continue_without_deck = matches!(footer, StillFooter::Continue { .. }) && m.deck.is_none();
+    if continue_without_deck || crate::card_art::needs_type_title(m, &crate::card_art::TexProbe) {
+        let inset = STILL_LINE_INSET;
+        let band_h = crate::hero_logo::band_h(crate::hero_logo::LogoRung::Card);
+        let slot = Rect::new(card.x + inset, card.y + card.h - theme::logo::CARD_BOTTOM_INSET - band_h, card.w - 2.0 * inset, band_h);
+        crate::hero_logo::draw_title(p, crate::hero_logo::LogoRung::Card, show, slot, crate::label::HAlign::Center, measure);
+    }
+    match footer {
+        StillFooter::Shelf => {
+            let bar = m.resume.map(|r| r.frac);
+            still_line(
+                p,
+                card,
+                poster_mark(m),
+                label,
+                &crate::fmt::episode_address(m.season_index as i64, m.ep_index as i64),
+                bar.is_some(),
+                measure,
+            );
+            if let Some(frac) = bar {
+                crate::card_row::resume_bar(p, card, frac, rad);
+            }
+        }
+        StillFooter::Continue { cue, pop } => {
+            // In progress: the episode tag and the time left, with the bar on the right. A finished
+            // episode keeps the address and the tick. Anything else on a deck card (an on-deck
+            // episode nobody has started) has no time to tell: it wears the SAME tag a started one
+            // does, then the catalogue's "New episode", and no bar (nothing is played yet). An
+            // unstarted card with no address to tag has nothing to say.
+            let tag_of = || crate::fmt::footer_tag(m.season_index as i64, m.ep_index as i64);
+            let (tag, status, right) = match (m.resume, poster_mark(m)) {
+                (Some(r), _) => (
+                    tag_of(),
+                    crate::fmt::footer_left(r.left_ms),
+                    crate::still_footer::Right::Bar(r.frac),
+                ),
+                (None, PosterMark::Watched) => (
+                    String::new(),
+                    crate::fmt::episode_address(m.season_index as i64, m.ep_index as i64),
+                    crate::still_footer::Right::Tick,
+                ),
+                (None, _) => {
+                    let tag = tag_of();
+                    let status = if tag.is_empty() { String::new() } else { plx_os::i18n::msg::widgets_card_new_episode().to_owned() };
+                    (tag, status, crate::still_footer::Right::None)
+                }
+            };
+            crate::still_footer::draw_footer(
+                p,
+                card,
+                label,
+                &crate::still_footer::Footer { tag: &tag, status: &status, right, cue: Some(cue), focus: pop, place: crate::still_footer::Place::Below },
+                measure,
+            );
+        }
     }
 }
 
@@ -655,7 +930,7 @@ pub fn poster_label(
 /// still a gradient, still full width, still never a pill.
 ///
 /// [`STILL_SCRIM_H_1`] is the one-line band, kept rather than folded into the bigger number: the
-/// detail filmstrip prints its runtime alone, and giving it the pair's gradient would darken a
+/// detail filmstrip's footer shows the length alone for an unstarted episode, and giving it the pair's gradient would darken a
 /// third of every still to clear a line that is not there. [`Art::Still`] chooses the band from
 /// the same show/title fallback as [`still_overlay`].
 pub const STILL_SCRIM_H: f32 = 112.0;
@@ -696,7 +971,7 @@ pub fn art_uv(art: &Art, tw: f32, th: f32, r: Rect) -> [f32; 4] {
 pub fn art_crop(art: &Art) -> crate::Crop {
     match art {
         Art::Person { .. } => crate::Crop::Headshot,
-        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } => crate::Crop::Centre,
+        Art::Poster(_) | Art::Still(_) | Art::Thumb { .. } | Art::Channel { .. } => crate::Crop::Centre,
     }
 }
 
@@ -709,12 +984,18 @@ pub struct ArtImage {
     pub tex: u32,
     pub w: f32,
     pub h: f32,
+    /// The texture of the picture's blurred copy ([`crate::tex::Decoded::backdrop`]) when it came
+    /// with one, else 0: what a tile that CONTAINS its art ([`crate::art_fit::ArtFit`]) draws behind it.
+    pub backdrop: u32,
+    /// The bounding box of the picture's ink ([`crate::tex::Decoded::ink`]) when its request asked for
+    /// one ([`Derive::INK`]: a channel's logo), else `None`: what a tile sizes the MARK by, not the canvas.
+    pub ink: Option<Ink>,
     pub shown: f32,
 }
 
 impl ArtImage {
     /// No texture: the skeleton (or ground) is the whole picture.
-    pub const NONE: ArtImage = ArtImage { tex: 0, w: 0.0, h: 0.0, shown: 1.0 };
+    pub const NONE: ArtImage = ArtImage { tex: 0, w: 0.0, h: 0.0, backdrop: 0, ink: None, shown: 1.0 };
 }
 
 /// A not-yet-loaded skeleton falls back to a rimmed fill (no shadow until the art arrives).
@@ -729,30 +1010,70 @@ impl ArtImage {
 /// first, [`lead_card_art`]) resolves here once and hands the result to [`card_named_led`], never
 /// calls this twice.
 pub fn resolve_card_art(p: Painter, rect: Rect, art: &Art<'_>) -> ArtImage {
+    resolve_card_art_fitted(p, rect, art, ArtFit::Cover)
+}
+
+/// [`resolve_card_art`] for a tile that draws its art under `fit`: the request names the blurred copy
+/// that fit contains over ([`ArtFit::derive_request`]), and the answer carries it ([`ArtImage::backdrop`]).
+pub fn resolve_card_art_fitted(p: Painter, rect: Rect, art: &Art<'_>, fit: ArtFit) -> ArtImage {
     if p.is_recording() { return ArtImage::NONE; }
-    let admission = art.motion_identity()
+    let req = card_art_request_fitted(art, fit);
+    let admission = art.motion_identity_for(req.as_ref().map(|q| (q.srv, q.path)))
         .map(|id| crate::card_motion::Scope::card(id, p.to_screen(rect).0));
-    let (tex, w, h) = card_art_request(art).map_or((0, 0.0, 0.0), |(srv, path, w, h)| resolve_tex_wh_on(srv, path, w, h, 0));
+    let crate::tex::ArtTex { id: tex, w, h, backdrop, ink } = req
+        .map_or(crate::tex::ArtTex::default(), |q| crate::tex::resolve_art_on(q.srv, q.path, q.w, q.h, q.png, q.derive));
     #[cfg(feature = "devtriggers")]
     {
         crate::card_motion_metrics::draw(tex != 0);
-        if let Some((srv, path, w, h)) = card_art_request(art) {
-            crate::card_probe::art(srv, path, w, h, tex != 0);
+        if let Some(q) = req {
+            crate::card_probe::art(q.srv, q.path, q.w, q.h, tex != 0);
         }
     }
     let shown = admission.as_ref().map_or(1.0, |scope| scope.arrival(tex != 0));
-    ArtImage { tex, w, h, shown }
+    ArtImage { tex, w, h, backdrop, ink, shown }
 }
 
-/// The `(server, path, width, height)` [`resolve_card_art`] asks the source for, for a screen that
-/// must WARM exactly that key (the Library's at-rest lookahead). [`resolve_card_art`] resolves
-/// through this, so the two cannot name different keys; `screens/src/library/lookahead_tests.rs::the_lookahead_asks_for_the_key_the_card_draw_resolves` pins it. `None` for an empty slot.
-pub fn card_art_request<'a>(art: &Art<'a>) -> Option<(u16, &'a str, c_int, c_int)> {
-    Some(match art {
-        Art::Poster(m) => { let m = (*m)?; (m.src, m.thumb, POSTER_RES.0, POSTER_RES.1) }
-        Art::Still(m) => { let m = (*m)?; (m.src, still_key(&m), STILL_RES.0, STILL_RES.1) }
-        Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => (*sid, *key, res.0, res.1),
-    })
+/// What [`resolve_card_art`] asks the image source for: the server, the path on it, the size, whether
+/// the picture is wanted as a PNG (a logo with a transparent ground; everything else is a JPEG), and
+/// what the tile that draws it wants derived from it, if anything: the blurred copy it will contain it
+/// over, or the ink box it will size it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArtRequest<'a> {
+    pub srv: u16,
+    pub path: &'a str,
+    pub w: c_int,
+    pub h: c_int,
+    pub png: bool,
+    /// What to derive and deliver with the picture: a poster's blurred copy under a fit that contains
+    /// ([`ArtFit::derive_request`]), or a channel logo's ink box ([`Derive::INK`]).
+    pub derive: Option<Derive>,
+}
+
+/// What [`resolve_card_art`] asks the source for, for a screen that must WARM exactly that key (the
+/// Library's at-rest lookahead). [`resolve_card_art`] resolves through this, so the two cannot name
+/// different keys; `screens/src/library/lookahead_tests.rs::the_lookahead_asks_for_the_key_the_card_draw_resolves`
+/// pins it. `None` for an empty slot.
+pub fn card_art_request<'a>(art: &Art<'a>) -> Option<ArtRequest<'a>> {
+    card_art_request_fitted(art, ArtFit::Cover)
+}
+
+/// [`card_art_request`] for a tile that draws its art under `fit`: a POSTER's request names the
+/// blurred copy `fit` contains over, and a CHANNEL's its logo's ink box ([`Derive::INK`]); no other
+/// art asks for anything (a still, a headshot are never contained, whatever the row says). A screen that warms art for a row warms with the row's `fit`,
+/// so the warm and the draw name one key.
+pub fn card_art_request_fitted<'a>(art: &Art<'a>, fit: ArtFit) -> Option<ArtRequest<'a>> {
+    let (srv, path, (w, h), png) = match art {
+        Art::Poster(m) => { let m = (*m)?; (m.src, m.thumb, POSTER_RES, false) }
+        Art::Still(m) => { let m = (*m)?; (m.src, still_key(&m), STILL_RES, false) }
+        Art::Thumb { sid, key, res } | Art::Person { sid, key, res } => (*sid, *key, *res, false),
+        Art::Channel { sid, logo, .. } => (*sid, *logo, channel_tile::LOGO_RES, true),
+    };
+    let derive = match art {
+        Art::Poster(_) => fit.derive_request(),
+        Art::Channel { .. } => Some(Derive::INK),
+        _ => None,
+    };
+    Some(ArtRequest { srv, path, w, h, png, derive })
 }
 
 /// The name a poster card draws on the neutral collection tile, when it draws one: a collection
@@ -769,9 +1090,11 @@ pub fn card(p: Painter, frame: Rect, art: Art, rad: f32, focused: bool, scale: f
 /// at the rect it would resolve at (`frame` scaled by `scale` for a focused card), so the card's
 /// one motion occurrence is this call's. The source serves the newest frame's requests in the
 /// order they were made, so a card painted last (the focused one) that asks first gets its poster
-/// first.
-pub fn lead_card_art(p: Painter, frame: Rect, art: &Art<'_>, focused: bool, scale: f32) -> ArtImage {
-    resolve_card_art(p, if focused { frame.scaled(scale) } else { frame }, art)
+/// first. `fit` is the tile's own ([`RowStyle::fit`](crate::card_row::RowStyle::fit)): the led answer
+/// is the tile's ONLY resolve this frame, so it must name the key (picture and copy) the tile draws
+/// with, or a contained tile would be led a picture without its copy and take a second slot.
+pub fn lead_card_art(p: Painter, frame: Rect, art: &Art<'_>, focused: bool, scale: f32, fit: ArtFit) -> ArtImage {
+    resolve_card_art_fitted(p, if focused { frame.scaled(scale) } else { frame }, art, fit)
 }
 
 /// [`card`] for a caller whose art is a bare path to a collection's thumb and who knows the
@@ -798,13 +1121,57 @@ pub fn card_named(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad
 #[allow(clippy::too_many_arguments)]
 pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad: f32, focused: bool,
     scale: f32, f: f32, led: Option<ArtImage>) {
+    card_fitted(p, frame, art, fan_name, rad, focused, scale, f, led, ArtFit::Cover)
+}
+
+/// Paint a poster tile's picture `t` (and its backdrop `backdrop`, 0 for none: a blurred copy, or a
+/// flat ground for a picture with transparency) as `placement` decided, in the tile `r`: ONE card pass
+/// for a covered picture; for a contained one the backdrop is the card (rounded coverage, shadow,
+/// sheen, pop) over the whole tile and the picture is laid whole in `inner` with square corners (it
+/// touches the tile only along straight edges: a square or 16:9 never reaches a corner, and `place`
+/// covers anything near enough to the tile's shape to).
+///
+/// `p` is the tile's painter and `pa` the same under the late-arrival fade ([`ArtImage::shown`]).
+/// **The fade belongs to the card.** Two layers each drawn at the fade would composite to
+/// `1 - (1 - shown)^2` inside the picture's box, ahead of its own backdrop, so a resting tile fades the
+/// BACKDROP card in (over the skeleton it replaces) and lays the picture at full alpha over it; a
+/// focused tile is one pass, which fades as the one surface it is.
+///
+/// A FOCUSED contained tile (`f > 0`) composes both layers INSIDE the one card pass
+/// ([`Painter::tex_carded_inset`]): the card's rim glow, sheen crown and gloss ramp are that pass's,
+/// and a second quad over it would paint over them inside its box. At rest there is no glow, crown or
+/// gloss to lose and two plain quads are the cheaper program; the picture's square edge does cover the
+/// constant 1px sheen along the sides where it touches the tile.
+#[allow(clippy::too_many_arguments)]
+fn paint_poster_art(p: Painter, pa: Painter, placement: Placement, t: u32, backdrop: u32, r: Rect, rad: f32, f: f32) {
+    match placement {
+        Placement::Cover { uv } => pa.tex_carded(t, uv, r, rad, theme::TINT_WHITE, f),
+        Placement::Contained { inner, backdrop_uv } => {
+            if !pa.tex_carded_inset(backdrop, backdrop_uv, t, inner, r, rad, f) {
+                pa.tex_carded(backdrop, backdrop_uv, r, rad, theme::TINT_WHITE, f);
+                p.tex(t, inner, 0.0, theme::TINT_WHITE);
+            }
+        }
+    }
+}
+
+/// [`card_named_led`] for a row that declares how its art meets the tile ([`RowStyle::fit`], which
+/// `card_row`'s tile draws pass). Only a poster's art is fitted: [`ArtFit::ContainOnBlur`] contains a
+/// picture that is not within [`crate::art_fit::POSTER_FIT_TOLERANCE`] of the tile's shape over its own
+/// blurred copy ([`crate::art_fit::place`]); every other art, and a poster that came without a
+/// copy, is covered as it always was.
+#[allow(clippy::too_many_arguments)]
+pub fn card_fitted(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>, rad: f32, focused: bool,
+    scale: f32, f: f32, led: Option<ArtImage>, fit: ArtFit) {
+    #[cfg(any(test, feature = "test-support"))]
+    crate::draw_census::note_fit(fit);
     // Text prewarming visits an offscreen page. This leaf has no text: starting
     // image work here would bypass on-screen admission, and pollute its history.
     if p.is_recording() { return; }
     let r = if focused { frame.scaled(scale) } else { frame };
     // All card variants resolve inside their final placement scope. Neither the
     // screen nor its springs can forget to report a new positional expression.
-    let image = led.unwrap_or_else(|| resolve_card_art(p, r, &art));
+    let image = led.unwrap_or_else(|| resolve_card_art_fitted(p, r, &art, fit));
     // Art that landed late dissolves in over the skeleton the card wore until now: the texture is
     // drawn at `shown` and the placeholder underneath it (uncounted: the art is here).
     let shown = image.shown;
@@ -818,7 +1185,7 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
             // also re-pointed `current`; the moment that stopped, the Library grid of a friend's
             // library drew skeletons for most tiles and OUR films for the few ratingKeys that
             // happen to collide — both servers number from 1, so collisions are the normal case.
-            let ArtImage { tex: t, w: tw, h: th, .. } = image;
+            let ArtImage { tex: t, w: tw, h: th, backdrop, .. } = image;
             if let Some(name) = neutral_collection_name(m.as_ref()) {
                 // A collection with no artwork of its own: nothing will ever resolve, so a skeleton
                 // would read as loading forever. It wears its mark and name instead, and no state
@@ -828,7 +1195,7 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
             }
             if t != 0 {
                 if shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad); }
-                pa.tex_carded(t, art_uv(&art, tw, th, r), r, rad, theme::TINT_WHITE, f);
+                paint_poster_art(p, pa, place(fit, art_crop(&art), tw, th, r, backdrop != 0), t, backdrop, r, rad, f);
                 // A collection whose thumb is the server's composite is drawn as our baked fan,
                 // which leaves its name to be set live — on every tile, focused or not.
                 if let Some(m) = m.filter(|m| m.kind == TileKind::Collection && m.composite_thumb) {
@@ -896,7 +1263,14 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
                 if m.show_title.is_empty() && m.title.is_empty() { STILL_SCRIM_H_1 } else { STILL_SCRIM_H }
             });
             if t != 0 && shown < 1.0 { crate::placeholder::skeleton_under(p, r, rad); }
-            let fused = !tile_glass_armed()
+            // **A deck card's art is clean.** Its footer line stands BELOW the tile
+            // ([`crate::still_footer::Place::Below`], owner's board CW-13 v2), so there is no footer
+            // text on the art for a bottom scrim to keep legible: the picture, four rounded corners,
+            // nothing over it. The exception is a title set in live type on the art (the Type rung,
+            // [`crate::card_art::art_is_clean`]): that keeps the scrim it stood on before.
+            let clean = m.is_some_and(|m| crate::card_art::art_is_clean(&m, &crate::card_art::TexProbe));
+            let fused = !clean
+                && !tile_glass_armed()
                 && pa.tex_carded_still(t, art_uv(&art, tw, th, r), r, rad, f, band, theme::scrim(STILL_SCRIM_A));
             if !fused {
                 if t != 0 {
@@ -908,7 +1282,7 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
                     crate::placeholder::skeleton(p, crate::placeholder::Reason::CardSkeleton,
                         m.map_or("", |m| still_key(&m)), r, rad);
                 }
-                if m.is_some() { still_ground(pa, r, rad, band, STILL_SCRIM_A); }
+                if m.is_some() && !clean { still_ground(pa, r, rad, band, STILL_SCRIM_A); }
             }
             // **No watched DISC.** `Library Screens.dc.html` E: "the watched disc is suppressed
             // whenever a stateLine is present — one mark per tile, and the line is it." Every
@@ -921,6 +1295,7 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
             // it too.
             let _ = m;
         }
+        Art::Channel { sid, logo, number, name } => channel_tile::draw(p, frame, r, rad, f, &channel_tile::Face { sid, logo, number, name }, image),
         Art::Person { key, .. } => {
             let ArtImage { tex: t, w: tw, h: th, .. } = image;
             if t != 0 {
@@ -953,11 +1328,21 @@ pub fn card_named_led(p: Painter, frame: Rect, art: Art, fan_name: Option<&str>,
 /// counted. A key behind an unresolved texture is a fetch in flight, and is a placeholder.
 fn person_ground(p: Painter, key: &str, r: Rect, rad: f32) {
     if key.is_empty() {
-        // placeholder-exempt: absence, a person the server has no headshot of; nothing will arrive
-        p.rrect_sheened(r, rad, theme::CARD_ABSENT);
+        absent_card(p, r, rad);
     } else {
         crate::placeholder::ground(p, crate::placeholder::Reason::CardGround, key, r, rad);
     }
+}
+
+/// **A finished poster-shaped face for a title that has NO artwork**, for a caller that knows so
+/// (a picture of "a movie" and "a show" when the cache holds none of one kind): the sheened
+/// never-sentinel [`theme::CARD_ABSENT`] ground, uncounted. It is ABSENCE, not a wait, so it is
+/// never a skeleton (`placeholder`): nothing will arrive, the harness does not hold for it, and it
+/// carries no ring, tick or label. A poster ROW goes through [`card`] instead; its `Art::Poster(None)`
+/// is the skeleton of a card still loading, which this is not.
+pub fn absent_card(p: Painter, r: Rect, rad: f32) {
+    // placeholder-exempt: absence, a title with no artwork anywhere; nothing will arrive
+    p.rrect_sheened(r, rad, theme::CARD_ABSENT);
 }
 
 /// Which state mark a poster wears — the pure half of [`card`]'s corner, split out for exactly the
@@ -1057,8 +1442,8 @@ pub fn row_watch_state<T: crate::tile::Tile + ?Sized>(m: &T) -> PosterMark {
 ///
 /// Each names the OUTCOME its press produces, never the state the item is in — which is what lets
 /// a part-watched item show both at once without either being a lie.
-pub fn mark_watched_verb() -> &'static str { plx_platform::i18n::msg::widgets_action_mark_watched() }
-pub fn mark_unwatched_verb() -> &'static str { plx_platform::i18n::msg::widgets_action_mark_unwatched() }
+pub fn mark_watched_verb() -> &'static str { plx_os::i18n::msg::widgets_action_mark_watched() }
+pub fn mark_unwatched_verb() -> &'static str { plx_os::i18n::msg::widgets_action_mark_unwatched() }
 
 /// …and the third verb the same two surfaces share: **play this from 00:00, ignoring the resume
 /// point.** The detail hero's disc and the card menu's row are one action, so they carry one WORD —
@@ -1072,8 +1457,8 @@ pub fn mark_unwatched_verb() -> &'static str { plx_platform::i18n::msg::widgets_
 /// resembling a play mark. The two were reconciled onto one glyph for a day and it was wrong;
 /// `Icon::Restart`'s doc is the argument. One action, one word, and the mark chosen per surface for
 /// what that surface has to tell apart.
-pub fn play_from_start_verb() -> &'static str { plx_platform::i18n::msg::widgets_action_play_start() }
-pub fn play_trailer_verb() -> &'static str { plx_platform::i18n::msg::widgets_action_play_trailer() }
+pub fn play_from_start_verb() -> &'static str { plx_os::i18n::msg::widgets_action_play_start() }
+pub fn play_trailer_verb() -> &'static str { plx_os::i18n::msg::widgets_action_play_trailer() }
 
 /// The **watched tick** on a poster, as fractions of the tile's DRAWN width: the tick's box, its
 /// corner inset, then the veil's box. Anchored on the design system's `ArtTile` — a 26px tick inset
@@ -1098,18 +1483,29 @@ const VEIL_TEX_PX: usize = 64;
 /// identical on every platform this targets), written once on the 0→nonzero transition below and
 /// read everywhere else — the same shape the diagnostic counters already uses in this file.
 static VEIL_TEX: AtomicU32 = AtomicU32::new(0);
+/// The same falloff mirrored to peak at the TOP-LEFT corner ([`versions_mark`]'s). `tex_uv` reads a
+/// reversed window as a zero-width crop, not a flip, so the mirror is its own texture.
+static VEIL_TEX_LEFT: AtomicU32 = AtomicU32::new(0);
 
 /// The corner **veil** texture: white RGB with a radial alpha falloff peaking at the TOP-RIGHT
 /// corner, generated once and reused at every size. It is a texture rather than geometry because the
 /// renderer has no radial gradient, and the two alternatives both fail on this shape: a `grad4` quad
 /// is bilinear and, worse, square — it would spill past the tile's 14px corner ARC onto the shelf at
 /// full strength, exactly where the mark is strongest; and stepping it as N rounded-rect bands (the
-/// `art_scrim` fallback) is what `hero_scrim`'s doc already rejected for a field this wide, at a visible
-/// alpha staircase with `GL_DITHER` off. `Painter::tex` takes a corner radius, so ONE draw of this
+/// `art_scrim` fallback) is what the retired hero wedge's doc rejected for a field this wide, at a
+/// visible alpha staircase with `GL_DITHER` off. `Painter::tex` takes a corner radius, so ONE draw of this
 /// gets the tile's own silhouette for free — the veil's other three corners live in fully
 /// transparent territory, so rounding them changes nothing.
 fn veil_tex() -> std::os::raw::c_uint {
-    let cached = VEIL_TEX.load(Relaxed);
+    veil_tex_at(&VEIL_TEX, false)
+}
+
+fn veil_tex_left() -> std::os::raw::c_uint {
+    veil_tex_at(&VEIL_TEX_LEFT, true)
+}
+
+fn veil_tex_at(slot: &AtomicU32, mirrored: bool) -> std::os::raw::c_uint {
+    let cached = slot.load(Relaxed);
     if cached != 0 {
         return cached;
     }
@@ -1118,7 +1514,7 @@ fn veil_tex() -> std::os::raw::c_uint {
     for y in 0..n {
         for x in 0..n {
             // distance from the top-right corner, in units of the box's width
-            let dx = (n - 1 - x) as f32 / (n - 1) as f32;
+            let dx = (if mirrored { x } else { n - 1 - x }) as f32 / (n - 1) as f32;
             let dy = y as f32 / (n - 1) as f32;
             let a = (1.0 - (dx * dx + dy * dy).sqrt() / VEIL_EXTENT).clamp(0.0, 1.0);
             let i = (y * n + x) * 4;
@@ -1129,7 +1525,7 @@ fn veil_tex() -> std::os::raw::c_uint {
         }
     }
     let tex = plx_gfx::gfx::upload_rgba(0, n as std::os::raw::c_int, n as std::os::raw::c_int, px.as_ptr());
-    VEIL_TEX.store(tex, Relaxed);
+    slot.store(tex, Relaxed);
     tex
 }
 
@@ -1158,10 +1554,7 @@ pub fn corner_mark(p: Painter, card: Rect, rad: f32, icon: crate::icons::Icon) {
         rad,
         theme::TILE_MARK_VEIL,
     );
-    // Quantized to 4px so the focus pop reuses a handful of cached masks instead of rasterizing +
-    // uploading one per rounded pixel, and proportional to the DRAWN tile so the mark rides the pop.
-    let d = ((card.w * TICK_RATIO) / 4.0).round() * 4.0; // 24px on a 250 card (26 → nearest rung)
-    let ins = card.w * TICK_INSET;
+    let (d, ins) = tick_box(card.w);
     let tick = Rect::new(card.x + card.w - ins - d, card.y + ins, d, d);
     p.shadow(
         tick,
@@ -1171,6 +1564,65 @@ pub fn corner_mark(p: Painter, card: Rect, rad: f32, icon: crate::icons::Icon) {
         theme::TILE_MARK_SHADOW,
     );
     crate::icons::draw(p, icon, tick, theme::TILE_MARK_INK);
+}
+
+/// The tick's box and corner inset for a tile `w` wide. Quantized to 4px so the focus pop reuses a
+/// handful of cached masks instead of rasterizing + uploading one per rounded pixel, and
+/// proportional to the DRAWN tile so the mark rides the pop. 24px / 12px on a 250 card (26 → the
+/// nearest rung).
+fn tick_box(w: f32) -> (f32, f32) {
+    (((w * TICK_RATIO) / 4.0).round() * 4.0, w * TICK_INSET)
+}
+
+/// The least version count that earns [`versions_mark`]: one file is the normal case and says nothing.
+pub const VERSIONS_MARK_MIN: usize = 2;
+
+/// **The versions mark** on an episode still (VER-7 D3 E): the overlapping-sheets glyph and the file
+/// count as a numeral, `⧉ 2`, at the TOP-LEFT of the still, where the official app puts it. It is
+/// the watched tick's own object, mirrored: the same veil texture (flipped to the left corner), the
+/// same inset, glyph box and soft shadow ([`tick_box`]), the same ink, and a numeral in the caption
+/// face the still's footer is set in. No new colour or token.
+///
+/// `count` is the episode's number of files; under [`VERSIONS_MARK_MIN`] nothing is drawn. `card` is
+/// the rect actually drawn (scaled while popped) and `rad` its corner radius. `unit_w` is the width
+/// the mark's ratios are taken on: a 250 tile for a poster, so a wider still carries a mark of the
+/// same physical size (`CARD_W`, scaled with the pop) instead of a 44px glyph. Returns whether it
+/// drew.
+pub fn versions_mark(
+    p: Painter,
+    card: Rect,
+    rad: f32,
+    unit_w: f32,
+    count: usize,
+    measure: &dyn plx_machine::machine::Measure,
+) -> bool {
+    if count < VERSIONS_MARK_MIN {
+        return false;
+    }
+    let v = unit_w * VEIL_RATIO;
+    // The tick's veil mirrored, its peak at the TOP-LEFT corner. A recording painter submits
+    // nothing, so it must not upload the texture either (no GL context).
+    let veil = if p.is_recording() { 0 } else { veil_tex_left() };
+    p.tex(
+        veil,
+        Rect::new(card.x, card.y, v, v),
+        rad,
+        theme::TILE_MARK_VEIL,
+    );
+    let (d, ins) = tick_box(unit_w);
+    let glyph = Rect::new(card.x + ins, card.y + ins, d, d);
+    let sz = theme::size::CAPTION;
+    let text = count.to_string();
+    let (run, w) = measure.fit_line_measured(&text, v, sz, false);
+    let gap = theme::space::XS * 0.5;
+    // One shadow under glyph and numeral together, the tick's own (`corner_mark`).
+    let pill = Rect::new(glyph.x, glyph.y, d + gap + w, d);
+    p.shadow(pill, d * 0.5, d * TICK_SHADOW_BLUR, d * TICK_SHADOW_DY, theme::TILE_MARK_SHADOW);
+    crate::icons::draw(p, crate::icons::Icon::Collection, glyph, theme::TILE_MARK_INK);
+    let (cap_t, cap_b) = plx_gfx::text::text_cap_band(sz, 0);
+    let y = glyph.y + d * 0.5 - (cap_t + cap_b) * 0.5;
+    p.text(run.as_ptr(), glyph.x + d + gap, y, sz, theme::TILE_MARK_INK, 0, 0);
+    true
 }
 
 /// Person-glyph box as a fraction of a headshot tile — the [`Art::Person`] fallback's one ratio.
@@ -1281,7 +1733,7 @@ pub const CONTROL_GAP: f32 = 20.0;
 /// same event at the same rate, which is the thing that was actually worth sharing. What still
 /// belongs to `press` is the click, and that is folded in by [`scale`](Self::scale) below.
 ///
-/// [`scale`](Self::scale) folds in [`press::scale`](crate::press::scale) for the PRESSED control. The
+/// [`scale`](Self::scale) folds in the supplied `PressRead` for the PRESSED control. The
 /// dip is a FACTOR on top of the focus scale — that is what makes a press read the same on a 1.07
 /// capsule as on a 1.09 poster. Unlike a card's dip (`cards::press_scale`, which matches
 /// `PressRead::owner`) a row of controls has no element keys, so the pressed control is LATCHED
@@ -1298,7 +1750,7 @@ pub struct CtlPop<const N: usize> {
 /// keys to match `PressRead::owner` against, so the dip latches the FOCUSED index the first time
 /// the press reads off rest and holds it until the press is back at exactly rest: focus moving
 /// away (a direction key abandons the press) then leaves the spring-back on the pressed control.
-/// The latch also remembers WHICH press it was taken for ([`press::arm_id`](crate::press::arm_id)),
+/// The latch also remembers WHICH press it was taken for (`PressRead::identity`),
 /// so a row that was not drawn when the last press returned to rest (the press committed a page or
 /// a popover) or a press armed inside the previous one's spring-back re-latches to the control
 /// holding focus when the new press arms, instead of dipping the old one. A draw-side cache, not
@@ -1308,16 +1760,18 @@ pub struct DipLatch(std::cell::Cell<Option<(u32, usize)>>);
 impl DipLatch {
     /// The dip factor for control `i` given the press scale `press` (`0.0` = no press read) and
     /// the control holding focus (`None` for none).
-    pub fn factor(&self, i: usize, focused: Option<usize>, press: f32) -> f32 {
-        let press = if press > 0.0 { press } else { 1.0 };
-        if press == 1.0 {
+    pub fn factor<K: Copy>(&self, i: usize, focused: Option<usize>, read: plx_machine::machine::PressRead<K>) -> f32 {
+        let press = read.dip();
+        if !read.active {
             self.0.set(None);
             return 1.0;
         }
-        let arm = crate::press::arm_id();
+        let arm = read.identity;
         match self.0.get() {
             Some((a, _)) if a == arm => {}
-            _ => self.0.set(focused.map(|f| (arm, f))),
+            // A cancelled spring may keep its latch, never acquire another row.
+            _ if read.live => self.0.set(focused.map(|f| (arm, f))),
+            _ => self.0.set(None),
         }
         if self.0.get().is_some_and(|(_, l)| l == i) { press } else { 1.0 }
     }
@@ -1360,8 +1814,8 @@ impl<const N: usize> CtlPop<N> {
     /// Control `i`'s drawn scale this frame, press dip included. Out-of-range asks answer 1.0 rather
     /// than panicking: a row whose control COUNT changes with the item (`detail::hero_ctls`) indexes
     /// this by a position that can outrun `N` for a frame while the set is being rebuilt.
-    pub fn scale(&self, i: usize) -> f32 {
-        self.scale_with(i, crate::press::scale())
+    pub fn scale<K: Copy>(&self, i: usize, press: plx_machine::machine::PressRead<K>) -> f32 {
+        self.scale_with(i, press)
     }
     /// How far control `i` is into its focus, 0 (resting) to 1 (focused), read off the SAME lift
     /// spring [`scale`](Self::scale) reads: the fill of a control cross-fades on this (its ink flips on
@@ -1371,11 +1825,10 @@ impl<const N: usize> CtlPop<N> {
         let pos = self.sp.get(i).map(|sp| sp.pos).unwrap_or(1.0);
         ((pos - 1.0) / (CTRL_FOCUS_SCALE - 1.0)).clamp(0.0, 1.0)
     }
-    /// Captured-input counterpart for owned screens: paint and placement use the same frame's
-    /// press value, without consulting the legacy global press machine. Zero means no press read.
-    pub fn scale_with(&self, i: usize, press_scale: f32) -> f32 {
+    /// Paint and placement use the same explicit press, including its arm identity.
+    pub fn scale_with<K: Copy>(&self, i: usize, press: plx_machine::machine::PressRead<K>) -> f32 {
         let s = self.sp.get(i).map(|sp| sp.pos).unwrap_or(1.0);
-        s * self.dip.factor(i, self.focused, press_scale)
+        s * self.dip.factor(i, self.focused, press)
     }
     /// Drop every pop to rest with no motion in between — for a page being torn down or re-mounted,
     /// so the next mount does not open on a control already popped (`detail::reset_view_state`).
@@ -1573,8 +2026,28 @@ pub fn keyline_chip(p: Painter, x: f32, cy: f32, text: &str, col: [f32; 4], meas
 }
 
 /// The identity band shared by both full-bleed heroes. The text run yields room to the
-/// outlined resolution/accessibility chips, and overlong metadata elides within its column.
+/// outlined resolution, dynamic-range and accessibility chips, and overlong metadata elides within
+/// its column.
+/// Returns the width drawn, from `r.x` to the last chip's edge.
 pub fn hero_identity(p: Painter, r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
+    identity_row(Some(p), r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
+}
+
+/// The width [`hero_identity`] draws in `r`, asking the same measurements and drawing nothing: the
+/// extent the hero shade stands behind ([`crate::hero_shade::HeroShade::add_ink`]).
+pub fn hero_identity_w(r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], measure: &dyn plx_machine::machine::Measure) -> f32 {
+    identity_row(None, r, parts, resolution, chips, theme::hero::INK_SECONDARY, measure)
+}
+
+/// Home's metadata band uses brighter reading ink over the hero art and reserves room for the rating.
+pub fn hero_metadata(p: Painter, r: Rect, parts: &[&str], quality: Option<&str>, range: Option<&str>, rating: &str, measure: &dyn plx_machine::machine::Measure) {
+    let rating = (!rating.is_empty() && keyline_chip_w(rating, measure) <= r.w * 0.5).then_some(rating);
+    let chips: Vec<&str> = range.into_iter().chain(rating).collect();
+    identity_row(Some(p), r, parts, quality, &chips, theme::hero::INK_READING, measure);
+}
+
+/// The one layout of the identity band, painted with `paint` or only measured without it.
+fn identity_row(paint: Option<Painter>, r: Rect, parts: &[&str], resolution: Option<&str>, chips: &[&str], ink: [f32; 4], measure: &dyn plx_machine::machine::Measure) -> f32 {
     use crate::hstack::{Flow, Item};
     let labels: Vec<&str> = resolution.into_iter().chain(chips.iter().copied()).collect();
     let widths: Vec<Item> = labels.iter().map(|s| Item::new(keyline_chip_w(s, measure))).collect();
@@ -1582,21 +2055,28 @@ pub fn hero_identity(p: Painter, r: Rect, parts: &[&str], resolution: Option<&st
     let budget = (r.w - chip_w - if labels.is_empty() { 0.0 } else { theme::space::SM }).max(0.0);
     let cy = r.y + r.h * 0.5;
     let y = plx_gfx::text::text_vcenter_y(theme::hero::IDENTITY_SIZE, 0, cy);
-    let run = DottedRun::new(theme::hero::IDENTITY_SIZE, theme::TEXT_SECONDARY, theme::space::SM).measured(measure);
+    let run = DottedRun::new(theme::hero::IDENTITY_SIZE, ink, theme::space::SM).measured(measure);
     let natural = run.width(measure, parts);
     let text_w = if natural > budget {
         let joined = parts.iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
         let elided = plx_gfx::text::elide_by(&joined, budget, false,
             |text| measure.width_str(text, theme::hero::IDENTITY_SIZE, false));
-        if let Ok(text) = CString::new(elided.as_str()) {
-            p.text(text.as_ptr(), r.x, y, theme::hero::IDENTITY_SIZE, theme::TEXT_SECONDARY, 0, 0);
+        if let (Some(p), Ok(text)) = (paint, CString::new(elided.as_str())) {
+            p.text(text.as_ptr(), r.x, y, theme::hero::IDENTITY_SIZE, ink, 0, 0);
         }
         measure.width_str(&elided, theme::hero::IDENTITY_SIZE, false)
-    } else { run.draw(p, parts, r.x, y) };
+    } else if let Some(p) = paint {
+        run.draw(p, parts, r.x, y)
+    } else {
+        natural
+    };
     let mut flow = Flow::new(r.x, theme::space::XS);
     flow.push(if text_w > 0.0 { Item::new(text_w).after(theme::space::SM) } else { Item::absent() });
     for label in labels {
-        flow.place(|x| Item::new(keyline_chip(p, x, cy, label, theme::TEXT_SECONDARY, measure)));
+        flow.place(|x| Item::new(match paint {
+            Some(p) => keyline_chip(p, x, cy, label, ink, measure),
+            None => keyline_chip_w(label, measure),
+        }));
     }
     flow.end() - r.x
 }
@@ -1607,11 +2087,15 @@ fn pdf_proposal_identity_uses_regular_caption_for_fitting_and_elided_metadata() 
     let measure = crate::fixture::FixtureMeasure;
     for (width, parts) in [(943.0, vec!["Movie", "Drama", "PG"]),
         (260.0, vec!["An exceptionally long edition name that must be elided", "Movie", "Drama", "PG"])] {
+        let r = Rect::new(96.0, 582.0, width, BADGE_H);
+        let mut drawn = 0.0;
         let runs = crate::draw_census::capture_runs(|| {
-            hero_identity(Painter::recording(), Rect::new(96.0, 582.0, width, BADGE_H),
-                &parts, Some("4K"), &["CC"], &measure);
+            drawn = hero_identity(Painter::recording(), r, &parts, Some("4K"), &["CC"], &measure);
         });
         assert!(!runs.is_empty());
+        assert!(drawn > 0.0);
+        assert_eq!(hero_identity_w(r, &parts, Some("4K"), &["CC"], &measure), drawn,
+            "the measured-only width is the width the draw gives, elided or not");
         for run in runs {
             assert_eq!(run.size, theme::size::CAPTION, "PDF identity is 24 px, including {:?}", run.text);
             assert!(!run.bold, "PDF metadata and chips use regular weight");
@@ -1621,7 +2105,19 @@ fn pdf_proposal_identity_uses_regular_caption_for_fitting_and_elided_metadata() 
 
 /// The year/episode date and length/remaining-time band, with source attribution last.
 /// Resuming time is primary ink; the surrounding facts remain secondary. Every run is bounded.
-pub fn hero_facts(p: Painter, r: Rect, date: &str, length: &str, resumes: bool, source: &str, measure: &dyn plx_machine::machine::Measure) {
+/// Returns the width drawn, from `r.x` to the last run's edge.
+pub fn hero_facts(p: Painter, r: Rect, date: &str, length: &str, resumes: bool, source: &str, measure: &dyn plx_machine::machine::Measure) -> f32 {
+    facts_row(Some(p), r, date, length, resumes, source, measure)
+}
+
+/// The width [`hero_facts`] draws in `r`, asking the same measurements and drawing nothing: the
+/// extent the hero shade stands behind ([`crate::hero_shade::HeroShade::add_ink`]).
+pub fn hero_facts_w(r: Rect, date: &str, length: &str, resumes: bool, source: &str, measure: &dyn plx_machine::machine::Measure) -> f32 {
+    facts_row(None, r, date, length, resumes, source, measure)
+}
+
+/// The one layout of the facts band, painted with `paint` or only measured without it.
+fn facts_row(paint: Option<Painter>, r: Rect, date: &str, length: &str, resumes: bool, source: &str, measure: &dyn plx_machine::machine::Measure) -> f32 {
     use crate::hstack::{Flow, Item};
     let cy = r.y + r.h * 0.5;
     let y = plx_gfx::text::text_vcenter_y(theme::size::CAPTION, 0, cy);
@@ -1635,18 +2131,27 @@ pub fn hero_facts(p: Painter, r: Rect, date: &str, length: &str, resumes: bool, 
         let text = plx_gfx::text::elide_by(text, budget, false, |s| measure.width_str(s, theme::size::CAPTION, false));
         let run = DottedRun::new(theme::size::CAPTION, ink, theme::space::SM).measured(measure);
         let run = if any { run.lead_dot() } else { run };
-        flow.place(|x| Item::new(run.draw(p, &[text.as_str()], x, y)));
+        flow.place(|x| Item::new(match paint {
+            Some(p) => run.draw(p, &[text.as_str()], x, y),
+            None => run.width(measure, &[text.as_str()]),
+        }));
         any = true;
     }
+    flow.end() - r.x
 }
 
 #[cfg(test)]
 #[test]
 fn pdf_proposal_facts_keep_air_on_both_sides_of_each_dot() {
     let m = crate::fixture::FixtureMeasure;
-    let runs = crate::draw_census::capture_runs(|| hero_facts(Painter::recording(),
-        Rect::new(96.0, 668.0, theme::hero::TEXT_W, theme::hero::FACTS_H),
-        "2024", "38 min left", true, "Shared by friend", &m));
+    let r = Rect::new(96.0, 668.0, theme::hero::TEXT_W, theme::hero::FACTS_H);
+    let mut drawn = 0.0;
+    let runs = crate::draw_census::capture_runs(|| {
+        drawn = hero_facts(Painter::recording(), r, "2024", "38 min left", true, "Shared by friend", &m);
+    });
+    assert!(drawn > 0.0);
+    assert_eq!(hero_facts_w(r, "2024", "38 min left", true, "Shared by friend", &m), drawn,
+        "the measured-only width is the width the draw gives");
     assert_eq!(runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
         ["2024", "·", "38 min left", "·", "Shared by friend"]);
     use plx_machine::machine::Measure;
@@ -2238,7 +2743,7 @@ pub fn skeleton_phase(ms: u32) -> f32 {
 /// something keeps drawing one.
 fn skeleton_sheen(p: Painter, r: Rect, rad: f32, phase: f32) {
     // placeholder-exempt: the sweep is paint over a skeleton its caller (`skeleton_bar`, `skeleton_sheet`) counted first
-    plx_machine::idle::invalidate();
+    plx_machine::motion::report::note_motion();
     let band = (r.w * SKEL_BAND).max(1.0);
     // travel from fully off the left edge to fully off the right, so the block is clean at both
     // ends of the cycle rather than starting mid-flash
@@ -2453,251 +2958,17 @@ pub fn art_scrim(p: Painter, card: Rect, rad: f32, h: f32, a: f32) {
     p.clip_clear();
 }
 
-// ---- The hero corner scrim: the wedge that makes hero copy legible over ARTWORK ---------------
+// ---- The hero's atmospheric ramp ----------------------------------------------------------------
 //
-// A **sibling** of `art_scrim`, deliberately not a direction flag on it: the rounded card's
-// bottom band and the full-bleed hero have different geometry and axes. What they share is
-// the rule: a label sits directly on
-// artwork only where something has bought it the contrast to.
+// What stands behind a hero's copy is the content-following shade ([`crate::hero_shade`]); the ramp
+// below is the frame-wide mood under it that Detail still paints.
 
-/// How far the hero wedge reaches before it is gone entirely: it peaks at x=0 and is exactly 0
-/// here. Four fifths of the panel, because it has to still be carrying weight under the RIGHT END
-/// of the longest lines, not just at the margin — detail's synopsis column runs to x=990
-/// (`MARGIN_X` + its `HERO_TEXT_W`) and its facts line to ~1270. A tighter falloff strands exactly
-/// the ends of the lines a long title or blurb produces. The last fifth of the frame is left
-/// completely alone: that is the side of the picture the composition is usually about.
-const HERO_SCRIM_W: f32 = crate::consts::SCR_W; // covers the shared 943 px title column
-
-/// Where the wedge starts feathering in. Clears the tab track's own band ([`TOP_BAR_Y`] 62 +
-/// [`TAB_PILL_H`] 60 + [`TAB_TRACK_PAD`] 8 = 130) by 32px: the top chrome owns its legibility with
-/// its own dark capsule (`draw_tab_row`) and must not get a second treatment stacked under it.
-const HERO_SCRIM_TOP: f32 = 0.15 * crate::consts::SCR_H; // 162
-/// Full strength begins above the highest two-line fallback in Home's three-line synopsis case.
-/// A clearLogo can paint higher as art; the feather stays clear of the top navigation.
-const HERO_SCRIM_KNEE: f32 = 0.32 * crate::consts::SCR_H;
-
-/// The mirrored RIGHT wedge — for a hero with a right-aligned column, which today means detail's
-/// "Starring" block at x 1270..1830, the one piece of hero copy the left wedge by definition cannot
-/// reach. Shorter than the left one, feathered across both axes; its corner weight preserves
-/// contrast at the top of a wrapped credits block under the shared atmospheric ramp. It is also the component's banding
-/// risk (`GL_DITHER` is deliberately off) — ~1 8-bit code per 4–5px near its origin. If it bands,
-/// make these SMALLER (steeper = fewer codes per pixel); never re-enable dithering.
-const HERO_SCRIM_R_W: f32 = 700.0;
-const HERO_SCRIM_R_TOP: f32 = 0.28 * crate::consts::SCR_H; // four-line credits above actions
-const HERO_SCRIM_R_A: f32 = theme::hero::SCRIM_RIGHT_A;
-
-/// Where the frame-wide ATMOSPHERIC ramp starts — the treatment's other half, which both heroes
-/// paint under this wedge (`screens::home`'s `Backdrop::draw` / `detail::draw_backdrop`): nothing above this
-/// line, running to the foot of the panel. It sits here with the wedge's own stops because it is
-/// one treatment's first stop, and it was declared verbatim, under the same name, in two screens.
+/// Where the frame-wide ATMOSPHERIC ramp starts: nothing above this line, running to the foot of the
+/// panel. Detail paints it under its hero shade (`detail::draw_backdrop`); Home paints none (board
+/// CW-13 v2: Home's art stands unramped and the shade carries the legibility).
 ///
-/// Both screens share the three-stop curve in `landing_hero::base_scrim_ramp`: zero at this
-/// origin, .55 at 62% of the remaining height, .86 at the foot. Fused ground and layered
-/// drawing use those same stops; `detail_layout::base_scrim_a` delegates to the same curve.
-pub const HERO_BASE_SCRIM_Y0: f32 = 0.34 * crate::consts::SCR_H; // 367.2
-
-/// The hero wedge's alpha at `x`, at or below [`HERO_SCRIM_KNEE`] — which is where every hero text
-/// anchor sits, by construction (see that const). Pure, because the legibility contract is graded
-/// on it: this is the arithmetic the anchor table in this module's tests reads, so the promise and
-/// the paint cannot come from two different curves.
-///
-/// `strength` is the screen's own hero fade (home's `env.hero_a`, detail's
-/// `hero_alpha(scroll, HERO_FADE)`), multiplied by [`crate::landing_hero::PREVIEW_FIELD`]
-/// while a preview picture is bound. Everything scales by it, so the wedge leaves with the hero
-/// rather than lingering over the shelves. The clamp is that video-bound ceiling, not 1, so the
-/// raised row stays on this curve.
-pub fn hero_scrim_a(x: f32, strength: f32) -> f32 {
-    let u = (x.max(0.0) / HERO_SCRIM_W).min(1.0);
-    theme::SCRIM_TEXT_A
-        * (1.0 - u)
-        * strength.clamp(0.0, crate::landing_hero::PREVIEW_FIELD)
-}
-
-/// The mirrored right wedge's alpha at `(x, y)` — [`hero_scrim_a`]'s sibling, and the only part of
-/// the field that is two-dimensional, since it feathers in from its left edge AND from its top and
-/// peaks only in the bottom-right corner. Pure for the same reason.
-pub fn hero_scrim_right_a(x: f32, y: f32, strength: f32) -> f32 {
-    let u = ((x - (crate::consts::SCR_W - HERO_SCRIM_R_W)).max(0.0) / HERO_SCRIM_R_W).min(1.0);
-    let v =
-        ((y - HERO_SCRIM_R_TOP).max(0.0) / (crate::consts::SCR_H - HERO_SCRIM_R_TOP)).min(1.0);
-    HERO_SCRIM_R_A * strength.clamp(0.0, crate::landing_hero::PREVIEW_FIELD) * u * v
-}
-
-/// The wedge's quads as `(rect, [tl, tr, br, bl])`, built pure so the seam between quad 0 and
-/// quad 1 — the one structural bug this component can have — is host-gradeable. `n` is how many
-/// entries are live: 2, or 3 when `right`.
-///
-/// The whole field is **one ink at four alphas** ([`theme::scrim`]), which is [`Painter::grad4`]'s
-/// stated precondition: straight (non-premultiplied) rgba only interpolates exactly across a quad
-/// when the corners share an rgb.
-///
-/// | # | rect | field it produces |
-/// |---|---|---|
-/// | 0 | `(0, TOP, W, KNEE−TOP)` | feather-in: 0 along the whole top edge, the full wedge along the bottom |
-/// | 1 | `(0, KNEE, W, SCR_H−KNEE)` | constant in y → a pure horizontal ramp to the frame's foot |
-/// | 2 | `(SCR_W−R_W, R_TOP, R_W, SCR_H−R_TOP)` | feathers in from the top AND the left, peaking bottom-right |
-///
-/// **Quad 0 and quad 1 abut exactly**, and must keep doing so: quad 0's bottom pair (`bl→br` =
-/// edge→none) is identical to quad 1's top pair (`tl→tr` = edge→none) at every x, and the two share
-/// one float y. The reflex here is to reach for [`plx_gfx::gfx::snap`] — don't. [`art_scrim`]'s fallback snaps
-/// because an integer-truncated *scissor* meets a float *fill*; these are fill-to-fill quads
-/// sharing an edge, where the rasterizer's own fill rule already guarantees neither a gap (one row
-/// of unscrimmed BRIGHT artwork) nor a double-cover (one row of doubled scrim). Snapping would be
-/// cargo cult, and it would move the seam off the shared float.
-///
-/// **The corners are the closed forms EVALUATED AT THE CORNERS**, not a second hand-written copy of
-/// them: a quad's corner alpha is exactly what [`hero_scrim_a`] / [`hero_scrim_right_a`] say at that
-/// `(x, y)`, so at the corners the field the legibility contract is graded on and the field that is
-/// painted cannot drift — the tests below no longer assert that agreement, only the part
-/// construction cannot pin (that the closed forms are affine / bilinear in BETWEEN the corners,
-/// which is the shape `grad4` can actually interpolate). It also gives the two closed forms the
-/// production caller they otherwise lacked. Both clamp `strength` themselves, so it is passed raw.
-pub fn hero_scrim_quads(strength: f32, right: bool) -> ([(Rect, [[f32; 4]; 4]); 3], usize) {
-    let (sw, sh) = (crate::consts::SCR_W, crate::consts::SCR_H);
-    // the wedge peaks at its left margin and is gone by `HERO_SCRIM_W`; the right one peaks in the
-    // bottom-right corner of the panel, which is the corner it is anchored to
-    let none = theme::scrim(hero_scrim_a(HERO_SCRIM_W, strength));
-    let edge = theme::scrim(hero_scrim_a(0.0, strength));
-    let redge = theme::scrim(hero_scrim_right_a(sw, sh, strength));
-    let mut q = [(Rect::new(0.0, 0.0, 0.0, 0.0), [none; 4]); 3];
-    q[0] = (
-        Rect::new(
-            0.0,
-            HERO_SCRIM_TOP,
-            HERO_SCRIM_W,
-            HERO_SCRIM_KNEE - HERO_SCRIM_TOP,
-        ),
-        [none, none, none, edge],
-    );
-    q[1] = (
-        Rect::new(0.0, HERO_SCRIM_KNEE, HERO_SCRIM_W, sh - HERO_SCRIM_KNEE),
-        [edge, none, none, edge],
-    );
-    if right {
-        q[2] = (
-            Rect::new(
-                sw - HERO_SCRIM_R_W,
-                HERO_SCRIM_R_TOP,
-                HERO_SCRIM_R_W,
-                sh - HERO_SCRIM_R_TOP,
-            ),
-            [none, none, redge, none],
-        );
-    }
-    (q, if right { 3 } else { 2 })
-}
-
-/// Draw the hero corner scrim: the darkening for copy that sits directly on a full-bleed backdrop,
-/// along the one axis a bottom-up ramp has nothing to say about.
-///
-/// Both heroes already paint a frame-wide atmospheric ramp, and both bottom-anchor their text
-/// column well ABOVE the band where that ramp reaches strength — the HERO-72 title's cap top gets
-/// ~0.11 of it. The ramp cannot simply be raised, because at any given y it is uniform across all
-/// 1920px: enough alpha to rescue the title would put 60% black over the whole picture at the
-/// title's y. So the corner the text is IN gets its own field instead, and the ramp goes on doing
-/// the job it is good at (mood, and the depth under the shelf line).
-///
-/// `strength` is the screen's own hero fade — see [`hero_scrim_a`]. `right` adds the mirrored wedge
-/// for a hero with a RIGHT-aligned column (detail's "Starring"); home has none and passes `false`.
-///
-/// Call it INSIDE the backdrop, before any hero content is drawn: it exists to darken artwork, and
-/// a wedge over the text would be a dimmer, not a scrim.
-pub fn hero_scrim(p: Painter, strength: f32, right: bool) {
-    if strength <= 0.0 {
-        return;
-    }
-    let (q, n) = hero_scrim_quads(strength, right);
-    for (r, k) in q.iter().take(n) {
-        p.grad4(*r, *k);
-    }
-}
-
-/// Is the one-pass hero ground armed? `/tmp/plxnative-heroground`, read once at boot.
-///
-/// EXPERIMENT, not a default. The shipped path is the four blended quads, and it stays reachable
-/// on one binary so the two are an A/B rather than a replacement.
-static HERO_GROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Arm the one-pass hero ground (`app.rs`, from the dev trigger).
-pub fn set_hero_ground(on: bool) {
-    HERO_GROUND.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// May a hero draw its ground in one pass? Both halves must hold: the trigger, and a program that
-/// actually linked (`gfx::hero_ground_ok`) — a driver that refused it keeps the shipped picture.
-pub fn hero_ground_armed() -> bool {
-    HERO_GROUND.load(std::sync::atomic::Ordering::Relaxed) && plx_gfx::gfx::hero_ground_ok()
-}
-
-/// The one-pass ground's WEDGE field, exactly as `fs_hero.frag` evaluates it from the same four
-/// numbers. Pure, and written twice on purpose: a GLSL expression cannot be graded by `make check`,
-/// so this is the copy the tests pin against [`hero_scrim_quads`] — the shipped picture — at every
-/// corner of both its quads. If the shader and this ever disagree, the test is the one that is
-/// right and the shader is the bug.
-pub fn hero_ground_wedge_a(wedge: [f32; 4], x: f32, y: f32) -> f32 {
-    let u = (x / wedge[1]).clamp(0.0, 1.0);
-    let v = ((y - wedge[2]) / (wedge[3] - wedge[2])).clamp(0.0, 1.0);
-    wedge[0] * (1.0 - u) * v
-}
-
-/// The one-pass ground's atmospheric RAMP field, as `fs_hero.frag` evaluates it — two linear
-/// segments meeting at `ramp[1]`, from `(ramp[0], 0)` through `(ramp[1], ramp[2])` to
-/// `(SCR_H, ramp[3])`. Same contract as [`hero_ground_wedge_a`]: the tests pin it against the
-/// screen's own curve.
-pub fn hero_ground_ramp_a(ramp: [f32; 4], y: f32) -> f32 {
-    let t0 = ((y - ramp[0]) / (ramp[1] - ramp[0])).clamp(0.0, 1.0);
-    let t1 = ((y - ramp[1]) / (crate::consts::SCR_H - ramp[1])).clamp(0.0, 1.0);
-    ramp[2] * t0 + (ramp[3] - ramp[2]) * t1
-}
-
-/// The wedge's four shader parameters for a hero at `strength` — the ONE place they are derived,
-/// so the draw and the test cannot read two different geometries.
-pub fn hero_ground_wedge(strength: f32) -> [f32; 4] {
-    [
-        hero_scrim_a(0.0, strength),
-        HERO_SCRIM_W,
-        HERO_SCRIM_TOP,
-        HERO_SCRIM_KNEE,
-    ]
-}
-
-/// THE HERO GROUND IN ONE PASS — the backdrop art carrying both scrim fields, instead of the art
-/// plus [`hero_scrim`]'s two quads plus the screen's own two atmospheric-ramp bands.
-///
-/// **This is the same picture by construction, not a cheaper approximation of it.** Both fields are
-/// closed forms of the authored pixel position, both are [`theme::SCRIM_INK`], and two straight-alpha
-/// layers of one ink compose exactly as `a1 + a2 - a1*a2`; `fs_hero.frag` carries the algebra and
-/// the one thing that does differ (the shipped path quantises the framebuffer three times where
-/// this quantises once).
-///
-/// **Why it is worth a program of its own.** Measured on the dev television with
-/// `/tmp/plxnative-overdraw`: Home's hero submits 5.39M authored pixels against a 2.07M-pixel panel
-/// — 2.60x — and the ramp (1,368,576 px) plus the wedge (1,410,048 px) are 52% of it, for fields
-/// that are three ALU operations each. Their cost is not their shading, it is that they are 2.78M
-/// more fragments through the blender landing on pixels the art has already written.
-///
-/// `art` is the resolved texture and the rect `crate::screens::home` would have drawn it at; `art_a`
-/// its tint alpha; `ramp` is the screen's atmospheric curve as `(y0, knee, a_knee, a_foot)` —
-/// **the screen's, not this module's**, because home's is a two-stop curve with a midpoint knee and
-/// detail's a single linear stop, and unifying them is a design decision nobody has taken.
-/// `strength` is the hero fade the wedge scales with, exactly as [`hero_scrim`] takes it.
-///
-/// The CALLER owns the preconditions, because they are all facts about the screen's own state: the
-/// art must be there and be the only layer (a hero FLIP slides two of them, and one quad cannot
-/// carry a scrim over both), and the wedge must actually be wanted. Anything else falls back.
-pub fn hero_ground(
-    p: Painter,
-    tex: u32,
-    r: Rect,
-    art_a: f32,
-    ramp: [f32; 4],
-    strength: f32,
-) {
-    // The wedge's own geometry, in the same authored units [`hero_scrim_quads`] builds its corners
-    // from — and its peak through the very function the legibility table is graded on, so the one
-    // pass and the four quads cannot be two different curves.
-    p.hero_ground(tex, r, art_a, ramp, hero_ground_wedge(strength));
-}
+/// The start of Detail's three-stop bottom shade (`landing_hero::base_scrim_ramp`).
+pub const HERO_BASE_SCRIM_Y0: f32 = 300.0;
 
 /// The profile chip's diameter: ONE control height with the tab pills and the circle-button
 /// family, so the focused chip's capsule — the avatar plus [`TAB_TRACK_PAD`] all round — is
@@ -2835,7 +3106,8 @@ pub(crate) fn chip_face(face: plx_gfx::gfx::GlassFace, e: f32) -> plx_gfx::gfx::
     }
 }
 
-/// **The focused chip's capsule, in the BAR's material** — the band's second glass surface.
+/// Standing glass shared by tab tracks, the profile chip and glass-backed circular controls.
+/// The profile chip uses its bar's material as the band's second glass surface.
 ///
 /// Returns whether it drew. `false` is the flat capsule's cue, and it is the answer in every case
 /// the track is also flat: `bar_material` (this frame's
@@ -2861,26 +3133,39 @@ pub(crate) fn chip_face(face: plx_gfx::gfx::GlassFace, e: f32) -> plx_gfx::gfx::
 /// reach they still sample the page, never each other, so they keep one source
 /// (`backdrop::surface_with`).
 ///
-/// **`frozen` is the opener lift's ground** (`lift_profile_chip`, the account menu up): the
-/// capsule then stands on the stack's latched underlay field through `Painter::glass_frozen`, with
-/// the host snapshot behind its rim and no dim (it is drawn above the dim), and requests no
-/// backdrop entry and no blur source pass. It is the LATCHED field's texture, so an unlatched ground
-/// is not representable here: [`lift_profile_chip`] draws no lift at all until the field has latched,
-/// because a flat capsule over the bar's own would darken the chip twice. The chip on the tab strip
-/// passes `None` and keeps the live glass.
-fn chip_capsule(
+/// **`stand` is the opener lift's ground** ([`lift_profile_chip`], the account menu up): the capsule
+/// then stands on FROZEN pictures through `Painter::glass_frozen` ([`LiftGround`]) and requests no
+/// backdrop entry and no blur source pass. The chip on the tab strip passes `None` and keeps the
+/// live glass.
+fn glass_capsule(
     p: Painter,
     cap: Rect,
     e: f32,
     bar_material: Option<plx_gfx::gfx::GlassFace>,
-    frozen: Option<u32>,
+    stand: Option<LiftGround>,
 ) -> bool {
     let face = match bar_material {
         None => return false,
         Some(f) => chip_face(f, e),
     };
-    if let Some(ground) = frozen {
-        let sharp = crate::popover::host::page_tex().unwrap_or(0);
+    if let Some(stand) = stand {
+        // A GlassFace does not ride the painter's alpha (`popover_glass::face_at`): the lift of a
+        // morphing menu's opener fades, and its rim must fade with it.
+        let face = chip_face(face, p.opacity().clamp(0.0, 1.0));
+        let (ground, sharp, morph) = match stand {
+            // the frosted material: the field behind the body, the snapshot behind the rim
+            LiftGround::Field(field) =>
+                (field, crate::popover::host::page_tex().unwrap_or(0), plx_gfx::gfx::GlassMorph::NONE),
+            // CLEAR glass (`GlassMorph::clear`, which only this lift draws now: a morphing menu's own
+            // glass is frosted on every frame): the body shows the sharp
+            // snapshot through `sharp`, whose window is the one flipped the way the snapshot is held;
+            // the texture in the `ground` slot is only the program's required non-zero binding, and
+            // `u_clear` 1 mixes every texel of it away
+            LiftGround::Snapshot(page) =>
+                (page, page, plx_gfx::gfx::GlassMorph { clear: 1.0, ..plx_gfx::gfx::GlassMorph::NONE }),
+            // the flat capsule below is this ground
+            LiftGround::Flat => return false,
+        };
         return p.glass_frozen(
             cap,
             cap.h * 0.5,
@@ -2890,6 +3175,7 @@ fn chip_capsule(
             [1.0, 1.0, 1.0, e],
             plx_gfx::gfx::GlassRim::Standing,
             face,
+            morph,
         );
     }
     Glass::DYNAMIC_BACKDROP.backdrop(
@@ -2924,7 +3210,7 @@ fn chip_capsule(
 /// was far too quiet to read as focus against bright hero art — and the name is what the stop is
 /// actually *for*.
 ///
-/// **That capsule is the bar's MATERIAL, not a copy of its weights** ([`chip_capsule`]). The track
+/// **That capsule is the bar's MATERIAL, not a copy of its weights** ([`glass_capsule`]). The track
 /// became solved glass on 2026-08-19 and the chip went on wearing the flat stops it used to share
 /// with it, which is one band drawn in two materials — so it takes the face [`StripRender::draw`]
 /// published this frame ([`BarMaterial`]) and is glass exactly when the track is. Neither surface
@@ -2957,12 +3243,26 @@ pub struct ProfileChipRead<'a> {
     pub name_w: f32,
 }
 
+/// The bar's clock as the application captured it: the wall-clock face already worded in the
+/// television's clock style (`fmt::clock_face`) and its measured width. Rendering this view reads
+/// no clock and formats nothing; the owner re-captures it when the minute changes
+/// (`app::chrome::ChromeSnapshot::set_clock`).
+#[derive(Clone, Copy)]
+pub struct ClockRead<'a> {
+    pub text: &'a CStr,
+    pub w: f32,
+}
+
 /// The borrowed shared-chrome publication used by both its normal paint and a scrim lift.
+///
+/// `clock` is `None` only when the app has no wall time to show (no zone offset, a replay); the
+/// strip yields to the clock ([`TAB_CLOCK_CLEAR`]), the clock never to the strip.
 #[derive(Clone, Copy)]
 pub struct ChromeRead<'a> {
     pub profile: ProfileChipRead<'a>,
     pub labels: TabLabels<'a>,
     pub chip_expand: f32,
+    pub clock: Option<ClockRead<'a>>,
 }
 
 /// Measure and own the chip's two glyph runs when the application's captured profile changes, **or
@@ -3005,15 +3305,14 @@ pub fn profile_chip_with(p: Painter, data: ProfileChipRead<'_>, chip_expand: f32
     profile_chip_on(p, data, chip_expand, bar_material, None);
 }
 
-/// [`profile_chip_with`] on a chosen ground for its capsule: `frozen` is the latched underlay field
-/// of the modal stack the chip is lifted over ([`lift_profile_chip`]) as its texture, `None` the live
-/// tab-strip glass.
+/// [`profile_chip_with`] on a chosen ground for its capsule: `stand` is what the chip is lifted over
+/// ([`lift_profile_chip`]), `None` the live tab-strip glass.
 fn profile_chip_on(
     p: Painter,
     data: ProfileChipRead<'_>,
     chip_expand: f32,
     bar_material: Option<plx_gfx::gfx::GlassFace>,
-    frozen: Option<u32>,
+    stand: Option<LiftGround>,
 ) {
     let r = CHIP_FRAME;
     let expand = chip_expand;
@@ -3037,7 +3336,7 @@ fn profile_chip_on(
         let cap = chip_cap(e, name_w);
         // the tab track's own material — literally the same material: glass when the track
         // resolved glass this frame, the flat capsule when it did not.
-        if !chip_capsule(p, cap, 1.0, bar_material, frozen) {
+        if !glass_capsule(p, cap, 1.0, bar_material, stand) {
             p.rect_sheened(
                 cap,
                 cap.h * 0.5,
@@ -3112,6 +3411,36 @@ fn profile_chip_on(
     }
 }
 
+/// What the opener lift's capsule stands on ([`lift_ground`]). **Never nothing**: the chrome pass
+/// leaves the chip out from the frame its menu mounts, so the lift is the chip's only copy on every
+/// frame of the open and the close and has to paint on each one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LiftGround {
+    /// The stack's latched underlay field: the frosted material, no live glass and no dim (it is
+    /// drawn above the dim), the host snapshot behind its rim.
+    Field(u32),
+    /// The host snapshot, before the field has latched: the same capsule drawn CLEAR over the
+    /// undimmed page it was taken of (the opener's own cap, which is whole on these frames; the menu's
+    /// glass beside it is frosted, never clear). The field is read
+    /// back from the GPU a frame or two after the menu mounts; the snapshot is taken in the mount
+    /// frame's own page pass, before the lift.
+    Snapshot(u32),
+    /// Neither exists: the flat tab-track capsule, `profile_chip_on`'s own fallback.
+    Flat,
+}
+
+/// **What the lift stands on this frame, decided where it paints**: the latched `field` once the
+/// stack has one, else the host `snapshot` (`popover::host::page_tex`), else [`LiftGround::Flat`].
+/// A state, not a frame count: the read takes "a frame or two" and may be refused, and the chip is
+/// painted on whichever frames those are.
+pub fn lift_ground(field: &crate::underlay::UnderlayField, snapshot: Option<u32>) -> LiftGround {
+    match (field.ground_tex(), snapshot) {
+        (Some(field), _) => LiftGround::Field(field),
+        (None, Some(page)) => LiftGround::Snapshot(page),
+        (None, None) => LiftGround::Flat,
+    }
+}
+
 /// [`profile_chip_with`], re-drawn above the account menu's scrim AND panel: the lit copy of the
 /// opener the dispatcher's lift pass (`Z::OPENER`, `Dispatcher::lifted_opener`, `Screen::bar_opener`)
 /// asks the rig for (`Rig::lift_bar_member`), the one place any opener is lifted. The control is
@@ -3120,13 +3449,12 @@ fn profile_chip_on(
 /// copy lies exactly on the chip the bar drew.
 ///
 /// **The lift's capsule stands on FROZEN ground** (owner rule, 2026-10-17: no live-refracting glass
-/// over a page): while the menu is up the capsule is `Painter::glass_frozen` over the stack's
-/// latched underlay field, its rim bending the host snapshot, and it requests no backdrop entry or
-/// blur source pass. **Before the field has latched it draws nothing** (CONFIRM2 CB1): the field
-/// latches a frame after the OK that opens the menu, the dim is still 0 on that frame, and the bar's
-/// own chip is already on screen at the same rect — the flat capsule this used to fall back to landed
-/// on top of that one and the chip blinked near-black for a frame on every open. The chip on the tab
-/// strip, with no menu up, stays live glass.
+/// over a page): while the menu is up the capsule is `Painter::glass_frozen`, its rim bending the host
+/// snapshot, and it requests no backdrop entry or blur source pass. What it stands on is chosen HERE,
+/// at paint time ([`lift_ground`]): the stack's latched field, or until that latches the snapshot
+/// drawn clear. **It always paints**: the lift owns the chip from the frame its menu mounts (the chrome
+/// pass leaves it out so the snapshot never holds it), and a frame it drew nothing on was a frame the
+/// chip blinked out. The chip on the tab strip, with no menu up, stays live glass.
 pub fn lift_profile_chip(
     p: Painter,
     data: ProfileChipRead<'_>,
@@ -3134,8 +3462,18 @@ pub fn lift_profile_chip(
     bar_material: Option<plx_gfx::gfx::GlassFace>,
     ground: &crate::underlay::UnderlayField,
 ) {
-    let Some(ground) = ground.ground_tex() else { return };
-    crate::guard(|| profile_chip_on(p, data, chip_expand, bar_material, Some(ground)));
+    lift_profile_chip_on(p, data, chip_expand, bar_material, lift_ground(ground, crate::popover::host::page_tex()));
+}
+
+/// [`lift_profile_chip`] on a chosen ground, for a test to state the frame's.
+pub(crate) fn lift_profile_chip_on(
+    p: Painter,
+    data: ProfileChipRead<'_>,
+    chip_expand: f32,
+    bar_material: Option<plx_gfx::gfx::GlassFace>,
+    stand: LiftGround,
+) {
+    crate::guard(|| profile_chip_on(p, data, chip_expand, bar_material, Some(stand)));
 }
 
 // ---- CircleButton: circular disc + centered glyph, same keyed/unkeyed ControlStyle family as
@@ -3179,6 +3517,9 @@ pub struct CircleButton {
     pub frame: Rect,
     pub glyph: *const c_char,
     pub icon: Option<crate::icons::Icon>, // vector glyph; overrides the text glyph when set
+    /// Whether the control can act: a disabled disc wears the disabled ink and never the focused
+    /// face, whatever order the builder ran in ([`CircleButton::enabled`]).
+    pub enabled: bool,
     pub focused: bool,
     /// Focus PROGRESS 0..1 when driven off a spring ([`CircleButton::focus_mix`]); `None` is the
     /// plain binary [`focused`](Self::focused).
@@ -3188,6 +3529,8 @@ pub struct CircleButton {
     pub ground: ControlGround,
     /// Local page palette. It is copied in by a Hero row and ignored on an unkeyed ground.
     pub palette: ControlPalette,
+    /// Optional standing glass, shared with the container this control belongs to.
+    pub glass: Option<plx_gfx::gfx::GlassFace>,
     /// The FOCUS POP, as a factor on the frame — see [`CircleButton::scale`].
     pub scale: f32,
     /// The unfurled label and how far open it is (0..1) — see [`DISC_LABEL_LEAD`]. `None` is a
@@ -3204,11 +3547,13 @@ impl CircleButton {
             glyph,
             icon: None,
             fill: None,
+            enabled: true,
             focused: false,
             focus: None,
             style: ControlStyle::Accent,
             ground: ControlGround::Keyed,
             palette: ControlPalette::default(),
+            glass: None,
             scale: 1.0,
             label: None,
         }
@@ -3251,6 +3596,15 @@ impl CircleButton {
         self.focused = f;
         self
     }
+    /// A disc that cannot act: the disabled ink ([`theme::INK_DISABLED`]), and never the focused
+    /// face whatever order the two are set in — [`Button::enabled`]'s and
+    /// [`TransportButton::enabled`]'s own rule, so a disabled disc reads the same on every row.
+    /// A disabled control owns no focus stop (`focus::next_enabled_index`), so the caller that
+    /// disables one also keeps focus off it. Defaults to enabled.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
     /// Draw the focus fill at progress `t` (0..1) — normally [`CtlPop::focus`], the lift spring —
     /// instead of the binary [`focused`](Self::focused); see [`ControlStyle::face_at`].
     pub fn focus_mix(mut self, t: f32) -> Self {
@@ -3260,7 +3614,15 @@ impl CircleButton {
     }
     /// The face this disc draws now.
     fn face_now(&self) -> ControlFace {
-        self.style.face_at(self.focus.unwrap_or(f32::from(self.focused)), self.ground, self.palette)
+        let mut face = self.style.face_at(
+            if self.enabled { self.focus.unwrap_or(f32::from(self.focused)) } else { 0.0 },
+            self.ground,
+            self.palette,
+        );
+        if !self.enabled {
+            face.ink = theme::INK_DISABLED;
+        }
+        face
     }
     /// The [FOCUS POP](CTRL_FOCUS_SCALE), about the control's centre — normally
     /// [`CtlPop::scale`], which already folds the press dip in. `1.0` is the resting control, which
@@ -3286,6 +3648,11 @@ impl CircleButton {
     /// Answer to a page-drawn ground with the palette it published for this control row.
     pub fn palette(mut self, palette: ControlPalette) -> Self {
         self.palette = palette;
+        self
+    }
+    /// Use the enclosing track's standing material. Focus keeps the shared bright control face.
+    pub fn glass(mut self, face: Option<plx_gfx::gfx::GlassFace>) -> Self {
+        self.glass = face;
         self
     }
     /// Give this disc the [UNFURL](DISC_LABEL_LEAD): `text` is the verb the press performs and `e`
@@ -3391,18 +3758,19 @@ impl View for CircleButton {
         // capsule, and `face_box`/`face_outline` pick that up from the shape rather than from a
         // flag — at rest both are no-ops on a circle.
         let plate = face_box(r);
-        if self.focused {
+        let focused = self.enabled && self.focused;
+        if focused {
             control_cast_at(p, plate, plate.h * 0.5, self.focus.unwrap_or(1.0));
         }
-        control_rim(
-            p,
-            plate,
-            plate.h * 0.5,
-            face.top,
-            face.body,
-            self.focused,
-            self.ground,
-        );
+        let glass = self.ground == ControlGround::Keyed
+            && glass_capsule(p, plate, 1.0, self.glass, None);
+        if !glass {
+            control_rim(p, plate, plate.h * 0.5, face.top, face.body, focused, self.ground);
+        } else if focused {
+            let focus = self.focus.unwrap_or(1.0);
+            let bright = self.style.face_at(1.0, self.ground, self.palette);
+            control_rim(p.alpha(focus), plate, plate.h * 0.5, bright.top, bright.body, true, self.ground);
+        }
         // Resolve the unfurl from the FRAME, before anything is placed by it: `cap_label_w` answers
         // `None` for a frame that is not a capsule, and that verdict governs the GLYPH as well as
         // the word. Sliding the icon off the caller's raw `e` was a real defect — a control whose
@@ -3547,7 +3915,7 @@ impl View for PageDots {
                 // tokens, not a raw literal: full-strength white for the current page, dimmed for the rest
                 let col = crate::theme::with_a(
                     crate::theme::TEXT_PRIMARY,
-                    if d == self.active { 1.0 } else { 0.35 },
+                    if d == self.active { 1.0 } else { crate::theme::shade::PAGER_IDLE_A },
                 );
                 let w = if span.i == 1 { span.w } else { Self::DOT };
                 p.rect(
@@ -3662,7 +4030,7 @@ impl View for Spinner {
         // from is then a constant, so the next frame would be identical and a waiting screen
         // (the sign-in QR's "Waiting for you to sign in…") could never come to rest.
         if !plx_machine::motion::phase_clocks_held() {
-            plx_machine::idle::invalidate();
+            plx_machine::motion::report::note_motion();
         }
         #[cfg_attr(feature = "placeholder-sentinel", allow(unused_variables))]
         let t = (self.phase % Self::PERIOD_MS) as f32 / Self::PERIOD_MS as f32;
@@ -3700,7 +4068,7 @@ impl View for Spinner {
 /// hand-rolls them ends up doing index arithmetic over a flat array. Fading a wash toward the app's
 /// own GROUND is the one case the cascade *does* handle, and it belongs to the cascade: an alpha
 /// below 1 mixes the corners toward [`theme::SURFACE_APP`] inside `Painter::ambient`, which is what
-/// lets a whole page — wash included — dip for [`ui::nav`](crate::nav)'s route transition.
+/// lets a whole page — wash included — dip for the owning stack's route transition.
 ///
 /// Blend the corners toward a base surface with [`theme::mix`] before handing them over: a wash
 /// keyed at full strength is a photograph, not a wash, and mixing toward [`theme::SURFACE_APP`]
@@ -3831,7 +4199,7 @@ impl AmbientWash {
     /// Dissolve toward `target` at rate `k`. Every channel shares one rate, so the corners move as
     /// one wash rather than twelve independent fades.
     ///
-    /// **A channel that has [`settled`](plx_machine::idle::settled) is landed on its target** (the
+    /// **A channel that has [`settled`](plx_machine::motion::report::settled) is landed on its target** (the
     /// idle gate has stopped asking for frames for it, which is what that function's export is
     /// for), so the wash's last drawn codes are the codes its target maps to, and [`at_rest`](Self::at_rest)
     /// is exact. Without the landing a critically damped tail keeps moving the float's low bits
@@ -3840,7 +4208,7 @@ impl AmbientWash {
         for (c, t) in self.corners.iter_mut().zip(target) {
             for (sp, v) in c.iter_mut().zip(t) {
                 sp.step(v, k, dt);
-                if plx_machine::idle::settled(sp.pos, v, sp.vel) {
+                if plx_machine::motion::report::settled(sp.pos, v, sp.vel) {
                     // Change-guarded, so a wash already at rest reports nothing frame after frame.
                     sp.jump(v);
                 }
@@ -3892,6 +4260,17 @@ impl AmbientWash {
     pub fn drawn_corners(&self) -> [[f32; 3]; 4] {
         self.corners.map(|c| [code(c[0].pos), code(c[1].pos), code(c[2].pos)])
     }
+    /// **Everything [`draw`](Self::draw) and [`draw_ground`](Self::draw_ground) read of the wash**, as
+    /// the exact bits of its twelve positions in corner order, for a caller that has to NAME the
+    /// picture it paints ([`Painter::cached_ground`]).
+    ///
+    /// Not [`drawn_corners`](Self::drawn_corners): those are the corner codes, but `draw_ground` also
+    /// samples the wash's INTERIOR at the corners of each band it cuts (`sample`, then `code`), and
+    /// two washes with the same corner codes can code an interior point one apart. The positions
+    /// decide every pixel, so they are the name.
+    pub fn paint_bits(&self) -> [u32; 12] {
+        std::array::from_fn(|i| self.corners[i / 3][i % 3].pos.to_bits())
+    }
     /// Paint it over `r`. Opaque — this REPLACES what is under it (see the type docs), so it belongs
     /// at the bottom of a screen's draw, standing in for the flat clear.
     ///
@@ -3920,19 +4299,39 @@ impl AmbientWash {
     /// TOOK THE RAMP: when it did not, the ramp is the caller's to draw as before, over all of
     /// this — which is also the answer whenever the ramp would have had to go UNDER an art that
     /// stayed a layer of its own. Every fallback is the layered picture, never a different one.
+    ///
+    /// **The `scrim`** ([`WashScrim`]: a hero's shade over its content rects, a field a ramp cannot
+    /// describe) is carried the same way and on the same conditions, evaluated per vertex of the one
+    /// pass. Because a vertex-evaluated field is linear inside a mesh triangle, a scrimmed ground is
+    /// cut into cells of at most [`SCRIM_CELL_W`] x [`SCRIM_CELL_H`] (`480 x 270`), which `gfx`
+    /// draws as `16x16` `GL_TRIANGLE_STRIP` grids for block scrims (or oversized rects) and coarsens
+    /// to `4x12` for reached `EdgeShade` cells or `4x4` for unreached scrim cells (`draw_scrim_layer`
+    /// also uses `1x12` or a 4-vertex `Quad` where `edge_invariance` holds), bounding how far the
+    /// painted field stands from the closed form ([`HeroShade::at`](crate::hero_shade::HeroShade::at)).
+    /// Returns whether it took the ramp and the scrim — both or
+    /// neither: they ride the same pass under the same conditions — and a caller that gets `false`
+    /// with either given draws it over all of this ([`scrim_layer`] for the scrim).
     pub fn draw_ground(
         &self,
         p: Painter,
         r: Rect,
         art: Option<WashArt>,
         ramp: Option<WashRamp>,
+        scrim: Option<WashScrim>,
     ) -> bool {
         let art = art.filter(|a| a.tex != 0);
         let split = art.and_then(|a| art_wash_split(r, a.rect)).filter(|_| plx_gfx::gfx::art_wash_ok());
         let art_taken = split.is_some();
         let resting = self.at_rest();
-        // The ramp sits over the art: it can only join the wash if the art did (or there is none).
-        let ramp = ramp.filter(|_| plx_gfx::gfx::wash_ink_ok() && (art.is_none() || art_taken));
+        // The ink sits over the art: it can only join the wash if the art did (or there is none).
+        let carries = plx_gfx::gfx::wash_ink_ok() && (art.is_none() || art_taken);
+        let ramp = ramp.filter(|_| carries);
+        let scrim = scrim.filter(|_| carries);
+        let inked = ramp.is_some() || scrim.is_some();
+        debug_assert!(
+            ramp.zip(scrim).is_none_or(|(q, s)| q.ink == s.ink),
+            "a ramp and a scrim in one pass are one ink"
+        );
         let (over, bands) = match split {
             Some((over, bands)) => (Some(over), bands),
             None => (None, [Some(r), None, None, None]),
@@ -3941,13 +4340,17 @@ impl AmbientWash {
             [(b.x, b.y), (b.x + b.w, b.y), (b.x + b.w, b.y + b.h), (b.x, b.y + b.h)]
                 .map(|(x, y)| self.sample(r, x, y).map(code))
         };
-        let knees = ramp.map_or([None, None], |q| [Some(q.stops[0].0), Some(q.stops[1].0)]);
-        let ink = |b: Rect| {
-            ramp.map_or(([0.0; 4], [0.0; 2]), |q| (q.ink, [q.alpha(b.y), q.alpha(b.y + b.h)]))
+        let knees = ramp.map_or([None; 3], |q| q.stops.map(|(y, _)| Some(y)));
+        let (cell_w, cell_h) = if scrim.is_some() { (SCRIM_CELL_W, SCRIM_CELL_H) } else { (f32::INFINITY, f32::INFINITY) };
+        let pieces = |band: Rect| cut_at(band, knees).flat_map(move |b| cut_cells(b, cell_w, cell_h));
+        let ink = |b: Rect| GroundInk {
+            ink: scrim.map(|s| s.ink).or(ramp.map(|q| q.ink)).unwrap_or([0.0; 4]),
+            ramp: ramp.map_or([0.0; 2], |q| [q.alpha(b.y), q.alpha(b.y + b.h)]),
+            scrim: scrim.map_or(plx_gfx::gfx::scrim::GroundShade::NONE, |s| s.field),
         };
         for band in bands.into_iter().flatten() {
-            for b in cut_at(band, knees) {
-                if ramp.is_some() {
+            for b in pieces(band) {
+                if inked {
                     p.ambient_inked(b, corners(b), ink(b), resting);
                 } else {
                     p.ambient(b, 1.0, corners(b), resting);
@@ -3955,7 +4358,7 @@ impl AmbientWash {
             }
         }
         if let (Some(over), Some(a)) = (over, art) {
-            for b in cut_at(over, knees) {
+            for b in pieces(over) {
                 p.ambient_art(b, corners(b), a.tex, a.rect, a.uv, a.tint, ink(b));
             }
         }
@@ -3964,7 +4367,7 @@ impl AmbientWash {
                 p.tex_uv(a.tex, a.uv, a.rect, 0.0, a.tint);
             }
         }
-        ramp.is_some()
+        inked
     }
 
     /// **Paint a ground that has NO photograph at all as ONE flat colour** over `r`
@@ -4003,8 +4406,10 @@ impl AmbientWash {
 
 /// A screen's ATMOSPHERIC RAMP as [`AmbientWash::draw_ground`] carries it: `ink` (a scrim colour;
 /// its alpha is ignored) at no alpha above `stops[0].0`, then linear through the three
-/// `(y, alpha)` stops, holding the last below it. Home's is two segments with a midpoint knee;
-/// Detail's is one, which it writes by repeating its foot.
+/// `(y, alpha)` stops, holding the last below it. Home's shelf fade
+/// ([`shelf_fade`](crate::landing_hero::shelf_fade)) is two segments and a held foot, its last
+/// stop above the panel's; Detail's is one segment, which it writes by repeating its foot on the
+/// panel's.
 #[derive(Clone, Copy)]
 pub struct WashRamp {
     pub ink: [f32; 4],
@@ -4012,6 +4417,21 @@ pub struct WashRamp {
 }
 
 impl WashRamp {
+    /// **The ramp as layers of its own**, over whatever is already drawn: for a ground that did not
+    /// carry it (a hero slide's two art layers, a driver without the program). One full-width
+    /// gradient rect a segment, nothing above the first stop, and the last stop's alpha held to the
+    /// panel's foot: the same curve [`alpha`](Self::alpha) gives and the ground draws per vertex.
+    pub fn layer(&self, p: Painter) {
+        for pair in self.stops.windows(2) {
+            let [(top, a), (bottom, b)] = pair else { unreachable!() };
+            p.rect(Rect::new(0.0, *top, crate::consts::SCR_W, bottom - top), 0.0, theme::scrim(*a), theme::scrim(*b), 0.0);
+        }
+        let (last, a) = self.stops[2];
+        if last < crate::consts::SCR_H {
+            p.rect(Rect::new(0.0, last, crate::consts::SCR_W, crate::consts::SCR_H - last), 0.0, theme::scrim(a), theme::scrim(a), 0.0);
+        }
+    }
+
     /// The ramp's alpha at `y` — the curve the layered `rect`s drew, stop to stop.
     pub fn alpha(&self, y: f32) -> f32 {
         let [s0, s1, s2] = self.stops;
@@ -4028,22 +4448,101 @@ impl WashRamp {
     }
 }
 
-/// `r` cut into horizontal strips at the ramp's knees, each on a pixel row (the same
-/// `ceil(y - 0.5)` rule as [`art_wash_split`]), so the ramp is ONE straight segment within every
-/// strip — which is what lets a strip carry it per vertex exactly.
-pub fn cut_at(r: Rect, knees: [Option<f32>; 2]) -> impl Iterator<Item = Rect> {
+/// `r` cut into horizontal strips at the ramp's three stops (its knees, and the foot it holds
+/// below), each on a pixel row (the same `ceil(y - 0.5)` rule as [`art_wash_split`]), so the ramp is
+/// ONE straight segment within every strip, or held flat — which is what lets a strip carry it per
+/// vertex exactly. A stop on the panel's foot (Detail's, Home's old one) or past `r` cuts nothing.
+pub fn cut_at(r: Rect, knees: [Option<f32>; 3]) -> impl Iterator<Item = Rect> {
     let (top, bottom) = (r.y, r.y + r.h);
-    let mut ys = [top, bottom, bottom, bottom];
+    let mut ys = [top, bottom, bottom, bottom, bottom];
     for (i, k) in knees.into_iter().enumerate() {
         if let Some(k) = k {
             ys[i + 1] = (k - 0.5).ceil().clamp(top, bottom);
         }
     }
-    ys[3] = bottom;
     ys.sort_by(f32::total_cmp);
-    (0..3).filter_map(move |i| {
+    (0..4).filter_map(move |i| {
         (ys[i + 1] > ys[i]).then(|| Rect::new(r.x, ys[i], r.w, ys[i + 1] - ys[i]))
     })
+}
+
+/// A screen's SCRIM as [`AmbientWash::draw_ground`] carries it: `ink` (a scrim colour; its alpha is
+/// ignored) at the stacked alpha of `field` (the hero shade, [`HeroShade`](crate::hero_shade::HeroShade)
+/// builds it from the content rects a screen draws), a two-dimensional field no [`WashRamp`] can
+/// describe. The ground evaluates it per vertex in its one pass; [`scrim_layer`] draws the same
+/// field as a layer of its own.
+#[derive(Clone, Copy)]
+pub struct WashScrim {
+    pub ink: [f32; 4],
+    pub field: plx_gfx::gfx::scrim::GroundShade,
+}
+
+impl WashScrim {
+    /// The scrim's alpha at the authored point `(x, y)`.
+    pub fn alpha(&self, x: f32, y: f32) -> f32 {
+        self.field.at(x, y)
+    }
+
+    /// **The scrim by value, as a draw reads it**: the ink, the shader's mode/count and every
+    /// uniform it is uploaded, by bits ([`AmbientWash::paint_bits`] for the wash it rides). Two
+    /// scrims with the same bits draw the same field, cell for cell, so a screen that caches the
+    /// picture a scrim is drawn into (`Painter::cached_ground`) names the scrim by it.
+    pub fn paint_bits(&self) -> ([u32; 4], u32, [[u32; 4]; plx_gfx::gfx::scrim::VEC4S]) {
+        (
+            self.ink.map(f32::to_bits),
+            self.field.shader_count().to_bits(),
+            self.field.uniforms().map(|v| v.map(f32::to_bits)),
+        )
+    }
+}
+
+/// The widest and tallest cell (`480 x 270`, the panel in a `4 x 4`) a scrimmed ground is cut into:
+/// `gfx` draws each cell as a `16 x 16` `GL_TRIANGLE_STRIP` grid for block scrims (or oversized
+/// rects) and coarsens to `4 x 12`, `4 x 4`, `1 x 12`, or a 4-vertex `Quad` for `EdgeShade` /
+/// unreached cells. The vertex-evaluated field is linear inside a triangle, so this cut bounds its
+/// distance from the closed form:
+/// `the_painted_field_is_the_closed_form_under_content_and_close_elsewhere` holds the bound for the
+/// block-scrim hero shade's own field.
+pub const SCRIM_CELL_W: f32 = 480.0;
+pub const SCRIM_CELL_H: f32 = 270.0;
+
+/// `r` cut into a grid of at most `cell_w` x `cell_h` cells (one cell when either bound is no
+/// smaller than `r`), every edge computed from `r` and the cell index so two neighbours share the
+/// same float and the grid tiles `r` with no crack and no overlap.
+pub fn cut_cells(r: Rect, cell_w: f32, cell_h: f32) -> impl Iterator<Item = Rect> {
+    let n = |len: f32, cell: f32| ((len / cell).ceil() as usize).max(1);
+    let (nx, ny) = (n(r.w, cell_w), n(r.h, cell_h));
+    let edge = move |o: f32, len: f32, i: usize, n: usize| if i == n { o + len } else { o + len * i as f32 / n as f32 };
+    (0..ny).flat_map(move |j| {
+        (0..nx).map(move |i| {
+            let (x0, x1) = (edge(r.x, r.w, i, nx), edge(r.x, r.w, i + 1, nx));
+            let (y0, y1) = (edge(r.y, r.h, j, ny), edge(r.y, r.h, j + 1, ny));
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        })
+    })
+}
+
+/// **A scrim drawn as a layer of its own**, over whatever is already drawn: the frames a ground
+/// cannot carry it in its pass — a hero slide (two art layers it must go OVER), and a resting hero
+/// whose opaque photograph covers the wash, so that no ground pass is drawn at all. The same field,
+/// in the same cells ([`SCRIM_CELL_W`]), as [`AmbientWash::draw_ground`] would have carried.
+///
+/// **Every cell is declared, and only the cells the shade reaches are drawn.** A hero's shade is a few
+/// soft blocks and most of the panel's 16 cells hold nothing but zeros; the renderer drops a cell the
+/// field cannot reach (`gfx::draw_scrim_layer`, [`GroundShade::reaches`](plx_gfx::gfx::scrim::GroundShade::reaches):
+/// exact where it says no), so the layer costs the vertices of the cells under the copy, not of the
+/// panel, and a frame with no shade costs none. The skip sits below the declaration on purpose: the
+/// recorded stream (the draw census, the replay anchors) is the same 16 cells whatever the shade is.
+///
+/// **There is no `gfx::scrim_layer_ok` check here, on purpose.** A layer whose program did not link
+/// draws nothing, and the renderer (`gfx::draw_scrim_layer`) already returns for it, below the
+/// declaration like the skip above; a check up here would stop declaring the cells on a GPU without
+/// the program, so the same frame would record differently on a host (no GL, no program) than on the
+/// set, and the replay anchors would diverge between them.
+pub fn scrim_layer(p: Painter, s: WashScrim) {
+    for cell in cut_cells(Rect::FULL, SCRIM_CELL_W, SCRIM_CELL_H) {
+        p.scrim_layer(cell, s.ink, s.field);
+    }
 }
 
 /// The photograph [`AmbientWash::draw_ground`] lays over its wash: exactly the arguments the
@@ -4091,6 +4590,10 @@ pub fn art_wash_split(r: Rect, art: Rect) -> Option<(Rect, [Option<Rect>; 4])> {
         ],
     ))
 }
+
+/// A Live TV channel's tile face (a plate, a contained logo, the number): [`Art::Channel`]'s draw.
+#[path = "widgets_channel_tile.rs"]
+pub mod channel_tile;
 
 // ---- PageGround: the item-keyed ground a BROWSING screen stands on. ----
 
@@ -4676,10 +5179,14 @@ impl<'a> StatusOverlay<'a> {
         self.focus = i;
         self
     }
-    /// The first two controls' focus pop, normally `[pop.scale(0), pop.scale(1)]`; any `extra`
-    /// control keeps 1.0.
-    pub fn scales(mut self, s: [f32; 2]) -> Self {
-        self.scales[..2].copy_from_slice(&s);
+    /// The first controls' focus pop, normally `[pop.scale(0), pop.scale(1), ..]` for a row whose
+    /// `CtlPop` has as many slots as the row has controls (at most [`STATUS_ROW_MAX`]); a control
+    /// past those given keeps 1.0.
+    pub fn scales<const N: usize>(mut self, s: [f32; N]) -> Self {
+        debug_assert!(N <= STATUS_ROW_MAX, "a read-out row holds at most {STATUS_ROW_MAX} controls");
+        for (slot, scale) in self.scales.iter_mut().zip(s) {
+            *slot = scale;
+        }
         self
     }
     /// How far the read-out's ink reaches ABOVE the frame centre: the spinner ring plus its dots
@@ -6003,6 +6510,14 @@ pub fn strip_span(lays: &[StripLay], i: usize, h: f32) -> Option<(f32, f32)> {
     })
 }
 
+/// The standing track around measured pills, with the top bar's own uniform inset.
+pub fn strip_track_rect(lays: &[StripLay], top: f32, h: f32) -> Option<Rect> {
+    let first = strip_pill_rect(lays.first()?, top, h);
+    let last = strip_pill_rect(lays.last()?, top, h);
+    Some(Rect::new(first.x - TAB_TRACK_PAD, top - TAB_TRACK_PAD,
+        last.x + last.w - first.x + 2.0 * TAB_TRACK_PAD, h + 2.0 * TAB_TRACK_PAD))
+}
+
 /// **Draw a whole strip — both capsules, then every on-screen pill — through ONE scroll offset.**
 ///
 /// This is the one draw path of the strips built from [`StripLay`] pills (the detail page's season
@@ -6034,10 +6549,12 @@ pub fn draw_strip(
         if !crate::on_axis(pill.x + p.dx(), pill.w, crate::consts::SCR_W, 0.0) {
             continue;
         }
-        // The idle ground is the pill's, laid down ONCE at the whole pill's focus coverage (it retires
-        // as the opaque capsule arrives); the label is inked region by region (`pill_ink`).
-        if let Some(fill) = TabPill::idle_fill_at(strip.mixes((pill.x, pill.w)).0) {
-            p.rrect(pill, pill.h * 0.5, pill.h * 0.5, fill);
+        // Standalone pills own an idle face; a tracked row already has its container ground.
+        // The label is inked region by region (`pill_ink`).
+        if !matches!(ground, TabGround::Tracked { .. }) {
+            if let Some(fill) = TabPill::idle_fill_at(strip.mixes((pill.x, pill.w)).0) {
+                p.rrect(pill, pill.h * 0.5, pill.h * 0.5, fill);
+            }
         }
         let ink = strip.pill_ink(pill, ground);
         paint_inked(p, &ink, |fm, sm| {
@@ -6142,7 +6659,7 @@ pub enum SelMark {
 /// press and transform handler it writes on `plated`.
 #[derive(Clone, Copy)]
 pub enum TabGround {
-    /// **The shared top tab bar**, inside its own track. The pills have no ground of their own and
+    /// **A shared tracked tab row** (the top bar or full-image preview), inside its own track. The pills have no ground of their own and
     /// nothing here scales: the capsule TRAVELLING under a row that encloses it is the whole focus
     /// mark, and a pill that also grew would be two answers to one question. `glass` is whether that
     /// track is drawn as the standing glass container this frame (it goes flat behind a panel and
@@ -6190,6 +6707,11 @@ impl TabStrip {
             foc: Capsule::new(),
         }
     }
+    /// Re-enter the selected plate at its new layout position on the next update.
+    pub(crate) fn restart_selection(&mut self) {
+        self.sel = Capsule::new();
+    }
+
     /// Whether either capsule is still travelling, resizing or fading: the strip's own statement of
     /// motion, for an owner that waits for the strip to arrive (the Detail season pill's hold hint).
     pub fn moving(&self) -> bool {
@@ -6606,6 +7128,9 @@ pub const TAB_KEY_CHIP: u32 = crate::dispatch::STRIP_BASE + 4;
 /// BEFORE Search in the strip's visual order (`app::chrome::strip_keys`) — a key is a destination's
 /// identity, never its position.
 pub const TAB_KEY_WATCHLIST: u32 = crate::dispatch::STRIP_BASE + 5;
+/// The Live TV pill, `+6`: appended after the Watchlist's `+5`, so no existing key moves; drawn
+/// after the library type pills (`app::chrome::strip_keys`).
+pub const TAB_KEY_LIVETV: u32 = crate::dispatch::STRIP_BASE + 6;
 /// The top chrome band's y — the chip and the pills sit on it (Home and Library alike).
 ///
 /// **Derived from the overscan safe area, not chosen.** It was a bare `44.0` until 2026-08-23, which
@@ -6635,12 +7160,56 @@ pub const TOP_BAR_BOTTOM: f32 = TOP_BAR_Y + TAB_PILL_H + TAB_TRACK_PAD; // 130
 /// context margin, exactly as the season tabs use their advance.
 const TAB_GAP: f32 = 16.0;
 /// How wide the pill strip may grow before it starts scrolling. The row stays CENTERED, but it
-/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`), so the viewport is
-/// the screen less a symmetric chip-clearing margin, less the track's own inset on both ends. The
+/// must never reach the profile chip (a focus stop of its own at `MARGIN_X`) NOR the bar's clock
+/// at the other end, so the viewport is the screen less a symmetric clearing margin (the wider of
+/// the two ends' needs, [`TAB_SIDE_CLEAR`]), less the track's own inset on both ends. The
 /// track stays glass while the pills scroll inside it ([`tab_glass_on`]): the width never decides
 /// the material.
-const TAB_SIDE_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
+const TAB_CHIP_CLEAR: f32 = CHIP_FRAME.x + CHIP_D + theme::space::MD;
+/// What the right end needs, from the screen's edge: the margin the clock's right edge stands on, the
+/// widest face it can wear ([`TOP_BAR_CLOCK_MAX_W`]) and [`BAND_AIR`] between it and the track. The strip
+/// yields to the clock (it scrolls past [`TAB_VIEW_MAX`]); the clock is never left out for the strip.
+const TAB_CLOCK_CLEAR: f32 = crate::consts::MARGIN_X + TOP_BAR_CLOCK_MAX_W + BAND_AIR;
+/// The centred track's clearance on both sides: the bar is symmetric, so the wider end sets it.
+const TAB_SIDE_CLEAR: f32 = if TAB_CLOCK_CLEAR > TAB_CHIP_CLEAR { TAB_CLOCK_CLEAR } else { TAB_CHIP_CLEAR };
 const TAB_VIEW_MAX: f32 = crate::consts::SCR_W - 2.0 * (TAB_SIDE_CLEAR + TAB_TRACK_PAD);
+
+/// **The bar's clock: a status, not a control** (Live TV handoff SPEC-1 item 2, "the clock goes in
+/// the TopBar on every screen"). Its right edge stands on the safe frame's right margin,
+/// [`crate::consts::MARGIN_X`] in from the screen's edge: the chip's mirror at the far end of the bar.
+pub const TOP_BAR_CLOCK_RIGHT: f32 = crate::consts::SCR_W - crate::consts::MARGIN_X;
+/// The clock's text size: BODY, regular, in [`theme::TEXT_SECONDARY`] (see [`draw_top_bar_clock`]).
+pub const TOP_BAR_CLOCK_SIZE: c_int = theme::size::BODY;
+/// **The widest face the clock can wear, in px at BODY regular**: the 12-hour face of the shipped
+/// language that words it longest, Spanish and Catalan "12:00 p. m." (U+202F around the "p. m."),
+/// measured at 146 with the shipped `appfont.ttf` across all 13 shipped languages (English 129,
+/// Portuguese 141; a 24-hour face is 80). Digits share one advance, so the hour and minute never
+/// change it. The strip's viewport is solved against this ([`TAB_CLOCK_CLEAR`]): the face is never
+/// elided and never left out. A face measured wider than this in a future language moves this
+/// constant and, with it, where the strip starts to scroll.
+pub const TOP_BAR_CLOCK_MAX_W: f32 = 146.0;
+
+/// **The clock's layout box** for a face `w` wide: its right edge on [`TOP_BAR_CLOCK_RIGHT`] and its
+/// height the bar's own pill row ([`TOP_BAR_Y`], [`TAB_PILL_H`]), so the face is centred on the bar
+/// the way a pill's label is (by the font's cap band, `Label`'s `VAlign::Middle`).
+pub fn top_bar_clock_frame(w: f32) -> Rect {
+    Rect::new(TOP_BAR_CLOCK_RIGHT - w, TOP_BAR_Y, w, TAB_PILL_H)
+}
+
+/// **Draw the bar's clock** on `p` (the bar's own painter, so the page's tuck, fade and lift carry
+/// it): BODY 28 regular in [`theme::TEXT_SECONDARY`], right-aligned on [`TOP_BAR_CLOCK_RIGHT`],
+/// centred on the bar, with the caption's soft text shadow (a 1 px offset copy: the glyph path has
+/// no blur). Tabular figures are the face's own (every digit shares one advance, as
+/// [`FIELD_KEY_W`] relies on), so a minute changing never moves the right-aligned run's left edge.
+/// Never focusable and never registers a stop.
+pub fn draw_top_bar_clock(p: Painter, clock: ClockRead<'_>) {
+    let frame = top_bar_clock_frame(clock.w);
+    let shadow = Rect::new(frame.x, frame.y + crate::caption_policy::CAPTION_SHADOW_DY, frame.w, frame.h);
+    Label::new(clock.text.as_ptr(), TOP_BAR_CLOCK_SIZE, crate::caption_policy::CAPTION_SHADOW)
+        .h(HAlign::Right)
+        .draw(p, shadow);
+    Label::new(clock.text.as_ptr(), TOP_BAR_CLOCK_SIZE, theme::TEXT_SECONDARY).h(HAlign::Right).draw(p, frame);
+}
 /// **The shared top bar's outermost drawn chrome, for the overscan audit**
 /// ([`crate::consts::SAFE`]) — the one band Home, the Library and Search all wear, i.e. the
 /// "main page" LG's checklist item #2 is about.
@@ -6831,7 +7400,7 @@ impl StripRender {
     /// through `ChromeSnapshot::pulse`; no screen does.
     pub fn pulse(&mut self, idx: usize) {
         self.pulse = Some(TabPulse { idx, age: 0.0 });
-        plx_machine::idle::invalidate();
+        // The input boundary selects the first pulse frame; step reports its ramp.
     }
 
     /// The running pulse as `(pill index, envelope)`, `None` at rest.
@@ -6899,9 +7468,7 @@ impl Default for StripRender {
 /// | the flat capsule this replaced (`TAB_TRACK_A_TOP` .72) | L\* 27.5 | **9.74:1** |
 /// | the band's face, solved for a dark track | L\* 75.4 | **1.86:1** |
 ///
-/// At L\* 80 it is 2.54:1. Nothing in the app darkens the top band before this — `home`'s
-/// atmospheric ramp starts at `HERO_BASE_SCRIM_Y0` (367) and the hero wedge at `HERO_SCRIM_TOP`
-/// (162) — so those are raw backdrop pixels, and `gfx::sample_ground`'s own note records a census
+/// At L\* 80 it is 2.54:1. Nothing in the app darkens the top band before this — Detail's resting shade leaves the navigation band clear, so those are raw backdrop pixels, and `gfx::sample_ground`'s own note records a census
 /// finding a MEDIAN 26.8 L\* span across five taps of the track alone, a third of heroes over 40.
 /// The band is half again as wide as the track.
 ///
@@ -6982,8 +7549,8 @@ impl TrackDensity {
     }
 }
 
-/// The tab track's persistent glass state. `GlassPlan` owns one; the strip borrows it only for
-/// update/prepare/draw, keeping the renderer and the frame scheduler on one state instance.
+/// A standing track's persistent glass state. The chrome's `GlassPlan` and the image preview
+/// each own their instance, sharing the same density solve, spring and material.
 pub struct TabBand {
     material: BarMaterial,
     density: TrackDensity,
@@ -6999,6 +7566,32 @@ impl TabBand {
 
     pub fn step(&mut self, dt: f32) {
         track_density_step(dt, &mut self.density);
+    }
+
+    /// Solve once for a container and publish its face for sibling controls. A caller that
+    /// chooses a flat track never requests a readback; unsettled pages retain their last sample.
+    pub fn prepare(&mut self, p: Painter, track: Rect, settled: bool, glass: bool) -> [f32; 3] {
+        let (r, g, b) = theme::CLEAR_RGB;
+        let flat = [r, g, b];
+        let ground = if glass {
+            let at = p.place(track);
+            plx_gfx::gfx::sample_ground([at.x, at.y, at.w, at.h], settled).unwrap_or(flat)
+        } else { flat };
+        self.material = if glass {
+            let (top, body) = tab_glass_stops(ground, &mut self.density);
+            let (rim, rim_lit) = track_rim(top[3]);
+            BarMaterial::Glass(plx_gfx::gfx::GlassFace {
+                scrim_top: top, scrim_bot: body, rim, rim_lit, rim_w: 1.0,
+            })
+        } else { BarMaterial::Flat };
+        ground
+    }
+
+    /// The shared standing capsule, including the same fallback when no blur source is available.
+    pub fn draw(&self, p: Painter, track: Rect) {
+        if !glass_capsule(p, track, 1.0, self.face(), None) {
+            p.rect_sheened(track, track.h * 0.5, theme::TAB_TRACK_TOP, theme::TAB_TRACK_BOT);
+        }
     }
 
     pub fn face(&self) -> Option<plx_gfx::gfx::GlassFace> {
@@ -7759,11 +8352,11 @@ impl StripRender {
         // dismissed, and damage under that fading menu re-captured the host and re-latched the
         // dim's field on every one of its frames.
         if let Some(mut pulse) = self.pulse.take() {
-            plx_machine::idle::decorative(|| {
+            plx_machine::motion::report::decorative(|| {
                 pulse.age = pulse.age + dt; // the strip's own step, as its springs take
                 if pulse.age < TAB_PULSE_S {
                     self.pulse = Some(pulse);
-                    plx_machine::idle::note_motion();
+                    plx_machine::motion::report::note_motion();
                 }
             });
         }
@@ -7802,7 +8395,7 @@ impl StripRender {
 /// the legacy Library screen); every caller now owns its captured `TabLabels` and draws through
 /// `Bridge::draw` -> `self.strip.draw(self.chrome.labels(), …)` directly.
 impl StripRender {
-    pub fn draw(&mut self, data: TabLabels<'_>, p: Painter, band: &mut TabBand) {
+    pub fn draw(&mut self, data: TabLabels<'_>, p: Painter, band: &mut TabBand, nav: crate::screen::NavPresentation) {
                    // The band's material resets first: every early
                    // return below must leave [`profile_chip_with`] on the flat capsule rather than on the stops some
                    // previous frame solved. See [`BarMaterial`].
@@ -7832,7 +8425,7 @@ impl StripRender {
         // is also the honest answer on the two screens that really do have it up there.
         // …and never DURING a route transition: `nav` dips the page under this bar while the bar
         // itself holds still, so those pixels are the app ground fading, not the screen's colour.
-        let settled = crate::nav::page_alpha() >= 0.999;
+        let settled = nav.page_alpha >= 0.999 && nav.blur_amount <= 0.001;
         // **Decided BEFORE the ground is sampled, because it decides whether to sample at all.**
         // `sample_ground` reads its taps from the retained image of the band this track's glass
         // draws from — so a track that is about to draw FLAT because the `flattabs` experiment is
@@ -7842,21 +8435,7 @@ impl StripRender {
         // screen wearing the bar, for as long as the app was open.
         let glass_on = tab_glass_on();
         let groundlog = ground_log_armed();
-        // …and FASTER while a polarity is being decided: the decision is gated on two independent
-        // readings, so the sampler's rate is the decision's rate, and every frame of it is spent
-        // showing the material the bar is about to stop being.
-        let (cr, cg, cb) = theme::CLEAR_RGB; // the app ground, as the token that names it
-        let flat_ground = [cr, cg, cb];
-        let ground = if glass_on {
-            // The rect the glass below is DRAWN at: the painter's placement (a lifted or zoomed
-            // chrome band) is part of it, and the band the ground is read from is found by that
-            // rect (`gfx::sample_ground`), so the unplaced `track` would match no band.
-            let at = p.place(track);
-            plx_gfx::gfx::sample_ground([at.x, at.y, at.w, at.h], settled)
-                .unwrap_or(flat_ground)
-        } else {
-            flat_ground
-        };
+        let ground = band.prepare(p, track, settled, glass_on);
         // `/tmp/plxnative-groundlog` — the density is now a FUNCTION of something invisible, so the
         // instrument that says what it read and what it chose is not optional. It is how the first
         // version of this was caught reading Plex's `UltraBlurColors`, which gave (0.30,0.23,0.18)
@@ -7894,89 +8473,7 @@ impl StripRender {
             }
             LAST.store(n.wrapping_add(1), Relaxed);
         }
-        if glass_on {
-            // The track never moves, so its drawn rect IS its rest rect — no slide to correct for.
-            // Hoisted out of the call, because it is now the BAND's face and not just this
-            // surface's: [`profile_chip_with`] draws the other half of it from this same `bar_material`
-            // field, at the same stops and the same rim weight, off this one solve. See [`BarMaterial`].
-            let face = {
-                let (gt, gb) = tab_glass_stops(ground, &mut band.density);
-                let (rim, rim_lit) = track_rim(gt[3]);
-                plx_gfx::gfx::GlassFace {
-                    scrim_top: gt,
-                    scrim_bot: gb,
-                    rim,
-                    rim_lit,
-                    rim_w: 1.0,
-                }
-            };
-            // Material choice is independent of capture success. Both members must visit the
-            // same live-source slots even when the renderer falls back for this band.
-            band.material = BarMaterial::Glass(face);
-            if Glass::DYNAMIC_BACKDROP.backdrop(
-                p,
-                track,
-                0.0,
-                track.h * 0.5,
-                [1.0, 1.0, 1.0, 1.0],
-                // The line and the hairline, no ramp — the design system's rule for this container,
-                // and the one the panel treatment gets wrong here: 76px tall has 20px of interior
-                // left once a 28px chamfer has run in from both edges, so the "rim" stops being an
-                // edge and becomes most of the object.
-                plx_gfx::gfx::GlassRim::Standing,
-                face,
-                // The bar is UltraThin by construction: it takes no extra sample, so the page comes
-                // through as sharp as the chain left it. Its FROST is not read from the scale at all
-                // — `tab_glass_stops` above solves it against the ground every frame.
-                theme::Material::UltraThin,
-            ) {
-                // NOTHING IS DRAWN HERE ANY MORE, and that is the fix. The darkening and the edge —
-                // `inset 0 0 0 1px var(--glass-rim), inset 0 1px 0 var(--glass-rim-light)`, the whole
-                // of what the design system puts on this container — used to be a SECOND rounded rect
-                // over the backdrop, and two surfaces of one shape means two antialiased edges, each
-                // blending its own colour against the page. They ride inside the surface now, as its
-                // `GlassFace`; `fs_glass.frag` composites scrim then rim then coverage, in that order.
-                //
-                // The two weights are still one ring: `theme::GLASS_RIM` .14 the whole way round plus
-                // the difference up to `theme::GLASS_RIM_LIGHT` .28 on the edge facing the light,
-                // boosted by the surface NORMAL so it dies out along each cap's arc. It was a second
-                // ring scissored to the top half for one build, and the scissor lands exactly on the
-                // widest point of a cap — a hard step from .28 to .14 in the middle of a curve, which
-                // reads as the outline snapping off. Reported from a screenshot before it was measured.
-                //
-                // And the weight TRAVELS with the ground (`track_rim`), because a lit edge is a
-                // relationship and not a colour — `theme::GLASS_RIM_MAX` carries that measurement.
-                // The ring is white in both weights: it was a PAIR while the track had two
-                // polarities, an ink line for the light one and a light line for the dark, and the
-                // ink half went with the polarity.
-            } else {
-                // …and the same here: the chain refused, so the flat dark material is what draws —
-                // said to the spring, not to the value the spring publishes. See the note below.
-                p.rect_sheened(
-                    track,
-                    track.h * 0.5,
-                    theme::TAB_TRACK_TOP,
-                    theme::TAB_TRACK_BOT,
-                );
-            }
-        } else {
-            // Only the `flattabs` experiment lands here: `tab_glass_on` is `!flat_tabs_armed()` and
-            // nothing else. It does NOT go false during a blur source pass (nor with a popover up):
-            // the glass arm above runs and the glass call answers the pass itself
-            // (`gfx::draw_blur_backdrop`, `backdrop::surface_with`), and a chain that refuses is
-            // that arm's own flat `else`.
-            // The flat capsule, which is the same material at its ceiling — there is nothing for
-            // this path to say about ink any more. It once wrote the row's POLARITY here, and that
-            // was a reported bug twice over: the write clobbered a value the spring owned, so the
-            // next frame cut it back, and the hysteresis read the same clobbered value and walked
-            // the committed polarity across with it. Both are gone with the polarity itself.
-            p.rect_sheened(
-                track,
-                track.h * 0.5,
-                theme::TAB_TRACK_TOP,
-                theme::TAB_TRACK_BOT,
-            );
-        }
+        band.draw(p, track);
         // A strip wider than its track is a bounded panel, not a scrolling document, so this is the
         // scissor case (see the ui/CLAUDE.md clipping rule): a pill leaving the row is cut at the
         // pill area's edge — which is also the "there is more over there" affordance. Paired below.
@@ -8119,25 +8616,25 @@ pub enum ControlStyle {
 /// The design system states this as a CSS scope (`[data-ground="unkeyed"]`, `tokens/colors.css`):
 /// a surface standing on video sets it and every control inside switches. There is no scope to
 /// inherit through here, so it rides the widget as a builder — [`Button::ground`],
-/// [`CircleButton::ground`], [`TransportButton::ground`] — and the player HUD is the only caller
-/// that sets it.
+/// [`CircleButton::ground`], [`TransportButton::ground`].
 ///
 /// It changes the parts that require KNOWING the ground: `Keyed` accepts a [`ControlPalette`] for
 /// both face levels, while `Unkeyed` drops that palette, uses the HUD's light film and stronger
 /// idle edge at rest, flattens focus back to [`theme::ACCENT`] and raises its rim to pure white.
-/// Focus still means the same
-/// thing on both grounds — bright face, dark ink, pop and cast — but video cannot borrow a hue from
-/// pixels this process never sees.
+/// `VideoPreview` uses the same video fills with the quieter content-page rim. Focus on all
+/// three grounds uses a bright face, dark ink, pop and cast.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ControlGround {
-    /// The app's own pages — a ground we drew and can therefore answer to. Every control that is
-    /// not in the player HUD, and the default.
+    /// The app's own artwork — a ground we drew and can therefore sample. The default.
     Keyed,
     /// The VIDEO PLANE, under the HUD's own ramp: ambient tint is disabled, idle becomes the light
     /// film ([`theme::CONTROL_IDLE_FILL_UNKEYED`]) with its visible idle edge
     /// ([`theme::CONTROL_RIM_IDLE_UNKEYED`]); focus is flat [`theme::ACCENT`] and its edge is the
     /// pure-white line ([`theme::CONTROL_RIM_FOCUS_UNKEYED`]).
     Unkeyed,
+    /// Content-page chrome over a preview. The video fills preserve the picture under the row,
+    /// and the standard card sheen keeps its edge consistent with the poster-backed controls.
+    VideoPreview,
 }
 
 /// The colours a keyed control derives from its page's local ground sample.
@@ -8147,7 +8644,7 @@ pub enum ControlGround {
 /// only OKLCH hue and a fraction of chroma. That is the difference between a white object catching
 /// the scene's light and a white chip averaged toward a dark photograph (which turns muddy). A
 /// screen computes this once for its control row and copies it into every face; the player may
-/// receive one accidentally, but [`ControlGround::Unkeyed`] ignores it by construction.
+/// receive one accidentally, but video grounds ignore it by construction.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ControlPalette {
     focus_top: [f32; 4],
@@ -8276,12 +8773,17 @@ fn oklab_to_srgb(c: [f32; 3], alpha: f32) -> [f32; 4] {
 }
 
 impl ControlGround {
+    fn is_video(self) -> bool {
+        matches!(self, Self::Unkeyed | Self::VideoPreview)
+    }
+
     /// The idle control face on this ground. The ONE place the two fills are chosen between, so a
     /// widget can never hand-pick the wrong one.
     fn idle_fill(self) -> [f32; 4] {
-        match self {
-            ControlGround::Keyed => theme::CONTROL_IDLE_FILL,
-            ControlGround::Unkeyed => theme::CONTROL_IDLE_FILL_UNKEYED,
+        if self.is_video() {
+            theme::CONTROL_IDLE_FILL_UNKEYED
+        } else {
+            theme::CONTROL_IDLE_FILL
         }
     }
 }
@@ -8325,11 +8827,11 @@ struct ControlFace {
 /// invisible by construction, which is the sign it is an edge and not a fill.
 ///
 /// **[`ControlGround::Unkeyed`] is the one exception, and it is the ground asking, not the state.**
-/// Over the video plane both states use the 1.25px unkeyed geometry. Idle takes
+/// Over the player's video plane both states use the 1.25px unkeyed geometry. Idle takes
 /// [`theme::CONTROL_RIM_IDLE_UNKEYED`] because the keyed 1px/.22 card edge disappeared between the
 /// light film and the panel's video composition; focus raises that same geometry to
 /// [`theme::CONTROL_RIM_FOCUS_UNKEYED`] — pure white, with no top boost because nothing is brighter
-/// than white. Keyed controls keep the same card edge in both states.
+/// than white. Content-page controls keep the same card edge over artwork and preview video.
 fn control_rim(
     p: Painter,
     r: Rect,
@@ -8453,7 +8955,7 @@ fn control_rim_spec(focused: bool, ground: ControlGround) -> ([f32; 4], f32, f32
 
 impl ControlStyle {
     /// Full face material for this style and ground. A keyed Accent has two focused stops and a
-    /// palette-derived idle stop; an unkeyed Accent deliberately flattens back to the fixed video
+    /// palette-derived idle stop; a video-ground Accent deliberately flattens to the fixed video
     /// treatment because no colour can be sampled from that plane.
     fn face(self, focused: bool, ground: ControlGround, palette: ControlPalette) -> ControlFace {
         let flat = |fill, ink, spent| ControlFace {
@@ -8463,11 +8965,11 @@ impl ControlStyle {
             spent,
         };
         match self {
-            ControlStyle::Accent if ground == ControlGround::Unkeyed && focused => {
+            ControlStyle::Accent if ground.is_video() && focused => {
                 flat(theme::ACCENT, theme::ACCENT_INK, theme::CONTROL_SPENT_FILL)
             }
-            ControlStyle::Accent if ground == ControlGround::Unkeyed => flat(
-                theme::CONTROL_IDLE_FILL_UNKEYED,
+            ControlStyle::Accent if ground.is_video() => flat(
+                ground.idle_fill(),
                 theme::CONTROL_IDLE_INK,
                 theme::CONTROL_SPENT_FILL,
             ),
@@ -8597,14 +9099,22 @@ pub struct Button<'a> {
     /// 0..1 countdown progress, in the face selected by the progress builder; None = an ordinary button.
     pub progress: Option<f32>,
     progress_face: ButtonProgress,
+    inline_progress: Option<f32>,
 }
 /// [`Button`]'s icon box, as a multiple of its type size, and the icon→label gap. Named because
 /// [`Button::pill_w`] measures the same run `Button::draw` lays out — a literal in each would let
 /// the two drift.
 const BTN_ICON_RATIO: f32 = 1.15;
 const BTN_ICON_GAP: f32 = 12.0;
+const BTN_RAIL_W: f32 = 64.0;
+const BTN_RAIL_H: f32 = 6.0;
 /// Total horizontal air a pill carries around its icon+label run.
 pub const BTN_PILL_AIR: f32 = 68.0;
+/// Total horizontal air of the inline-progress pill ([`Button::inline_progress`]), measured to the
+/// leading glyph's INK and the label: half of it each side. Tighter than [`BTN_PILL_AIR`] because a
+/// pill floored at a minimum width (Home's Resume) hands its slack to the rail rather than to the
+/// ends, so the glyph, rail and time fill the capsule instead of floating in it.
+const BTN_PROGRESS_AIR: f32 = 48.0;
 /// [`ControlStyle::Keyline`]'s stroke width (the design's 1.5 — same weight as [`keyline_chip`]'s).
 const BTN_KEYLINE_W: f32 = 1.5;
 
@@ -8628,6 +9138,7 @@ impl<'a> Button<'a> {
             scale: 1.0,
             progress: None,
             progress_face: ButtonProgress::FillSweep,
+            inline_progress: None,
         }
     }
     /// The [FOCUS POP](CTRL_FOCUS_SCALE), about the capsule's centre — normally [`CtlPop::scale`],
@@ -8762,14 +9273,50 @@ impl<'a> Button<'a> {
 
     /// The pill's one run, which `draw` places and `pill_w_*` sizes: the leading icon's box, the
     /// label, and the trailing accessory standing by its INK. An accessory the pill does not carry
-    /// is ABSENT, so it leaves neither its width nor its gap.
-    fn run_items(advance: f32, sz: c_int, icon: bool, trailing: Option<crate::icons::Icon>) -> [HItem; 3] {
+    /// is ABSENT, so it leaves neither its width nor its gap. Slot 1 is the inline-progress rail's
+    /// ([`Button::progress_items`]), absent here, so `draw` reads both runs by the same indices.
+    fn run_items(advance: f32, sz: c_int, icon: bool, trailing: Option<crate::icons::Icon>) -> [HItem; 4] {
         let box_w = sz as f32 * BTN_ICON_RATIO;
         [
             if icon { HItem::new(box_w) } else { HItem::absent() },
+            HItem::absent(),
             HItem::new(advance),
             trailing.map_or_else(HItem::absent, |acc| HItem::glyph(acc, box_w)),
         ]
+    }
+
+    /// The natural width of the inline-progress pill: `icon` (placed by its ink), the rail at its
+    /// least width [`BTN_RAIL_W`], and the label, plus [`BTN_PROGRESS_AIR`]. A caller may floor it
+    /// at a minimum; [`Button::draw`] then stretches the rail, so the air stays this one value.
+    pub fn progress_pill_width(measure: &dyn plx_machine::machine::Measure, label: &std::ffi::CStr, sz: c_int,
+        icon: crate::icons::Icon) -> f32 {
+        let items = Self::progress_items(measure.width(label, sz, true), sz, Some(icon), BTN_RAIL_W);
+        HStack::new(&items, BTN_ICON_GAP, StackAlign::Leading(0.0)).width() + BTN_PROGRESS_AIR
+    }
+
+    /// The inline-progress pill's run: the leading glyph by its INK when it is a named icon (an SVG
+    /// has no ink table, so it stands by its box), the rail `rail_w` wide, and the label.
+    fn progress_items(advance: f32, sz: c_int, icon: Option<crate::icons::Icon>, rail_w: f32) -> [HItem; 4] {
+        let box_w = sz as f32 * BTN_ICON_RATIO;
+        [
+            icon.map_or_else(|| HItem::new(box_w), |i| HItem::glyph(i, box_w)),
+            HItem::new(rail_w),
+            HItem::new(advance),
+            HItem::absent(),
+        ]
+    }
+
+    /// The rail width that makes the progress run fill `frame_w` less [`BTN_PROGRESS_AIR`], never
+    /// under [`BTN_RAIL_W`]: the slack a minimum-width floor adds goes to the rail, not the ends.
+    fn progress_rail_w(frame_w: f32, advance: f32, sz: c_int, icon: Option<crate::icons::Icon>) -> f32 {
+        let run = HStack::new(&Self::progress_items(advance, sz, icon, BTN_RAIL_W), BTN_ICON_GAP, StackAlign::Leading(0.0)).width();
+        BTN_RAIL_W + (frame_w - BTN_PROGRESS_AIR - run).max(0.0)
+    }
+
+    /// Place a playback progress rail between the leading glyph and the label.
+    pub fn inline_progress(mut self, frac: f32) -> Self {
+        self.inline_progress = Some(frac.clamp(0.0, 1.0));
+        self
     }
 
     /// Turn the pill into its own countdown: `frac` of its width is filled with
@@ -8947,11 +9494,19 @@ impl View for Button<'_> {
         // sizing the pill without the chevron and then drawing one would push the label off-centre.
         // The accessory stands by its INK, so the pill's right pad is measured to the mark itself.
         let isz = self.sz as f32 * BTN_ICON_RATIO;
-        let items = Self::run_items(tw, self.sz, self.icon.is_some() || self.svg.is_some(), self.trailing);
+        // The progress pill's run is its own: the glyph stands by its ink and the rail takes the
+        // frame's slack (`progress_rail_w`). The rail is sized off the LAID-OUT frame, so the pop
+        // grows the plate around a run that holds still, as every other pill's does.
+        let items = if self.inline_progress.is_some() {
+            let icon = if self.svg.is_some() { None } else { self.icon };
+            Self::progress_items(tw, self.sz, icon, Self::progress_rail_w(self.frame.w, tw, self.sz, icon))
+        } else {
+            Self::run_items(tw, self.sz, self.icon.is_some() || self.svg.is_some(), self.trailing)
+        };
         for span in HStack::new(&items, BTN_ICON_GAP, StackAlign::Centre(r.cx())).placed() {
             match span.i {
                 0 => {
-                    let rect = Rect::new(span.x, r.y + (r.h - isz) * 0.5, isz, isz);
+                    let rect = Rect::new(span.box_x, r.y + (r.h - isz) * 0.5, isz, isz);
                     if let Some(svg) = self.svg {
                         crate::icons::draw_svg(p, svg, rect, ink);
                     } else if let Some(icon) = self.icon {
@@ -8959,6 +9514,20 @@ impl View for Button<'_> {
                     }
                 }
                 1 => {
+                    let rail = Rect::new(span.x, r.cy() - BTN_RAIL_H * 0.5, span.w, BTN_RAIL_H);
+                    let rad = BTN_RAIL_H * 0.5;
+                    p.rrect(rail, rad, rad, theme::with_a(ink, 0.22));
+                    let w = rail.w * self.inline_progress.unwrap_or_default();
+                    if w > 0.0 {
+                        // Switch with the face's contrast-selected ink. A tiny spring tail can
+                        // still set `focused` while the pill already reads as idle.
+                        let idle_ink = self.style.face(false, self.ground, self.palette).ink;
+                        let fill = if self.enabled && ink == idle_ink { theme::RESUME_FILL } else { ink };
+                        let rad = rad.min(w * 0.5);
+                        p.rrect(Rect::new(rail.x, rail.y, w, rail.h), rad, rad, fill);
+                    }
+                }
+                2 => {
                     p.text(self.label, span.x, ty, self.sz, ink, 0, 1); // left-aligned after the icon
                 }
                 _ => {
@@ -9349,7 +9918,7 @@ pub fn rating_group(
     // returns is the drawn width, not a second measurement (the host test compares it with
     // rating_group_w).
     rating_walk(x, caption, cells, measure, |part, span| match part {
-        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Caption => text(caption, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
         RatingPart::Mark(layers) => {
             // every layer rides the SAME rect, so all of them rasterize at one size from one
             // viewBox and register exactly — see `ui/icons.rs`'s note on the layered marks
@@ -9360,9 +9929,9 @@ pub fn rating_group(
         }
         RatingPart::Value(v) => {
             let ty = plx_gfx::text::text_vcenter_y(theme::size::LABEL, 0, cy);
-            text(v, span.x, ty, theme::size::LABEL, theme::TEXT_PRIMARY, 0);
+            text(v, span.x, ty, theme::size::LABEL, theme::hero::INK_PRIMARY, 0);
         }
-        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::TEXT_TERTIARY, 0),
+        RatingPart::Suffix(s) => text(s, span.x, base, theme::size::MICRO, theme::hero::INK_TERTIARY, 0),
     })
 }
 
@@ -9403,6 +9972,10 @@ mod test_support;
 mod tab_strip_geometry_tests;
 
 #[cfg(test)]
+#[path = "widgets_top_bar_clock_tests.rs"]
+mod top_bar_clock_tests;
+
+#[cfg(test)]
 #[path = "widgets_control_face_tests.rs"]
 mod control_face_tests;
 
@@ -9437,6 +10010,10 @@ mod ambient_ground_tests;
 #[cfg(test)]
 #[path = "widgets_ground_tests.rs"]
 mod ground_tests;
+
+#[cfg(test)]
+#[path = "widgets_hero_shade_tests.rs"]
+mod hero_shade_tests;
 
 #[cfg(test)]
 #[path = "widgets_hero_scrim_tests.rs"]
@@ -9477,14 +10054,14 @@ fn a_painted_rating_group_keeps_each_token_gap_between_its_runs() {
 
 #[cfg(test)]
 #[test]
-fn a_painted_still_line_stands_its_sub_line_one_gap_from_the_glyphs_ink() {
+fn a_painted_still_line_stands_its_sub_line_one_gap_from_the_watched_ticks_ink() {
     let _serial = plx_base::testlock::serial();
     let m = LegacyMeasure;
     let card = Rect::new(100.0, 100.0, 300.0, 170.0);
     let mut icons = Vec::new();
     let runs = crate::draw_census::capture_runs(|| {
         icons = crate::draw_census::capture_icons(|| {
-            still_line(Painter::recording(), card, PosterMark::None, "Show", "S1 E2", true, false, &m);
+            still_line(Painter::recording(), card, PosterMark::Watched, "Show", "S1 E2", false, &m);
         });
     });
     let sub = runs.iter().find(|r| r.text == "S1 E2").expect("the sub line");
@@ -9494,7 +10071,7 @@ fn a_painted_still_line_stands_its_sub_line_one_gap_from_the_glyphs_ink() {
     assert!((sub.at.x - (boxr.x + r * boxr.w) - STILL_LINE_GAP).abs() < 0.5, "ink -> sub line is the token");
     // no glyph, no gap: the sub line stands at the inset
     let bare = crate::draw_census::capture_runs(|| {
-        still_line(Painter::recording(), card, PosterMark::None, "Show", "S1 E2", false, false, &m);
+        still_line(Painter::recording(), card, PosterMark::None, "Show", "S1 E2", false, &m);
     });
     assert_eq!(bare.iter().find(|r| r.text == "S1 E2").unwrap().at.x, card.x + STILL_LINE_INSET);
 }
@@ -9646,4 +10223,18 @@ fn button_progress_ring_uses_bounded_quadrants_and_leaves_the_default_face_uncha
     let plain = crate::draw_census::capture(|| make().draw(&Env::inert(), Painter::recording()));
     let zero = crate::draw_census::capture(|| make().progress_ring(0.0).draw(&Env::inert(), Painter::recording()));
     assert_eq!(plain, zero, "zero progress adds no geometry or alternate resting face");
+}
+
+/// A channel plate asks for its logo as a PNG (the transparent ground is the mark's), a poster for a JPEG.
+#[cfg(test)]
+#[test]
+fn a_channel_logo_is_requested_as_a_png_and_every_other_card_art_as_a_jpeg() {
+    let logo = Art::Channel { sid: 3, logo: "/logos/7.png", number: "7", name: "Seven" };
+    let asked = card_art_request(&logo).expect("a logo is asked for");
+    assert_eq!((asked.srv, asked.path, asked.png), (3, "/logos/7.png", true));
+    assert_eq!((asked.w, asked.h), channel_tile::LOGO_RES);
+    assert_eq!(asked.derive, Some(Derive::INK), "the plate sizes the mark by its ink, so the request asks for the box");
+    let thumb = card_art_request(&Art::Thumb { sid: 3, key: "/t/1", res: (10, 10) }).unwrap();
+    assert!(!thumb.png);
+    assert_eq!(card_art_request(&Art::Poster(None)), None);
 }

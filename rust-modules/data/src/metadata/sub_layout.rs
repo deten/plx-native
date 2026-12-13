@@ -4,8 +4,9 @@
 //! (the playing item's streams, the demuxer's own tags, "your languages"), so every rule here is
 //! host-tested without a `PlaybackSession`, a store or a `TableView`.
 //!
-//! `appkit::track_menu` turns a [`sub_sections`] answer into a keyed form (labels, badges, the
-//! checkmark, the Timing and Style read-outs) and reads a focused row back through
+//! `appkit::track_rows` turns a [`sub_sections`] answer into a keyed form (labels, badges, the
+//! checkmark; for the player, the Timing and Style read-outs), for the player's Tracks menu and Detail's
+//! Audio & Subtitles pages alike, and `appkit::track_menu` reads a focused row back through
 //! [`SubRow::target`]. The model deliberately carries no checked track, offset or tone: those are
 //! read-outs, so changing one never re-groups the list.
 //!
@@ -123,7 +124,8 @@ pub enum SubRow {
     /// the grouping the buckets use — "fre" and "fra" are one).
     OtherLanguages { languages: usize },
     Timing,
-    /// The drill-in to the caption Style pages (Size, Position, Color).
+    /// The Style row: opens the Style pickers (size, position, color and font) and the Style editor row,
+    /// which opens the subtitle style page.
     Style,
 }
 
@@ -215,7 +217,7 @@ fn group_of(s: &Stream, i: usize, lang: &str) -> (LangGroup, Option<Cow<'static,
 /// groups by the same name it shows.
 fn display_lang(s: &Stream) -> String {
     if s.lang.trim().is_empty() {
-        plx_platform::i18n::msg::widgets_tracks_unknown().to_string()
+        plx_os::i18n::msg::widgets_tracks_unknown().to_string()
     } else {
         s.lang.clone()
     }
@@ -236,7 +238,7 @@ fn display_lang(s: &Stream) -> String {
 pub fn forced_only_readout(drawn: Option<&Stream>, audio: Option<&Stream>) -> String {
     match drawn.or(audio) {
         Some(s) => short_language(&display_lang(s)),
-        None => plx_platform::i18n::msg::widgets_tracks_unknown().to_string(),
+        None => plx_os::i18n::msg::widgets_tracks_unknown().to_string(),
     }
 }
 
@@ -720,13 +722,13 @@ mod tests {
         let nameless = stream(11, 0, "", "", "");
         assert_eq!(forced_only_readout(Some(&drawn), Some(&audio)), "Spanish", "the drawn track wins");
         assert_eq!(forced_only_readout(None, Some(&audio)), "English", "nothing drawn: the audio's language");
-        assert_eq!(forced_only_readout(None, Some(&nameless)), plx_platform::i18n::msg::widgets_tracks_unknown());
+        assert_eq!(forced_only_readout(None, Some(&nameless)), plx_os::i18n::msg::widgets_tracks_unknown());
         // a region qualifier is dropped and a long name is cut, so the label beside it stays whole
         let brazil = stream(3, 2, "Portuguese (Brazil)", "por", "");
         assert_eq!(forced_only_readout(Some(&brazil), None), "Portuguese");
         let bokmal = stream(4, 3, "Norwegian Bokm\u{e5}l", "nob", "");
         assert_eq!(forced_only_readout(Some(&bokmal), None), "Norwegian\u{2026}");
         assert_eq!(forced_only_readout(Some(&stream(5, 4, "Tagalog", "tgl", "")), None), "Tagalog", "a short name is untouched");
-        assert_eq!(forced_only_readout(None, None), plx_platform::i18n::msg::widgets_tracks_unknown());
+        assert_eq!(forced_only_readout(None, None), plx_os::i18n::msg::widgets_tracks_unknown());
     }
 }

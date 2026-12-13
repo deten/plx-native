@@ -68,7 +68,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'ci'))
-from rust_toolchain import pinned  # noqa: E402
+from rust_toolchain import pinned, shipping_featflags  # noqa: E402
 DATA = ROOT / 'ci' / 'third-party-crates.json'
 NOTICES = ROOT / 'THIRD-PARTY-NOTICES.md'
 LOCK = ROOT / 'rust-modules' / 'Cargo.lock'
@@ -353,7 +353,17 @@ def graph_problems(tree, data, project):
 
 
 def verify_graph(data, project):
-    cmd = ['cargo', '+' + pinned(ROOT), 'tree', '--locked', '--manifest-path', str(ROOT / 'rust-modules' / 'Cargo.toml'), '--no-default-features',
+    """The graph is the SHIPPING build's, so its features are the Makefile's (`make RELEASE=1`), never a list of
+    this script's own: a bare `--no-default-features` drops both playback backends and with them play-feed's
+    third-party tree (dolby_vision and its dependencies), which the release links."""
+    try:
+        featflags = shipping_featflags(ROOT)
+    except ValueError as exc:
+        return [str(exc)]
+    # The graph of the crate the ARM staticlib is built from (`plx_platform_webos`, Makefile `$(RUST_LIB)`), which
+    # depends on the application: a tree rooted at the application would miss a dependency only the platform adds.
+    cmd = ['cargo', '+' + pinned(ROOT), 'tree', '--locked', '--manifest-path', str(ROOT / 'rust-modules' / 'Cargo.toml'),
+           '-p', 'plx_platform_webos', *featflags,
            '--target', 'armv7-unknown-linux-gnueabi', '--edges', 'normal,no-proc-macro', '--prefix', 'none', '--format', '{p}']
     out = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, 'CARGO_INCREMENTAL': '0'})
     if out.returncode != 0:

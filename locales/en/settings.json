@@ -15,10 +15,6 @@
     "value": "Which libraries this television shows.",
     "description": "Settings, account, onboarding or privacy UI: settings.libraries.detail"
   },
-  "settings.privacy.section": {
-    "value": "Privacy",
-    "description": "Settings, account, onboarding or privacy UI: settings.privacy.section"
-  },
   "settings.privacy.title": {
     "value": "Privacy & data",
     "description": "Settings, account, onboarding or privacy UI: settings.privacy.title"
@@ -47,6 +43,14 @@
     "value": "Skip the profile list when the app starts.",
     "description": "Settings, account, onboarding or privacy UI: settings.auto_sign_in.detail"
   },
+  "settings.hud_end_time.title": {
+    "value": "Estimated end time",
+    "description": "Settings, account, onboarding or privacy UI: settings.hud_end_time.title"
+  },
+  "settings.hud_end_time.detail": {
+    "value": "Show the expected local finish time for movies and episodes.",
+    "description": "Settings, account, onboarding or privacy UI: settings.hud_end_time.detail"
+  },
   "settings.trailers.title": {
     "value": "Play trailers automatically",
     "description": "Settings, account, onboarding or privacy UI: settings.trailers.title"
@@ -54,6 +58,26 @@
   "settings.trailers.detail": {
     "value": "After a moment on a title, play its trailer with sound.",
     "description": "Settings, account, onboarding or privacy UI: settings.trailers.detail"
+  },
+  "settings.detail_autoplay.title": {
+    "value": "Detail page autoplay",
+    "description": "Settings row in System: what plays automatically when opening a detail page"
+  },
+  "settings.detail_autoplay.detail": {
+    "value": "Play trailers or theme music automatically on a title page.",
+    "description": "Sentence explaining settings.detail_autoplay.title"
+  },
+  "settings.detail_autoplay.trailers": {
+    "value": "Trailers",
+    "description": "Option of settings.detail_autoplay.title: autoplay trailers with sound"
+  },
+  "settings.detail_autoplay.theme_music": {
+    "value": "Theme music",
+    "description": "Option of settings.detail_autoplay.title: play theme music"
+  },
+  "settings.detail_autoplay.off": {
+    "value": "Off",
+    "description": "Option of settings.detail_autoplay.title: disable automatic playback on detail pages"
   },
   "settings.resolution.title": {
     "value": "Interface resolution",
@@ -68,12 +92,8 @@
     "description": "Value of settings.resolution.title: the native 1920x1080 size, the same on every TV"
   },
   "settings.about.title": {
-    "value": "About PlxNative",
+    "value": "About Plyn",
     "description": "Settings, account, onboarding or privacy UI: settings.about.title"
-  },
-  "settings.about.section": {
-    "value": "About",
-    "description": "Settings, account, onboarding or privacy UI: settings.about.section"
   },
   "settings.about.detail": {
     "value": "Version, copyright and project information.",
@@ -180,7 +200,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.language.title"
   },
   "settings.language.detail": {
-    "value": "Choose the language used by PlxNative.",
+    "value": "Choose the language used by Plyn.",
     "description": "Settings, account, onboarding or privacy UI: settings.language.detail"
   },
   "settings.language.system": {
@@ -188,15 +208,15 @@
     "description": "Settings, account, onboarding or privacy UI: settings.language.system"
   },
   "settings.language.copy": {
-    "value": "Choose the app language for everyone on this television. Changes apply after restarting PlxNative.",
+    "value": "Choose the app language for everyone on this television. Changes apply after restarting Plyn.",
     "description": "Settings, account, onboarding or privacy UI: settings.language.copy"
   },
   "settings.language.pending": {
-    "value": "Restart PlxNative to apply this change.",
+    "value": "Restart Plyn to apply this change.",
     "description": "Settings, account, onboarding or privacy UI: settings.language.pending"
   },
   "settings.language.restart_hint": {
-    "value": "Hold {key} to close PlxNative, then open it again.",
+    "value": "Hold {key} to close Plyn, then open it again.",
     "description": "Complete sentence under the Language page's explanation, telling people how to restart the app: holding the remote's BACK button closes it (many LG remotes have no EXIT button). {key} is the BACK button rendered as a keycap; keep exactly one occurrence. Must fit one line of the Settings narrative column at CAPTION size.",
     "args": {
       "key": "str"
@@ -231,11 +251,11 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.product.title"
   },
   "settings.consent.crash.body": {
-    "value": "If PlxNative crashes, or signing in fails, it can send technical details that help find and fix the problem. Reports may include the signal, code addresses, thread information and device compatibility details, or which sign-in step failed and how the connection answered, plus a random crash report identifier, created when you turn this on and deleted when you turn it off or sign out, so that repeated crashes under one crash report identifier are counted once rather than once each. Whether each app session ended normally is also sent. They never include titles, Plex accounts, searches, server names or addresses, tokens, subtitle text, or the product analytics identifier.",
+    "value": "If Plyn crashes, or signing in fails, it can send technical details that help find and fix the problem. Reports may include the signal, code addresses, thread information and device compatibility details, or which sign-in step failed and how the connection answered, plus a random crash report identifier, created when you turn this on and deleted when you turn it off or sign out, so that repeated crashes under one crash report identifier are counted once rather than once each. Whether each app session ended normally is also sent. They never include titles, Plex accounts, searches, server names or addresses, tokens, subtitle text, or the product analytics identifier.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.crash.body"
   },
   "settings.consent.product.body": {
-    "value": "PlxNative can share which screens and features are used, how smoothly they respond, and broad sign-in and playback outcomes. Reports carry a random Analytics ID, created when you turn this on and deleted when you turn it off or sign out, and can include the app version, webOS version, television model and SoC, and whether a selected server is local, remote or relayed. They never include titles, Plex accounts, searches, server names or addresses, tokens, subtitle text, or exact viewing history.",
+    "value": "Plyn can share which screens and features are used, how smoothly they respond, and broad sign-in and playback outcomes. Reports carry a random Analytics ID, created when you turn this on and deleted when you turn it off or sign out, and can include the app version, webOS version, television model and SoC, and whether a selected server is local, remote or relayed. They never include titles, Plex accounts, searches, server names or addresses, tokens, subtitle text, or exact viewing history.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.product.body"
   },
   "settings.consent.crash.row": {
@@ -283,11 +303,11 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete"
   },
   "settings.consent.delete_scope": {
-    "value": "This signs out and removes PlxNative data stored on this television. It does not delete data already sent to Plex, your Plex Media Servers, Sentry or PostHog.",
+    "value": "This signs out and removes Plyn data stored on this television. It does not delete data already sent to Plex, your Plex Media Servers, Sentry or PostHog.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_scope"
   },
   "settings.consent.settings_copy": {
-    "value": "Control optional reporting, review exactly what may be shared, and manage data stored by PlxNative on this television.",
+    "value": "Control optional reporting, review exactly what may be shared, and manage data stored by Plyn on this television.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.settings_copy"
   },
   "settings.consent.reporting": {
@@ -311,7 +331,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_usage"
   },
   "settings.consent.preview_policy": {
-    "value": "The complete PlxNative privacy policy for this build.",
+    "value": "The complete Plyn privacy policy for this build.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_policy"
   },
   "settings.consent.preview_errors_id": {
@@ -323,7 +343,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.preview_analytics_id"
   },
   "settings.consent.delete_detail": {
-    "value": "Sign out and remove PlxNative data from this TV.",
+    "value": "Sign out and remove Plyn data from this TV.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_detail"
   },
   "settings.consent.errors_subtitle": {
@@ -335,7 +355,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.consent.analytics_subtitle"
   },
   "settings.consent.policy_subtitle": {
-    "value": "How PlxNative handles local data, Plex services and optional reporting.",
+    "value": "How Plyn handles local data, Plex services and optional reporting.",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.policy_subtitle"
   },
   "settings.consent.crash_subtitle": {
@@ -362,6 +382,10 @@
     "value": "Delete all local data?",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_question"
   },
+  "settings.consent.discard_note": {
+    "value": "Back discards your changes.",
+    "description": "Privacy & data: the line beside Done while a draft is pending (proposed copy)."
+  },
   "settings.cancel": {
     "value": "Cancel",
     "description": "Settings, account, onboarding or privacy UI: settings.cancel"
@@ -383,7 +407,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.ffmpeg.title"
   },
   "settings.legal.source.title": {
-    "value": "PlxNative source code",
+    "value": "Plyn source code",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.source.title"
   },
   "settings.legal.trademarks.title": {
@@ -395,7 +419,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.contact.title"
   },
   "settings.legal.privacy.subtitle": {
-    "value": "How PlxNative handles local data and optional reports.",
+    "value": "How Plyn handles local data and optional reports.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.subtitle"
   },
   "settings.legal.opensource.subtitle": {
@@ -431,11 +455,11 @@
     "description": "Settings, account, onboarding or privacy UI: settings.about.subtitle"
   },
   "settings.legal.privacy.responsible": {
-    "value": "RESPONSIBLE FOR PLXNATIVE DATA",
+    "value": "RESPONSIBLE FOR PLYN DATA",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.responsible"
   },
   "settings.legal.privacy.responsible_body": {
-    "value": "Gleb Linnik is responsible only for data PlxNative stores locally and for optional reports you choose to share.",
+    "value": "Gleb Linnik is responsible only for data Plyn stores locally and for optional reports you choose to share.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.responsible_body"
   },
   "settings.legal.privacy.plex": {
@@ -443,7 +467,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex"
   },
   "settings.legal.privacy.plex_body": {
-    "value": "PlxNative is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. PlxNative’s developer does not receive that information.",
+    "value": "Plyn is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. Plyn’s developer does not receive that information.\n\nContinue Watching artwork. For each title in a Continue Watching row, Plyn asks Plex’s catalog (discover.provider.plex.tv) for the title’s own cover artwork. The request carries the title’s Plex catalog identifier (which your Plex Media Server lists with the title), the language of the app, the app’s client identifier and, only when the profile has one, its Plex account token, so it tells Plex which titles are in the Continue Watching row of the profile in use. Your Plex Media Server then fetches the picture itself from the image host that Plex’s answer names. The request is made when a title’s card is first shown and this television has no saved answer for it; again when the saved answer is more than a day old and the card is shown; again on a later start or after a profile switch when an earlier attempt saved nothing, and when the card is shown again after Plex’s catalog could not be reached (at most once every 45 seconds while it cannot be reached); and again after the saved artwork was removed to make room, by signing out, or by changing the app’s language. Plyn’s developer does not receive these requests.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex_body"
   },
   "settings.legal.privacy.plex_link": {
@@ -455,15 +479,23 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.servers"
   },
   "settings.legal.privacy.servers_body": {
-    "value": "To browse and play media, update watch progress and use server features, PlxNative communicates directly with the Plex Media Servers you select. Those requests are handled by the selected server and its operator. PlxNative’s developer does not receive them.",
+    "value": "To browse and play media, update watch progress and use server features, Plyn communicates directly with the Plex Media Servers you select. Those requests are handled by the selected server and its operator. Plyn’s developer does not receive them.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.servers_body"
+  },
+  "settings.legal.privacy.watch_party": {
+    "value": "WATCH PARTY",
+    "description": "Heading of the privacy policy's Watch Party section, in capitals like the policy's other headings (settings.legal.privacy.servers). Watch Party is the feature's name."
+  },
+  "settings.legal.privacy.watch_party_body": {
+    "value": "Watch Party lets people in different places watch the same title together, each playing their own copy. It runs on Open Watch Party, an open protocol, and on its public relays, which are operated under the Open Watch Party privacy notice (openwatch.party/privacy). Plyn connects to them only after it has shown its notice on this television and you chose Continue. To create a room, Plyn connects to every public relay at once, so each briefly sees this television's IP address; joining connects only to the relay that holds the room. That relay receives the name the others see you by, which is your Plex profile's name cut to 32 characters, the app's name and version, and your state in the room: whether you host, whether you are connected, your player state, whether your copy matches the room's and by how much its length differs, and your playback offset. When you host, it also receives a description of what you play: its kind, title and year, its catalogue identifiers, for an episode its series, season and number, its length, and the size and file name of your copy. Everyone in the room receives the same, but not your IP address, which the relay keeps in memory only. Anyone with the room code can join until the host locks the room. Plyn's developer receives none of it, and the room code, names and titles are never written to the event log.",
+    "description": "The privacy policy's Watch Party section: what the Open Watch Party relays receive and when Plyn connects to them. Keep Watch Party, Open Watch Party, Plex, Plyn, IP and openwatch.party/privacy unchanged. Continue is the privacy notice's button, the word of settings.login.continue_unsaved."
   },
   "settings.legal.privacy.local": {
     "value": "ON THIS TELEVISION",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local"
   },
   "settings.legal.privacy.local_body": {
-    "value": "PlxNative stores your Plex account token and a separate token for each server you use. For every profile you have switched to on this television, it also keeps that profile's own server access token(s) and, for a PIN-protected profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the addresses and identifiers of those servers, the profile names and pictures on your account (pictures and other downloaded artwork are cached as bounded files for reuse across restarts), your Home library choices, your recent searches, your playback quality, Direct Play and app language preferences, and local technical logs: an event log and an error-output log, each emptied every time the app launches, a crash log that is kept until the television restarts, and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, when the app session in progress started and was last active, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Plex Media Server. Delete all local data in Settings signs out and removes PlxNative data from this television.",
+    "value": "Plyn stores your Plex account token and a separate token for each server you use. For every profile you have switched to on this television, it also keeps that profile's own server access token(s) and, for a PIN-protected profile, a one-way check computed from that PIN rather than the PIN itself. It also keeps the addresses and identifiers of those servers, the profile names and pictures on your account (pictures and other downloaded artwork are cached as bounded files for reuse across restarts), your Home library choices, your recent searches, your playback quality, Direct Play and app language preferences, and local technical logs: an event log and an error-output log, each emptied every time the app launches, a crash log that is kept until the television restarts, and a bounded storage status snapshot. It also stores your answers to the two optional-reporting questions, the random Crash report ID if you turned crash reports on, when the app session in progress started and was last active, the random Analytics ID if you turned product analytics on, any report waiting to be sent, and a marker recording how much of the crash log has already been read. It also keeps, for each profile, whether it has accepted the Watch Party notice. It keeps no bookmark of its own for where you stopped watching: playback position is held by your Plex Media Server. Delete all local data in Settings signs out and removes Plyn data from this television.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.local_body"
   },
   "settings.legal.privacy.crashes": {
@@ -503,7 +535,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices"
   },
   "settings.legal.privacy.choices_body": {
-    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. A one-off sign-in problem report is sent only when you press Send report. Delete all local data removes what PlxNative stored on this television; it does not reach anything already sent. To ask what crash reports or product analytics hold for your installation, or to have them deleted, write to the contact below and quote your Crash report ID or Analytics ID from Settings, or the Report ID shown after a one-off report. Each identifier is the only handle its reports carry. Turning a category off deletes its identifier from this television, and so does signing out; reports already sent keep the old one, so copy it down first if you intend to ask for their deletion.",
+    "value": "Both optional reports are off until you turn them on, and either can be turned off again at any time in Settings. A one-off sign-in problem report is sent only when you press Send report. Delete all local data removes what Plyn stored on this television; it does not reach anything already sent. To ask what crash reports or product analytics hold for your installation, or to have them deleted, write to the contact below and quote your Crash report ID or Analytics ID from Settings, or the Report ID shown after a one-off report. Each identifier is the only handle its reports carry. Turning a category off deletes its identifier from this television, and so does signing out; reports already sent keep the old one, so copy it down first if you intend to ask for their deletion.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.choices_body"
   },
   "settings.legal.privacy.processing": {
@@ -511,7 +543,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.processing"
   },
   "settings.legal.privacy.processing_body": {
-    "value": "Optional crash reports are processed by Sentry in Germany and optional product analytics by PostHog in Germany. Plex processes what its own services receive under Plex’s Privacy Policy. A Plex Media Server you connect to may be located anywhere and is operated by whoever runs it, not by PlxNative’s developer.",
+    "value": "Optional crash reports are processed by Sentry in Germany and optional product analytics by PostHog in Germany. Plex processes what its own services receive under Plex’s Privacy Policy. A Plex Media Server you connect to may be located anywhere and is operated by whoever runs it, not by Plyn’s developer.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.processing_body"
   },
   "settings.legal.privacy.uninstall": {
@@ -519,7 +551,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.uninstall"
   },
   "settings.legal.privacy.uninstall_body": {
-    "value": "Removing PlxNative removes the application, but webOS gives an application no way to run code as it is removed, so anything kept outside the application’s own directory can survive. Your sign-in is deliberately kept there so that reinstalling does not sign you out. Your optional-reporting answers and their Crash report ID and Analytics ID are kept with that sign-in, so that a decision you have already made is not put to you again after a reinstall. Your app language preference is also kept there. Use Delete all local data BEFORE uninstalling if you want nothing of PlxNative left on this television.",
+    "value": "Removing Plyn removes the application, but webOS gives an application no way to run code as it is removed, so anything kept outside the application’s own directory can survive. Your sign-in is deliberately kept there so that reinstalling does not sign you out. Your optional-reporting answers and their Crash report ID and Analytics ID are kept with that sign-in, so that a decision you have already made is not put to you again after a reinstall. Your app language preference is also kept there. Use Delete all local data BEFORE uninstalling if you want nothing of Plyn left on this television.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.uninstall_body"
   },
   "settings.legal.privacy.contact": {
@@ -527,34 +559,34 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.contact"
   },
   "settings.legal.privacy.contact_body": {
-    "value": "Privacy questions: support@plxnative.com",
+    "value": "Privacy questions: support@plyn.tv",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.contact_body"
   },
   "settings.legal.ffmpeg.body": {
-    "value": "This software uses libraries from the FFmpeg project under the LGPLv2.1. FFmpeg is copyright (c) the FFmpeg developers; PlxNative does not own FFmpeg.\n\nThe FFmpeg libraries are unmodified and loaded dynamically, and may be replaced with an interface-compatible build. The complete corresponding FFmpeg 9.0 source, exact configure line and build script are published with every PlxNative release.",
+    "value": "This software uses libraries from the FFmpeg project under the LGPLv2.1. FFmpeg is copyright (c) the FFmpeg developers; Plyn does not own FFmpeg.\n\nThe FFmpeg libraries are unmodified and loaded dynamically, and may be replaced with an interface-compatible build. The complete corresponding FFmpeg 9.0 source, exact configure line and build script are published with every Plyn release.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.ffmpeg.body"
   },
   "settings.legal.trademarks.body": {
-    "value": "Plex, the Plex logo and Plex Media Server are trademarks of Plex, Inc.\n\nLG and webOS are trademarks of LG Electronics Inc.\n\nPlxNative is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
+    "value": "Plex, the Plex logo and Plex Media Server are trademarks of Plex, Inc.\n\nLG and webOS are trademarks of LG Electronics Inc.\n\nPlyn is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.trademarks.body"
   },
   "settings.legal.contact.body": {
-    "value": "Privacy questions may be sent to support@plxnative.com.\n\nSecurity vulnerabilities may be reported privately through GitHub Security Advisories for GLinnik21/plx-native. Please do not include Plex tokens, server addresses or personal media information in a report.",
+    "value": "Privacy questions may be sent to support@plyn.tv.\n\nSecurity vulnerabilities may be reported privately through GitHub Security Advisories for plyn-tv/plyn. Please do not include Plex tokens, server addresses or personal media information in a report.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.contact.body"
   },
   "settings.legal.opensource.body": {
-    "value": "PlxNative is open-source software licensed under GPL-3.0-or-later. Copyright (c) 2026 Gleb Linnik and contributors. You may modify and redistribute it under these terms. There is no warranty, to the extent permitted by law.\n\nThird-party components retain their own licences. The package includes THIRD-PARTY-NOTICES.md and licence texts for the Rust runtime and crates, FFmpeg, Sentry Native, libunwind, NanoSVG, fonts and icons. Platform libraries have separate terms.",
+    "value": "Plyn is open-source software licensed under GPL-3.0-or-later. Copyright (c) 2026 Gleb Linnik and contributors. You may modify and redistribute it under these terms. There is no warranty, to the extent permitted by law.\n\nThird-party components retain their own licences. The package includes THIRD-PARTY-NOTICES.md and licence texts for the Rust runtime and crates, FFmpeg, Sentry Native, libunwind, NanoSVG, fonts and icons. Platform libraries have separate terms.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.opensource.body"
   },
   "settings.legal.source.body": {
-    "value": "Source for build {build}:\n\nhttps://github.com/GLinnik21/plx-native/tree/{build}\n\nLocal migration candidates may contain unpublished changes. Their matching source snapshot is provided with the candidate evidence. A published binary must be accompanied by its version-specific complete source bundle and build instructions; a moving branch is not the corresponding-source record. See LICENSING.md in the package.",
+    "value": "Source for build {build}:\n\nhttps://github.com/plyn-tv/plyn/tree/{build}\n\nLocal migration candidates may contain unpublished changes. Their matching source snapshot is provided with the candidate evidence. A published binary must be accompanied by its version-specific complete source bundle and build instructions; a moving branch is not the corresponding-source record. See LICENSING.md in the package.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.source.body",
     "args": {
       "build": "str"
     }
   },
   "settings.about.body": {
-    "value": "Version {version}\nBuild {build}\n\nDeveloped by Gleb Linnik\n© 2026 Gleb Linnik\n\nOpen source under GPL-3.0-or-later\ngithub.com/GLinnik21/plx-native\n\nPlxNative is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
+    "value": "Version {version}\nBuild {build}\n\nDeveloped by Gleb Linnik\n© 2026 Gleb Linnik\n\nOpen source under GPL-3.0-or-later\ngithub.com/plyn-tv/plyn\n\nPlyn is an independent, unofficial application. It is not produced by, endorsed by, or affiliated with Plex, Inc. or LG Electronics Inc.",
     "description": "Settings, account, onboarding or privacy UI: settings.about.body",
     "args": {
       "build": "str",
@@ -655,9 +687,33 @@
     "value": "Direct Play",
     "description": "Settings, consent or sign-in UI: settings.playback.direct_play"
   },
-  "settings.playback.subtitle_size": {
-    "value": "Subtitle size",
-    "description": "Settings, consent or sign-in UI: the client-rendered subtitle caption's text size."
+  "settings.subtitle_style.font.inter": {
+    "value": "Inter (default)",
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the app's own typeface, the default."
+  },
+  "settings.subtitle_style.font.lg_display": {
+    "value": "LG Display (the TV's own)",
+    "description": "The player's Subtitles > Style > Font picker: the television's own system typeface (LG Display), used from the set itself. The Subtitle style page's Font row shows settings.subtitle_style.font.lg_display.short instead."
+  },
+  "settings.subtitle_style.font.lg_display.short": {
+    "value": "LG Display (TV)",
+    "description": "A SHORT trailing value: the Font row of the Subtitle style page's list panel, between the step arrows, when the television's own typeface is chosen (the player's Font picker still uses the long settings.subtitle_style.font.lg_display). Keep the name LG Display as it is; the brackets say it is the TV's own font, as short as the language allows."
+  },
+  "settings.subtitle_style.font.arimo": {
+    "value": "Arimo (Arial style)",
+    "description": "Subtitle font option (the Font row of the Subtitle style page and the player's Font picker): the Arimo typeface, shaped like Arial (the classic subtitle look)."
+  },
+  "settings.subtitle_style.title": {
+    "value": "Subtitle style",
+    "description": "The Subtitle style page's title and the header of its list panel (drawn in capitals with a back mark): the one page where the position, size, font and color of text subtitles are set over sample pictures. Opened by the Style editor row in Settings and in the player's Subtitles > Style page."
+  },
+  "settings.subtitle_style.editor": {
+    "value": "Style editor",
+    "description": "The button that opens the Subtitle style page, where every caption setting is set over sample pictures (fine steps between the named sizes and positions, aspect-ratio previews): the last row of the player's Subtitles > Style page, and the one row of the Style group on Settings > Audio & subtitles. Short."
+  },
+  "settings.subtitle_style.copy": {
+    "value": "Position, size, font and color of text subtitles, set on one page over sample pictures of several aspect ratios. Picture and styled subtitles keep their own look, though a gray dims them too. Also under Style in the player's Subtitles menu.",
+    "description": "The sentence beside the Subtitle style row (Settings > Audio & Subtitles). 'Picture subtitles' are image-based ones (PGS, VobSub), 'styled' ones are scripts that set their own look (ASS/SSA). No jargon."
   },
   "settings.playback.subtitle_size.small": {
     "value": "Small",
@@ -679,10 +735,6 @@
     "value": "Huge",
     "description": "Subtitle size picker option: the largest client-rendered caption size."
   },
-  "settings.playback.subtitle_position": {
-    "value": "Subtitle position",
-    "description": "Settings, consent or sign-in UI: how high above the bottom edge the client-rendered subtitle caption sits."
-  },
   "settings.playback.subtitle_position.low": {
     "value": "Low",
     "description": "Subtitle position picker option: the caption sits near the bottom edge (the default)."
@@ -694,6 +746,42 @@
   "settings.playback.subtitle_position.high": {
     "value": "High",
     "description": "Subtitle position picker option: the caption sits near the top of the safe area."
+  },
+  "settings.subtitle_style.aspect": {
+    "value": "Aspect",
+    "description": "Subtitle style page: row name (one word if possible) in the Preview section for the sample picture's shape, its aspect ratio (16:9, 2.39:1, 4:3...). Left and Right show the next one."
+  },
+  "settings.subtitle_style.preview": {
+    "value": "Preview",
+    "description": "Subtitle style page: header of the panel's second section, which holds the controls that only change the sample picture (Scene, Aspect) and are never saved. One short word if possible."
+  },
+  "settings.subtitle_style.scene": {
+    "value": "Scene",
+    "description": "Subtitle style page: row name for the sample picture shown behind the sample subtitle (Auto, Day, Night, Dusk, Neutral). Left and Right show the next one."
+  },
+  "settings.subtitle_style.scene.auto": {
+    "value": "Auto",
+    "description": "Subtitle style page, Scene row, the default: the sample pictures shown in turn, each held a few seconds and then faded into the next (agrees with 'scene' where the language has gender)."
+  },
+  "settings.subtitle_style.scene.day": {
+    "value": "Day",
+    "description": "Subtitle style page, Scene row: a sample picture of a mountain lake on a bright sunny day."
+  },
+  "settings.subtitle_style.scene.night": {
+    "value": "Night",
+    "description": "Subtitle style page, Scene row: a sample picture of the same mountain lake at night, under a full moon."
+  },
+  "settings.subtitle_style.scene.dusk": {
+    "value": "Dusk",
+    "description": "Subtitle style page, Scene row: a sample picture of a sunset over a lake."
+  },
+  "settings.subtitle_style.scene.neutral": {
+    "value": "Neutral",
+    "description": "Subtitle style page, Scene row: a plain neutral background drawn by the app instead of a picture (agrees with 'scene' where the language has gender)."
+  },
+  "settings.subtitle_style.sample": {
+    "value": "This is how your subtitles will look.\nMove them to where they read best.",
+    "description": "The two-line sample subtitle drawn over the sample picture in the chosen position, size, font and color. Keep it two short lines (it is drawn at up to twice the normal subtitle size)."
   },
   "settings.playback.hdr_overlay": {
     "value": "HDR overlay brightness",
@@ -770,7 +858,7 @@
     "description": "Settings, consent or sign-in UI: settings.audio.forced_subtitles"
   },
   "settings.playback.force_body": {
-    "value": "Bypasses playback compatibility checks and always uses original quality. Playback may have no sound, display incorrectly, freeze, or crash the app. PlxNative will not automatically switch to compatible playback and may not recover gracefully.\n\nEnable this only if you understand these risks and know how to restart the app and return Direct Play to Auto.",
+    "value": "Bypasses playback compatibility checks and always uses original quality. Playback may have no sound, display incorrectly, freeze, or crash the app. Plyn will not automatically switch to compatible playback and may not recover gracefully.\n\nEnable this only if you understand these risks and know how to restart the app and return Direct Play to Auto.",
     "description": "Settings, consent or sign-in UI: settings.playback.force_body"
   },
   "settings.playback.force_note": {
@@ -806,14 +894,6 @@
   "settings.playback.direct_play.copy": {
     "value": "Auto plays the original file when this television can; otherwise your Plex server converts it. Disabled always converts. Force skips every check: for troubleshooting only.",
     "description": "Explanation under the title of the Direct Play picker. Names its three modes in order: Auto, Disabled and Force (the picker's third option, 'Force Direct Play (advanced)'). While Force is on the Force note replaces it."
-  },
-  "settings.playback.subtitle_size.copy": {
-    "value": "How large subtitle text is. Picture and styled subtitles keep their own size. Also under Style in the player's Subtitles menu.",
-    "description": "Explanation under the title of the Subtitle size picker. Picture subtitles (PGS, VobSub) and styled (ASS/SSA) subtitles carry their own geometry, so the setting does not reach them; the same control is the Size row under Style on the Subtitles tab of the player's track menu."
-  },
-  "settings.playback.subtitle_position.copy": {
-    "value": "How high subtitles sit on the picture. Picture and styled subtitles keep their own position. Also under Style in the player's Subtitles menu.",
-    "description": "Explanation under the title of the Subtitle position picker. Picture subtitles (PGS, VobSub) and styled (ASS/SSA) subtitles carry their own geometry, so the setting does not reach them; the same control is the Position row under Style on the Subtitles tab of the player's track menu."
   },
   "settings.playback.hdr_overlay.copy": {
     "value": "How bright the player's controls and subtitles are during HDR and Dolby Vision, when the TV draws them much brighter. Lower it if they dazzle. 100% leaves them as they are.",
@@ -916,7 +996,7 @@
     "description": "Sub-line under the Default Quality row while Force Direct Play is on. One line, no wrap (about 580px at most in Belarusian): keep it short and say the same thing in every language."
   },
   "settings.audio.selection_off": {
-    "value": "Automatic selection is off. Choosing a language enables it.",
+    "value": "Automatic selection is off. Pick a language to enable it.",
     "description": "Sub-line under the Audio Language row when Plex's automatic audio selection is off. One line, no wrap (about 670px at most): keep it short and say the same thing in every language."
   },
   "settings.audio.retry": {
@@ -1069,7 +1149,7 @@
   },
   "settings.legal.privacy.plaintext_body": {
     "description": "In-app privacy disclosure, aligned with PRIVACY.md.",
-    "value": "For a server you were asked about, PlxNative also keeps whether you allowed an unencrypted connection on your home network, for the Plex account that answered. Only the answer is stored. The permission itself is never stored and ends when a fresh check no longer reaches the same server address, at sign-in or sign-out, at a profile switch unless the new profile reaches that server at the same address, or when the app returns from the background."
+    "value": "For a server you were asked about, Plyn also keeps whether you allowed an unencrypted connection on your home network, for the Plex account that answered. Only the answer is stored. The permission itself is never stored and ends when a fresh check no longer reaches the same server address, at sign-in or sign-out, at a profile switch unless the new profile reaches that server at the same address, or when the app returns from the background."
   },
   "settings.legal.privacy.signin_body": {
     "description": "In-app privacy disclosure, aligned with PRIVACY.md.",
@@ -1256,16 +1336,12 @@
     "description": "Settings > Playback row and page title: the look of the playback controls (the player HUD)."
   },
   "settings.hud.copy": {
-    "value": "Choose how the playback controls look. Packages copied to this TV's HUD folder are listed here.",
+    "value": "Choose how the playback controls look.",
     "description": "Settings > Playback > Player HUD: the line under the page title."
-  },
-  "settings.hud.classic": {
-    "value": "Classic",
-    "description": "Settings > Playback > Player HUD: the name of the built-in HUD."
   },
   "settings.hud.builtin": {
     "value": "Built-in",
-    "description": "Settings > Playback > Player HUD: the trust label of the HUD that ships with the app."
+    "description": "Settings > Playback > Player HUD: the name of the HUD that ships with the app (its row says only this, no trust label under it)."
   },
   "settings.hud.unreviewed": {
     "value": "Unreviewed",
@@ -1283,7 +1359,7 @@
     }
   },
   "settings.hud.newer_format": {
-    "value": "Made for a newer PlxNative",
+    "value": "Made for a newer Plyn",
     "description": "Settings > Playback > Player HUD: a package in a format this app version cannot read yet."
   },
   "settings.hud.older_format": {
@@ -1433,6 +1509,192 @@
     "value": "Saving",
     "description": "Local playback diagnostics save in progress."
   },
+  "settings.packet_probe.title": {
+    "value": "Packet player test",
+    "translate": false,
+    "description": "Settings > Diagnostics row on Samsung TVs only: runs a built-in check of the TV's video packet player with clips shipped in the app and writes the results to the diagnostic log. A support tool; shown in English."
+  },
+  "settings.packet_probe.idle": {
+    "value": "Not run",
+    "translate": false,
+    "description": "Value of the packet player test row before it has run. Shown in English."
+  },
+  "settings.packet_probe.running": {
+    "value": "Running",
+    "translate": false,
+    "description": "Value of the packet player test row while it runs (about a minute). Shown in English."
+  },
+  "settings.packet_probe.result": {
+    "value": "{pass} passed, {fail} failed",
+    "translate": false,
+    "description": "Value of the packet player test row after a run: how many checks passed and failed. Shown in English.",
+    "args": {
+      "fail": "i64",
+      "pass": "i64"
+    }
+  },
+  "settings.packet_probe.refused": {
+    "value": "Busy",
+    "translate": false,
+    "description": "Value of the packet player test row when it could not start because a video is open. Shown in English."
+  },
+  "settings.hud.browse": {
+    "value": "Browse HUDs",
+    "description": "Player HUD gallery: browse"
+  },
+  "settings.hud.gallery": {
+    "value": "HUD gallery",
+    "description": "Player HUD gallery: gallery"
+  },
+  "settings.hud.gallery_copy": {
+    "value": "Find a look for your playback controls.",
+    "description": "Player HUD gallery: gallery copy"
+  },
+  "settings.hud.preview": {
+    "value": "Preview",
+    "description": "Player HUD gallery: preview"
+  },
+  "settings.hud.use": {
+    "value": "Use HUD",
+    "description": "Player HUD gallery: use"
+  },
+  "settings.hud.about": {
+    "value": "About this HUD",
+    "description": "Player HUD gallery: about"
+  },
+  "settings.hud.loading": {
+    "value": "Loading HUDs…",
+    "description": "Player HUD gallery: loading"
+  },
+  "settings.hud.empty": {
+    "value": "No HUDs are available for this app and language.",
+    "description": "Player HUD gallery: empty"
+  },
+  "settings.hud.gallery_install_question": {
+    "value": "Install this HUD?",
+    "description": "Player HUD gallery: gallery install question"
+  },
+  "settings.hud.gallery_install_body": {
+    "value": "Your current HUD will stay selected.",
+    "description": "Player HUD gallery: gallery install body"
+  },
+  "settings.hud.revoked": {
+    "value": "This HUD was withdrawn.",
+    "description": "Player HUD gallery: revoked"
+  },
+  "settings.hud.update": {
+    "value": "Update",
+    "description": "Player HUD gallery: update"
+  },
+  "settings.hud.cached": {
+    "value": "Catalog checked: {date}",
+    "description": "Player HUD gallery: cached",
+    "args": {
+      "date": "str"
+    }
+  },
+  "settings.hud.author": {
+    "value": "Creator",
+    "description": "Player HUD gallery: author"
+  },
+  "settings.hud.version": {
+    "value": "Version",
+    "description": "Player HUD gallery: version"
+  },
+  "settings.hud.license": {
+    "value": "License",
+    "description": "Player HUD gallery: license"
+  },
+  "settings.hud.download": {
+    "value": "Download size",
+    "description": "Player HUD gallery: download"
+  },
+  "settings.hud.compact": {
+    "value": "Compact",
+    "description": "Player HUD gallery: compact"
+  },
+  "settings.hud.expanded": {
+    "value": "Chapters & info",
+    "description": "Player HUD gallery: expanded"
+  },
+  "settings.hud.up_next": {
+    "value": "Up Next",
+    "description": "Player HUD gallery: up next"
+  },
+  "settings.hud.unavailable": {
+    "value": "This HUD is no longer available in the catalog.",
+    "description": "A catalog refresh removed the package a detail view was showing. Its preview remains viewable; installation is disabled."
+  },
+  "settings.hud.unavailable_value": {
+    "value": "Unavailable",
+    "description": "Player HUD gallery: the value of a disabled Install row when the catalog no longer lists the package (its sentence is settings.hud.unavailable)."
+  },
+  "settings.hud.catalog_cached": {
+    "value": "Couldn't refresh HUDs. Showing the saved catalog.",
+    "description": "Gallery index-refresh failure; does not claim the device is disconnected and does not disable explicit package downloads."
+  },
+  "settings.hud.catalog_unavailable": {
+    "value": "Couldn't load HUDs. Try again later.",
+    "description": "Gallery index-refresh failure; does not claim the device is disconnected and does not disable explicit package downloads."
+  },
+  "settings.hud.remove_named": {
+    "value": "Remove {name}",
+    "description": "Settings > Playback > Player HUD: the label of an installed package's removal row; {name} is the package's own name (draft copy).",
+    "args": {
+      "name": "str"
+    }
+  },
+  "settings.hud.remove_detail": {
+    "value": "Deletes this HUD from the television. If it was in use, the built-in HUD is used instead.",
+    "description": "Settings > Playback > Player HUD: the sentence beside a removal row while it has focus (draft copy)."
+  },
+  "settings.hud.withdrawn_detail": {
+    "value": "The author withdrew this HUD, so it can't be used. Choose another HUD, or remove this one.",
+    "description": "Settings > Playback > Player HUD: beside a withdrawn HUD's row while it has focus: why it cannot be used and what to do."
+  },
+  "settings.hud.unfit_detail": {
+    "value": "This HUD doesn't fit in {language}, so the built-in HUD is shown instead. Choose another HUD, or switch to a language it fits.",
+    "description": "Settings > Playback > Player HUD: beside a HUD that does not fit the current language while its row has focus. {language} is the language's own name.",
+    "args": {
+      "language": "str"
+    }
+  },
+  "settings.hud.newer_detail": {
+    "value": "This HUD was made for a newer Plyn. Update the app to use it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD made for a newer app while its row has focus."
+  },
+  "settings.hud.older_detail": {
+    "value": "This HUD uses a format this version no longer reads. Look for an updated version of it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD in a format this version no longer reads while its row has focus."
+  },
+  "settings.hud.app_range_detail": {
+    "value": "The author says this HUD doesn't run on this version of Plyn. Look for a version made for it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD that says it does not run on this app version while its row has focus."
+  },
+  "settings.hud.file_detail": {
+    "value": "This file can't be installed. Replace it in the HUD folder with a valid HUD package, or delete it.",
+    "description": "Settings > Playback > Player HUD: beside a file in the HUD folder that cannot be installed while its row has focus."
+  },
+  "settings.hud.preview_detail": {
+    "value": "See how this HUD looks while you watch.",
+    "description": "Player HUD gallery: the sentence beside the Preview row while it has focus."
+  },
+  "settings.hud.use_detail": {
+    "value": "Use this HUD for the playback controls.",
+    "description": "Player HUD gallery: the sentence beside the Use HUD row while it has focus."
+  },
+  "settings.hud.install_detail": {
+    "value": "Download this HUD to the television. Your current HUD stays selected.",
+    "description": "Player HUD gallery: the sentence beside the Install row while it has focus."
+  },
+  "settings.hud.update_detail": {
+    "value": "Download the newer version of this HUD. It replaces the one installed.",
+    "description": "Player HUD gallery: the sentence beside the Update row while it has focus."
+  },
+  "settings.hud.about_detail": {
+    "value": "Who made this HUD, its version, license and download size.",
+    "description": "Player HUD gallery: the sentence beside the About this HUD row while it has focus."
+  },
   "settings.playback.intro_skip": {
     "value": "Skip intros",
     "description": "Playback marker skipping preference or cancellation action."
@@ -1456,5 +1718,49 @@
   "settings.playback.credits_skip.copy": {
     "value": "Disabled hides Skip Credits. Manual keeps the current credit controls. Automatic skips after five seconds unless you choose Watch Credits. Next episode settings still control what plays next; their Up Next countdown is independent.",
     "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.support.section": {
+    "value": "Support",
+    "description": "Settings root group: privacy, diagnostics, legal notices and About."
+  },
+  "settings.diagnostics.detail": {
+    "value": "Record playback diagnostics and save a log for support.",
+    "description": "Settings root: the sentence beside the Diagnostics row."
+  },
+  "settings.libraries.more": {
+    "value": "Libraries you leave out stay on your Plex server and on your other devices.",
+    "description": "Settings root: second sentence beside Favorite libraries (proposed copy)."
+  },
+  "settings.playback.group_video": {
+    "value": "Video",
+    "description": "Header of the first group on the Video & playback page: default quality, Direct Play, Dolby Vision. One word."
+  },
+  "settings.playback.group_player": {
+    "value": "Player",
+    "description": "Header of the second group on the Video & playback page: the in-player settings (skip interval, D-pad seeking, HDR overlay, intro and credits skip, Player HUD). One word."
+  },
+  "settings.playback.group_up_next": {
+    "value": "Up next",
+    "description": "Header of the third group on the Video & playback page: what happens after an episode (next episode, Continue Watching). Short phrase."
+  },
+  "settings.audio.group_audio": {
+    "value": "Audio",
+    "description": "Header of the first group on the Audio & subtitles page: the preferred audio language. One word."
+  },
+  "settings.audio.group_subtitles": {
+    "value": "Subtitles",
+    "description": "Header of the second group on the Audio & subtitles page: subtitles mode, language and forced subtitles. One word."
+  },
+  "settings.audio.group_style": {
+    "value": "Style",
+    "description": "Header of the third group on the Audio & subtitles page, over its one row, Style editor: how subtitles look. The same word as Style in the player's Subtitles menu. One short word."
+  },
+  "settings.playback.overridden_value": {
+    "value": "Overridden",
+    "description": "Trailing value of the Default quality row while Force Direct Play is on: the choice is overridden. One short word."
+  },
+  "settings.audio.page_copy": {
+    "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
+    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Style group belongs to each profile. Two sentences."
   }
 }

@@ -22,6 +22,7 @@
 //! is only made while that accounting can be seen (`placeholder::accounting_visible`) — but no
 //! cross-fade has been built on it. The swap is a cut, but nothing around it MOVES, which is the
 //! part that used to read as a glitch.
+use crate::art_fit::InkBox;
 use crate::label::HAlign;
 use crate::text_view::TextView;
 use plx_machine::machine::Measure;
@@ -29,14 +30,22 @@ use crate::{theme, Painter, Rect};
 use std::os::raw::c_int;
 
 /// Which presence rung a logo is drawn at. Both HEROES share one rung — the "mutual logic for logo
-/// size for all hero" directive — and the pinned compact title is the only other one. A new site
-/// picks a rung; it does not invent bounds.
+/// size for all hero" directive — and every other site has a rung of its own: the pinned compact
+/// title, a Continue Watching deck card, a Live TV channel plate; [`LogoRung::Custom`] is the
+/// interpolated one. A new site picks a rung; it does not invent bounds.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum LogoRung {
     /// The full-bleed hero title band — home's sliding column and the detail page's title block.
     Hero,
     /// The detail page's pinned compact title, the strip the hero scrolls up into.
     Compact,
+    /// A Continue Watching deck card's logo (420x236): baked into the card's composite
+    /// (`card_art::compose`) and, when there is no logo, its title in type (`title_text`).
+    Card,
+    /// A Live TV channel's logo on its 250x140 plate (`widgets::channel_tile`): drawn contained in a
+    /// 218 x 84 slot centred on the plate, and, when the channel has no logo, its name in type there.
+    /// The only rung sized by the logo's INK ([`fit_ink`]); the others are sized by the texture.
+    Channel,
     /// A continuous point between two named rungs, at `t` (0 = the first, 1 = the second) — never
     /// authored as a constant, always the live output of [`LogoRung::lerp`] driven by a spring or
     /// other per-frame progress value (the detail hero's trailer-preview logo, shrinking from
@@ -49,6 +58,8 @@ pub enum LogoRung {
         w_max: f32,
         h_max: f32,
         fallback_sz: c_int,
+        /// [`LogoRung::descent_share`] at this point.
+        descent_share: f32,
     },
 }
 
@@ -71,7 +82,21 @@ impl LogoRung {
                 theme::logo::COMPACT_W_MAX,
                 theme::size::TITLE,
             ),
-            LogoRung::Custom { area, band_h, h_max, w_max, fallback_sz } => (area, band_h, h_max, w_max, fallback_sz),
+            LogoRung::Card => (
+                theme::logo::CARD_AREA,
+                theme::logo::CARD_BAND_H,
+                theme::logo::CARD_H_MAX,
+                theme::logo::CARD_W_MAX,
+                theme::size::HEADLINE,
+            ),
+            LogoRung::Channel => (
+                theme::logo::CHANNEL_AREA,
+                theme::logo::CHANNEL_H_MAX,
+                theme::logo::CHANNEL_H_MAX,
+                theme::logo::CHANNEL_W_MAX,
+                theme::size::LABEL,
+            ),
+            LogoRung::Custom { area, band_h, h_max, w_max, fallback_sz, .. } => (area, band_h, h_max, w_max, fallback_sz),
         }
     }
 
@@ -92,8 +117,33 @@ impl LogoRung {
             w_max: lerp(a_wmax, b_wmax),
             h_max: lerp(a_max, b_max),
             fallback_sz: lerp(a_sz as f32, b_sz as f32).round() as c_int,
+            descent_share: lerp(a.descent_share(), b.descent_share()),
         }
     }
+
+    /// How much of the face's descent a TYPED title at this rung stands above the band's foot, 0..=1.
+    /// A logo's painted box ends on the foot; type's last BASELINE used to, so its descenders hung
+    /// below the foot into the gap to the metadata, and the same ladder read tight under a title in
+    /// type and loose under a logo. The full-bleed hero rung (Home's, Detail's and the catalog's
+    /// share it) stands type's DESCENDERS on the foot (1.0): one rule, one gap
+    /// (`theme::hero::HOME_TITLE_GAP`). The compact strip and the deck card are tuned boxes of their
+    /// own (a baked composite, a pinned one-line header) and keep the baseline there (0.0).
+    fn descent_share(self) -> f32 {
+        match self {
+            LogoRung::Hero => 1.0,
+            LogoRung::Compact | LogoRung::Card | LogoRung::Channel => 0.0,
+            LogoRung::Custom { descent_share, .. } => descent_share,
+        }
+    }
+}
+
+/// How far a title in type at `rung` stands above the band's foot, in px: the face's descent
+/// ([`plx_gfx::text::FONT_DESCENT_EM`], whole px as the line box rounds it) times the rung's
+/// [`LogoRung::descent_share`]. The one number [`HeroLogo::draw`], [`HeroLogo::painted`] and
+/// [`draw_title`] anchor their run with.
+fn type_lift(rung: LogoRung) -> f32 {
+    let (_, _, _, _, sz) = rung.bounds();
+    (plx_gfx::text::FONT_DESCENT_EM * sz as f32).round() * rung.descent_share()
 }
 
 /// The LAYOUT height of a logo's title band — constant, independent of the source
@@ -122,9 +172,43 @@ pub fn fit(rung: LogoRung, src_w: f32, src_h: f32, col_w: f32) -> (f32, f32) {
     (w * scale, h * scale)
 }
 
-/// Bottom-anchor a `w`×`h` logo in `band`: its BOTTOM EDGE lands on the band's bottom edge — the
-/// same line the text fallback puts its BASELINE on, because a logo's bottom edge and a baseline are
-/// the same optical line. Overflow is upward and is paint, never layout.
+/// **The DRAWN quad of a logo texture and the texture window that draws it, sized by its INK.** A logo
+/// is often delivered on a canvas far larger than its mark (a resizer's `fit=contain` pads it to the
+/// requested box with clear texels), and [`fit`] on the canvas sizes the padding as if it were ink, so
+/// the mark comes out small: a 5:1 wordmark at three quarters of a 16:9 canvas's width drew ~100 px wide
+/// on the Live TV channel plate. With the picture's [`InkBox`] (its request asked:
+/// [`crate::art_fit::Derive::INK`]) the size is [`fit`] of the BOX, so the mark is the size the rung says.
+/// Without one (the request never asked) it is [`fit`] of the whole texture and the whole texture, as before.
+///
+/// The window is the box grown by up to [`INK_FEATHER`] texels on every side (fewer where the texture ends,
+/// the same on all four so the mark stays centred), and the quad by as many pixels: the box is cut where alpha
+/// falls under a visibility threshold, and a soft glow or an anti-aliased edge would otherwise end on a hard
+/// line. The mark itself is the size [`fit`] gave; the margin is clear texels beside it.
+///
+/// **No texel is drawn larger than [`theme::logo::INK_UPSCALE`] pixels**: a 1 x 1 box would otherwise fill the
+/// slot with one smeared texel. The cap shrinks the drawn size (and keeps its aspect), never grows it.
+pub fn fit_ink(rung: LogoRung, tex_w: f32, tex_h: f32, ink: Option<InkBox>, col_w: f32) -> ((f32, f32), [f32; 4]) {
+    let (src_w, src_h) = ink.map_or((tex_w, tex_h), |b| (b.w as f32, b.h as f32));
+    let (w, h) = fit(rung, src_w, src_h, col_w);
+    let cap = (theme::logo::INK_UPSCALE * src_w / w).min(theme::logo::INK_UPSCALE * src_h / h).min(1.0);
+    let (w, h) = (w * cap, h * cap);
+    let Some(b) = ink else { return ((w, h), plx_gfx::gfx::UV_FULL) };
+    if tex_w <= 0.0 || tex_h <= 0.0 || b.w == 0 || b.h == 0 {
+        return ((w, h), plx_gfx::gfx::UV_FULL);
+    }
+    let (x, y, bw, bh) = (b.x as f32, b.y as f32, b.w as f32, b.h as f32);
+    let g = INK_FEATHER.min(x).min(y).min(tex_w - (x + bw)).min(tex_h - (y + bh)).max(0.0).floor();
+    let (kx, ky) = (w / bw, h / bh);
+    ((w + 2.0 * g * kx, h + 2.0 * g * ky), [(x - g) / tex_w, (y - g) / tex_h, (bw + 2.0 * g) / tex_w, (bh + 2.0 * g) / tex_h])
+}
+
+/// The texels [`fit_ink`] grows an ink box's window by on each side, where the texture has them.
+const INK_FEATHER: f32 = 2.0;
+
+/// Bottom-anchor a `w`×`h` logo in `band`: its BOTTOM EDGE lands on the band's bottom edge. The text
+/// fallback's painted box (descenders included) ends on the same line on the Hero rung, with its
+/// baseline `type_lift` above it; on Compact and Card the baseline itself is on the foot, because a
+/// logo's bottom edge and a baseline are the same optical line. Overflow is upward and is paint, never layout.
 pub fn place(band: Rect, w: f32, h: f32, align: HAlign) -> Rect {
     let x = match align {
         HAlign::Left | HAlign::Start => band.x,
@@ -134,15 +218,50 @@ pub fn place(band: Rect, w: f32, h: f32, align: HAlign) -> Rect {
     Rect::new(x, band.y + band.h - h, w, h)
 }
 
+/// The title in type at `rung`: the run a band draws when its logo is absent, ink
+/// [`theme::TEXT_PRIMARY`]. THE one place the text fallback's size, weight, leading and line count
+/// are decided, so [`HeroLogo::draw`] and a deck card that never draws a live logo (`Card`'s Type
+/// rung, `card_art::needs_type_title`) cannot set the same title two ways. The caller adds the
+/// alignment and the measure (`.h(..)`, `.with_measure(..)`) and places it, bottom-anchored.
+pub fn title_text(rung: LogoRung, title: &str) -> TextView<'_> {
+    title_text_inked(rung, title, theme::hero::INK_PRIMARY)
+}
+
+/// [`title_text`] in another ink — the placeholder accounting's sentinel ink in [`HeroLogo::draw`].
+fn title_text_inked(rung: LogoRung, title: &str, ink: [f32; 4]) -> TextView<'_> {
+    let (_, _, _, _, sz) = rung.bounds();
+    let lines = if sz > theme::size::TITLE { theme::hero::TITLE_LINES } else { 1 };
+    TextView::new(title, sz, ink)
+        .bold().leading(sz as f32 * theme::hero::TITLE_LEAD / theme::size::DISPLAY as f32).max_lines(lines)
+}
+
+/// The height the title run `tv` paints at in a column `band_w` wide: its measured height less the
+/// leading under its last line, plus the cap band, so the run's LAST BASELINE is what a bottom
+/// anchor lands on (before [`type_lift`] raises it on the Hero rung). Shared by [`HeroLogo::draw`]'s fallback and [`draw_title`].
+fn title_paint_h(tv: &TextView<'_>, rung: LogoRung, band_w: f32, measure: &dyn Measure) -> f32 {
+    let (_, _, _, _, sz) = rung.bounds();
+    tv.measure_h(band_w) - (sz as f32 * theme::hero::TITLE_LEAD / theme::size::DISPLAY as f32) + measure.cap_h(sz)
+}
+
+/// **Draw a title in type in the slot a logo of `rung` would stand in** (`band`: its column, with
+/// `band.y + band.h` the anchor line: the run's painted box ends there on the Hero rung (its last baseline
+/// `type_lift` above), and its last baseline lands there on Compact and Card), at `align`. It is the
+/// fallback of [`HeroLogo::draw`] and NOTHING else: no logo texture is looked up, so it is what a
+/// Continue Watching card draws when neither Plex's cover nor our composite exists (`Card`'s Type
+/// rung, `card_art::needs_type_title`), where a live logo must never go up.
+pub fn draw_title(p: Painter, rung: LogoRung, title: &str, band: Rect, align: HAlign, measure: &dyn Measure) {
+    let tv = title_text(rung, title).h(align.resolve(title)).with_measure(measure);
+    let h = title_paint_h(&tv, rung, band.w, measure);
+    tv.draw(p, Rect::new(band.x, band.y + band.h - type_lift(rung) - h, band.w, h));
+}
+
 /// The title band itself: the item's clearLogo if it has resolved, else its title as text. Owning
 /// both halves here is what makes the swap consistent across the three sites — and is why the two
 /// fallbacks that used to paint an unbounded run now elide like home's always did.
 pub struct HeroLogo<'a> {
-    rk: &'a str,
-    /// The raw id of the server `rk` is a key on. A clearLogo is fetched through the image
-    /// transcoder of the server that holds the item, and `rk` names an item on that machine alone —
-    /// resolving it against whichever server is current drew no logo at all for a borrowed hero,
-    /// which is how this was reported ("detail page does not show logo image").
+    logo: &'a str,
+    /// The raw id of the server that holds the logo. The same source path can name different
+    /// images on different servers.
     sid: u16,
     title: &'a str,
     rung: LogoRung,
@@ -150,12 +269,11 @@ pub struct HeroLogo<'a> {
 }
 
 impl<'a> HeroLogo<'a> {
-    /// `rk` is the ratingKey whose clearLogo to draw — for an episode hero that is the SHOW's
-    /// (episodes have no clearLogo asset; keying to the episode 404s straight into a text fallback
-    /// of the wrong title). `title` is the run drawn when there is no logo.
-    pub fn new(sid: u16, rk: &'a str, title: &'a str, rung: LogoRung) -> Self {
+    /// `logo` is a stamped clearLogo path or a legacy rating key on `sid`. An empty source
+    /// draws `title` directly. An episode hero can name its show's logo.
+    pub fn new(sid: u16, logo: &'a str, title: &'a str, rung: LogoRung) -> Self {
         Self {
-            rk,
+            logo,
             sid,
             title,
             rung,
@@ -169,6 +287,25 @@ impl<'a> HeroLogo<'a> {
         self
     }
 
+    /// **The rect [`draw`](Self::draw) paints in `band`**: the logo art's own box where it has
+    /// resolved, else the title's text run bottom-anchored on the band and as wide as its widest
+    /// line ([`TextView::ink_span`]), not the column the run was wrapped into. The hero shade stands
+    /// behind exactly this ([`crate::hero_shade`]), so a screen asks the logo what it is painting
+    /// rather than guessing from the band, and it moves with the logo.
+    pub fn painted(&self, band: Rect, measure: &dyn Measure) -> Rect {
+        let align = self.align.resolve(self.title);
+        if let Some((_, sw, sh)) = crate::tex::logo_src(self.sid, self.logo) {
+            let (w, h) = fit(self.rung, sw, sh, band.w);
+            return place(band, w, h, align);
+        }
+        let fallback = title_text(self.rung, self.title).h(align).with_measure(measure);
+        let h = title_paint_h(&fallback, self.rung, band.w, measure);
+        let (left, right) = fallback.ink_span(band);
+        // the box includes the descenders, so it ends on the foot exactly as a logo's does
+        let lift = type_lift(self.rung);
+        Rect::new(left, band.y + band.h - lift - h, right - left, h + lift)
+    }
+
     /// Draw into `band` — `band.w` is the column the logo is contained to, `band.y + band.h` the
     /// anchor line, and `band.h` should be [`band_h`] of the same rung. Ink is [`theme::TEXT_PRIMARY`]
     /// for both the logo tint and the fallback text (the value all three sites passed already).
@@ -177,24 +314,17 @@ impl<'a> HeroLogo<'a> {
         // Resolve the fallback before consulting the asynchronous texture cache. A recording and
         // its replay need the same measurement census even when the logo happened to be resident
         // in only one run; texture residency is paint state, not logical replay state.
-        let (_, _, _, _, sz) = self.rung.bounds();
         let align = self.align.resolve(self.title);
-        let lines = if sz > theme::size::TITLE { theme::hero::TITLE_LINES } else { 1 };
-        let fallback = TextView::new(self.title, sz, theme::TEXT_PRIMARY)
-            .bold().leading(sz as f32 * theme::hero::TITLE_LEAD / theme::size::DISPLAY as f32).max_lines(lines).h(align).with_measure(measure);
-        let fallback_h = fallback.measure_h(band.w)
-            - (sz as f32 * theme::hero::TITLE_LEAD / theme::size::DISPLAY as f32) + measure.cap_h(sz);
-        // The hero draws the item the shelf under it has focused, and that shelf is the server
-        // being browsed — so its clearLogo is asked of the current server. An item that came from
-        // somewhere else (a merged Continue Watching row) names its own, once items carry one.
-        if let Some((tex, sw, sh)) = crate::tex::logo_src(self.sid, self.rk) {
+        let fallback = title_text(self.rung, self.title).h(align).with_measure(measure);
+        let fallback_h = title_paint_h(&fallback, self.rung, band.w, measure);
+        if let Some((tex, sw, sh)) = crate::tex::logo_src(self.sid, self.logo) {
             let (w, h) = fit(self.rung, sw, sh, band.w);
             // NOT pixel-snapped: a logo is SCALED content, and the crispness contract snaps
             // 1:1-texel content only (see the note above `theme.rs`'s size ladder).
-            p.tex(tex, place(band, w, h, align), 0.0, theme::TEXT_PRIMARY);
+            p.tex(tex, place(band, w, h, align), 0.0, theme::hero::INK_PRIMARY);
             return;
         }
-        // An item with a ratingKey whose logo has not resolved draws its title as text, and that is
+        // An item with a logo source that has not resolved draws its title as text, and that is
         // a WAIT only while the logo can still arrive: counted (and sentinel-inked) then. A logo the
         // store has settled as a miss (the 404 of an item with no clearLogo) will never come, so
         // the text is the answer: not counted, but reported as an absence so a driver whose
@@ -205,17 +335,16 @@ impl<'a> HeroLogo<'a> {
         // a real library most items have no clearLogo, so this branch runs every frame. Its answer
         // only picks between the two accounting calls below (and, in the sentinel build, the ink):
         // when nothing can see them, neither call records and both draw TEXT_PRIMARY, so skip it.
-        let (p, ink) = if self.rk.is_empty() || !crate::placeholder::accounting_visible() {
-            (p, theme::TEXT_PRIMARY)
-        } else if crate::tex::logo_failed(self.sid, self.rk) {
-            crate::placeholder::note_absent(p, crate::placeholder::Reason::HeroLogoAbsent, self.rk);
-            (p, theme::TEXT_PRIMARY)
+        let (p, ink) = if self.logo.is_empty() || !crate::placeholder::accounting_visible() {
+            (p, theme::hero::INK_PRIMARY)
+        } else if crate::tex::logo_failed(self.sid, self.logo) {
+            crate::placeholder::note_absent(p, crate::placeholder::Reason::HeroLogoAbsent, self.logo);
+            (p, theme::hero::INK_PRIMARY)
         } else {
-            crate::placeholder::ink(p, crate::placeholder::Reason::HeroLogoText, self.rk, theme::TEXT_PRIMARY)
+            crate::placeholder::ink(p, crate::placeholder::Reason::HeroLogoText, self.logo, theme::hero::INK_PRIMARY)
         };
-        TextView::new(self.title, sz, ink).bold().leading(sz as f32 * theme::hero::TITLE_LEAD / theme::size::DISPLAY as f32)
-            .max_lines(lines).h(align).with_measure(measure)
-            .draw(p, Rect::new(band.x, band.y + band.h - fallback_h, band.w, fallback_h));
+        title_text_inked(self.rung, self.title, ink).h(align).with_measure(measure)
+            .draw(p, Rect::new(band.x, band.y + band.h - type_lift(self.rung) - fallback_h, band.w, fallback_h));
     }
 }
 
@@ -230,7 +359,7 @@ mod tests {
         assert!(h < band_h(LogoRung::Hero), "paint must be free to be shorter than the title band");
         assert!(w * h <= 60_000.0 + 0.01, "the height floor must not inflate the area");
     }
-    use LogoRung::{Compact, Hero};
+    use LogoRung::{Card, Compact, Hero};
 
     // `fit`/`place`/`band_h` are pure f32 arithmetic over their arguments — no GL, no SDL_ttf, no
     // crate globals — so unlike the catalog-backed Home tests these are ordinary parallel ones, needing
@@ -285,7 +414,7 @@ mod tests {
     /// the mark — which no visual review would reliably catch on an unfamiliar logo.
     #[test]
     fn nothing_overflows_its_column_or_its_ceiling_and_aspect_is_preserved() {
-        for rung in [Hero, Compact] {
+        for rung in [Hero, Compact, Card] {
             let (_, _, h_max, w_max, _) = rung.bounds();
             for a in [
                 0.25f32, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 20.0,
@@ -465,6 +594,59 @@ mod tests {
         assert_eq!(above, at_1, "t>1 must clamp to t=1");
     }
 
+    /// The card rung's slot is its own height ceiling, and its logo is the constant-area rule's.
+    #[test]
+    fn the_card_rung_is_a_constant_area_inside_its_slot() {
+        assert_eq!(band_h(Card), theme::logo::CARD_H_MAX);
+        let (w, h) = fit(Card, 1500.0, 300.0, 420.0);
+        assert!((w * h - theme::logo::CARD_AREA).abs() < 0.02, "{w}x{h}");
+        assert!(h <= band_h(Card), "an ordinary wordmark sits inside the slot");
+        assert_eq!(fit(Card, 100.0, 100.0, 420.0), (theme::logo::CARD_H_MAX, theme::logo::CARD_H_MAX), "a square clamps at the ceiling");
+    }
+
+    /// The deck card's Type rung sets its title with `title_text`; it must be, run for run, what
+    /// `HeroLogo::draw` falls back to, at every rung that has a fallback.
+    #[test]
+    fn title_text_is_what_the_hero_logo_falls_back_to() {
+        install_store(true);
+        let measure = crate::fixture::FixtureMeasure;
+        for rung in [Hero, Compact, Card] {
+            for title in ["A Title", "The Unbearably Long Name of the Last House at the Edge of the World"] {
+                let band = Rect::new(96.0, 446.0, 400.0, band_h(rung));
+                let drawn = crate::draw_census::capture_runs(|| {
+                    HeroLogo::new(0, "", title, rung).draw(Painter::recording(), band, &measure);
+                });
+                let tv = title_text(rung, title).h(HAlign::Left.resolve(title)).with_measure(&measure);
+                let (_, _, _, _, sz) = rung.bounds();
+                let h = tv.measure_h(band.w) - tv.line_h() + measure.cap_h(sz);
+                let direct = crate::draw_census::capture_runs(|| {
+                    tv.draw(Painter::recording(), Rect::new(band.x, band.y + band.h - type_lift(rung) - h, band.w, h));
+                });
+                assert!(!drawn.is_empty(), "{rung:?}: nothing drawn");
+                assert_eq!(drawn, direct, "{rung:?} {title}");
+            }
+        }
+    }
+
+    /// `draw_title` is the hero logo's text fallback, run for run, and it looks no logo up.
+    #[test]
+    fn draw_title_is_the_fallback_and_never_a_logo() {
+        install_store(false);
+        let measure = crate::fixture::FixtureMeasure;
+        for rung in [Hero, Compact, Card] {
+            let band = Rect::new(96.0, 446.0, 400.0, band_h(rung));
+            let drawn = |f: &dyn Fn()| crate::draw_census::capture_runs(f);
+            let fallback = drawn(&|| HeroLogo::new(0, "", "A Title", rung).draw(Painter::recording(), band, &measure));
+            let title = drawn(&|| draw_title(Painter::recording(), rung, "A Title", band, HAlign::Left, &measure));
+            assert!(!title.is_empty(), "{rung:?}: nothing drawn");
+            assert_eq!(title, fallback, "{rung:?}");
+        }
+        let band = Rect::new(0.0, 0.0, 400.0, band_h(Card));
+        let runs = crate::draw_census::capture_runs(|| draw_title(Painter::recording(), Card, "A Title", band, HAlign::Center, &measure));
+        assert_eq!(runs.len(), 1, "one title");
+        assert_eq!(runs[0].text, "A Title");
+    }
+
     // ---- the placeholder count of the text fallback -------------------------------------------
 
     /// A clearLogo source with one scripted answer: never resident (`logo` is `None`), and
@@ -476,10 +658,10 @@ mod tests {
         peeks: &'static std::cell::Cell<u32>,
     }
     impl crate::tex::Source for LogoStore {
-        fn probe(&self, _: u16, _: &str, _: i32, _: i32, _: bool) -> Option<plx_machine::machine::PosterKey> {
+        fn probe(&self, _: u16, _: &str, _: i32, _: i32, _: bool, _: Option<crate::art_fit::Derive>) -> Option<plx_machine::machine::PosterKey> {
             None
         }
-        fn warm(&self, _: u16, _: &str, _: i32, _: i32, _: bool) -> crate::tex::Warm {
+        fn warm(&self, _: u16, _: &str, _: i32, _: i32, _: bool, _: Option<crate::art_fit::Derive>) -> crate::tex::Warm {
             crate::tex::Warm::Known
         }
         fn logo(&self, _: u16, _: &str) -> Option<plx_machine::machine::PosterKey> {
@@ -555,6 +737,67 @@ mod tests {
         assert!(runs[1].at.y > runs[0].at.y);
     }
 
+    /// **A typed title is painted as wide as its widest line**, not as wide as the column it wraps
+    /// into: the shade stands behind this rect, and a column-wide one would be a slab. It starts where
+    /// the title's alignment starts it, and a title that wraps still fits its column.
+    #[test]
+    fn a_typed_title_is_painted_as_wide_as_its_widest_line() {
+        use plx_machine::machine::Measure;
+        install_store(true);
+        let m = crate::fixture::FixtureMeasure;
+        let band = Rect::new(96.0, 446.0, theme::hero::TEXT_W, band_h(Hero));
+        let (_, _, _, _, sz) = Hero.bounds();
+        let width = m.width_str("Hollow Coast", sz, true);
+        assert!(width < band.w * 0.8, "the premise: this title is well inside its column ({width})");
+        let left = HeroLogo::new(0, "", "Hollow Coast", Hero).painted(band, &m);
+        assert_eq!((left.x, left.w), (band.x, width), "left-aligned: from the column edge, its own width");
+        let right = HeroLogo::new(0, "", "Hollow Coast", Hero).align(HAlign::Right).painted(band, &m);
+        assert_eq!((right.w, right.x + right.w), (width, band.x + band.w), "right-aligned: ending at the column's edge");
+        assert_eq!((left.y, left.h), (right.y, right.h), "the alignment moves it sideways only");
+        let long = HeroLogo::new(0, "", "The Unbearably Long Name of the Last House at the Edge of the World", Hero)
+            .painted(band, &m);
+        assert!(long.x >= band.x && long.x + long.w <= band.x + band.w + 0.01, "a wrapped title stays in its column: {long:?}");
+        assert!(long.h > left.h, "…and is taller than the one-line title");
+    }
+
+    /// **A hero title in type stands where a logo's box does**: its painted box, descenders
+    /// included, ends on the band's foot, so the gap to the metadata under it is the ladder's one
+    /// `HOME_TITLE_GAP` whether the title is art or type. A logo's box already ends on the foot
+    /// ([`place`]); type used to stand its BASELINE there, so its descenders (and, on a title with
+    /// none, the glyph feet) hung into the gap and read as sitting on the line below.
+    #[test]
+    fn a_hero_title_in_type_ends_its_painted_box_on_the_foot_like_a_logo() {
+        use plx_machine::machine::Measure;
+        install_store(true);
+        let m = crate::fixture::FixtureMeasure;
+        let band = Rect::new(96.0, 446.0, theme::hero::TEXT_W, band_h(Hero));
+        let foot = band.y + band.h;
+        let (_, _, _, _, sz) = Hero.bounds();
+        // the logo case: its box ends on the foot
+        let logo = place(band, 400.0, 90.0, HAlign::Left);
+        assert_eq!(logo.y + logo.h, foot);
+        for title in ["Backrooms", "Hollow Coast"] {
+            let painted = HeroLogo::new(0, "", title, Hero).painted(band, &m);
+            assert_eq!(painted.y + painted.h, foot, "{title}: the painted box ends on the foot");
+            let drawn = crate::draw_census::capture_runs(|| {
+                HeroLogo::new(0, "", title, Hero).draw(Painter::recording(), band, &m);
+            });
+            // the run's anchor, were its baseline (not its descenders) on the foot
+            let tv = title_text(Hero, title).h(HAlign::Left.resolve(title)).with_measure(&m);
+            let h = tv.measure_h(band.w) - tv.line_h() + m.cap_h(sz);
+            let on_baseline = crate::draw_census::capture_runs(|| {
+                tv.draw(Painter::recording(), Rect::new(band.x, foot - h, band.w, h));
+            });
+            let descent = (plx_gfx::text::FONT_DESCENT_EM * sz as f32).round();
+            assert!(descent > 0.0);
+            assert_eq!(
+                drawn.last().expect("one run").at.y + descent,
+                on_baseline.last().expect("one run").at.y,
+                "{title}: the run stands a descent above where its baseline would be on the foot"
+            );
+        }
+    }
+
     /// The logo is on its way: the hero shows its title as text in the meantime, and that is a wait.
     #[test]
     fn the_text_fallback_counts_while_the_clearlogo_is_still_loading() {
@@ -592,5 +835,89 @@ mod tests {
         })
         .1;
         assert_eq!(f, crate::placeholder::Frame::default());
+    }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::*;
+
+    /// A channel's mark is contained in the plate's 218 x 84 slot at one ink area, whatever its aspect, and is
+    /// never distorted: a wide wordmark is limited by the width, a tall emblem by the height.
+    #[test]
+    fn a_channel_logo_is_contained_in_its_slot_at_its_own_aspect() {
+        for (w, h) in [(600.0, 100.0), (100.0, 100.0), (60.0, 200.0), (1000.0, 1000.0)] {
+            let (fw, fh) = fit(LogoRung::Channel, w, h, theme::logo::CHANNEL_W_MAX);
+            assert!(fw <= theme::logo::CHANNEL_W_MAX + 0.01 && fh <= theme::logo::CHANNEL_H_MAX + 0.01, "{w}x{h} -> {fw}x{fh}");
+            assert!((fw / fh - w / h).abs() < 1e-3, "{w}x{h} -> {fw}x{fh}: the aspect holds");
+            assert!(fw * fh <= theme::logo::CHANNEL_AREA + 0.5, "{w}x{h}: the area is the rung's");
+        }
+        assert_eq!(fit(LogoRung::Channel, 0.0, 100.0, 218.0), (0.0, 0.0), "no source, no mark");
+    }
+
+    /// **The reported bug** ("Channels logos are small"): a 200 x 50 mark on a 400 x 400 clear canvas was
+    /// fitted as a SQUARE, so the padding set the size and the mark came out 42 x 10. Fitted by its ink it
+    /// is a 4:1 mark: area-limited, 200 x 50 (and the window that draws it is the mark's share of the texture).
+    #[test]
+    fn a_logo_on_a_large_clear_canvas_is_sized_by_its_ink_not_its_canvas() {
+        let ink = InkBox { x: 100, y: 175, w: 200, h: 50 };
+        let (square_w, square_h) = fit(LogoRung::Channel, 400.0, 400.0, theme::logo::CHANNEL_W_MAX);
+        let drawn_before = (square_w * 200.0 / 400.0, square_h * 50.0 / 400.0);
+        assert!(drawn_before.0 < 43.0 && drawn_before.1 < 11.0, "before: the mark drew {drawn_before:?}");
+        let ((w, h), uv) = fit_ink(LogoRung::Channel, 400.0, 400.0, Some(ink), theme::logo::CHANNEL_W_MAX);
+        // the mark is 200 x 50; the quad carries INK_FEATHER (2) texels of margin on every side at 1 px a texel
+        assert!((w - 204.0).abs() < 0.01 && (h - 54.0).abs() < 0.01, "after: {w}x{h}");
+        assert_eq!(uv, [98.0 / 400.0, 173.0 / 400.0, 204.0 / 400.0, 54.0 / 400.0], "only the mark's window of the texture");
+        // a 5:1 wordmark at three quarters of a 16:9 canvas (the owner's ~100 px): width-limited at 218
+        let wordmark = InkBox { x: 240, y: 396, w: 1440, h: 288 };
+        let (bw, _) = fit(LogoRung::Channel, 1920.0, 1080.0, theme::logo::CHANNEL_W_MAX);
+        assert!((bw * 0.75 - 100.0).abs() < 1.0, "before: ~100 px wide, {}", bw * 0.75);
+        let ((w, h), _) = fit_ink(LogoRung::Channel, 1920.0, 1080.0, Some(wordmark), theme::logo::CHANNEL_W_MAX);
+        let k = 218.0 / 1440.0; // the mark is 218 x 43.6, and the margin is 2 texels a side
+        assert!((w - (218.0 + 4.0 * k)).abs() < 0.01 && (h - (43.6 + 4.0 * k)).abs() < 0.01, "after: {w}x{h}");
+    }
+
+    /// The box is cut where alpha falls under the visibility threshold, so the window is drawn a texel or two
+    /// wider: a soft edge is not cut on a hard line. Where the box touches the texture's edge there is no margin
+    /// to take, and it is the same on all four sides, so the mark stays centred.
+    #[test]
+    fn the_window_is_the_box_grown_by_a_margin_the_texture_has() {
+        let w = theme::logo::CHANNEL_W_MAX;
+        let (_, uv) = fit_ink(LogoRung::Channel, 100.0, 100.0, Some(InkBox { x: 40, y: 40, w: 20, h: 20 }), w);
+        assert_eq!(uv, [0.38, 0.38, 0.24, 0.24], "two texels each side");
+        let ((qw, qh), uv) = fit_ink(LogoRung::Channel, 100.0, 100.0, Some(InkBox { x: 1, y: 40, w: 20, h: 20 }), w);
+        assert_eq!(uv, [0.0, 0.39, 0.22, 0.22], "one texel left of the box, so one on every side");
+        assert!((qw - qh).abs() < 1e-3, "a square box stays a square quad: {qw}x{qh}");
+        let (_, uv) = fit_ink(LogoRung::Channel, 100.0, 100.0, Some(InkBox { x: 0, y: 0, w: 100, h: 100 }), w);
+        assert_eq!(uv, plx_gfx::gfx::UV_FULL, "an opaque picture has no margin to take");
+    }
+
+    /// **No texel is magnified past `INK_UPSCALE`**: a 1 x 1 box used to fill the 84 x 84 slot with one smeared
+    /// texel. It shrinks to two pixels a texel; a mark with texels to spare is untouched.
+    #[test]
+    fn a_tiny_ink_box_is_not_blown_up_to_the_slot() {
+        let w = theme::logo::CHANNEL_W_MAX;
+        let (before, _) = (fit(LogoRung::Channel, 1.0, 1.0, w), ());
+        assert_eq!(before, (84.0, 84.0), "the old rule's answer for a 1 x 1 box");
+        let ((qw, qh), _) = fit_ink(LogoRung::Channel, 100.0, 100.0, Some(InkBox { x: 50, y: 50, w: 1, h: 1 }), w);
+        let up = theme::logo::INK_UPSCALE;
+        assert!((qw - 5.0 * up).abs() < 1e-3 && (qh - 5.0 * up).abs() < 1e-3, "1 texel + 2 margin a side, at {up} px a texel: {qw}x{qh}");
+        let ((fw, fh), _) = fit_ink(LogoRung::Channel, 10.0, 10.0, None, w);
+        assert!((fw - 10.0 * up).abs() < 1e-3 && (fh - 10.0 * up).abs() < 1e-3, "a tiny texture with no box is capped the same: {fw}x{fh}");
+        // a mark with texels to spare: 200 x 50 at 1 px a texel is under the cap, so the same as ever
+        let ((qw, _), _) = fit_ink(LogoRung::Channel, 400.0, 400.0, Some(InkBox { x: 100, y: 175, w: 200, h: 50 }), w);
+        assert!((qw - 204.0).abs() < 0.01);
+    }
+
+    /// A picture with no box (a fully opaque one asked with the box is the whole picture; one that
+    /// came without) is sized and drawn exactly as `fit` on the texture did.
+    #[test]
+    fn a_picture_with_no_ink_box_or_a_whole_one_is_fitted_as_before() {
+        for (tw, th) in [(600.0, 100.0), (100.0, 100.0), (60.0, 200.0)] {
+            let before = fit(LogoRung::Channel, tw, th, theme::logo::CHANNEL_W_MAX);
+            assert_eq!(fit_ink(LogoRung::Channel, tw, th, None, theme::logo::CHANNEL_W_MAX), (before, plx_gfx::gfx::UV_FULL));
+            let whole = InkBox { x: 0, y: 0, w: tw as u16, h: th as u16 };
+            assert_eq!(fit_ink(LogoRung::Channel, tw, th, Some(whole), theme::logo::CHANNEL_W_MAX), (before, plx_gfx::gfx::UV_FULL));
+        }
     }
 }

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Negative controls exercise finished archives, not only generator branches."""
-import io
 import gzip
+import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -12,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from source_bundle import (PRIVATE_KEY_PATTERN, SENTRY_DSN_PATTERN, canonical, digest, read_regular,
+from source_bundle import (PRIVATE_KEY_PATTERN, SENTRY_DSN_PATTERN, allowed, canonical, digest, read_regular,
                            snapshot, validate, write_archive)
 
 
@@ -65,6 +67,14 @@ class BundleTests(unittest.TestCase):
         first = self.path.read_bytes()
         self.write()
         self.assertEqual(first, self.path.read_bytes())
+
+    def test_samsung_source_is_included_and_generated_package_files_stay_out(self):
+        for name in ('tizen/host/PlxHost/Program.cs', 'tizen/package.py', 'tizen/build-sdl.sh', 'mk/platform-tizen.mk'):
+            self.assertTrue(allowed(name), name)
+        for name in ('tizen/out/nightly.tpk', 'tizen/host/PlxHost/bin/PlxHost.dll',
+                     'tizen/host/PlxHost/res/dev-boot.json', 'tizen/host/PlxHost/res/log-host.txt',
+                     'tizen/author.p12', 'tizen/sdl-build/armv7/lib/libSDL2.a'):
+            self.assertFalse(allowed(name), name)
 
     def test_missing_gpl(self):
         del self.contents['LICENSE']
@@ -407,10 +417,13 @@ class BundleTests(unittest.TestCase):
         compiler.write_text('#!/bin/sh\nprintf "commit-hash: pinned-test\\n"\n')
         compiler.chmod(0o755)
         destination = self.root / 'restored'
-        result = subprocess.run([sys.executable, str(Path(__file__).with_name('restore-source-inputs.py')),
-                                 str(self.path), '--expect-snapshot', self.manifest['snapshot_sha256'],
-                                 '--destination', str(destination), '--rust-sysroot', str(sysroot)],
-                                capture_output=True)
+        def restore(destination, cache=''):
+            return subprocess.run([sys.executable, str(Path(__file__).with_name('restore-source-inputs.py')),
+                                   str(self.path), '--expect-snapshot', self.manifest['snapshot_sha256'],
+                                   '--destination', str(destination), '--rust-sysroot', str(sysroot)],
+                                  capture_output=True, env=dict(os.environ, PLX_DEPS_CACHE=str(cache)))
+
+        result = restore(destination)
         self.assertEqual(result.returncode, 0, result.stderr)
         # rust-src is the std's corresponding SOURCE, restored beside the tree; it is not installed
         # into the toolchain, because the build uses the prebuilt std and needs none.
@@ -426,12 +439,30 @@ class BundleTests(unittest.TestCase):
         for name in ['nanosvg.h', 'nanosvgrast.h']:
             self.assertEqual((destination / 'vendor/downloads/nanosvg-pinned-test' / name).read_bytes(),
                              b'corresponding source')
-        result = subprocess.run([sys.executable, str(Path(__file__).with_name('restore-source-inputs.py')),
-                                 str(self.path), '--expect-snapshot', self.manifest['snapshot_sha256'],
-                                 '--destination', str(destination), '--rust-sysroot', str(sysroot)],
-                                capture_output=True)
+        result = restore(destination)
         self.assertEqual(result.returncode, 1)
         self.assertIn(b'destination must not exist', result.stderr)
+
+        shared_cache = self.root / 'shared-cache'
+        cached_header = shared_cache / 'nanosvg-pinned-test/nanosvg.h'
+        cached_header.parent.mkdir(parents=True)
+        cached_header.write_bytes(b'corresponding source')
+        result = restore(self.root / 'restored-shared', shared_cache)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cached_header.with_name('nanosvgrast.h').read_bytes(), b'corresponding source')
+
+        # Even names that would stay inside the cache must describe one component.
+        pins[-1]['version'] = 'dev/preview'
+        self.contents['ci/dependencies.json'] = json.dumps(pins).encode(), 0o644
+        self.refresh()
+        self.write()
+        for cache in ('', shared_cache):
+            with self.subTest(cache=cache):
+                restore_root = self.root / ('invalid-shared' if cache else 'invalid-default')
+                result = restore(restore_root, cache)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(b'unsafe dependency cache component', result.stderr)
+                self.assertFalse(((cache or restore_root / 'vendor/downloads') / 'nanosvg-dev').exists())
 
     def producer_fixture(self):
         repo = self.root / 'repo'
@@ -561,6 +592,92 @@ class RepositoryTreeScan(unittest.TestCase):
                 failures.append(str(error))
         self.assertGreater(count, 100)
         self.assertEqual(failures, [])
+
+    def test_vendored_sample_exemptions_name_crates_the_lock_pins(self):
+        """An exemption for a vendored crate the lock no longer holds is a dead hole in the scan.
+
+        (The converse, a crate with a sample key that has no entry yet, shows only when the release
+        step vendors the lock; nightly.yml's pull-request dry run is the first place that runs.)
+        """
+        from source_bundle import PUBLIC_SAMPLE_FILES
+        lock = (Path(__file__).resolve().parents[1] / 'rust-modules/Cargo.lock').read_text()
+        pinned = set(re.findall(r'^name = "([^"]+)"$', lock, re.M))
+        vendored = {name.split('/')[1] for name in PUBLIC_SAMPLE_FILES if name.startswith('cargo-vendor/')}
+        self.assertIn('ed25519-compact', vendored)
+        self.assertEqual(sorted(vendored - pinned), [])
+
+    def test_every_packaged_and_tracked_pkg_input_is_bundled(self):
+        """Every tracked non-generated packaging input reaches the GPL source tarball.
+
+        PR #1650 added files to `pkg/` and `Makefile` (`APP_FILES`) without adding them to
+        `ci/source_bundle.py::PKG_FILES`. Only nightly/RC/release runs rebuild from the source
+        tarball, so the omission broke nightly reconstruction after merge.
+        """
+        from source_bundle import PKG_FILES, allowed, tracked_sources
+        root = Path(__file__).resolve().parents[1]
+        tracked = set(filter(None, subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z']).decode().split('\0')))
+        bundled = {name for name, *_ in tracked_sources(root)}
+
+        def make_print(target, flavor=None):
+            cmd = ['make', '-s', target, 'LAB=']
+            if flavor is not None:
+                cmd.append(f'FLAVOR={flavor}')
+            return subprocess.check_output(cmd, cwd=root, text=True).split()
+
+        flavors = subprocess.check_output(
+            [sys.executable, str(root / 'ci/flavor.py'), '--list'],
+            cwd=root, text=True,
+        ).split()
+        self.assertTrue(flavors)
+
+        sentry_handler = set(make_print('print-sentry-handler'))
+        ffmpeg_staged = set(make_print('print-ffmpeg-staged'))
+
+        missing_tracked = []
+        missing_bundled = []
+
+        def check_paths(origin, paths):
+            for path in paths:
+                if path not in tracked:
+                    missing_tracked.append(f'{origin}: {path}')
+                if path not in bundled:
+                    missing_bundled.append(f'{origin}: {path}')
+
+        for flavor in flavors:
+            generated = {'pkg/plxnative', 'pkg/libass-plx.so.0', *sentry_handler, *ffmpeg_staged}
+            if flavor != 'stable':
+                generated.add(f'pkg/.flavor/{flavor}/appinfo.json')
+            app_files = [p for p in make_print('print-app-files', flavor) if p not in generated]
+            check_paths(f'APP_FILES ({flavor})', app_files)
+
+        check_paths('SUBS_FONT_FILES', make_print('print-subs-font-files'))
+
+        spec = importlib.util.spec_from_file_location('_source_bundle_tizen_pkg', root / 'tizen/package.py')
+        tizen_pkg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tizen_pkg)
+        tizen_inputs = [src for src, _dst in tizen_pkg.PAYLOAD] + [
+            'pkg/nightly/largeIcon.png',
+            tizen_pkg.NOTICES_FILE,
+            *tizen_pkg.LICENSE_DOCS,
+        ]
+        check_paths('tizen/package.py', tizen_inputs)
+
+        self.assertEqual(missing_tracked, [], 'packaged inputs must be git-tracked')
+        self.assertEqual(
+            missing_bundled, [],
+            'packaged inputs omitted from GPL source tarball (update PKG_FILES in ci/source_bundle.py)',
+        )
+
+        for path in sorted(tracked):
+            if path.startswith('pkg/'):
+                self.assertTrue(allowed(path), f'tracked {path} excluded by ci/source_bundle.py::allowed()')
+                self.assertIn(path, bundled, f'tracked {path} missing from tracked_sources()')
+
+        stale_pkg_files = sorted(name for name in PKG_FILES if f'pkg/{name}' not in tracked)
+        self.assertEqual(
+            stale_pkg_files, [],
+            'ci/source_bundle.py PKG_FILES names files that are not git-tracked under pkg/',
+        )
 
 
 if __name__ == '__main__':

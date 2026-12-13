@@ -9,6 +9,7 @@ use std::ffi::CString;
 use plx_data::metadata::{Detail, Episode};
 use plx_machine::machine::GroupId;
 use plx_ui::hstack::{Align, HStack, Item};
+use plx_ui::still_footer::{self, Footer, Right};
 use plx_ui::text_lift::{TextLift, TOP_CENTRE};
 use plx_ui::text_view::TextView;
 use plx_ui::vstack::{Anchor, VStack};
@@ -269,7 +270,7 @@ fn state(ep: &Episode) -> State {
     if in_progress {
         return State {
             glyph: Glyph::None,
-            label: plx_ui::fmt::time_left(ep.dur_ms - ep.resume_ms),
+            label: plx_ui::fmt::footer_left(ep.dur_ms - ep.resume_ms),
             progress: Some((ep.resume_ms as f32 / ep.dur_ms as f32).clamp(0.0, 1.0)),
         };
     }
@@ -463,19 +464,38 @@ fn draw_cell(
         widgets::STILL_SCRIM_H_1,
         widgets::STILL_SCRIM_A,
     );
-    widgets::still_line(
+    // The strip's footer: no show name (the page is inside one season of one show), no episode tag,
+    // and no focus cue (every cell plays, and the focus pop is the cue). Watched = the length and a
+    // muted tick; in progress = "Nm left" and the amber bar; not started = the length alone.
+    still_footer::draw_footer(
         p,
         drawn,
-        watch_state(ep),
         "",
-        &st.label,
-        true,
-        st.progress.is_some(),
+        &Footer {
+            tag: "",
+            status: &st.label,
+            right: match (st.progress, st.glyph) {
+                (Some(frac), _) => Right::Bar(frac),
+                (None, Glyph::Watched) => Right::Tick,
+                (None, _) => Right::None,
+            },
+            cue: None,
+            focus: 0.0,
+            place: still_footer::Place::InArt,
+        },
         measure,
     );
-    if let Some(frac) = st.progress {
-        widgets::progress_bar(p, drawn, CARD_RADIUS, 5.0, frac);
-    }
+    // VER-7 D3 E: an episode with two or more files wears the sheets mark and the count at the
+    // still's top-left. It rides the still's own drawn rect (the pop included), on a 250 tile's
+    // ratios (`CARD_W`), so it is the watched tick's size, not a 420 still's.
+    widgets::versions_mark(
+        p,
+        drawn,
+        CARD_RADIUS,
+        drawn.w * plx_ui::consts::CARD_W / W,
+        ep.versions.len(),
+        measure,
+    );
 
     // Every episode's label block draws in the same ink; focus is marked by the shared
     // `ui::text_lift` treatment. The plate shows while the still pops or the text is lifted; the
@@ -643,22 +663,37 @@ mod tests {
         }
     }
 
+    /// **The strip's footer is one 24 px line 12 px above the card's bottom, inside the one-line
+    /// scrim, at every pop phase**, and the old full-bleed bar is gone from it (the bar is the
+    /// footer's own 4 px mark on the right).
     #[test]
-    fn the_state_line_clears_the_full_bleed_bar_at_every_pop_phase() {
-        const BAR_H: f32 = 5.0;
-        assert!(plx_ui::widgets::STILL_LINE_BOT > BAR_H);
-        assert!(
-            plx_ui::widgets::STILL_SCRIM_H_1
-                > plx_ui::widgets::STILL_LINE_BOT + plx_ui::widgets::STILL_GLYPH_D
-        );
+    fn the_strip_footer_stands_inside_the_one_line_scrim_at_every_pop_phase() {
         let card = Rect::new(0.0, 0.0, W, H);
         for scale in [1.0, 1.045, theme::EP_CARD_FOCUS_SCALE, plx_ui::widgets::CARD_FOCUS_SCALE] {
             let drawn = card.scaled(scale);
-            let bar = Rect::new(drawn.x, drawn.y + drawn.h - BAR_H, drawn.w, BAR_H);
-            assert_eq!((bar.x, bar.w), (drawn.x, drawn.w), "the bar is full bleed");
-            assert!((bar.y + bar.h - (drawn.y + drawn.h)).abs() < 0.01);
-            assert!(plx_ui::widgets::STILL_SCRIM_H_1 < drawn.h);
+            let line_top = drawn.y + drawn.h - still_footer::FOOTER_RISE - still_footer::FOOTER_LINE_H;
+            assert!(line_top > drawn.y + drawn.h - plx_ui::widgets::STILL_SCRIM_H_1, "scale {scale}: the line is on the scrim");
         }
+    }
+
+    /// **What the strip's footer says in each state**: the length alone for a fresh episode and a
+    /// watched one, `Nm left` for one in progress, and no season/episode tag on any (the page is
+    /// inside one season). The mark on the right (the bar, the tick) is drawn by the footer and is
+    /// graded in `ui::still_footer`.
+    #[test]
+    fn the_strip_footer_says_the_length_or_the_time_left_and_never_a_tag() {
+        let _g = plx_base::testlock::serial();
+        let min = 60_000;
+        let fresh = Episode { dur_ms: 48 * min, index: 4, ..Default::default() };
+        let watched = Episode { dur_ms: 48 * min, index: 4, watched: true, ..Default::default() };
+        let partial = Episode { dur_ms: 48 * min, resume_ms: 10 * min, index: 4, ..Default::default() };
+        let footer_of = |ep: &Episode| -> Vec<String> {
+            card_words(ep).into_iter().filter(|w| w.contains("48m") || w.contains("left")).collect()
+        };
+        assert_eq!(footer_of(&fresh), ["48m"]);
+        assert_eq!(footer_of(&watched), ["48m"]);
+        assert_eq!(footer_of(&partial), ["38m left"]);
+        assert!(!card_words(&partial).iter().any(|w| w.contains('\u{b7}') && w.starts_with('S')), "no season/episode tag on the strip");
     }
 
     fn cell_census(scale: f32, lift: &TextLift) -> Vec<(u64, Rect)> {
@@ -682,13 +717,75 @@ mod tests {
         .collect()
     }
 
+    fn versions_of(n: usize) -> Vec<plx_data::pms::MediaVersion> {
+        (0..n).map(|i| plx_data::pms::MediaVersion { id: plx_plex::plex::MediaId(i as i64 + 1), ..Default::default() }).collect()
+    }
+
+    /// **VER-7 D3 E**: an episode with two or more files wears the count at the still's top-left
+    /// corner (the numeral alone is text, so nothing translates); one file wears nothing.
+    #[test]
+    fn an_episode_with_versions_wears_the_count_at_the_stills_top_left_and_one_file_wears_nothing() {
+        let _g = plx_base::testlock::serial();
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let d = Detail::default();
+        let numeral = |n: usize| -> Vec<(String, Rect)> {
+            let ep = Episode { dur_ms: 0, versions: versions_of(n), ..Default::default() };
+            plx_ui::draw_census::capture_text(|| {
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+            })
+            .into_iter()
+            .filter(|(w, _)| w.chars().all(|c| c.is_ascii_digit()) && !w.is_empty())
+            .collect()
+        };
+        let sheets = |n: usize| -> Vec<Rect> {
+            let ep = Episode { dur_ms: 0, versions: versions_of(n), ..Default::default() };
+            plx_ui::draw_census::capture_icons(|| {
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+            })
+            .into_iter()
+            .filter(|(icon, _)| *icon == plx_ui::icons::Icon::Collection)
+            .map(|(_, at)| at)
+            .collect()
+        };
+        assert!(sheets(1).is_empty() && sheets(0).is_empty(), "no sheets glyph below two files");
+        let glyph = sheets(2);
+        assert_eq!(glyph.len(), 1, "two files: one sheets glyph");
+        assert!(glyph[0].x < strip_x(0) + 40.0 && glyph[0].y < 40.0, "the glyph stands at the top-left: {:?}", glyph[0]);
+        assert!(numeral(0).is_empty(), "no versions: no numeral");
+        assert!(numeral(1).is_empty(), "one file: no numeral");
+        for n in [2usize, 3, 12] {
+            let runs = numeral(n);
+            assert_eq!(runs.len(), 1, "{n} files: one numeral, got {runs:?}");
+            assert_eq!(runs[0].0, n.to_string());
+            let at = runs[0].1;
+            assert!(at.x < strip_x(0) + 80.0 && at.y < 60.0, "the numeral stands at the top-left of the still: {at:?}");
+        }
+    }
+
+    /// The mark is the watched tick's own veil and glyph: more ink on the cell than the same cell
+    /// with one file, and the cell without it is unchanged.
+    #[test]
+    fn the_versions_mark_adds_the_veil_and_sheets_glyph_only_from_two_files() {
+        let _g = plx_base::testlock::serial();
+        let measure = plx_ui::fixture::FixtureMeasure;
+        let d = Detail::default();
+        let census = |n: usize| {
+            let ep = Episode { dur_ms: 100, versions: versions_of(n), ..Default::default() };
+            plx_ui::draw_census::capture(|| {
+                draw_cell(Painter::recording(), &d, 0, &ep, None, 1.0, 1.0, &TextLift::new(), kicker_cap_top(), &measure)
+            })
+        };
+        assert_eq!(census(0), census(1), "one file draws exactly what none does");
+        assert!(census(2).len() > census(1).len(), "two files add the veil, the glyph and the numeral");
+    }
+
     /// **A card for an episode the server did not number never reads "EPISODE 0"**: its kicker is the
     /// kind word instead (its date, when it has one, is already the card's own bottom row, so the
     /// kicker does not say it twice), and a numbered episode keeps "EPISODE N".
     #[test]
     fn a_numberless_episode_card_never_reads_episode_zero() {
         let _g = plx_base::testlock::serial();
-        let kind = plx_platform::i18n::msg::browse_kind_episode().to_uppercase();
+        let kind = plx_os::i18n::msg::browse_kind_episode().to_uppercase();
         let dated = Episode { title: "Pilot".into(), aired: "2016-04-21".into(), ..Default::default() };
         let words = card_words(&dated);
         assert!(!words.iter().any(|w| w.contains("EPISODE 0") || w.contains('0') && w.to_uppercase().contains("EPISODE")), "{words:?}");
@@ -697,7 +794,7 @@ mod tests {
         let undated = Episode { title: "Pilot".into(), ..Default::default() };
         assert!(card_words(&undated).contains(&kind), "an episode with no number and no date says what it is");
         let numbered = Episode { index: 3, title: "Pilot".into(), ..Default::default() };
-        assert!(card_words(&numbered).contains(&plx_platform::i18n::msg::browse_detail_episode_number(3)), "a numbered one keeps EPISODE N");
+        assert!(card_words(&numbered).contains(&plx_os::i18n::msg::browse_detail_episode_number(3)), "a numbered one keeps EPISODE N");
     }
 
     fn settled_lift(focused: bool) -> TextLift {

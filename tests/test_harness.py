@@ -22,8 +22,11 @@ synthetic): the invariants being checked — every case ends with an `rk` or a `
 skips only its owner — are properties of the tracked matrix as it actually stands, and a case added
 tomorrow that breaks one of them should fail here rather than on the television.
 """
+import array
 import concurrent.futures
+import contextlib
 import functools
+import hashlib
 import http.client
 import importlib.util
 import inspect
@@ -32,7 +35,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -107,12 +112,17 @@ class ContentFocusFlows(unittest.TestCase):
     def test_home_down_must_reach_the_second_shelf_not_bounce_to_the_hero(self):
         log = ["focus route=home snapt=0 hf=-1 row=-1 col=-1",
                "focus route=home snapt=0 hf=0 row=-1 col=-1",
-               "focus route=home snapt=1 hf=-1 row=0 col=0",
+               "focus route=home snapt=0 hf=-1 row=0 col=0",
                "focus route=home snapt=0 hf=0 row=-1 col=-1"]
         self.assertIsNotNone(focusfp_check.check(1, log))
         log[-1] = "focus route=home snapt=1 hf=-1 row=1 col=0"
         self.assertIsNone(focusfp_check.check(1, log))
         self.assertIsNotNone(focusfp_check.check(1, log[1:]))
+        # The first shelf is Continue Watching, which HOLDS the page (`HomeScreen::holds_page`): focus
+        # onto it never scrolls (snapt stays 0); only the second shelf dives to the grid page. A
+        # first shelf that scrolls the page is the old walk, and is refused.
+        scrolled = [line.replace("snapt=0 hf=-1 row=0", "snapt=1 hf=-1 row=0") for line in log]
+        self.assertIsNotNone(focusfp_check.check(1, scrolled))
 
     def test_settings_family_must_visit_privacy_as_well_as_legal(self):
         log = ["hb route=home overlay=settings", "hb route=home overlay=legal",
@@ -333,7 +343,7 @@ exit 0
 """
         result = self._run_isolated_focusfp(script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("=== focusfp: 3 passed, 0 failed, 9 skipped of 12 ===", result.stdout)
+        self.assertIn("=== focusfp: 3 passed, 0 failed, 10 skipped of 13 ===", result.stdout)
 
 
     def test_only_counts_a_failed_simulator_and_the_tv_root_as_selected_outcomes(self):
@@ -441,8 +451,90 @@ class ReplayFixtures(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, name)
                 for fn in os.listdir(target):
                     if fn == "manifest.json" or fn.endswith(".jsonl"):
-                        self.assertEqual(guard("tests/fixtures/replay/" + name + "/" + fn).returncode, 0,
-                                         name + "/" + fn)
+                        # Historical typed headers retain the alphabet-only refusal.
+                        # The producer-verified V13 profile has independent closed slots.
+                        expected = 2 if (name in ('12-filmography-detail-return-current',
+                                                  '1-boot-home-chip-grid')
+                                         and fn == 'manifest.json') else 0
+                        self.assertEqual(guard("tests/fixtures/replay/" + name + "/" + fn).returncode,
+                                         expected, name + "/" + fn)
+
+    def test_current_producer_anchor_has_closed_independent_public_boundaries(self):
+        """Actual CLI and actual guard, without executing any outbound operation."""
+        source = os.path.join(self.FIXTURES, 'v13-owned-input-content')
+        expected = {
+            'manifest.json': '170d7a2ae6c7b2e5522722c6dbdb5dbb3b07a46c2fd5c8119573c4d087d94e3e',
+            'rec-0000.jsonl': '8c8b923fadb6763c7e329e0fd926c54f4beced3a8e10937aba95d4304a0f1714',
+        }
+        for name, digest in expected.items():
+            with open(os.path.join(source, name), 'rb') as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), digest)
+        with open(os.path.join(source, 'manifest.json'), encoding='utf-8') as f:
+            original = json.load(f)
+        self.assertEqual((original['schema'], original['state_fp']), (3, 11714339149481455717))
+        with tempfile.TemporaryDirectory() as root:
+            subprocess.run(['git', 'init', '-q', root], check=True)
+            fixtures = os.path.join(root, 'tests', 'fixtures', 'replay')
+            os.makedirs(fixtures)
+            shutil.copy(os.path.join(self.FIXTURES, 'ALPHABET.json'), fixtures)
+            # No name/suffix permission: the producer's exact shape is what matters.
+            target = os.path.join(fixtures, 'neutral')
+            shutil.copytree(source, target)
+            manifest_path = os.path.join(target, 'manifest.json')
+            hook = os.path.join(REPO_ROOT, '.claude', 'hooks', 'outbound-guard.py')
+            private = 'UnlistedHouseholdName'
+            cases = [('producer', (), None, True),
+                     ('raw-producer', ('anchor',), 'DELETE', True),
+                     ('legal-enum', ('init', 'data', 'ui_preferences', 'subtitle_size'), 'large', True),
+                     ('unknown-fp', ('state_fp',), 15567541324829359260, False),
+                     ('pre-media-delete-v13-fp', ('state_fp',), 9368468189897822625, False),
+                     ('pre-whats-on-v13-fp', ('state_fp',), 8363262880582770195, False),
+                     ('pre-channels-shelf-v13-fp', ('state_fp',), 2884821880834123965, False),
+                     ('pre-hero-row-v13-fp', ('state_fp',), 13368307521658900119, False),
+                     ('pre-library-v13-fp', ('state_fp',), 12734002143041661619, False),
+                     ('pre-watchlist-v13-fp', ('state_fp',), 9159521251572352515, False),
+                     ('old-fp', ('state_fp',), 4239819007634745513, False),
+                     ('other-old-fp', ('state_fp',), 13512213413816145485, False),
+                     ('schema', ('schema',), 4, False),
+                     ('extra', ('init', 'data', 'unexpected'), False, False),
+                     ('hold-extra', ('init', 'data', 'install_hold_hint', 'unexpected'), False, False),
+                     ('hold-type', ('init', 'data', 'install_hold_hint', 'card'), 0, False),
+                     ('truncated-domain', ('init', 'data', 'install_hold_hint'), 'DELETE', False),
+                     ('truncated-init', ('init',), 'DELETE', False),
+                     ('unknown-enum', ('init', 'data', 'ui_preferences', 'subtitle_size'), private, False),
+                     ('wrong-enum-type', ('init', 'data', 'ui_preferences', 'subtitle_size'), ['large'], False),
+                     ('enum-outside-slot', ('build',), 'large', False),
+                     ('token', ('init', 'data', 'session', 'boot', 'authority', 'DevPms', 'primary', 'token'), private, False),
+                     ('raw-private', ('init', 'data', 'session', 'boot', 'error'), private, False),
+                     ('unknown-language', ('init', 'data', 'running_language'), private, False),
+                     ('truncated-json', (), None, False),
+                     ('duplicate-json', (), None, False)]
+            for name, path, value, accepted in cases:
+                with self.subTest(case=name):
+                    doc = json.loads(json.dumps(original))
+                    if path:
+                        parent = doc
+                        for key in path[:-1]:
+                            parent = parent[key]
+                        if value == 'DELETE':
+                            del parent[path[-1]]
+                        else:
+                            parent[path[-1]] = value
+                    text = json.dumps(doc)
+                    if name == 'truncated-json':
+                        text = text[:-1]
+                    elif name == 'duplicate-json':
+                        text = text[:-1] + ', "schema": 3}'
+                    with open(manifest_path, 'w', encoding='utf-8') as f:
+                        f.write(text)
+                    cli = self._tool('check', target)
+                    outbound = subprocess.run([sys.executable, hook], input=json.dumps({
+                        'tool_name': 'Bash', 'cwd': root, 'tool_input': {
+                            'command': 'gh pr create --body-file tests/fixtures/replay/neutral/manifest.json'}}),
+                        capture_output=True, text=True, cwd=root)
+                    self.assertEqual(cli.returncode, 0 if accepted else 1, cli.stdout + cli.stderr)
+                    self.assertEqual(outbound.returncode, 0 if accepted else 2, outbound.stdout + outbound.stderr)
+                    self.assertNotIn(private, cli.stdout + cli.stderr + outbound.stdout + outbound.stderr)
 
     def test_metric_text_bytes_are_checked_at_both_public_fixture_boundaries(self):
         """MetricKey::Width is byte-valued on disk, but public fixtures are UTF-8 synthetic text.
@@ -548,6 +640,8 @@ class ReplayFixtures(unittest.TestCase):
                 ReplayFixtures._strings(v, out)
 
     def test_no_committed_fixture_string_leaves_the_synthetic_alphabet(self):
+        import runpy
+        checker = runpy.run_path(os.path.join(REPO_ROOT, 'tools', 'plxnative-rec'))
         lits, pats = self._alphabet()
         checked = 0
         for name in sorted(os.listdir(self.FIXTURES)):
@@ -565,7 +659,9 @@ class ReplayFixtures(unittest.TestCase):
                         else [json.loads(l) for l in text.splitlines() if l.strip()])
                 for doc in docs:
                     vals = []
-                    self._strings(doc, vals)
+                    valid, paths = checker['structural_enum_paths'](doc) if fn == 'manifest.json' else (True, set())
+                    self.assertTrue(valid, '%s/%s: malformed structural enum context' % (name, fn))
+                    checker['strings'](doc, vals, structural=paths)
                     for v in vals:
                         checked += 1
                         # the value is deliberately not in the message: a leak by a shorter route
@@ -576,22 +672,12 @@ class ReplayFixtures(unittest.TestCase):
     QUARANTINED_FIXTURES = {}
 
     def test_every_committed_fixture_carries_the_trees_recording_schema(self):
-        """`ui/rec.rs`'s SCHEMA moved 1 -> 2 in restructure phase 11 and this suite did not
-        notice: a stale fixture's manifest only refuses to LOAD at replay time
-        (`Recording::parse`), which is too late to catch here on `make check`. Read SCHEMA out of
-        the tree the way `ci/flavor.py` reads other Rust constants agreed with a second language —
-        a plain regex over the source, no cargo invocation — and check every committed fixture's
-        manifest agrees with it, so a fixture left behind by a schema bump fails loudly beside the
-        alphabet check above instead of only at `tests/focusfp.sh --replay` time.
+        """Pin the immutable historical and current fixture profiles, never a majority vote.
 
-        `schema` alone is not the only way a fixture goes stale: two anchors can share `schema`
-        while their `state_fp` (the recorded state SHAPE — route/overlay/focus/tree/session/
-        consent/initial) has moved apart, which is exactly what `tools/plxnative-rec rerecord`
-        reports as a load-time REFUSED and what the README documents happened to fixture 12. So
-        this also checks every non-quarantined fixture's `state_fp` agrees with the majority
-        value among committed anchors, and reports (without reddening `make check`) any
-        quarantined fixture whose `state_fp` has drifted onto the current value — at that point
-        the quarantine itself is stale and should be lifted."""
+        These are fixture-test expectations, not production admission or refusal policy.
+        Rust preflight and the default renderer gate independently validate compatibility;
+        in particular CURRENT can never inherit historical Content's expected refusal.
+        """
         rec_rs_path = os.path.join(REPO_ROOT, "rust-modules", "ui", "src", "rec.rs")
         with open(rec_rs_path, encoding="utf-8") as f:
             rec_rs = f.read()
@@ -615,26 +701,15 @@ class ReplayFixtures(unittest.TestCase):
                               "(tools/plxnative-rec rerecord it)"
                               % (name, manifest.get("schema"), schema))
             fps[name] = manifest.get("state_fp")
-        self.assertGreater(checked, 0)
-
-        live_fps = {n: fp for n, fp in fps.items() if n not in self.QUARANTINED_FIXTURES}
-        if live_fps:
-            from collections import Counter
-            current_fp, _ = Counter(live_fps.values()).most_common(1)[0]
-            for name, fp in live_fps.items():
-                self.assertEqual(fp, current_fp,
-                                  "%s/manifest.json: state_fp %r does not match the other "
-                                  "committed anchors' %r (tools/plxnative-rec rerecord it, or "
-                                  "quarantine it in QUARANTINED_FIXTURES with a reason)"
-                                  % (name, fp, current_fp))
-            for name, reason in self.QUARANTINED_FIXTURES.items():
-                if name not in fps:
-                    continue
-                if fps[name] == current_fp:
-                    print("NOTE: quarantined fixture %s now shares state_fp with the live "
-                          "anchors (%r) — lift its QUARANTINED_FIXTURES entry" % (name, current_fp))
-                else:
-                    print("QUARANTINED: %s/manifest.json — %s" % (name, reason))
+        self.assertEqual(checked, 6)
+        self.assertEqual(fps, {
+            '1-boot-home-chip-grid': 13512213413816145485,
+            '6-settings-family': 4239819007634745513,
+            '12-filmography-detail-return': 4239819007634745513,
+            '12-filmography-detail-return-current': 13512213413816145485,
+            'v13-owned-input-content': 11714339149481455717,
+            '13-by-id-filmography': 11714339149481455717,
+        })
 
     def _tool(self, *args):
         tool = os.path.join(os.path.dirname(self.FIXTURES), "..", "..", "tools", "plxnative-rec")
@@ -707,6 +782,131 @@ class ReplayFixtures(unittest.TestCase):
             f.write(json.dumps({"t": "in", "f": 0, "kind": "key", "sym": 1, "wcode": 0, "down": True, "repeat": False}) + "\n")
             f.write(json.dumps({"t": "st", "f": 0, "hash": st}) + "\n")
         return d
+
+    def test_current_manifest_structural_enum_admission(self):
+        import copy
+        import runpy
+        tool = runpy.run_path(os.path.join(REPO_ROOT, 'tools', 'plxnative-rec'))
+        prefs = dict(playback_quality='original', direct_play_mode='auto', subtitle_tone='white',
+                     subtitle_size='medium', subtitle_position='low', hdr_overlay_brightness='three_quarters',
+                     next_episode_mode='countdown', skip_interval='10s', instant_dpad_seeking='off',
+                     uri_engine='off', dolby_vision_mode='auto', deck_press='details',
+                     under_posters=dict(title=False, details='year_length', show_details='year_length',
+                                        detail_parts=['year', 'length'], show_detail_parts=['year', 'seasons']))
+        data = dict(version=1, install_language='system', running_language='system', ui_preferences=prefs)
+        with tempfile.TemporaryDirectory() as root:
+            recording = self._synthetic_recording(root)
+            path = os.path.join(recording, 'manifest.json')
+            with open(path, encoding='utf-8') as f:
+                header = json.load(f)
+            header['init'] = dict(probe='controlled=home version=1', hash=1, data=data)
+            def check(value, expected):
+                with open(path, 'w', encoding='utf-8') as f:
+                    json.dump(value, f)
+                result = self._tool('check', recording)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertNotIn('PrivateCredentialSentinel', result.stdout + result.stderr)
+            check(header, 0)
+            for key, variants in tool['UI_ENUMS'].items():
+                for variant in variants:
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences'][key] = variant
+                    check(changed, 0)
+            # Size and position may also be numbers inside their domains (a profile's own pick).
+            for key, (low, high, step) in tool['UI_NUMBERS'].items():
+                for number, expected in ((low, 0), (low + step, 0), (high, 0), (low - step, 1), (high + step, 1), (str(low), 1)):
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences'][key] = number
+                    check(changed, expected)
+            changed = copy.deepcopy(header)
+            changed['init']['data']['ui_preferences']['subtitle_position'] = 105
+            check(changed, 1)
+            for key in ('install_language', 'running_language'):
+                for language in tool['LANGUAGE_ENUM']:
+                    changed = copy.deepcopy(header)
+                    changed['init']['data'][key] = language
+                    check(changed, 0)
+            import itertools
+            for key, variants in tool['POSTER_PARTS'].items():
+                for size in range(5):
+                    for parts in itertools.combinations(variants, size):
+                        changed = copy.deepcopy(header)
+                        changed['init']['data']['ui_preferences']['under_posters'][key] = list(parts)
+                        check(changed, 0)
+            for key in ('details', 'show_details'):
+                for variant in tool['POSTER_LADDER']:
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences']['under_posters'][key] = variant
+                    check(changed, 0)
+            changed = copy.deepcopy(header)
+            changed['init']['data']['ui_preferences']['under_posters'].update(title=True, sort_value_off=True)
+            check(changed, 0)
+            for key in prefs:
+                for invalid in ('PrivateCredentialSentinel', 'unknown', 'ORIGINAL', None, True, 42, [], {}):
+                    low, high, step = tool['UI_NUMBERS'].get(key, (1, 0, 1))
+                    if type(invalid) is int and low <= invalid <= high and invalid % step == 0:
+                        continue  # a number in the setting's own domain (42 px is a size) is admitted above
+                    changed = copy.deepcopy(header)
+                    changed['init']['data']['ui_preferences'][key] = invalid
+                    check(changed, 1)
+            for key in ('install_language', 'running_language'):
+                for invalid in ('English', 'en-US', 'System', 'xx', None, 1, [], {}):
+                    changed = copy.deepcopy(header)
+                    changed['init']['data'][key] = invalid
+                    check(changed, 1)
+            for mutate in (
+                lambda h: h['init']['data']['ui_preferences'].pop('deck_press'),
+                lambda h: h['init']['data']['ui_preferences'].update(unknown=1),
+                lambda h: h['init']['data']['ui_preferences']['under_posters'].update(unknown=1),
+                lambda h: h['init']['data']['ui_preferences']['under_posters'].update(detail_parts=['year', 'PrivateCredentialSentinel']),
+                lambda h: h['init']['data']['ui_preferences']['under_posters'].update(detail_parts=['year', 'year']),
+                lambda h: h['init']['data']['ui_preferences']['under_posters'].update(title=1),
+                lambda h: h['init']['data'].pop('running_language'),
+                lambda h: h['init'].update(probe='seed=0'),
+                lambda h: h.update(fake={'install_language': 'system'}),
+                lambda h: h['init']['data'].update(fake={'ui_preferences': prefs}),
+                lambda h: h['init']['data'].update(credential='PrivateCredentialSentinel'),
+                lambda h: h['init']['data'].update(path='/home/PrivateCredentialSentinel'),
+            ):
+                changed = copy.deepcopy(header)
+                mutate(changed)
+                check(changed, 1)
+
+    def test_structural_enum_domains_match_canonical_sources(self):
+        import pathlib
+        import runpy
+        root = pathlib.Path(REPO_ROOT)
+        tool = runpy.run_path(str(root / 'tools/plxnative-rec'))
+        session = (root / 'rust-modules/plex/src/plex/session.rs').read_text()
+        options = (root / 'rust-modules/plex/src/plex/session/playback_options.rs').read_text()
+        # Read only the reviewed fieldless enum declarations: no soft-parse aliases or labels.
+        types = dict(playback_quality='PlaybackQuality', subtitle_tone='SubtitleTone', hdr_overlay_brightness='HdrOverlayBrightness',
+                     next_episode_mode='NextEpisodeMode', skip_interval='SkipInterval', deck_press='DeckPress',
+                     instant_dpad_seeking='InstantDpadSeeking', uri_engine='UriEngine', dolby_vision_mode='DolbyVisionMode')
+        for key, name in types.items():
+            source = options if key in ('instant_dpad_seeking', 'uri_engine', 'dolby_vision_mode') else session
+            body = re.search(r'pub enum ' + name + r' \{(.*?)\n\}', source, re.S).group(1)
+            self.assertEqual(tuple(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', body)), tool['UI_ENUMS'][key])
+        # Size and position are numbers with named presets: the names are the deserializer's own list,
+        # the numeric domain its consts.
+        for key, name, low, high, step in (('subtitle_size', 'SubtitleSize', 'MIN_PX', 'MAX_PX', None),
+                                           ('subtitle_position', 'SubtitlePosition', 'MIN_PX', 'MAX_PX', 'STEP_PX')):
+            de = re.search(r"impl<'de> Deserialize<'de> for " + name + r" \{.*?unknown_variant\(&name, &\[(.*?)\]\)", session, re.S).group(1)
+            self.assertEqual(tuple(re.findall(r'"([^"]+)"', de)), tool['UI_ENUMS'][key])
+            impl = re.search(r'impl ' + name + r' \{(.*?)\n\}', session, re.S).group(1)
+            const = lambda c: int(re.search(r'pub const ' + c + r': u16 = (\d+);', impl).group(1))
+            self.assertEqual(tool['UI_NUMBERS'][key], (const(low), const(high), const(step) if step else 1))
+        direct = re.search(r'pub enum DirectPlayMode \{(.*?)\n\}', session, re.S).group(1)
+        self.assertEqual(tuple(v.lower() for v in re.findall(r'^    (\w+),', direct, re.M)), tool['UI_ENUMS']['direct_play_mode'])
+        ladder = re.search(r'pub enum UnderPostersLadder \{(.*?)\n\}', session, re.S).group(1)
+        self.assertEqual(tuple(re.findall(r'#\[serde\(rename = "([^"]+)"\)\]', ladder)), tool['POSTER_LADDER'])
+        registry = json.loads((root / 'locales/languages.json').read_text())
+        self.assertEqual(('system',) + tuple(row['tag'] for row in registry), tool['LANGUAGE_ENUM'])
+        parts = (root / 'rust-modules/base/src/detail_parts.rs').read_text()
+        names = dict(re.findall(r'DetailPart::(\w+) => "([^"]+)"', parts))
+        for key, const in [('detail_parts', 'MOVIE'), ('show_detail_parts', 'SHOW')]:
+            declaration = re.search(r'pub const ' + const + r':.*?=\s*\[(.*?)\];', parts, re.S).group(1)
+            self.assertEqual(tuple(names[v] for v in re.findall(r'DetailPart::(\w+)', declaration)), tool['POSTER_PARTS'][key])
 
     def test_a_rebaseline_without_a_divergence_record_is_refused(self):
         """Spec §5.5 / §15.1: `--rebaseline` is allowed only with a divergence record the replay
@@ -1150,6 +1350,22 @@ class FpsIdentity(unittest.TestCase):
         self.assertEqual(run.parse_fps(lines, "home", "privacy"), [59])
         self.assertEqual(run.parse_fps(lines, "home", "legal"), [58])
 
+    def test_hyphenated_settings_page_words_are_captured_whole(self):
+        """Settings v2's pages answer hyphenated `Screen::name`s (`under-posters`, `player-hud`). A
+        `\\w+` overlay group stops at the hyphen and reads them as `under` / `player`, so a scene
+        selecting on the full word would find no samples and the harness would report a booted page
+        as "never entered"."""
+        lines = [
+            "loop=60 route=home overlay=under-posters fps=61",
+            "loop=60 route=home overlay=under-posters-movie fps=57 worstframe=9.5ms",
+            "loop=60 route=home overlay=player-hud fps=55",
+        ]
+        self.assertEqual(run.parse_fps(lines, "home", "under-posters"), [61])
+        self.assertEqual(run.parse_fps(lines, "home", "under-posters-movie"), [57])
+        self.assertEqual(run.parse_fps(lines, "home", "player-hud"), [55])
+        self.assertEqual(run.parse_worst(lines, "home", "under-posters-movie"), [9.5])
+        self.assertEqual(run.parse_loop(lines, "home", "player-hud"), [60])
+
     def test_a_scene_that_pins_a_section_grades_only_the_heartbeats_that_name_it(self):
         """A section is the player page's state, not a surface: ` overlay=` stays `none` and the
         heartbeat gains ` section=<word>` after it, which only a scene with a `"section"` key reads."""
@@ -1226,7 +1442,14 @@ class FpsIdentity(unittest.TestCase):
                               ("settings-playback", "playback"),
                               ("settings-picker", "picker"),
                               ("settings-privacy", "privacy"),
-                              ("settings-legal", "legal")):
+                              ("settings-legal", "legal"),
+                              ("settings-language", "language"),
+                              ("settings-audio", "audio"),
+                              ("settings-under-posters", "under-posters"),
+                              ("settings-under-posters-movie", "under-posters-movie"),
+                              ("settings-under-posters-show", "under-posters-show"),
+                              ("settings-player-hud", "player-hud"),
+                              ("settings-diagnostics", "diagnostics")):
             with self.subTest(scene=name):
                 scene = scenes[name]
                 self.assertEqual(scene["route"], "home")
@@ -1234,6 +1457,21 @@ class FpsIdentity(unittest.TestCase):
                 self.assertGreaterEqual(scene["loop_floor"], 50)
                 self.assertGreaterEqual(scene["fps_floor"], 50)
                 self.assertTrue(scene["triggers"]["plxnative-settingsosc"])
+
+        # each Settings v2 page scene boots its own page, and no scene can be satisfied by the root
+        for name, boot in (("settings-language", "language"),
+                           ("settings-audio", "audio"),
+                           ("settings-under-posters", "under-posters"),
+                           ("settings-under-posters-movie", "under-posters-movie"),
+                           ("settings-under-posters-show", "under-posters-show"),
+                           ("settings-player-hud", "player-hud"),
+                           ("settings-diagnostics", "diagnostics")):
+            with self.subTest(scene=name, boot=boot):
+                self.assertEqual(scenes[name]["triggers"]["plxnative-settings"], boot)
+                self.assertNotEqual(scenes[name]["overlay"], "settings")
+        # the two details pickers answer one heartbeat word each, so neither scene can be satisfied by the other
+        self.assertNotEqual(scenes["settings-under-posters-movie"]["overlay"],
+                            scenes["settings-under-posters-show"]["overlay"])
 
         idle = scenes["settings-idle"]
         self.assertEqual(idle["overlay"], "settings")
@@ -1958,6 +2196,114 @@ class PipelineTier(unittest.TestCase):
 
     def _pipeline_cases(self):
         return _manifest()["pipeline_cases"]
+
+    def test_uri_terminal_errors_fail_the_error_gate_and_settle_early(self):
+        # A refusal, a platform error and a probe that could not START are failures. The summary line
+        # is the probe's closing line on a healthy run too, so it is read, never matched whole.
+        for end in ("timeout:load", "timeout:play", "timeout:acb", "timeout:acb-video",
+                    "timeout:register", "refused:play", "refused:acb", "error:601", "error:?"):
+            with self.subTest(end=end):
+                lines = [f"uriprobe: t=40000 summary load=ok playing=yes end={end}"]
+                self.assertFalse(run.a_no_error(lines)[0])
+                self.assertIsNotNone(run.failed_for_good({"expect": {}, "operations": []}, lines))
+        failed_load = ["uriprobe: t=900 summary load=fail(load) playing=no end=back"]
+        self.assertFalse(run.a_no_error(failed_load)[0], "a load that did not complete is an error")
+
+    def test_normal_uri_endings_do_not_fail_the_error_gate(self):
+        # `timeout:currentTime` is the probe's watchdog noticing a stopped clock (about 10 s after it
+        # stops): a stall is graded by `uri_max_stall_s`, and a link-collapse case ends this way on
+        # purpose, so it must not be an error of its own.
+        for end in ("eos", "back", "script", "timeout:currentTime"):
+            with self.subTest(end=end):
+                lines = [f"uriprobe: t=40000 summary load=ok playing=yes end={end}"]
+                self.assertTrue(run.a_no_error(lines)[0])
+                self.assertIsNone(run.failed_for_good({"expect": {}, "operations": []}, lines))
+
+    def test_loopback_fixture_mode_requires_a_fixed_forwarded_port(self):
+        result = subprocess.run([sys.executable, run.__file__, "--fixtures-loopback", "--list"],
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--fixtures-loopback needs a fixed --fixtures-port", result.stderr)
+
+    def test_loopback_fixture_listing_is_offline(self):
+        result = subprocess.run([sys.executable, run.__file__, "--fixtures-loopback",
+                                 "--fixtures-port", "32498", "--list"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pipe_h264_ac3_1080p", result.stdout)
+
+    def test_pipeline_case_arms_requested_extra_triggers_without_changing_assertions(self):
+        case = {"name": "uri-routing", "fixture": "clip.mkv", "operations": [{"op": "play"}],
+                "expect": {"require_video_bound": True}}
+        cfg = {"tv": "test-tv", "extra_triggers": [("plxnative-uriprobe", "load")]}
+        server = mock.Mock()
+        server.stats.return_value = (1, 0, 0)
+        server.segment_rungs.return_value = {}
+        with mock.patch.object(run, "require_tv"), mock.patch.object(run, "make"), \
+                mock.patch.object(run, "apply_triggers") as arm, \
+                mock.patch.object(run, "early_exit_allowed", return_value=(False, None)), \
+                mock.patch.object(run, "stream_case", return_value=([], 1, False, None)), \
+                mock.patch.object(run, "evaluate_pipeline", return_value=(False, [("video_bound", False, "missing")])) as grade, \
+                mock.patch.object(run, "crash_gate", side_effect=lambda cfg, c, n, ls, ok, rs: (ok, rs)), \
+                mock.patch.object(run, "report_and_record"), mock.patch("sys.stdout", io.StringIO()):
+            passed, results, _ = run.run_pipeline_case(case, cfg, server, "http://fixture.invalid", False)
+        self.assertIn(("plxnative-uriprobe", "load"), arm.call_args.args[1])
+        self.assertEqual(json.loads(dict(arm.call_args.args[1])["plxnative-playurl"])["url"],
+                         "http://fixture.invalid/clip.mkv")
+        self.assertIs(grade.call_args.args[0], case)
+        self.assertFalse(passed)
+        self.assertEqual(results, [("video_bound", False, "missing")])
+
+    def test_the_uri_ladder_cases_serve_the_ladder_master_and_arm_the_probe(self):
+        cases = {c["name"]: c for c in self._pipeline_cases()}
+        collapse, capped = cases["pipe_abr_uri_ladder_collapse"], cases["pipe_abr_uri_ladder_capped"]
+        for case, query in ((collapse, "?top=6000"), (capped, "")):
+            # the query is the server's (`top=`), so the ladder pattern is matched on the path alone
+            self.assertTrue(serve_fixtures.RE_ABR_LADDER.match("/" + case["fixture"].split("?", 1)[0]),
+                            case["fixture"])
+            self.assertNotIn("auto_network", case, "the app's own ABR controller never runs in URI mode")
+            files = dict(run.triggers_for_case(case, url_base="http://fixture.invalid"))
+            self.assertEqual(json.loads(files["plxnative-playurl"])["url"],
+                             "http://fixture.invalid/__abr/ladder/master.m3u8" + query,
+                             "a query in `fixture` must survive into the URL the TV is handed")
+        self.assertEqual(serve_fixtures.abr_playlist_rungs(collapse["fixture"]),
+                         ("320", "720", "2000", "4000", "6000"),
+                         "the collapse case stops at 6000, so a segment in flight is not a 20000 one")
+        self.assertEqual(serve_fixtures.abr_playlist_rungs(capped["fixture"]), serve_fixtures.ABR_LADDER,
+                         "the capped case keeps the whole ladder")
+        self.assertEqual(dict(run.triggers_for_case(collapse, url_base="http://fixture.invalid"))["plxnative-uriprobe"],
+                         "load")
+        # the link is the sibling's, so the two cases differ in the controller under test only
+        self.assertEqual(collapse["network_profile"], cases["pipe_abr_down_collapse"]["network_profile"])
+        self.assertNotIn("network_profile", capped, "the capped case runs on an unshaped link")
+        # the cap is the second-lowest rung's BANDWIDTH, and the trigger parses as the probe's syntax
+        second_lowest = int(serve_fixtures.ABR_RUNGS.split("|")[1]) * 1000
+        text = dict(run.triggers_for_case(capped, url_base="http://fixture.invalid"))["plxnative-uriprobe"]
+        self.assertEqual(text, f"load bpsmax={second_lowest}")
+
+    def test_a_ladder_case_needs_every_rung_clip_and_no_file_of_its_own(self):
+        def fresh():
+            return [{"name": "ladder", "fixture": "__abr/ladder/master.m3u8"}]
+
+        with tempfile.TemporaryDirectory() as root:
+            cases = fresh()
+            run._resolve_fixtures(cases, root)
+            self.assertNotIn("path", cases[0])
+            for rung_file in serve_fixtures.ABR_FIXTURE.values():
+                self.assertIn(rung_file, cases[0]["skip"], "every missing clip is named")
+            for rung_file in serve_fixtures.ABR_FIXTURE.values():
+                with open(os.path.join(root, rung_file), "wb") as stream:
+                    stream.write(b"\0")
+            partial = os.path.join(root, serve_fixtures.ABR_FIXTURE["22000"])
+            os.rename(partial, partial + ".gone")
+            cases = fresh()
+            run._resolve_fixtures(cases, root)
+            self.assertIn(serve_fixtures.ABR_FIXTURE["22000"], cases[0]["skip"])
+            os.rename(partial + ".gone", partial)
+            cases = fresh()
+            run._resolve_fixtures(cases, root)
+            self.assertNotIn("skip", cases[0])
+            self.assertIn("path", cases[0])
 
     def test_every_case_ends_with_a_path_or_a_skip(self):
         """The invariant behind `case["fixture"]`/`case["path"]` downstream. Run against an EMPTY
@@ -2786,11 +3132,19 @@ class AutoNetworkProfile(unittest.TestCase):
         same disturbance to the media-segment COUNT, which makes it exact instead of a phase
         coincidence. The rule this test enforces is unchanged — a case that DISTURBS the link must
         assert what the controller does about it — and "disturbs" is what widened, not the duty.
+
+        SCOPED AGAIN on 2026-11-04 for a FOURTH family, `pipe_abr_uri_*`: URI mode hands the
+        playlist to the television's own player, so the app's controller never runs and there is no
+        `abr:` line for an `abr_shape` bound to read. The family measures that native player (what
+        it fetches, per rung, and what its events report), one case collapses the link and one
+        leaves it alone; `test_the_uri_ladder_cases_serve_the_ladder_master_and_arm_the_probe`
+        is their rule.
         """
         shaped = [c for c in _manifest()["pipeline_cases"]
                   if c["name"].startswith("pipe_abr_")
                   and not c["name"].startswith("pipe_abr_pin_")
-                  and not c["name"].startswith("pipe_abr_band_")]
+                  and not c["name"].startswith("pipe_abr_band_")
+                  and not c["name"].startswith("pipe_abr_uri_")]
         self.assertGreaterEqual(len(shaped), 4, "the bad-network profiles are missing")
         for case in shaped:
             with self.subTest(case["name"]):
@@ -3135,6 +3489,72 @@ class FixtureKeepAlive(unittest.TestCase):
             )
 
 
+class NetcondControl(unittest.TestCase):
+    def test_cli_default_creates_and_cleans_up_a_private_control(self):
+        def start(_listen, _target, mode, **_kwargs):
+            self.assertEqual(os.stat(os.path.dirname(mode.path)).st_mode & 0o777, 0o700)
+            self.assertEqual(mode.read(), "stall")
+            return mock.Mock(), 0
+
+        with mock.patch.object(sys, "argv", ["netcond", "--mode", "stall"]), \
+             mock.patch.object(netcond, "start_proxy", side_effect=start) as proxy, \
+             mock.patch.object(netcond.threading, "Event"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(netcond.main(), 0)
+        self.assertFalse(os.path.exists(proxy.call_args.args[2].path))
+
+    def test_control_requires_a_private_parent(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            os.chmod(d, 0o755)
+            with self.assertRaises(PermissionError):
+                netcond._create_control(path, "pass")
+            self.assertFalse(os.path.lexists(path))
+
+    def test_cli_refuses_existing_control_without_overwriting_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            with open(path, "w") as f:
+                f.write("previous")
+            with mock.patch.object(sys, "argv", ["netcond", "--control", path]), \
+                 contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                 mock.patch.object(netcond, "start_proxy") as start:
+                with self.assertRaises(SystemExit) as result:
+                    netcond.main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn("cannot create control file", stderr.getvalue())
+            start.assert_not_called()
+            with open(path) as f:
+                self.assertEqual(f.read(), "previous")
+
+    def test_control_stays_private_and_ignores_unsafe_replacements(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mode")
+            netcond._create_control(path, "pass")
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            mode = netcond.Mode(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            target = os.path.join(d, "other")
+            netcond._create_control(target, "stall")
+            os.unlink(path)
+            os.symlink(target, path)
+            with self.assertRaises(FileExistsError):
+                netcond._create_control(path, "reject")
+            self.assertEqual(mode.read(), "pass")
+            with open(target) as f:
+                self.assertEqual(f.read(), "stall")
+            os.unlink(path)
+            os.mkfifo(path, 0o600)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.link(target, path)
+            self.assertEqual(mode.read(), "pass")
+            os.unlink(path)
+            os.chmod(target, 0o644)
+            os.replace(target, path)
+            self.assertEqual(mode.read(), "pass")
+
+
 class NetcondRate(unittest.TestCase):
     """`tools/netcond.py`'s `rate:<kbps>` — the mode LG #43 CASE1's legs are produced with.
 
@@ -3169,7 +3589,7 @@ class NetcondRate(unittest.TestCase):
         self.origin, oport = netcond.start_origin(self.N)
         self.addCleanup(self.origin.close)
         self.mode = netcond.Mode(self.ctl, "pass")
-        self._set("pass")
+        netcond._create_control(self.ctl, "pass")
         self.proxy, self.port = netcond.start_proxy(
             0,
             ("127.0.0.1", oport),
@@ -3236,6 +3656,53 @@ class NetcondRate(unittest.TestCase):
         self.assertLessEqual(len(slow) * 8 / slow_s / 1000, self.KBPS * 1.35,
                              f"measured faster than the requested {self.KBPS:g} kbps "
                              f"(floor {self.FLOOR_S:.3f}s, took {slow_s:.3f}s)")
+
+    def test_rate_control_reloads_when_mtime_is_unchanged(self):
+        self.mode.read()
+        stamp = os.stat(self.ctl)
+        self._set(f"rate:{self.KBPS:g}")
+        os.utime(self.ctl, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        elapsed, body = self._pull()
+        self.assertEqual(len(body), self.N)
+        self.assertEqual(self.mode.read(), f"rate:{self.KBPS:g}")
+        self.assertLessEqual(len(body) * 8 / elapsed / 1000, self.KBPS * 1.35)
+
+    def test_control_cache_does_not_publish_before_reading_the_mode(self):
+        self.mode.read()
+        self._set(f"rate:{self.KBPS:g}")
+        stamp = os.stat(self.ctl)
+        os.utime(self.ctl, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+        opened, release, second_done = threading.Event(), threading.Event(), threading.Event()
+        real_open = open
+        observed = []
+
+        def delayed_open(*args, **kwargs):
+            if threading.current_thread() is first:
+                opened.set()
+                if not release.wait(5):
+                    raise TimeoutError("control reader was not released")
+            return real_open(*args, **kwargs)
+
+        def read_second():
+            observed.append(self.mode.read())
+            second_done.set()
+
+        first = threading.Thread(target=self.mode.read)
+        second = threading.Thread(target=read_second)
+        with mock.patch.object(netcond, "open", side_effect=delayed_open, create=True):
+            first.start()
+            try:
+                self.assertTrue(opened.wait(5), "first reader did not open the control")
+                second.start()
+                second_done.wait(0.05)
+            finally:
+                release.set()
+                first.join(5)
+                if second.ident is not None:
+                    second.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(observed, [f"rate:{self.KBPS:g}"])
 
     def test_a_non_loopback_listener_requires_a_client_allowlist(self):
         """PMS URLs carry credentials; a LAN-wide forwarding proxy may not be open by default."""
@@ -3503,6 +3970,124 @@ class AbrTraceMetrics(unittest.TestCase):
             labels,
             "the pipeline evaluator must grade every authored Pause/Resume edge",
         )
+
+    @staticmethod
+    def _paused_seek_log():
+        """The lines a healthy seek-under-Pause leaves: Pause, a stationary stretch, the scripted
+        seek, its in-place av_seek, the one-shot paused-frame receipt, a stationary landed frame,
+        the Resume, and a climb with both A/V lanes accepted."""
+        return [
+            "loop=60 route=player pos=9s fps=60",
+            "autopause: Pause accepted hold=18000ms",
+            "loop=60 route=player pos=9s fps=0",
+            "loop=60 route=player pos=9s fps=0",
+            "loop=60 route=player pos=9s fps=0",
+            "autoseek: step \u2192 30s (0 left)",
+            "seek(in-place): av_seek t=30000000000 coalesced=0",
+            "in-place seek: setTimeToDecode(30000000000) rv=1 setContentInfo=1 sendSegment=1",
+            "seek: paused frame restored ns=30040000000",
+            "loop=60 route=player pos=30s fps=0",
+            "loop=60 route=player pos=30s fps=0",
+            "loop=60 route=player pos=30s fps=0",
+            "autopause: Resume accepted",
+            "loop=60 route=player pos=30s fps=60",
+            "feed v#400 sz=4096 fed=31000000000 reply=O qbytes=8192",
+            "feed a#800 sz=512 fed=31000000000 reply=O qbytes=1024",
+            "loop=60 route=player pos=31s fps=60",
+            "loop=60 route=player pos=36s fps=60",
+            "loop=60 route=player pos=43s fps=60",
+        ]
+
+    def test_paused_seek_passes_on_the_healthy_sequence(self):
+        ok, why = run.op_paused_seek(self._paused_seek_log(), 30, 12)
+        self.assertTrue(ok, why)
+        self.assertIn("landed 30s", why)
+
+    def test_paused_seek_fails_without_the_paused_frame_receipt(self):
+        lines = [ln for ln in self._paused_seek_log() if "paused frame restored" not in ln]
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok, "a seek whose landing under Pause was never logged cannot pass")
+        self.assertIn("never landed under the Pause", why)
+
+    def test_paused_seek_fails_when_the_film_plays_on_between_the_receipt_and_the_resume(self):
+        lines = self._paused_seek_log()
+        at = next(i for i, ln in enumerate(lines) if ln.startswith("loop=") and "pos=30s" in ln)
+        lines[at + 1] = "loop=60 route=player pos=33s fps=60"
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("did not stay paused", why)
+
+    def test_paused_seek_fails_when_the_receipt_only_comes_after_the_resume(self):
+        lines = self._paused_seek_log()
+        receipt = next(ln for ln in lines if "paused frame restored" in ln)
+        lines.remove(receipt)
+        lines.insert(lines.index("autopause: Resume accepted") + 1, receipt)
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("AFTER the Resume", why)
+
+    def test_paused_seek_names_a_seek_that_fired_outside_the_hold(self):
+        lines = self._paused_seek_log()
+        step = lines.pop(next(i for i, ln in enumerate(lines) if "autoseek: step" in ln))
+        after = lines.index("autopause: Resume accepted") + 1
+        late = lines[:after] + [step] + lines[after:]
+        ok, why = run.op_paused_seek(late, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("after the Resume", why)
+        early = [step] + lines
+        ok, why = run.op_paused_seek(early, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("before the Pause", why)
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("never fired", why)
+
+    def test_paused_seek_fails_when_it_lands_far_from_the_target(self):
+        lines = [ln.replace("ns=30040000000", "ns=9040000000") for ln in self._paused_seek_log()]
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("landed at 9s", why)
+
+    def test_paused_seek_fails_when_the_seek_fell_back_to_a_reload(self):
+        lines = self._paused_seek_log()
+        lines.insert(lines.index("seek(in-place): av_seek t=30000000000 coalesced=0") + 1,
+                     "reload_at: fresh Load t=30000000000")
+        ok, why = run.op_paused_seek(lines, 30, 12)
+        self.assertFalse(ok)
+        self.assertIn("fell back to a reload", why)
+        no_seek = [ln for ln in self._paused_seek_log() if "av_seek" not in ln]
+        self.assertFalse(run.op_paused_seek(no_seek, 30, 12)[0])
+
+    def test_paused_seek_needs_the_recovery_a_plain_resume_needs(self):
+        lines = self._paused_seek_log()
+        self.assertFalse(run.op_paused_seek(lines[:-2], 30, 12)[0], "no climb after the Resume")
+        self.assertFalse(
+            run.op_paused_seek([ln for ln in lines if "feed a#" not in ln], 30, 12)[0],
+            "moving pictures without a resumed audio lane are not recovery")
+        # a Resume that restarts from the PRE-seek position is not playing on from the landing
+        rewound = [ln.replace("pos=31s", "pos=10s").replace("pos=36s", "pos=22s")
+                   .replace("pos=43s", "pos=40s") for ln in lines]
+        rewound[rewound.index("autopause: Resume accepted") + 1] = "loop=60 route=player pos=9s fps=60"
+        self.assertFalse(run.op_paused_seek(rewound, 30, 12)[0])
+
+    def test_pause_resume_alone_still_fails_on_a_playhead_that_jumps_inside_the_hold(self):
+        """`op_pause_resume` stays the strict plain-hold grader; the seek variant is a different op."""
+        self.assertFalse(run.op_pause_resume(self._paused_seek_log(), 12)[0])
+
+    def test_pipeline_evaluation_routes_a_pause_resume_with_seek_s_to_the_paused_seek_grader(self):
+        case = {
+            "fixture": "fixture.mp4",
+            "expect": {"require_video_bound": False, "min_pos_climb_s": 0},
+            "operations": [{"op": "pause_resume", "seek_s": 30, "min_climb_after_s": 12}],
+        }
+        with mock.patch.object(run, "a_stream_path", return_value=(True, "fixture opened")), \
+             mock.patch.object(run, "a_load_decl", return_value=(True, "payload loaded")):
+            _passed, results = run.evaluate_pipeline(case, self._paused_seek_log(), (2, 1))
+        labels = [label for label, _ok, _evidence in results]
+        self.assertIn("paused_seek", labels)
+        self.assertNotIn("pause_resume", labels,
+                         "the hold-stationary grader would fail a seek the case authored")
+        self.assertTrue(dict((label, ok) for label, ok, _ in results)["paused_seek"])
 
     def test_min_rejected_upshifts_counts_refused_up_transactions_only(self):
         """`min_rejected_upshifts` grades E_tx(up, reject): an upshift PROPOSED and then REFUSED.
@@ -3972,17 +4557,19 @@ class AbrLogLineContract(unittest.TestCase):
     """MATHEMATICAL INVARIANT: the app's format string and this harness's regex are ONE statement.
 
     They are written in two languages in two files, and nothing but this test keeps them in step.
-    The failure mode is silent and total: rename or reorder a field in `ff.rs` and every metric in
+    The failure mode is silent and total: rename or reorder a field in `adaptive.rs` and every metric in
     `a_abr_shape` reads `n/a` forever, which looks exactly like a controller that never ran. That
     is the same shape as the stale-regex bug this project has already had once, when the heartbeat
     fields were renamed and an old log read as "no samples".
     """
 
-    FF = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "ff.rs")
+    # The controller's `abr: <kind>` lines are written by `adaptive.rs` (they were `ff.rs`'s
+    # until the playback split moved the controller out of the feed engine).
+    ADAPTIVE = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "adaptive.rs")
 
     def _emitted_fields(self, prefix):
         """The `name=` fields of the app's format literal for `abr: <prefix>`, in order."""
-        with open(self.FF) as f:
+        with open(self.ADAPTIVE) as f:
             src = f.read()
         start = src.index(f'"abr: {prefix} ')
         end = src.index('",', start)
@@ -3998,18 +4585,18 @@ class AbrLogLineContract(unittest.TestCase):
         emitted = self._emitted_fields("sample")
         parsed = self._regex_fields(run.RE_ABR_SAMPLE)
         self.assertEqual(emitted[: len(parsed)], parsed,
-                         f"ff.rs emits {emitted}, run.py parses {parsed}")
+                         f"adaptive.rs emits {emitted}, run.py parses {parsed}")
         self.assertIn("reason", emitted, "the decision reason must stay on the line")
 
     def test_the_mode_line_emits_exactly_the_fields_the_harness_parses(self):
         """The Original-vs-HLS comparison, both sides of the contract.
 
-        Field NAMES come out of `ff.rs`'s own format literal, so a rename there fails here rather
+        Field NAMES come out of `adaptive.rs`'s own format literal, so a rename there fails here rather
         than silently yielding zero comparison rows — and this line is the only record of a decision
         that tears down an encoder session, so a silent zero is the expensive failure."""
         emitted = self._emitted_fields("mode")
         parsed = self._regex_fields(run.RE_ABR_MODE)
-        self.assertEqual(emitted, parsed, f"ff.rs emits {emitted}, run.py parses {parsed}")
+        self.assertEqual(emitted, parsed, f"adaptive.rs emits {emitted}, run.py parses {parsed}")
 
     def test_a_rendered_mode_line_yields_both_decompositions(self):
         line = ("[  12.345] abr: mode chose=Original why=OriginalWorthIt vs_hls=8000kbps "
@@ -4036,7 +4623,7 @@ class AbrLogLineContract(unittest.TestCase):
         self.assertIsNotNone(run.RE_ABR_SAMPLE.search(_sample_line(abuf="none", buf=-1)))
 
     def test_the_steady_line_emits_the_four_gate_fields_the_harness_parses(self):
-        """Both sides of the guard read-out. Names come out of `ff.rs`'s own format literal, so a
+        """Both sides of the guard read-out. Names come out of `adaptive.rs`'s own format literal, so a
         rename on the app side fails here rather than silently yielding zero gate rows.
 
         `stable`/`cool` were the first two until 2026-08-28 and went with the counters they
@@ -4044,7 +4631,7 @@ class AbrLogLineContract(unittest.TestCase):
         emitted = self._emitted_fields("steady")
         for field in ("dwell", "block", "onrung", "draining"):
             with self.subTest(field=field):
-                self.assertIn(field, emitted, f"ff.rs no longer emits {field}=")
+                self.assertIn(field, emitted, f"adaptive.rs no longer emits {field}=")
                 self.assertIn(field, self._regex_fields(run.RE_ABR_GATES))
 
     def test_a_rendered_steady_line_yields_its_guard_state(self):
@@ -4245,43 +4832,97 @@ class TheQualitySwitchAssertion(unittest.TestCase):
 class EverySeekGiveUpPathDisarmsTheSpinner(unittest.TestCase):
     """**A source-level spot-check on an invariant the type system cannot state.**
 
-    `player::request_seek` sets `SHARED.seeking`; `pump::set_state` publishes
-    `PlaybackState::Seeking` from it AHEAD of every other arm; and until 2026-08-27 the only place
-    that ever cleared it was the successful prime→Play. So any path that gave up on a seek left a
-    permanent spinner, a playhead frozen at the target and `is_playing()` false, while the pipeline
-    played on underneath. Device-measured: 84 seconds of that, through 37 segment acquisitions and
-    four rung commits (`docs/measurements/j3e-logs/pipe_abr_seek_flat.log`).
+    A requested seek puts `PlaybackState::Seeking` ahead of every other arm of the derived state, and
+    until 2026-08-27 the only thing that ever ended it was the successful prime->Play. So any path
+    that gave up on a seek left a permanent spinner, a playhead frozen at the target and
+    `is_playing()` false, while the pipeline played on underneath. Device-measured: 84 seconds of
+    that, through 37 segment acquisitions and four rung commits
+    (`docs/measurements/j3e-logs/pipe_abr_seek_flat.log`).
 
-    **This checks the two KNOWN give-up paths and cannot check a future one**, which is stated
-    rather than papered over: a real guard would derive the state instead of latching a flag —
-    `Seeking` iff a target is pending or the engine is priming after one — and that is the shape
-    this should eventually take. It is not taken here because `prime_play` is also set outside a
-    seek, so deriving would change the startup read-out too, and stacking that onto a bug fix is
-    what the plan forbids.
+    The flag is no longer stored: the readout DERIVES `seeking()` from the epoch of the newest
+    request against the epoch the feed reports landed, so nothing can leave a latch armed. A seek is
+    still in flight until it lands, though, so a path that gives up on one must say so, and the one
+    way to say so is `player::abandon_seek(ps, pa)`: the `SeekAbandoned` event (it settles every
+    request so far) and the `AbandonSeek` command (the feed's flag and display target).
+
+    **This checks the KNOWN give-up paths and cannot check a future one**, which is stated rather
+    than papered over. What it also pins is the other half of the old count: the one place that
+    ARMS a seek is the `SeekRequested` event, sent from `player::request_seek`, so a second writer
+    cannot appear without this class noticing that its account of the give-up paths is incomplete.
     """
+
+    # Where the first inline test module starts: from there on the text is test code, not the shipped
+    # player (`mod x;` declarations of test files do not match: they have no body).
+    _TEST_MOD = re.compile(r"^#\[cfg\((?:all\()?test[^\n]*\]\n(?:#\[[^\n]*\]\n)*(?:pub )?mod \w+\s*\{", re.M)
 
     def _src(self, *parts):
         with open(os.path.join(REPO_ROOT, "rust-modules", "media", "src", *parts), encoding="utf-8") as fh:
             return fh.read()
 
+    def _shipped(self, *parts):
+        """The file's text without its test module."""
+        src = self._src(*parts)
+        m = self._TEST_MOD.search(src)
+        return src[:m.start()] if m else src
+
+    def _every(self, src, needle):
+        starts = [m.start() for m in re.finditer(re.escape(needle), src)]
+        self.assertTrue(starts, f"{needle!r} is gone: this check no longer guards what it names")
+        return starts
+
     def test_a_failed_transcode_seek_rebuild_abandons_the_seek(self):
+        """Both places the rebuild can be refused (the flight's landing, and its dispatch)."""
         src = self._src("player", "pump.rs")
-        i = src.index('"seek(transcode): rebuild failed"')
-        self.assertIn("abandon_seek()", src[max(0, i - 600):i],
-                      "the failed rebuild returns without disarming the spinner")
+        for i in self._every(src, '"seek(transcode): rebuild failed"'):
+            self.assertIn("abandon_seek(ps, pa)", src[max(0, i - 600):i],
+                          "a failed rebuild returns without abandoning the seek through the readout")
 
     def test_a_reload_with_no_url_abandons_the_seek(self):
-        src = self._src("player", "engine.rs")
-        i = src.index('"reload_transcode: no url (ignored)"')
-        self.assertIn("abandon_seek()", src[max(0, i - 400):i],
-                      "the ignored reload returns without disarming the spinner")
+        src = self._src("player", "route_start.rs")
+        for needle in ('"reload_transcode: no url (ignored)"', '"reload_transcode_tracked: no url (ignored)"'):
+            for i in self._every(src, needle):
+                self.assertIn("abandon_seek(ps, pa)", src[max(0, i - 400):i],
+                              "the ignored reload returns without abandoning the seek")
 
-    def test_the_flag_is_armed_in_exactly_one_place(self):
-        """If a second writer appears, the two known clear sites stop being a complete account and
-        this whole class is measuring the wrong thing."""
-        src = self._src("player", "mod.rs")
-        self.assertEqual(src.count("SHARED.seeking.store(true"), 1,
-                         "more than one place arms the spinner; re-audit the give-up paths")
+    def test_abandoning_is_the_readout_event_and_the_feed_command(self):
+        """The one way to give up says it twice, in one call: the readout settles the requests and
+        the feed ends its flag and its frozen display target."""
+        src = self._shipped("player", "mod.rs")
+        i = src.index("pub fn abandon_seek(")
+        body = src[i:src.index("\n}\n", i)]
+        self.assertIn("ReadoutEvent::SeekAbandoned", body)
+        self.assertIn("FeedCommand::AbandonSeek", body)
+
+    def test_a_seek_is_requested_in_exactly_one_place(self):
+        """If a second writer appears, the known give-up paths stop being a complete account and
+        this whole class is measuring the wrong thing. The request is one event and one command, in
+        `request_seek`; a requeue or a take (`pump.rs`) is neither, and never numbers a request."""
+        root = os.path.join(REPO_ROOT, "rust-modules", "media", "src")
+        events, commands = [], []
+        for dirpath, _dirs, files in os.walk(root):
+            for name in sorted(files):
+                if not name.endswith(".rs") or name.endswith("_tests.rs") or name == "tests.rs":
+                    continue
+                path = os.path.join(dirpath, name)
+                with open(path, encoding="utf-8") as fh:
+                    src = fh.read()
+                m = self._TEST_MOD.search(src)
+                src = src[:m.start()] if m else src
+                rel = os.path.relpath(path, root)
+                if name != "readout.rs":  # the machine that defines the event steps it in its tests only
+                    events += [rel] * src.count("ReadoutEvent::SeekRequested {")
+                commands += [rel] * len(re.findall(r"FeedCommand::Seek\s*\{", src))
+        self.assertEqual(events, [os.path.join("player", "mod.rs")],
+                         "more than one place requests a seek; re-audit the give-up paths")
+        self.assertEqual(commands, [os.path.join("player", "mod.rs")],
+                         "more than one place sends the feed a Seek; re-audit the give-up paths")
+
+    def test_the_spinner_is_derived_never_stored(self):
+        """What makes a forgotten clear the only way to wedge it: no field holds `seeking`."""
+        src = self._shipped("player", "readout.rs")
+        body = src[src.index("pub struct PlayerReadout"):src.index("\n}\n", src.index("pub struct PlayerReadout"))]
+        self.assertNotRegex(body, r"\bseeking\s*:", "the readout stores the spinner again")
+        self.assertIn("pub fn seeking(&self) -> bool", src)
 
 
 class TheRequestIndexedShaper(unittest.TestCase):
@@ -4460,6 +5101,64 @@ class AbrTriggers(unittest.TestCase):
             "delay=25000,hold=6000",
         )
 
+    def test_a_pause_resume_with_seek_s_also_writes_the_autoseek_script(self):
+        case = {
+            **self.BASE,
+            "operations": [{"op": "pause_resume", "delay_ms": 10_000, "hold_ms": 18_000,
+                            "seek_s": 30, "seek_delay_ms": 14_000}],
+        }
+        names = self._names(case)
+        self.assertEqual(names["plxnative-autopause"], "delay=10000,hold=18000")
+        self.assertEqual(names["plxnative-autoseek"], "delay=14000,30")
+        undelayed = {**self.BASE, "operations": [{"op": "pause_resume", "hold_ms": 6_000,
+                                                  "seek_s": 30}]}
+        self.assertEqual(self._names(undelayed)["plxnative-autoseek"], "30")
+        plain = {**self.BASE, "operations": [{"op": "pause_resume", "hold_ms": 6_000}]}
+        self.assertNotIn("plxnative-autoseek", self._names(plain),
+                         "a plain hold must not grow a seek")
+
+    def test_a_seek_under_pause_is_a_depth_the_length_check_reads(self):
+        self.assertEqual(run._case_depth_s({
+            "operations": [{"op": "pause_resume", "hold_ms": 1, "seek_s": 40}],
+            "expect": {"min_pos_climb_s": 8}}), 40)
+        self.assertEqual(run._case_depth_s({
+            "operations": [{"op": "pause_resume", "hold_ms": 1}],
+            "expect": {"min_pos_climb_s": 8}}), 8)
+
+    def test_the_original_pause_cases_pin_direct_play_and_carry_no_abr_shape(self):
+        """No `auto_network` is what keeps the case off Auto and HLS: nothing writes the Auto
+        trigger set, and `stream_path` then requires the demuxer to open the fixture itself."""
+        cases = {c["name"]: c for c in _manifest()["pipeline_cases"]}
+        hls = cases["pipe_auto_pause_fill_resume"]
+        for name in ("pipe_original_pause_resume", "pipe_original_paused_seek"):
+            with self.subTest(case=name):
+                case = cases[name]
+                self.assertNotIn("auto_network", case)
+                self.assertEqual(case["fixture"], hls["fixture"])
+                self.assertNotIn("abr_shape", case["expect"])
+                names = dict(run.triggers_for_case(case, url_base="http://h:8020"))
+                for auto_only in ("plxnative-quality", "plxnative-abrpin"):
+                    self.assertNotIn(auto_only, names)
+                spec = json.loads(names["plxnative-playurl"])
+                self.assertNotIn("auto_start_hls", spec)
+                self.assertNotIn("auto_hls_base", spec)
+                self.assertIn("plxnative-autopause", names)
+                self.assertTrue(case["expect"]["no_playing_error"])
+                self.assertTrue(case["expect"]["require_video_bound"])
+        seek = cases["pipe_original_paused_seek"]
+        self.assertIn("plxnative-autoseek",
+                      dict(run.triggers_for_case(seek, url_base="http://h:8020")))
+        self.assertNotIn("plxnative-autoseek",
+                         dict(run.triggers_for_case(cases["pipe_original_pause_resume"],
+                                                    url_base="http://h:8020")))
+        # a pack too short for the case skips; it must not fail as a regression
+        self.assertLessEqual(run._case_depth_s(seek), 60 * 0.8)
+        pause_op = next(o for o in seek["operations"] if o["op"] == "pause_resume")
+        # the seek can land up to 6 s later than `seek_delay_ms - delay_ms` into the hold (its gate
+        # is 6 s later than the Pause's); the hold must still leave 6 s of paused landing after it
+        worst_seek_into_hold = pause_op["seek_delay_ms"] - pause_op["delay_ms"] + 6000
+        self.assertGreaterEqual(pause_op["hold_ms"] - worst_seek_into_hold, 2000 + 6000)
+
     def test_no_manifest_case_carries_a_new_abr_bound_yet(self):
         """POLICY GUARD, not a policy test. Increment I0 adds the metrics and deliberately grades
         none of them: a bound written before the I1 baseline exists is a number somebody guessed.
@@ -4540,13 +5239,17 @@ class AbrLadderFixtures(unittest.TestCase):
 # silently stops matching does not fail loudly, it reports "no samples" and every derived
 # statistic quietly becomes a statement about the empty set.
 #
-# The test is DIFFERENTIAL, not a golden literal: it reads the format strings out of ff.rs and
-# compares the field names and their ORDER against what the regex captures. A frozen example line
+# The test is DIFFERENTIAL, not a golden literal: it reads the format strings out of the Rust
+# source that writes each line (`adaptive.rs` for `abr: tx`, the feed engine's `ff.rs` for
+# `hls: segment`) and compares the field names and their ORDER against what the regex captures. A frozen example line
 # would keep passing after someone renamed a field in Rust, which is the exact failure this is
 # here to catch.
 # ---------------------------------------------------------------------------------------------
 
-FF_RS = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "ff.rs")
+# The feed engine's `ff.rs` writes `hls: segment=` (it lives in `play-feed`, not `media`);
+# the controller's `abr: tx` / `abr: committed` lines are `media/src/adaptive.rs`'s.
+FF_RS = os.path.join(REPO_ROOT, "rust-modules", "play-feed", "src", "ff.rs")
+ADAPTIVE_RS = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "adaptive.rs")
 WINDOW_RS = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "abr", "window.rs")
 
 # `name=` in a format string or a regex pattern. Deliberately anchored on the `=`, because that is
@@ -4588,6 +5291,8 @@ class LogLineContract(unittest.TestCase):
     def setUp(self):
         with open(FF_RS, encoding="utf-8") as fh:
             self.ff = fh.read()
+        with open(ADAPTIVE_RS, encoding="utf-8") as fh:
+            self.adaptive = fh.read()
 
     def _assert_contract(self, opening, pattern, fields, label, source=None):
         rendered = _rust_format_string(source if source is not None else self.ff, opening)
@@ -4596,7 +5301,7 @@ class LogLineContract(unittest.TestCase):
         self.assertEqual(
             rust_names,
             regex_names,
-            f"{label}: ff.rs emits {rust_names} but run.py's regex reads {regex_names}. "
+            f"{label}: the Rust source emits {rust_names} but run.py's regex reads {regex_names}. "
             "One side was changed without the other; the harness would report 'no samples' "
             "rather than failing, so this is the only place it can be caught.",
         )
@@ -4620,18 +5325,19 @@ class LogLineContract(unittest.TestCase):
         self.assertRegex(
             rendered_line,
             pattern,
-            f"{label}: the regex does not match ff.rs's own format string rendered with "
+            f"{label}: the regex does not match the Rust source's own format string rendered with "
             f"placeholder values -- a separator or a unit suffix differs.\n  {rendered_line}",
         )
 
     def test_abr_tx_regex_matches_the_rust_format_string(self):
-        self._assert_contract('"abr: tx {:?}', run.RE_ABR_TX, run.TX_FIELDS, "abr: tx")
+        self._assert_contract('"abr: tx {:?}', run.RE_ABR_TX, run.TX_FIELDS, "abr: tx",
+                              source=self.adaptive)
 
     def test_abr_window_regex_matches_the_rust_format_string(self):
         """Same contract, but the format string lives beside the arithmetic rather than in ff.rs.
 
         `AdmissionReadout::log_line` formats it in `abr/window.rs` so the wire shape is testable
-        next to the numbers it prints; `ff.rs` only decides when to emit it.
+        next to the numbers it prints; `adaptive.rs` only decides when to emit it.
         """
         with open(WINDOW_RS, encoding="utf-8") as fh:
             source = fh.read()
@@ -5137,6 +5843,2132 @@ class AbrResponseProfile(unittest.TestCase):
         self.assertGreaterEqual(shape["decoded_width_floor"], 3800)
 
 
+class AbrLadderMaster(unittest.TestCase):
+    """`/__abr/ladder/master.m3u8`: every rung as its own variant, for a player that chooses itself."""
+
+    def _server(self):
+        srv = serve_fixtures.FixtureServer.__new__(serve_fixtures.FixtureServer)
+        srv.lock = threading.Lock()
+        srv.abr_response_profile = {}
+        srv.abr_response_counts = {}
+        srv.abr_response_generations = {}
+        srv.rung_segments = {}
+        return srv
+
+    def _playlist(self, srv, path):
+        handler = serve_fixtures.FixtureHandler.__new__(serve_fixtures.FixtureHandler)
+        handler.server = srv
+        handler.path = path
+        return handler._abr_playlist().decode()
+
+    @staticmethod
+    def _variants(text):
+        """[(bandwidth, resolution, uri)] in playlist order."""
+        rows = text.splitlines()
+        out = []
+        for i, row in enumerate(rows):
+            if row.startswith("#EXT-X-STREAM-INF:"):
+                attrs = dict(kv.split("=", 1) for kv in row.split(":", 1)[1].split(","))
+                out.append((int(attrs["BANDWIDTH"]), attrs["RESOLUTION"], rows[i + 1]))
+        return out
+
+    def test_it_lists_every_rung_lowest_first_pointing_at_that_rungs_own_media_playlist(self):
+        text = self._playlist(self._server(), "/__abr/ladder/master.m3u8")
+        self.assertTrue(text.startswith("#EXTM3U\n#EXT-X-VERSION:3\n"))
+        rungs = serve_fixtures.ABR_RUNGS.split("|")
+        self.assertEqual(
+            self._variants(text),
+            [(int(r) * 1000, serve_fixtures.ABR_RASTER[r], f"/__abr/{r}/media.m3u8?continuous=1")
+             for r in rungs],
+            "the ladder is for a native player, so every child asks for continuous timestamps")
+        self.assertEqual(rungs[:2], ["320", "720"], "the manifest caps at the second-lowest rung")
+        bandwidths = [bw for bw, _, _ in self._variants(text)]
+        self.assertEqual(bandwidths, sorted(bandwidths))
+
+    def test_the_single_rung_master_is_unchanged(self):
+        self.assertEqual(
+            self._playlist(self._server(), "/__abr/720/master.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:3\n"
+            "#EXT-X-STREAM-INF:BANDWIDTH=720000,RESOLUTION=854x480\nmedia.m3u8\n")
+
+    def test_a_response_profile_composes_per_rung(self):
+        srv = self._server()
+        srv.set_abr_response_profile({"22000": ["2000", "22000"]})
+        first = self._variants(self._playlist(srv, "/__abr/ladder/master.m3u8"))
+        top = first[-1]
+        self.assertEqual(top, (2_000_000, "1280x720",
+                               "/__abr/22000/media.m3u8?fixtureGeneration=1&continuous=1"),
+                         "the first fresh master maps 22000 to the 2000 rendition, as its own master would")
+        self.assertTrue(all("fixtureGeneration" not in uri for _, _, uri in first[:-1]),
+                        "unprofiled rungs are untouched")
+        media = self._playlist(srv, "/__abr/22000/media.m3u8?fixtureGeneration=1")
+        self.assertIn("segment.ts?sequence=0&fixtureGeneration=1", media)
+        second = self._variants(self._playlist(srv, "/__abr/ladder/master.m3u8"))
+        self.assertEqual(second[-1], (22_000_000, "3840x2160",
+                                      "/__abr/22000/media.m3u8?fixtureGeneration=2&continuous=1"))
+        # the ordinary single-rung master still allocates from the same counter
+        self.assertIn("fixtureGeneration=3", self._playlist(srv, "/__abr/22000/master.m3u8"))
+
+    def test_segment_requests_are_counted_by_the_rung_in_the_request_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            for rung in ("320", "720"):
+                with open(os.path.join(root, serve_fixtures.ABR_FIXTURE[rung]), "wb") as stream:
+                    stream.write(b"fixture")
+            srv = serve_fixtures.FixtureServer(root, 0, bind="127.0.0.1")
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                self.assertEqual(srv.segment_rungs(), {})
+                conn = http.client.HTTPConnection(*srv.server_address, timeout=5)
+
+                def get(path):
+                    conn.request("GET", path)
+                    response = conn.getresponse()
+                    response.read()
+                    return response.status
+
+                self.assertEqual(get("/__abr/ladder/master.m3u8"), 200)
+                self.assertEqual(get("/__abr/320/media.m3u8"), 200)
+                self.assertEqual(srv.segment_rungs(), {}, "playlists carry no media")
+                for path in ("/__abr/720/segment.ts?sequence=0", "/__abr/320/segment.ts?sequence=0",
+                             "/__abr/720/segment.ts?sequence=1"):
+                    self.assertEqual(get(path), 200)
+                self.assertEqual(get("/__abr/2000/segment.ts?sequence=0"), 404,
+                                 "this pack has no 720p clip and the 1080p fallback is refused for it")
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        self.assertEqual(list(srv.segment_rungs().items()), [("320", 1), ("720", 2)],
+                         "lowest rung first; a 404 is not a fetch")
+
+    def test_the_case_line_reports_only_what_this_case_fetched(self):
+        self.assertEqual(run.rung_segments_line({"320": 1}, {"320": 1, "720": 3, "2000": 2}), "720=3 2000=2")
+        self.assertEqual(run.rung_segments_line({"320": 1, "720": 2}, {"320": 4, "720": 2}), "320=3")
+        self.assertEqual(run.rung_segments_line({}, {}), "")
+
+
+# ---- Continuous timestamps (`?continuous=1`) ----
+#
+# Synthetic MPEG-TS, because the pack may be absent on CI and because the expected value of a
+# shifted segment must come from somewhere that is not the code under test: `TsBuilder` encodes the
+# timestamps itself from the ISO 13818-1 bit layouts, so "the server's answer equals the builder's
+# part rebuilt with every timestamp moved on" is checked byte for byte, marker bits and PCR
+# reserved bits included.
+class TsBuilder:
+    VIDEO_PID, AUDIO_PID, FRAME = 0x100, 0x101, 3750      # 24 fps at 90 kHz
+    AUDIO_FRAME = 1920                                    # 1024 samples at 48 kHz
+
+    @staticmethod
+    def stamp(prefix, value):
+        """A 5-byte PTS/DTS field: 4-bit prefix, then 33 bits in 3 groups, each closed by a marker."""
+        value %= 1 << 33
+        bits = (prefix << 36) | ((value >> 30) << 33) | (1 << 32) | (((value >> 15) & 0x7FFF) << 17) \
+            | (1 << 16) | ((value & 0x7FFF) << 1) | 1
+        return bits.to_bytes(5, "big")
+
+    @staticmethod
+    def pcr(base, extension):
+        """A 6-byte PCR: 33-bit base, 6 reserved bits all ones, 9-bit extension."""
+        return (((base % (1 << 33)) << 15) | (0x3F << 9) | extension).to_bytes(6, "big")
+
+    @staticmethod
+    def first_video(segment):
+        """(PCR base, PCR extension, PTS, DTS) of a part's first video packet, read back from the
+        bits: the packet after the PAT, with its PCR in the adaptation field and a DTS-carrying PES."""
+        packet = segment[188:376]
+        pcr = int.from_bytes(packet[6:12], "big")
+        pes = packet[5 + packet[4]:]
+
+        def read(raw):
+            bits = int.from_bytes(raw, "big")
+            return (bits >> 33 & 0x7) << 30 | (bits >> 17 & 0x7FFF) << 15 | (bits >> 1 & 0x7FFF)
+
+        return pcr >> 15, pcr & 0x1FF, read(pes[9:14]), read(pes[14:19])
+
+    @classmethod
+    def pes(cls, stream_id, pts, dts, body):
+        marks = 0xC0 if dts is not None else 0x80
+        head = bytes([0, 0, 1, stream_id, 0, 0, 0x80, marks, 10 if dts is not None else 5])
+        head += cls.stamp(3 if dts is not None else 2, pts)
+        if dts is not None:
+            head += cls.stamp(1, dts)
+        return head + body
+
+    @classmethod
+    def packets(cls, pid, counter, payload, pcr=None):
+        """`payload` over as many 188-byte packets as it needs; the first carries `pcr` if given."""
+        out, first = [], True
+        while first or payload:
+            need = 8 if (first and pcr is not None) else 0        # adaptation field bytes for the PCR
+            chunk, payload = payload[:184 - need], payload[184 - need:]
+            adaptation = 184 - len(chunk)                         # whole adaptation field, stuffing included
+            head = bytes([0x47, (0x40 if first else 0) | (pid >> 8), pid & 0xFF,
+                          (0x30 if adaptation else 0x10) | counter[pid] & 0x0F])
+            counter[pid] += 1
+            field = b""
+            if adaptation:
+                field = bytes([adaptation - 1])
+                if adaptation > 1:
+                    field += bytes([0x10 if (first and pcr is not None) else 0])
+                    field += pcr if (first and pcr is not None) else b""
+                    field += b"\xff" * (adaptation - len(field))
+            out.append(head + field + chunk)
+            first = False
+        return b"".join(out)
+
+    @classmethod
+    def part(cls, frames, video_pts, audio_pts):
+        """A part: a PAT, then per video frame one video PES (an every-4th-frame PCR, DTS on all
+        but every 5th, a start-code-looking run in a continuation packet) and one audio PES."""
+        counter = {0: 0, cls.VIDEO_PID: 0, cls.AUDIO_PID: 0}
+        out = [cls.packets(0, counter, bytes([0, 0, 0xB0, 13, 0, 1, 0xC1, 0, 0, 0, 1, 0xE1, 0]))]
+        for i in range(frames):
+            pts = video_pts + i * cls.FRAME
+            dts = None if i % 5 == 3 else pts - 2 * cls.FRAME
+            body = bytes(range(200)) + bytes([0, 0, 1, 0xE0, 0x12, 0x34, 0x80, 0xC0, 10]) + bytes(range(60))
+            out.append(cls.packets(cls.VIDEO_PID, counter, cls.pes(0xE0, pts, dts, body),
+                                   pcr=cls.pcr(pts - 9000, i) if i % 4 == 0 else None))
+            out.append(cls.packets(cls.AUDIO_PID, counter,
+                                   cls.pes(0xC0, audio_pts + i * cls.AUDIO_FRAME, None, bytes(range(90)))))
+        return b"".join(out)
+
+
+class AbrContinuousTimestamps(unittest.TestCase):
+    """`?continuous=1`: the same bytes with every PCR/PTS/DTS moved on by what came before."""
+
+    FRAMES = (48, 47, 48)           # the middle part is one frame short: 2.0 s, 1.958333 s, 2.0 s
+    VIDEO0, AUDIO0 = 133500, 131580  # where every real part starts: 1.4833 s, 1.4620 s
+    RUNG = "320"
+
+    @classmethod
+    def ticks(cls, sequence):
+        """Where `sequence` starts in the continuous stream, from the part lengths and nothing else."""
+        return sum(cls.FRAMES[k % len(cls.FRAMES)] * TsBuilder.FRAME for k in range(sequence))
+
+    @classmethod
+    def part_bytes(cls, sequence, extra=0):
+        frames = cls.FRAMES[sequence % len(cls.FRAMES)]
+        return TsBuilder.part(frames, cls.VIDEO0 + extra, cls.AUDIO0 + extra)
+
+    def _pack(self):
+        """A root holding the three parts of `RUNG`, named as the generator names them."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        stem = serve_fixtures.ABR_FIXTURE[self.RUNG][:-len(".ts")]
+        for i, name in enumerate([f"{stem}.ts", f"{stem}_01.ts", f"{stem}_02.ts"]):
+            with open(os.path.join(root, name), "wb") as stream:
+                stream.write(self.part_bytes(i))
+        return root
+
+    def _serve(self, root):
+        srv = serve_fixtures.FixtureServer(root, 0, bind="127.0.0.1")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    @staticmethod
+    def _get(srv, path, headers=None, method="GET"):
+        conn = http.client.HTTPConnection(*srv.server_address, timeout=10)
+        try:
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read(), response
+        finally:
+            conn.close()
+
+    def _segment_path(self, sequence, suffix="&continuous=1"):
+        return f"/__abr/{self.RUNG}/segment.ts?sequence={sequence}{suffix}"
+
+    # -- the byte level --
+
+    def test_a_part_is_measured_as_its_video_span_plus_one_frame(self):
+        for frames in (48, 47):
+            timeline = serve_fixtures.scan_ts(TsBuilder.part(frames, self.VIDEO0, self.AUDIO0))
+            self.assertEqual(timeline.duration, frames * TsBuilder.FRAME,
+                             "first-to-last PTS alone would be one frame short")
+            self.assertEqual(len(timeline.dts), frames - len(range(3, frames, 5)), "DTS only where flagged")
+            self.assertEqual(len(timeline.pcr), len(range(0, frames, 4)))
+            self.assertEqual(len(timeline.pts), 2 * frames, "one video and one audio PTS per frame")
+            self.assertEqual(timeline.opcr, [])
+            # a PES-looking run inside every video frame's continuation packet added no entry
+
+    def test_a_shift_equals_the_part_rebuilt_with_every_timestamp_moved_on(self):
+        original = TsBuilder.part(48, self.VIDEO0, self.AUDIO0)
+        timeline = serve_fixtures.scan_ts(original)
+        for ticks in (0, 1, 180000, 536250, 123456789):
+            shifted = serve_fixtures.shift_ts(original, timeline, ticks)
+            self.assertEqual(len(shifted), len(original))
+            self.assertEqual(shifted, TsBuilder.part(48, self.VIDEO0 + ticks, self.AUDIO0 + ticks), ticks)
+        self.assertEqual(serve_fixtures.shift_ts(original, timeline, 0), original)
+
+    def test_the_33_bit_clocks_wrap_and_the_pcr_extension_and_markers_survive(self):
+        wrap = 1 << 33
+        near = wrap - 5000                     # video and audio both about to wrap
+        original = TsBuilder.part(48, near, near - 2000)
+        timeline = serve_fixtures.scan_ts(original)
+        self.assertEqual(timeline.duration, 180000, "a part straddling 2^33 still measures 2.0 s")
+        shifted = serve_fixtures.shift_ts(original, timeline, 10000)
+        expected = TsBuilder.part(48, 5000, near - 2000 + 10000 - wrap)
+        self.assertEqual(shifted, expected)
+        # and a shift that is itself a whole turn of the clock is a no-op
+        self.assertEqual(serve_fixtures.shift_ts(original, timeline, wrap), original)
+
+    def test_a_file_it_cannot_honestly_shift_is_refused(self):
+        part = TsBuilder.part(48, self.VIDEO0, self.AUDIO0)
+        for bad, why in ((part[:-1], "whole number"), (b"", "whole number"),
+                         (part[:188] + b"\x00" + part[189:], "lost TS sync"),
+                         (TsBuilder.part(1, self.VIDEO0, self.AUDIO0), "too few")):
+            with self.subTest(why=why):
+                with self.assertRaisesRegex(ValueError, why):
+                    serve_fixtures.scan_ts(bad)
+
+    # -- through the server --
+
+    def test_a_flagged_segment_is_its_part_moved_on_by_every_earlier_duration_across_cycles(self):
+        srv = self._serve(self._pack())
+        # 8 sequences over 3 parts: both cycle wraps (3 and 6) and a 47-frame part before them
+        for sequence in range(8):
+            status, body, _ = self._get(srv, self._segment_path(sequence))
+            self.assertEqual(status, 200)
+            offset = self.ticks(sequence)
+            self.assertEqual(body, self.part_bytes(sequence, offset), f"sequence {sequence} @ +{offset}")
+            # spelled out for the first fields of the segment: PCR, then the video PES's PTS and DTS
+            self.assertEqual(
+                TsBuilder.first_video(body),
+                ((self.VIDEO0 + offset - 9000) % (1 << 33), 0, self.VIDEO0 + offset,
+                 self.VIDEO0 + offset - 2 * TsBuilder.FRAME),
+                "PCR base, PCR extension (not a timestamp), PTS, DTS")
+        self.assertEqual(self.ticks(3), 2 * 180000 + 176250, "the sum of the real lengths, not 3 x 2.0 s")
+
+    def test_unflagged_segments_are_byte_identical_to_their_files(self):
+        root = self._pack()
+        srv = self._serve(root)
+        stem = serve_fixtures.ABR_FIXTURE[self.RUNG][:-len(".ts")]
+        names = [f"{stem}.ts", f"{stem}_01.ts", f"{stem}_02.ts"]
+        for sequence in range(7):
+            with open(os.path.join(root, names[sequence % 3]), "rb") as stream:
+                on_disk = stream.read()
+            for path in (f"/__abr/{self.RUNG}/segment.ts?sequence={sequence}",
+                         f"/__abr/{self.RUNG}/segment.ts?sequence={sequence}&continuous=0"):
+                self.assertEqual(self._get(srv, path)[1], on_disk, path)
+
+    def test_range_head_and_length_of_a_flagged_segment_are_the_files(self):
+        srv = self._serve(self._pack())
+        path = self._segment_path(4)
+        _, whole, _ = self._get(srv, path)
+        status, tail, response = self._get(srv, path, {"Range": "bytes=1000-"})
+        self.assertEqual(status, 206)
+        self.assertEqual(tail, whole[1000:], "a ranged flagged body is the tail of the whole one")
+        self.assertEqual(response.getheader("Content-Range"), f"bytes 1000-{len(whole) - 1}/{len(whole)}")
+        status, middle, _ = self._get(srv, path, {"Range": "bytes=188-375"})
+        self.assertEqual((status, middle), (206, whole[188:376]))
+        status, empty, head = self._get(srv, path, method="HEAD")
+        self.assertEqual((status, empty), (200, b""))
+        self.assertEqual(int(head.getheader("Content-Length")), len(whole))
+        self.assertEqual(len(whole), len(self.part_bytes(4)), "the bytes keep their length")
+
+    def test_flagged_segments_are_counted_like_any_other(self):
+        srv = self._serve(self._pack())
+        self._get(srv, self._segment_path(0))
+        self._get(srv, self._segment_path(1, suffix=""))
+        self.assertEqual(srv.segment_rungs(), {self.RUNG: 2})
+        self.assertEqual(srv.count_segment(), 2, "both went through the segment-indexed counter")
+
+    def test_a_missing_clip_is_never_served_from_the_1080p_fallback_when_flagged(self):
+        """6000 is a 1080p rung, so an unflagged request for its missing clip falls back to
+        `pipe_abr_1080p.ts`. A flagged one has no timeline for that stand-in: 404, loudly."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, serve_fixtures.ABR_FALLBACK), "wb") as stream:
+            stream.write(TsBuilder.part(48, self.VIDEO0, self.AUDIO0))
+        notes = []
+        srv = serve_fixtures.FixtureServer(root, 0, sink=notes.append, bind="127.0.0.1")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.assertEqual(self._get(srv, "/__abr/6000/segment.ts?sequence=0")[0], 200, "unflagged: the old fallback")
+        self.assertEqual(self._get(srv, "/__abr/6000/segment.ts?sequence=0&continuous=1")[0], 404)
+        self.assertEqual(self._get(srv, "/__abr/6000/media.m3u8?continuous=1")[0], 404)
+        self.assertTrue(any("never takes" in note for note in notes), notes)
+
+    def test_a_clip_that_is_not_transport_stream_is_a_500_when_flagged_and_served_when_not(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, serve_fixtures.ABR_FIXTURE[self.RUNG]), "wb") as stream:
+            stream.write(b"fixture")
+        srv = self._serve(root)
+        self.assertEqual(self._get(srv, f"/__abr/{self.RUNG}/segment.ts?sequence=0")[:2], (200, b"fixture"))
+        self.assertEqual(self._get(srv, self._segment_path(0))[0], 500)
+        self.assertEqual(self._get(srv, f"/__abr/{self.RUNG}/media.m3u8?continuous=1")[0], 500)
+
+    # -- the playlists --
+
+    @staticmethod
+    def _extinfs(text):
+        return [float(row[len("#EXTINF:"):].rstrip(",")) for row in text.splitlines()
+                if row.startswith("#EXTINF:")]
+
+    def test_a_flagged_playlist_says_what_the_media_measures_and_the_two_agree(self):
+        srv = self._serve(self._pack())
+        status, body, _ = self._get(srv, f"/__abr/{self.RUNG}/media.m3u8?continuous=1")
+        self.assertEqual(status, 200)
+        text = body.decode()
+        extinfs = self._extinfs(text)
+        self.assertEqual(len(extinfs), 90)
+        for sequence, length in enumerate(extinfs):
+            self.assertAlmostEqual(length, self.FRAMES[sequence % 3] * TsBuilder.FRAME / 90000, delta=1e-6)
+        self.assertEqual(extinfs[:3], [2.0, 1.958333, 2.0], "never sequence * 2.0")
+        self.assertIn("#EXT-X-TARGETDURATION:2\n", text)
+        self.assertIn("segment.ts?sequence=3&continuous=1\n", text)
+        # the playlist's running total is where the media itself starts that segment
+        for sequence in (1, 2, 3, 4, 7):
+            _, segment, _ = self._get(srv, self._segment_path(sequence))
+            starts = (TsBuilder.first_video(segment)[2] - self.VIDEO0) / 90000
+            self.assertAlmostEqual(sum(extinfs[:sequence]), starts, delta=1e-5, msg=f"sequence {sequence}")
+
+    def test_target_duration_is_the_longest_extinf_rounded(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        with open(os.path.join(root, serve_fixtures.ABR_FIXTURE[self.RUNG]), "wb") as stream:
+            stream.write(TsBuilder.part(72, self.VIDEO0, self.AUDIO0))     # 3.0 s
+        srv = self._serve(root)
+        _, body, _ = self._get(srv, f"/__abr/{self.RUNG}/media.m3u8?continuous=1")
+        self.assertIn("#EXT-X-TARGETDURATION:3\n", body.decode())
+        self.assertEqual(set(self._extinfs(body.decode())), {3.0})
+
+    def test_an_unflagged_playlist_is_exactly_what_it_always_was(self):
+        srv = self._serve(self._pack())
+        _, body, _ = self._get(srv, f"/__abr/{self.RUNG}/media.m3u8")
+        rows = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:2", "#EXT-X-MEDIA-SEQUENCE:0"]
+        for sequence in range(90):
+            rows.extend(("#EXTINF:2.0,", f"segment.ts?sequence={sequence}"))
+        rows.append("#EXT-X-ENDLIST")
+        self.assertEqual(body.decode(), "\n".join(rows) + "\n")
+
+    def test_the_flag_rides_master_to_media_to_segment_with_and_without_a_generation(self):
+        srv = self._serve(self._pack())
+
+        def follow(path):
+            """master -> its child playlist -> that playlist's first segment URI, as a player resolves them."""
+            rows = self._get(srv, path)[1].decode().splitlines()
+            child = rows[[i for i, row in enumerate(rows) if row.startswith("#EXT-X-STREAM-INF")][0] + 1]
+            media_path = child if child.startswith("/") else path.rsplit("/", 1)[0] + "/" + child
+            media = self._get(srv, media_path)[1].decode().splitlines()
+            return child, [row for row in media if row.startswith("segment.ts")][0]
+
+        self.assertEqual(follow(f"/__abr/{self.RUNG}/master.m3u8?continuous=1"),
+                         ("media.m3u8?continuous=1", "segment.ts?sequence=0&continuous=1"))
+        self.assertEqual(follow(f"/__abr/{self.RUNG}/master.m3u8"),
+                         ("media.m3u8", "segment.ts?sequence=0"), "unflagged: nothing is added")
+        srv.set_abr_response_profile({self.RUNG: [self.RUNG]})
+        self.assertEqual(
+            follow(f"/__abr/{self.RUNG}/master.m3u8?continuous=1"),
+            ("media.m3u8?fixtureGeneration=1&continuous=1",
+             "segment.ts?sequence=0&fixtureGeneration=1&continuous=1"))
+        # ...and the ladder master, which asks for no flag and always gets it
+        _, ladder, _ = self._get(srv, "/__abr/ladder/master.m3u8?top=320")
+        self.assertIn(f"/__abr/{self.RUNG}/media.m3u8?fixtureGeneration=2&continuous=1\n", ladder.decode())
+
+    def test_a_flagged_segment_follows_the_generation_to_the_rendition_it_names(self):
+        """The offset walks the EFFECTIVE rung's parts, so a profile that maps 720 to 320 serves 320's."""
+        srv = self._serve(self._pack())
+        srv.set_abr_response_profile({"720": [self.RUNG]})
+        _, master, _ = self._get(srv, "/__abr/720/master.m3u8?continuous=1")
+        self.assertIn("BANDWIDTH=320000", master.decode())
+        status, body, _ = self._get(srv, "/__abr/720/segment.ts?sequence=4&fixtureGeneration=1&continuous=1")
+        self.assertEqual((status, body), (200, self.part_bytes(4, self.ticks(4))))
+
+    # -- `top=` --
+
+    def test_top_limits_the_ladder_and_an_unknown_rung_is_refused(self):
+        srv = self._serve(self._pack())
+
+        def listed(query):
+            status, body, _ = self._get(srv, "/__abr/ladder/master.m3u8" + query)
+            rungs = [row.split("/")[2] for row in body.decode().splitlines() if row.startswith("/__abr/")]
+            return status, rungs
+
+        self.assertEqual(listed(""), (200, list(serve_fixtures.ABR_LADDER)))
+        self.assertEqual(listed("?top=6000"), (200, ["320", "720", "2000", "4000", "6000"]))
+        self.assertEqual(listed("?top=320"), (200, ["320"]))
+        self.assertEqual(listed("?top=22000"), (200, list(serve_fixtures.ABR_LADDER)))
+        for bad in ("?top=7000", "?top=", "?top=abc", "?top=06000", "?x=1&top=-1"):
+            with self.subTest(query=bad):
+                self.assertEqual(listed(bad)[0], 400)
+        with self.assertRaises(ValueError):
+            serve_fixtures.ladder_rungs("top=7000")
+        self.assertEqual(serve_fixtures.ladder_rungs("continuous=1&top=2000"), ("320", "720", "2000"))
+
+    def test_a_fixture_string_names_the_clips_it_needs_query_and_all(self):
+        rungs = serve_fixtures.abr_playlist_rungs
+        self.assertEqual(rungs("__abr/ladder/master.m3u8"), serve_fixtures.ABR_LADDER)
+        self.assertEqual(rungs("__abr/ladder/master.m3u8?top=720"), ("320", "720"))
+        self.assertEqual(rungs("__abr/20000/master.m3u8?continuous=1"), ("20000",))
+        self.assertEqual(rungs("__abr/720/media.m3u8"), ("720",))
+        self.assertIsNone(rungs("pipe_h264_aac_mp4.mp4"))
+        self.assertIsNone(rungs("__abr/999/master.m3u8"), "not a rung: a plain (missing) file name")
+        with self.assertRaises(ValueError):
+            rungs("__abr/ladder/master.m3u8?top=7000")
+
+    def test_the_harness_resolves_query_carrying_playlist_fixtures_by_the_rungs_they_list(self):
+        def resolve(root, name):
+            cases = [{"name": "case", "fixture": name}]
+            run._resolve_fixtures(cases, root)
+            return cases[0]
+
+        with tempfile.TemporaryDirectory() as root:
+            for rung in ("320", "720"):
+                with open(os.path.join(root, serve_fixtures.ABR_FIXTURE[rung]), "wb") as stream:
+                    stream.write(b"\0")
+            sliced = resolve(root, "__abr/ladder/master.m3u8?top=720")
+            self.assertEqual((sliced.get("path", "absent"), sliced.get("skip")), (None, None),
+                             "only the clips of the rungs listed are needed")
+            whole = resolve(root, "__abr/ladder/master.m3u8")
+            self.assertIn(serve_fixtures.ABR_FIXTURE["22000"], whole["skip"])
+            single = resolve(root, "__abr/20000/master.m3u8?continuous=1")
+            self.assertIn(serve_fixtures.ABR_FIXTURE["20000"], single["skip"])
+            self.assertNotIn("path", single)
+            with open(os.path.join(root, serve_fixtures.ABR_FIXTURE["20000"]), "wb") as stream:
+                stream.write(b"\0")
+            single = resolve(root, "__abr/20000/master.m3u8?continuous=1")
+            self.assertEqual((single.get("path", "absent"), single.get("skip")), (None, None))
+            self.assertIn("7000", resolve(root, "__abr/ladder/master.m3u8?top=7000")["skip"])
+
+    # -- the manifest --
+
+    def test_the_continuous_case_is_the_capped_case_on_one_flagged_rung(self):
+        cases = {c["name"]: c for c in _manifest()["pipeline_cases"]}
+        case, capped = cases["pipe_abr_uri_continuous_20000"], cases["pipe_abr_uri_ladder_capped"]
+        self.assertEqual(case["fixture"], "__abr/20000/master.m3u8?continuous=1")
+        self.assertEqual(serve_fixtures.abr_playlist_rungs(case["fixture"]), ("20000",))
+        self.assertEqual(case["triggers"], {"uriprobe": "load"})
+        self.assertNotIn("network_profile", case)
+        self.assertNotIn("auto_network", case)
+        for key in ("declare", "run_secs", "operations", "expect"):
+            self.assertEqual(case[key], capped[key], key)
+        self.assertIn("pipeline limit", case["_uri_note"])
+        self.assertEqual(json.loads(dict(run.triggers_for_case(case, url_base="http://fixture.invalid"))
+                                    ["plxnative-playurl"])["url"],
+                         "http://fixture.invalid/__abr/20000/master.m3u8?continuous=1")
+        self.assertEqual(dict(run.triggers_for_case(case, url_base="http://fixture.invalid"))
+                         ["plxnative-uriprobe"], "load")
+
+    @unittest.skipUnless(os.path.isdir(serve_fixtures.default_root()), "no fixture pack built here")
+    def test_every_clip_of_a_built_pack_can_be_shifted_and_is_about_two_seconds(self):
+        root = serve_fixtures.default_root()
+        srv = serve_fixtures.FixtureServer.__new__(serve_fixtures.FixtureServer)
+        srv.lock, srv.root, srv._abr_parts, srv._abr_timelines = threading.Lock(), root, {}, {}
+        found = 0
+        for rung, base in serve_fixtures.ABR_FIXTURE.items():
+            if not os.path.isfile(os.path.join(root, base)):
+                continue
+            for part in srv.abr_parts(base):
+                found += 1
+                self.assertAlmostEqual(srv.abr_timeline(part).duration / 90000, 2.0, delta=0.1, msg=part)
+        if not found:
+            self.skipTest("the pack has no ABR clips")
+
+
+def _uri(t, text):
+    """One synthetic probe line: `t` is the probe's own milliseconds since arm."""
+    return f"uriprobe: t={t} {text}"
+
+
+def _uri_run(seconds, clock=lambda sec: sec * 1000, remaining=lambda sec: 12, plane=True,
+             extra=None, first_ms=3000):
+    """A SYNTHETIC URI-probe log: the arm, the plane lines, the initial fill, `ev=playing`, then one
+    `currentTime` and one `bufferRange` a second for `seconds` seconds.
+
+    `clock(sec)` is the reported media clock in ms (None omits that second's sample), `remaining(sec)`
+    the reported `remainingTime`, `extra` maps a second to the lines to add at that second. None of
+    this is a device log: nothing here comes from the television.
+    """
+    lines = [_uri(0, "armed variant=acb-control scheme=http kind=hls window=none")]
+    if plane:
+        lines += ["videoplane: BOUND — the gate presents unconditionally and no frame may snapshot"]
+        lines += [f"acb callback task={n} ev=1 app=1 play={1 + n // 4}" for n in (1, 2, 3, 4)]
+    lines += [_uri(700, "ev=bufferingStart"), _uri(2000, "ev=bufferingEnd"), _uri(2000, "ev=playing")]
+    for sec in range(seconds):
+        t = first_ms + 1000 * sec
+        value = clock(sec)
+        if value is not None:
+            lines.append(_uri(t, f"ev=currentTime value={value}" + (" (first report)" if sec == 0 else "")))
+        r = remaining(sec)
+        lines.append(_uri(t, f"ev=bufferRange beginTime=0 endTime={r} remainingTime={r} percent=10"))
+        lines.extend(_uri(t, text) if not text.startswith(("videoplane", "acb ")) else text
+                     for text in (extra or {}).get(sec, ()))
+    return lines
+
+
+SUMMARY = ("summary load=ok playing={playing} t_load=700 t_playing=2000 currentTime_advanced={moved} "
+           "videoInfo=seen audioInfo=seen window=none setWindowId=n/a variant=acb-control scheme=http "
+           "shape=named end={end}")
+
+
+def _trace(t, text):
+    """One synthetic PRODUCT trace line: `t` is the backend's own clock in ms."""
+    return f"uri-trace: t={t} {text}"
+
+
+def _product_run(seconds, clock=lambda sec: sec * 1000, remaining=lambda sec: 12, display=6, playing=7,
+                 service=True, presented=True, plane=True, callbacks=True, extra=()):
+    """A SYNTHETIC log in the line formats the PRODUCTION URI backend writes (the dev route): the plane
+    lines with task ids that are NOT 1-4, `uri: service playing`, `uri: presented`, then one
+    `uri-trace:` `currentTime` and `bufferRange` a second. No line here comes from a television."""
+    lines = []
+    if plane:
+        lines += ["videoplane: BOUND — the gate presents unconditionally and no frame may snapshot",
+                  f"acb display fullscreen=1 rv=1 task={display}", f"acb playing rv=1 task={playing}",
+                  "uri-acb: bound (a dispatch result, not a picture)"]
+    if callbacks:
+        lines += [f"acb callback task={display} ev=1 app=1 play=0",
+                  f"acb callback task={playing} ev=1 app=1 play=1",
+                  "uri-acb: display/PLAYING completed (event 1 on both tasks)"]
+    lines += [_trace(700, "ev=bufferingStart"), _trace(2000, "ev=bufferingEnd")]
+    if service:
+        lines.append("uri: service playing")
+    lines.append(_trace(2000, "ev=playing"))
+    for sec in range(seconds):
+        t = 3000 + 1000 * sec
+        value = clock(sec)
+        if value is not None:
+            lines.append(_trace(t, f"ev=currentTime value={value}"))
+        r = remaining(sec)
+        lines.append(_trace(t, f"ev=bufferRange beginTime=0 endTime={r} remainingTime={r} percent=10"))
+    if presented:
+        lines.append("uri: presented (service playing; plane window and PLAYING completed; "
+                     "clock advanced from 0 to 1042 ms)")
+    return lines + list(extra)
+
+
+class UriProductGrading(unittest.TestCase):
+    """The product route (`uri_route: product`): the PRODUCTION URI backend, bound through ACB, on a
+    dev route. Its evidence is `uri-trace:` lines (the probe's event text, a different prefix) plus the
+    plane and backend lines production already writes. Synthetic logs in those line formats."""
+
+    CASE = {"name": "product", "fixture": "pipe_hls_720p24_20m/index.m3u8", "uri_route": "product",
+            "triggers": {}, "operations": [{"op": "play"}],
+            "expect": {"no_playing_error": True, "uri_playing": True, "uri_plane_bound": True,
+                       "uri_presented": True, "uri_service_playing": True,
+                       "uri_clock_past_s": 60, "uri_max_stall_s": 3}}
+    P = "product"
+
+    def test_the_route_selects_the_graders(self):
+        self.assertEqual(run.uri_route(self.CASE), "product")
+        self.assertEqual(run.uri_route({"triggers": {"uriprobe": "load"}}), "probe")
+        self.assertIsNone(run.uri_route({"triggers": {"sinkmax": "4"}}))
+        self.assertTrue(run.uri_mode(self.CASE))
+        self.assertFalse(run.uri_mode({"name": "plain"}))
+
+    def test_a_healthy_product_log_passes_every_grade_and_the_wire_check(self):
+        passed, results = run.evaluate_pipeline(self.CASE, _product_run(66), (36, 36, 2))
+        self.assertTrue(passed, results)
+        self.assertEqual({label for label, _, _ in results},
+                         {"uri_playing", "uri_plane_bound", "uri_presented", "uri_service_playing",
+                          "uri_dev_offer", "uri_route_held", "uri_clock_past", "uri_max_stall", "no_error",
+                          "server_wire"})
+
+    def test_the_probe_prefix_is_not_product_evidence_and_the_trace_prefix_is_not_probe_evidence(self):
+        probe_lines = [ln.replace("uri-trace:", "uriprobe:") for ln in _product_run(66)]
+        self.assertFalse(run.a_uri_playing(probe_lines, self.P)[0])
+        self.assertFalse(run.a_uri_clock_past(probe_lines, 60, self.P)[0])
+        self.assertFalse(run.a_uri_max_stall(probe_lines, 3, self.P)[0])
+        self.assertFalse(run.a_uri_playing(_product_run(66))[0], "the probe reader reads uriprobe: only")
+
+    def test_each_grade_fails_on_its_own_broken_log(self):
+        broken = {
+            "uri_playing": _product_run(8, clock=lambda sec: 500),
+            "uri_plane_bound": _product_run(66, plane=False),
+            "uri_presented": _product_run(66, presented=False),
+            "uri_service_playing": _product_run(66, service=False),
+            "uri_clock_past": _product_run(40),
+            "uri_max_stall": _product_run(40, clock=lambda sec: min(sec, 19) * 1000 if sec < 30 else sec * 1000),
+            "no_error": _product_run(66, extra=["uri-acb: the bind failed (Refused(Rejected)); closing"]),
+        }
+        for label, log in broken.items():
+            with self.subTest(label):
+                passed, results = run.evaluate_pipeline(self.CASE, log, (36, 36, 2))
+                self.assertFalse(passed)
+                self.assertIn(label, {name for name, ok, _ in results if not ok})
+
+    def test_a_probe_only_log_has_no_product_lines_so_it_cannot_pass_a_product_case(self):
+        passed, results = run.evaluate_pipeline(self.CASE, _uri_run(66), (36, 36, 2))
+        self.assertFalse(passed)
+
+    # -- uri_service_playing / uri_presented --
+
+    def test_service_playing_is_its_own_line_and_not_the_words_inside_the_presented_line(self):
+        only_presented = _product_run(5, service=False)
+        self.assertTrue(any("service playing" in ln for ln in only_presented))
+        self.assertFalse(run.a_uri_service_playing(only_presented)[0])
+        self.assertTrue(run.a_uri_service_playing(_product_run(5))[0])
+        self.assertFalse(run.a_uri_service_playing([])[0])
+
+    def test_presented_wants_the_clock_to_have_advanced(self):
+        def line(p, n):
+            return (f"uri: presented (service playing; plane window and PLAYING completed; "
+                    f"clock advanced from {p} to {n} ms)")
+        self.assertTrue(run.a_uri_presented([line(0, 1042)])[0])
+        self.assertTrue(run.a_uri_presented([line(500, 501)])[0])
+        for p, n in ((1000, 1000), (1000, 900), (0, 0)):
+            with self.subTest(p=p, n=n):
+                ok, why = run.a_uri_presented([line(p, n)])
+                self.assertFalse(ok)
+                self.assertIn("from", why)
+        self.assertFalse(run.a_uri_presented(_product_run(5, presented=False))[0])
+        self.assertFalse(run.a_uri_presented(["uri: presented (garbled)"])[0])
+        stuck_then_moved = [line(10, 10), line(10, 400)]
+        self.assertTrue(run.a_uri_presented(stuck_then_moved)[0])
+
+    # -- uri_plane_bound reads the ids from the log --
+
+    URI_OWN = ["uri-acb: bound (a dispatch result, not a picture)",
+               "uri-acb: display/PLAYING completed (event 1 on both tasks)"]
+
+    def test_the_plane_bound_grade_reads_the_task_ids_from_the_log(self):
+        for display, playing in ((6, 7), (1, 2), (41, 9)):
+            with self.subTest(display=display, playing=playing):
+                ok, why = run.a_uri_plane_bound(_product_run(2, display=display, playing=playing), self.P)
+                self.assertTrue(ok, why)
+                self.assertIn(f"task={display}", why)
+                self.assertIn(f"task={playing}", why)
+        # the order of the lines is not graded: a callback may print before the display line
+        shuffled = ["acb callback task=6 ev=1 app=1 play=0", "acb callback task=7 ev=1 app=1 play=1",
+                    "acb display fullscreen=1 rv=1 task=6", "acb playing rv=1 task=7",
+                    "videoplane: BOUND"] + self.URI_OWN
+        self.assertTrue(run.a_uri_plane_bound(shuffled, self.P)[0])
+
+    def test_the_plane_bound_grade_refuses_each_way_the_bind_can_be_incomplete(self):
+        base = ["videoplane: BOUND", "acb display fullscreen=1 rv=1 task=6", "acb playing rv=1 task=7",
+                "acb callback task=6 ev=1 app=1 play=0", "acb callback task=7 ev=1 app=1 play=1"] + self.URI_OWN
+        self.assertTrue(run.a_uri_plane_bound(base, self.P)[0])
+        cases = {
+            "no BOUND line": [ln for ln in base if "BOUND" not in ln],
+            "unbound": [ln.replace("BOUND", "unbound") for ln in base],
+            "no display line": [ln for ln in base if "acb display" not in ln],
+            "no playing line": [ln for ln in base if "acb playing" not in ln],
+            "display rv=0": [ln.replace("fullscreen=1 rv=1", "fullscreen=1 rv=0") for ln in base],
+            "playing rv=-1": [ln.replace("playing rv=1", "playing rv=-1") for ln in base],
+            "display task never called back": [ln for ln in base if "callback task=6" not in ln],
+            "playing task never called back": [ln for ln in base if "callback task=7" not in ln],
+            "display callback ev=0": [ln.replace("task=6 ev=1", "task=6 ev=0") for ln in base],
+            "a stray task answers ev=2": base + ["acb callback task=9 ev=2 app=1 play=1"],
+            "callbacks for the wrong ids": [ln.replace("callback task=6", "callback task=1")
+                                            .replace("callback task=7", "callback task=2") for ln in base],
+        }
+        for what, log in cases.items():
+            with self.subTest(what):
+                self.assertFalse(run.a_uri_plane_bound(log, self.P)[0], what)
+
+    def test_only_the_unloaded_task_may_answer_other_than_ev_1(self):
+        base = ["videoplane: BOUND", "acb display fullscreen=1 rv=1 task=6", "acb playing rv=1 task=7",
+                "acb callback task=6 ev=1 app=1 play=0", "acb callback task=7 ev=1 app=1 play=1"] + self.URI_OWN
+        released = base + ["acb unloaded rv=1 task=8", "acb callback task=8 ev=0 app=1 play=0"]
+        self.assertTrue(run.a_uri_plane_bound(released, self.P)[0])
+        wrong = base + ["acb unloaded rv=1 task=8", "acb callback task=9 ev=0 app=1 play=0"]
+        self.assertFalse(run.a_uri_plane_bound(wrong, self.P)[0])
+        # an unload that was refused (task=0) excuses nothing
+        refused = base + ["acb unloaded rv=-2 task=0", "acb callback task=0 ev=3 app=1 play=0"]
+        self.assertFalse(run.a_uri_plane_bound(refused, self.P)[0])
+        # ...and the unloaded id does not stand in for the bind's own callback
+        self.assertFalse(run.a_uri_plane_bound(
+            [ln for ln in released if "callback task=6" not in ln] +
+            ["acb unloaded rv=1 task=6", "acb callback task=6 ev=0 app=1 play=0"], self.P)[0])
+
+    def test_the_probe_plane_rule_is_unchanged(self):
+        self.assertTrue(run.a_uri_plane_bound(_uri_run(2))[0])
+        self.assertFalse(run.a_uri_plane_bound(_product_run(2))[0], "tasks 1-4 are the PROBE's contract")
+
+    # -- the shared clock graders, on the other prefix --
+
+    def test_clock_stall_and_drain_run_unchanged_on_trace_lines(self):
+        log = _product_run(66)
+        self.assertTrue(run.a_uri_clock_past(log, 60, self.P)[0])
+        self.assertFalse(run.a_uri_clock_past(_product_run(56), 60, self.P)[0])
+        self.assertTrue(run.a_uri_max_stall(log, 3, self.P)[0])
+        held = _product_run(40, clock=lambda sec: min(sec, 19) * 1000 if sec < 27 else sec * 1000)
+        ok, why = run.a_uri_max_stall(held, 3, self.P)
+        self.assertFalse(ok)
+        self.assertIn("stall", why)
+        series = [12, 12, 12, 12, 11, 10, 9, 8, 7, 6]
+        drain = [_trace(2000, "ev=playing")]
+        drain += [_trace(3000 + 1000 * i, f"ev=bufferRange beginTime={i} endTime={i + r} remainingTime={r}")
+                  for i, r in enumerate(series)]
+        drain.append(_trace(13000, "ev=bufferingStart"))
+        self.assertTrue(run.a_uri_drain_warning(drain, 5, self.P)[0])
+        self.assertFalse(run.a_uri_drain_warning(drain, 15, self.P)[0])
+        probe = [ln.replace("uri-trace:", "uriprobe:") for ln in drain]
+        self.assertFalse(run.a_uri_drain_warning(probe, 5, self.P)[0])
+
+    def test_a_product_playing_grade_never_reads_a_probe_summary(self):
+        summary = _uri(9000, SUMMARY.format(playing="yes", moved="yes", end="back"))
+        ok, why = run.a_uri_playing([summary], self.P)
+        self.assertFalse(ok)
+        self.assertIn("uri-trace", why)
+
+    # -- no_error --
+
+    def test_the_product_error_keys(self):
+        for line in ("uri-acb: the bind failed (Refused(Rejected)); closing",
+                     "uri-acb: bind not granted (Refused(Deferred))",
+                     "uri: product driver installation refused",
+                     "uri-dev: armed but this display is not ACB-bound; ignored",
+                     "uri-dev: the trigger names no part=; ignored",
+                     "smp_cb type=18 error", "Playing error 5"):
+            with self.subTest(line):
+                ok, why = run.a_no_error(_product_run(3, extra=[line]), self.P)
+                self.assertFalse(ok)
+                self.assertIn(line.split(" (")[0][:20], why)
+        self.assertTrue(run.a_no_error(_product_run(3), self.P)[0])
+        # a log line that merely mentions the dev route is not a refusal
+        self.assertTrue(run.a_no_error(["uri-dev: armed part=990001"], self.P)[0])
+
+    # -- the dev route armed, but no product offer --
+
+    ARMED = "uri-dev: armed part=990001"
+
+    def test_an_armed_dev_route_that_never_reaches_the_product_backend_fails_with_the_pin_reason(self):
+        """The pin matches no server, the qualifier answers Unknown, the route plays the Feed, and the log
+        says nothing else: the grade names the likely cause."""
+        lines = [self.ARMED] + [ln for ln in _product_run(66, service=False, presented=False)
+                                if not ln.startswith("uri-acb:")]
+        ok, why = run.a_uri_dev_offer(lines)
+        self.assertFalse(ok)
+        self.assertEqual(why, "dev route armed but no product offer (pin mismatch?)")
+        passed, results = run.evaluate_pipeline(self.CASE, lines, (36, 36, 2))
+        self.assertFalse(passed)
+        graded = {label: (ok, why) for label, ok, why in results}
+        self.assertEqual(graded["uri_dev_offer"],
+                         (False, "dev route armed but no product offer (pin mismatch?)"))
+
+    WAITING = "uri-acb: waiting for the service's source envelope (real video facts)"
+
+    def test_an_offer_whose_bind_never_completed_is_told_from_no_offer(self):
+        """The 4.5 service sent `videoInfo` and no ACB-schema envelope, so the production backend waited
+        and timed out: the offer WAS made, and a pin mismatch is the wrong thing to suspect."""
+        waited = [self.ARMED, "uri-acb: request=1 step=Check", self.WAITING]
+        ok, why = run.a_uri_dev_offer(waited)
+        self.assertFalse(ok)
+        self.assertIn("offer made but the ACB bind never completed", why)
+        self.assertIn("source envelope", why)
+        self.assertNotIn("pin mismatch", why)
+        # an offer that stopped elsewhere in the sequence says so without naming the envelope
+        other = [self.ARMED, "uri-acb: request=1 step=Check", "uri-acb: bind not granted (Refused(NoPlane))"]
+        ok, why = run.a_uri_dev_offer(other)
+        self.assertFalse(ok)
+        self.assertIn("offer made but the ACB bind never completed", why)
+        self.assertNotIn("envelope", why)
+        self.assertNotIn("pin mismatch", why)
+        # no `uri-acb:` line at all stays the pin reason
+        self.assertIn("pin mismatch", run.a_uri_dev_offer([self.ARMED])[1])
+
+    # -- the route held: a fallback to the Feed fails the case by name --
+
+    FALLBACK = ["uri-dev: armed part=990001", "uri-acb: request=1 step=Check", WAITING,
+                "uri-acb: the bind failed (TimedOut); closing", "ls2uri: released",
+                "decision: part=991001 video=- general=Some(1000) mde=None -> DIRECT PLAY",
+                'load: v=H264 a="AAC" fps=24.000 dv=present:0 P0/0 el:0 atmos:0 max=1280x720@24',
+                "stream: path=direct"]
+
+    def test_the_route_held_grade_fails_a_run_the_feed_finished_and_passes_one_that_never_fell_back(self):
+        ok, why = run.a_uri_route_held(self.FALLBACK)
+        self.assertFalse(ok)
+        self.assertIn("fell back to the Feed", why)
+        self.assertIn("decision: part=991001", why)
+        for dropped in (5, 6, 7):
+            with self.subTest(first_feed_line=self.FALLBACK[dropped]):
+                ok, why = run.a_uri_route_held(self.FALLBACK[:5] + self.FALLBACK[dropped:dropped + 1])
+                self.assertFalse(ok, why)
+        # the release at the end of a healthy run is followed by no Feed line
+        self.assertTrue(run.a_uri_route_held(_product_run(66) + ["ls2uri: released"])[0])
+        self.assertTrue(run.a_uri_route_held(self.FALLBACK[:5])[0])
+        self.assertTrue(run.a_uri_route_held(_product_run(66))[0])
+        # Feed vocabulary BEFORE the URI session is the route's own planning, not a fallback
+        self.assertTrue(run.a_uri_route_held([self.FALLBACK[5], "ls2uri: released"])[0])
+        # a quarantined session that the Feed then replaced counts too
+        quarantined = [ln.replace("ls2uri: released", "ls2uri: quarantined") for ln in self.FALLBACK]
+        self.assertFalse(run.a_uri_route_held(quarantined)[0])
+
+    def test_a_product_case_the_feed_finished_fails_even_with_every_feed_plane_line_in_the_log(self):
+        """The false pass of 2026-11-05: the route fell back to the Feed, which wrote `videoplane: BOUND`,
+        `acb display/playing ... task=N` and their callbacks, so the plane grade read a bind that the
+        URI backend never made."""
+        feed = [ln for ln in _product_run(66, service=False, presented=False) if not ln.startswith("uri-acb:")]
+        log = ["uri-dev: armed part=990001", "uri-acb: request=1 step=Check", self.WAITING,
+               "ls2uri: released", "decision: part=991001 video=- general=Some(1000) mde=None -> DIRECT PLAY",
+               'load: v=H264 a="AAC" fps=24.000 dv=present:0 P0/0 el:0 atmos:0'] + feed
+        passed, results = run.evaluate_pipeline(self.CASE, log, (36, 36, 2))
+        self.assertFalse(passed)
+        graded = {label: (ok, why) for label, ok, why in results}
+        for label in ("uri_plane_bound", "uri_route_held", "uri_dev_offer", "uri_service_playing", "uri_presented"):
+            self.assertFalse(graded[label][0], label)
+        self.assertIn("waited for an envelope", graded["uri_plane_bound"][1])
+        self.assertIn("fell back to the Feed", graded["uri_route_held"][1])
+        self.assertIn("offer made but the ACB bind never completed", graded["uri_dev_offer"][1])
+
+    def test_the_plane_grade_reads_the_uri_backends_own_bind_lines_on_a_product_case(self):
+        feed_only = ["videoplane: BOUND", "acb display fullscreen=1 rv=1 task=6", "acb playing rv=1 task=7",
+                     "acb callback task=6 ev=1 app=1 play=0", "acb callback task=7 ev=1 app=1 play=1"]
+        ok, why = run.a_uri_plane_bound(feed_only, self.P)
+        self.assertFalse(ok)
+        self.assertIn("uri-acb: bound", why)
+        # bound, but the plane's display/PLAYING never completed (or said it failed)
+        bound = feed_only + [self.URI_OWN[0]]
+        ok, why = run.a_uri_plane_bound(bound, self.P)
+        self.assertFalse(ok)
+        self.assertIn("display/PLAYING completed", why)
+        failed = bound + ["uri-acb: display/PLAYING completion failed (event 3); no picture will be claimed"]
+        ok, why = run.a_uri_plane_bound(failed, self.P)
+        self.assertFalse(ok)
+        self.assertIn("did not complete", why)
+        self.assertTrue(run.a_uri_plane_bound(feed_only + self.URI_OWN, self.P)[0])
+        # the URI lines alone do not stand in for the plane's own evidence
+        self.assertFalse(run.a_uri_plane_bound(self.URI_OWN, self.P)[0])
+        # the probe route is unchanged: it never reads the production lines
+        self.assertTrue(run.a_uri_plane_bound(_uri_run(2))[0])
+
+    def test_an_armed_dev_route_that_played_passes_and_an_unarmed_log_has_nothing_to_check(self):
+        self.assertTrue(run.a_uri_dev_offer([self.ARMED] + _product_run(66))[0])
+        self.assertTrue(run.a_uri_dev_offer(_product_run(66))[0])
+        self.assertTrue(run.a_uri_dev_offer([])[0])
+        # the grade runs on a healthy product log too, and passes
+        passed, results = run.evaluate_pipeline(self.CASE, [self.ARMED] + _product_run(66), (36, 36, 2))
+        self.assertEqual(dict((label, ok) for label, ok, _ in results)["uri_dev_offer"], True)
+        self.assertTrue(passed, results)
+
+    def test_a_probe_case_does_not_grade_the_dev_route(self):
+        _, results = run.evaluate_pipeline(UriModeGrading.BOUND_CASE, _uri_run(10), (1, 1, 1))
+        self.assertNotIn("uri_dev_offer", [label for label, _, _ in results])
+
+    def test_the_product_error_gate_has_no_summary_to_read(self):
+        summary = _uri(9000, SUMMARY.format(playing="no", moved="no", end="refused:acb"))
+        self.assertTrue(run.a_no_error([summary], self.P)[0])
+        self.assertFalse(run.a_no_error([summary])[0], "the probe mode still reads it")
+
+    # -- the expect keys --
+
+    def test_product_only_keys_are_unknown_on_a_probe_case_and_known_on_a_product_one(self):
+        for key in ("uri_presented", "uri_service_playing"):
+            self.assertIn(key, run.URI_EXPECT_KEYS)
+        probe = dict(UriModeGrading.BOUND_CASE, expect={"uri_presented": True})
+        passed, results = run.evaluate_pipeline(probe, _uri_run(10), (1, 1, 1))
+        self.assertFalse(passed)
+        self.assertEqual(results[0][:2], ("uri_expect", False))
+        self.assertIn("uri_presented", results[0][2])
+
+    def test_an_unknown_route_fails_loudly(self):
+        case = dict(self.CASE, uri_route="prduct")
+        passed, results = run.evaluate_pipeline(case, _product_run(66), (36, 36, 2))
+        self.assertFalse(passed)
+        self.assertEqual(results[0][:2], ("uri_route", False))
+
+    def test_a_product_case_never_exits_early(self):
+        early, why = run.early_exit_allowed(self.CASE, {})
+        self.assertFalse(early)
+        self.assertIn("window", why)
+
+
+# The lines the production URI backend writes about the startup audio selection
+# (`rust-modules/play-uri/src/backend.rs`): the select it SENDS (the native index and the Plex stream id
+# it stands for), the settle without a native call, the refusal of an unconfirmed control (`{:?}` of the
+# Operation, whose Selected(..) is the Plex stream id, not the native index), and, under `devtriggers`,
+# the service's own events as `uri-trace:` lines.
+SENT = "uri: selectTrack sent kind=audio index={n} stream={sid}"
+ALREADY = "uri: audio index={n} is already selected (audioInfo); no selectTrack sent"
+TIMED_OUT = ("uri: control SelectTrack {{ kind: Audio, choice: Selected({sid}) }} unconfirmed "
+             "after 15000 ms; refused (TimedOut)")
+
+
+def _audio_log(*lines, playing=True):
+    """A synthetic startup audio-selection log: the lines given, in order, then `uri: service playing`
+    (unless `playing` is False). `info(n)` and `TRACK_SELECTED` are the trace lines the service's events
+    become. Nothing here comes from a television."""
+    return list(lines) + (["uri: service playing"] if playing else [])
+
+
+def _audio_info(track, t=300):
+    return _trace(t, f"ev=audioInfo codec=AAC channels=1 sampleRate=48000 track={track}")
+
+
+TRACK_SELECTED = _trace(900, "ev=trackSelected")
+SENT_1 = SENT.format(n=1, sid=99100102)
+SELECT_1 = {"path": "select", "index": 1}
+ALREADY_0 = {"path": "already", "index": 0}
+
+
+class UriAudioSelectedGrading(unittest.TestCase):
+    """`uri_audio_selected`: what the production backend did with the startup audio selection, read from
+    the lines it writes. `select` is a REAL native `selectTrack` to another track, which the service
+    confirmed before the first Play; `already` is the settle without a native call (the control)."""
+
+    def grade(self, log, want):
+        return run.a_uri_audio_selected(log, want)
+
+    # -- select: a non-default track, really asked for --
+
+    def test_a_select_the_service_confirmed_with_trackselected_passes(self):
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, TRACK_SELECTED), SELECT_1)
+        self.assertTrue(ok, why)
+        self.assertIn(SENT_1, why, "the index it proves comes from the line the backend wrote when it sent")
+        self.assertIn("ev=trackSelected", why)
+        self.assertIn("service playing", why)
+
+    def test_a_confirmation_that_names_the_track_must_name_the_one_asked_for(self):
+        typed = _trace(900, "ev=trackSelected type=audio index=1")
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, typed), SELECT_1)
+        self.assertTrue(ok, why)
+        self.assertIn("type=audio index=1", why)
+        for wrong in ("ev=trackSelected type=audio index=0", "ev=trackSelected type=audio index=2",
+                      "ev=trackSelected type=text index=1"):
+            line = _trace(900, wrong)
+            ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, line), SELECT_1)
+            self.assertFalse(ok, wrong)
+            self.assertIn(line, why)
+            self.assertIn("not audio index=1", why)
+
+    def test_a_confirmation_that_names_the_wrong_track_fails_even_after_a_right_one(self):
+        right, wrong = _trace(900, "ev=trackSelected type=audio index=1"), _trace(950, "ev=trackSelected type=audio index=0")
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, right, wrong), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn(wrong, why)
+
+    def test_a_select_with_no_sent_line_fails_even_when_the_service_moved_and_confirmed(self):
+        """The sent line is what proves WHICH index went out: a confirmation alone does not."""
+        for log in (_audio_log(_audio_info(0), TRACK_SELECTED),
+                    _audio_log(_audio_info(0), _audio_info(1, t=700))):
+            ok, why = self.grade(log, SELECT_1)
+            self.assertFalse(ok)
+            self.assertIn("selectTrack sent kind=audio index=N stream=SID", why)
+            self.assertIn("never sent", why)
+
+    def test_a_select_sent_to_another_index_than_the_one_wanted_fails_and_names_the_line(self):
+        for n in (0, 2):
+            line = SENT.format(n=n, sid=99100101)
+            ok, why = self.grade(_audio_log(_audio_info(0), line, TRACK_SELECTED), SELECT_1)
+            self.assertFalse(ok, n)
+            self.assertIn(line, why)
+            self.assertIn(f"index={n}, wanted 1", why)
+
+    def test_a_subtitle_select_is_not_the_audio_one(self):
+        sub = "uri: selectTrack sent kind=text index=1 stream=99100103"
+        ok, why = self.grade(_audio_log(_audio_info(0), sub, TRACK_SELECTED), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("never sent", why)
+
+    def test_a_select_the_service_confirmed_by_naming_the_new_track_passes(self):
+        log = _audio_log(_audio_info(0), SENT_1, _audio_info(1, t=700))
+        ok, why = self.grade(log, SELECT_1)
+        self.assertTrue(ok, why)
+        self.assertIn("track=1", why)
+
+    def test_the_already_selected_line_is_the_dev_routes_index_zero_and_fails_a_select(self):
+        """The failure a dev route that maps the second stream to native index 0 shows (as
+        `DevQualifier` once did): the backend finds the track the service already has (0) and sends
+        nothing."""
+        line = ALREADY.format(n=0)
+        ok, why = self.grade(_audio_log(_audio_info(0), line), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn(line, why)
+        self.assertIn("no selectTrack was sent", why)
+
+    def test_a_refused_select_fails_and_names_the_line(self):
+        line = TIMED_OUT.format(sid=99100102)
+        ok, why = self.grade(_audio_log(_audio_info(0), line, playing=False), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn(line, why)
+        # ...also when something else still played afterwards (a Feed fallback writes the same lines)
+        ok, why = self.grade(_audio_log(_audio_info(0), line), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("refused (TimedOut)", why)
+
+    def test_a_refusal_carries_the_index_that_went_out_and_the_one_the_service_named(self):
+        """A wrong numbering ends in a refusal: the service names an index the backend cannot match to its
+        pending select, and the control times out. The failure must still say which index was sent and
+        which the service answered with."""
+        line = TIMED_OUT.format(sid=99100102)
+        named = _trace(900, "ev=trackSelected type=audio index=2")
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, named, _audio_info(2, t=950), line,
+                                        playing=False), SELECT_1)
+        self.assertFalse(ok)
+        for part in (line, SENT_1, named, "audioInfo last said track=2"):
+            self.assertIn(part, why)
+        ok, why = self.grade(_audio_log(_audio_info(0), line, playing=False), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("no `uri: selectTrack sent` line", why)
+
+    def test_a_select_nothing_confirmed_fails(self):
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, _audio_info(0, t=700)), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("no confirmation", why)
+
+    def test_a_service_that_ends_on_another_track_than_the_one_asked_fails(self):
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, _audio_info(2, t=700)), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("track=2", why)
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, TRACK_SELECTED, _audio_info(2, t=950)), SELECT_1)
+        self.assertFalse(ok, "a confirmation does not excuse a service that names another track after it")
+
+    def test_a_select_without_the_service_ever_playing_fails(self):
+        ok, why = self.grade(_audio_log(_audio_info(0), SENT_1, TRACK_SELECTED, playing=False), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("uri: service playing", why)
+
+    def test_a_select_needs_the_service_to_have_named_its_own_track_first(self):
+        ok, why = self.grade(_audio_log(SENT_1, TRACK_SELECTED), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("ev=audioInfo", why)
+
+    def test_a_select_of_the_track_the_service_started_on_has_nothing_to_select(self):
+        ok, why = self.grade(_audio_log(_audio_info(1), SENT_1, TRACK_SELECTED), SELECT_1)
+        self.assertFalse(ok)
+        self.assertIn("nothing to select", why)
+
+    # -- already: the control --
+
+    def test_the_already_selected_settle_passes_the_control(self):
+        line = ALREADY.format(n=0)
+        ok, why = self.grade(_audio_log(_audio_info(0), line), ALREADY_0)
+        self.assertTrue(ok, why)
+        self.assertIn(line, why)
+
+    def test_the_control_fails_when_a_select_was_sent_instead(self):
+        ok, why = self.grade(_audio_log(_audio_info(0), TRACK_SELECTED), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn("already selected", why)
+        sent = SENT.format(n=0, sid=99100101)
+        ok, why = self.grade(_audio_log(_audio_info(0), sent, TRACK_SELECTED), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn(sent, why)
+
+    def test_the_control_fails_when_it_sent_a_select_as_well_as_settling(self):
+        sent = SENT.format(n=0, sid=99100101)
+        ok, why = self.grade(_audio_log(_audio_info(0), sent, ALREADY.format(n=0)), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn(sent, why)
+        self.assertIn("sent a selectTrack", why)
+
+    def test_the_control_fails_on_another_index_or_a_report_that_disagrees(self):
+        ok, why = self.grade(_audio_log(_audio_info(1), ALREADY.format(n=1)), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn("index=1", why)
+        ok, why = self.grade(_audio_log(_audio_info(1), ALREADY.format(n=0)), ALREADY_0)
+        self.assertFalse(ok, "the backend's claim must be the service's own last audioInfo")
+        self.assertIn("audioInfo", why)
+        ok, why = self.grade(_audio_log(ALREADY.format(n=0)), ALREADY_0)
+        self.assertFalse(ok, "no audioInfo line before the claim")
+
+    def test_the_control_fails_on_a_refusal_or_when_nothing_plays(self):
+        line = TIMED_OUT.format(sid=99100101)
+        ok, why = self.grade(_audio_log(_audio_info(0), ALREADY.format(n=0), line), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn(line, why)
+        ok, why = self.grade(_audio_log(_audio_info(0), ALREADY.format(n=0), playing=False), ALREADY_0)
+        self.assertFalse(ok)
+        self.assertIn("uri: service playing", why)
+
+    def test_a_subtitle_refusal_is_not_an_audio_refusal(self):
+        sub = "uri: control SelectTrack { kind: Subtitle, choice: Selected(7) } unconfirmed after 15000 ms; refused (TimedOut)"
+        self.assertTrue(self.grade(_audio_log(_audio_info(0), ALREADY.format(n=0), sub), ALREADY_0)[0])
+
+    # -- the expectation itself --
+
+    def test_a_malformed_expectation_fails_by_name_instead_of_passing(self):
+        log = _audio_log(_audio_info(0), ALREADY.format(n=0))
+        for want in (True, "select", 1, None, {}, {"path": "select"}, {"index": 1},
+                     {"path": "both", "index": 0}, {"path": "select", "index": -1},
+                     {"path": "select", "index": True}, {"path": "select", "index": "1"},
+                     {"path": "select", "index": 1, "extra": 1}):
+            with self.subTest(want=want):
+                ok, why = self.grade(log, want)
+                self.assertFalse(ok)
+                self.assertIn("uri_audio_selected", why)
+
+    # -- wired into the product case's grades --
+
+    CASE = dict(UriProductGrading.CASE, expect=dict(UriProductGrading.CASE["expect"],
+                uri_clock_past_s=30, uri_audio_selected=SELECT_1))
+
+    def _graded(self, case, *audio):
+        return run.evaluate_pipeline(case, _product_run(40, extra=audio), (36, 36, 2))
+
+    def test_the_key_is_a_known_product_only_expectation(self):
+        self.assertIn("uri_audio_selected", run.URI_EXPECT_KEYS)
+        self.assertIn("uri_audio_selected", run.URI_PRODUCT_ONLY_KEYS)
+        probe = dict(UriModeGrading.BOUND_CASE, expect={"uri_audio_selected": SELECT_1})
+        passed, results = run.evaluate_pipeline(probe, _uri_run(10), (1, 1, 1))
+        self.assertFalse(passed)
+        self.assertEqual(results[0][:2], ("uri_expect", False))
+        self.assertIn("uri_audio_selected", results[0][2])
+
+    def test_a_healthy_select_log_passes_every_product_grade_with_the_new_one(self):
+        passed, results = self._graded(self.CASE, _audio_info(0), SENT_1, TRACK_SELECTED)
+        self.assertTrue(passed, results)
+        self.assertEqual(dict((label, ok) for label, ok, _ in results)["uri_audio_selected"], True)
+
+    def test_todays_dev_route_fails_only_the_new_grade_when_it_asks_for_the_second_track(self):
+        passed, results = self._graded(self.CASE, _audio_info(0), ALREADY.format(n=0))
+        self.assertFalse(passed)
+        self.assertEqual([label for label, ok, _ in results if not ok], ["uri_audio_selected"])
+
+    def test_the_control_passes_through_the_same_path_a_select_fails_on(self):
+        case = dict(self.CASE, expect=dict(self.CASE["expect"], uri_audio_selected=ALREADY_0))
+        passed, results = self._graded(case, _audio_info(0), ALREADY.format(n=0))
+        self.assertTrue(passed, results)
+
+    def test_a_case_that_does_not_ask_grades_nothing_about_audio(self):
+        _, results = run.evaluate_pipeline(UriProductGrading.CASE, _product_run(66), (36, 36, 2))
+        self.assertNotIn("uri_audio_selected", [label for label, _, _ in results])
+
+
+class UriProductRunner(unittest.TestCase):
+    """The product route's runner: what it writes on the set, in what order, and what it always takes
+    back. Nothing here touches a television, a mock PMS process or the network: every seam is patched."""
+
+    URL = "http://192.0.2.10:8020/pipe_hls_720p24_20m/index.m3u8"
+    HOST, PORT = "192.0.2.5", 32499
+    PMS = (HOST, PORT)
+    SYN = "pms: server 0 version=1.41.0.0000-synthetic name=demo"
+
+    @staticmethod
+    def case(**over):
+        base = next(c for c in _manifest()["pipeline_cases"]
+                    if c["name"] == "pipe_uri_product_hls_720p24_20m_bound")
+        return dict(json.loads(json.dumps(base)), **over)
+
+    # -- the trigger text --
+
+    def test_the_dev_trigger_text_is_the_grammar_the_app_parses(self):
+        self.assertEqual(run.uri_dev_trigger(991001, self.HOST, self.PORT, self.URL),
+                         f"acb part=991001 pms={self.HOST}:{self.PORT} url={self.URL}")
+
+    def test_the_dev_trigger_refuses_what_the_app_would_ignore_silently(self):
+        bad_urls = ["https://192.0.2.10:8020/a.m3u8", "http://fixtures.local:8020/a.m3u8",
+                    "http://192.0.2.10/a.m3u8", "http://192.0.2.300:8020/a.m3u8",
+                    "http://192.0.2.10:0/a.m3u8", "http://192.0.2.10:70000/a.m3u8",
+                    "http://u:p@192.0.2.10:8020/a.m3u8", "http://192.0.2.10:8020",
+                    "http://192.0.2.10:8020/a b.m3u8", "http://192.0.2.10:8020/a'b.m3u8"]
+        for url in bad_urls:
+            with self.subTest(url=url):
+                with self.assertRaises(run.UriProductRefused):
+                    run.uri_dev_trigger(991001, self.HOST, self.PORT, url)
+        for part in (0, -3, "991001", None):
+            with self.subTest(part=part), self.assertRaises(run.UriProductRefused):
+                run.uri_dev_trigger(part, self.HOST, self.PORT, self.URL)
+
+    def test_the_pms_pin_is_the_origin_the_app_dials_or_it_is_refused(self):
+        """The app compares ORIGINS: its client holds `http://PMS_HOST:PMS_PORT` verbatim, so a host spelling
+        it would parse differently (leading zeros, a name) or a port it cannot dial never matches, and the
+        mock never takes the real PMS's port."""
+        self.assertEqual(run.uri_dev_pms("192.0.2.5", 32499), "192.0.2.5:32499")
+        self.assertEqual(run.uri_dev_pms("10.0.0.1", 1), "10.0.0.1:1")
+        for host in ("", "localhost", "mac.local", "192.0.2", "192.0.2.5.6", "192.0.2.256", "192.000.2.5",
+                     "192.0.2.05", " 192.0.2.5", "192.0.2.5 ", "::1", None, 5):
+            with self.subTest(host=host), self.assertRaises(run.UriProductRefused):
+                run.uri_dev_pms(host, 32499)
+        for port in (0, -1, 65536, "32499", None, True, 32400):
+            with self.subTest(port=port), self.assertRaises(run.UriProductRefused):
+                run.uri_dev_pms("192.0.2.5", port)
+        with self.assertRaises(run.UriProductRefused) as why:
+            run.uri_dev_pms("192.0.2.5", run.REAL_PMS_PORT)
+        self.assertIn("real PMS", str(why.exception))
+
+    # -- the trigger files --
+
+    def test_the_files_pin_the_routing_contract_and_name_the_carrier(self):
+        files = run.uri_product_files(self.case(), "http://192.0.2.10:8020", self.PMS)
+        names = [n for n, _ in files]
+        self.assertEqual(len(names), len(set(names)), "a trigger name written twice is read once")
+        got = dict(files)
+        self.assertEqual(got["plxnative-play"], str(run.mock_fps.CARRIER_RK))
+        self.assertEqual((got["plxnative-quality"], got["plxnative-audioenh"]), ("original", "off"))
+        self.assertNotIn("plxnative-ptype", got,
+                         "a product run boots as production does: the URI engine has its own player type 0 handle, created when its first play is offered")
+        self.assertEqual(got["plxnative-uridev"],
+                         f"acb part={run.mock_fps.CARRIER_PART_ID} pms={self.HOST}:{self.PORT} "
+                         f"url=http://192.0.2.10:8020/pipe_hls_720p24_20m/index.m3u8")
+        for never in ("plxnative-uriprobe", "plxnative-playurl"):
+            self.assertNotIn(never, got)
+
+    def test_nothing_may_arm_the_probe_or_the_dev_route_by_hand_in_a_product_run(self):
+        for name in ("plxnative-uriprobe", "plxnative-playurl", "plxnative-uridev", "plxnative-pms-origin",
+                     "plxnative-play", "plxnative-ptype", "plxnative-quality"):
+            with self.subTest(extra=name), self.assertRaises(run.UriProductRefused):
+                run.uri_product_files(self.case(), "http://192.0.2.10:8020", self.PMS,
+                                      extra=[(name, "x")])
+        for key in ("uriprobe", "uridev", "playurl", "pms-origin"):
+            with self.subTest(case_trigger=key), self.assertRaises(run.UriProductRefused):
+                run.uri_product_files(self.case(triggers={"ptype": "0", key: "x"}),
+                                      "http://192.0.2.10:8020", self.PMS)
+        # an unrelated extra trigger still passes through, after the case's own
+        files = run.uri_product_files(self.case(), "http://192.0.2.10:8020", self.PMS,
+                                      extra=[("plxnative-framedrop", "20")])
+        self.assertEqual(files[-1], ("plxnative-framedrop", "20"))
+
+    # -- the carrier and the mock --
+
+    def test_the_carrier_resolves_against_the_runs_own_pack_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = os.path.join(root, "config.local.h")
+            with open(cfg, "w") as f:
+                f.write('#define PMS_HOST "192.0.2.5"\n#define PMS_PORT 32400\n')
+            cases = [self.case()]
+            run._resolve_uri_product(cases, root, flavour="debug", config=cfg)
+            self.assertIn("carrier", cases[0]["skip"])
+            self.assertNotIn("carrier_path", cases[0])
+            clip = os.path.join(root, "pipe_uri_carrier_720p24.mp4")
+            open(clip, "wb").close()
+            cases = [self.case()]
+            run._resolve_uri_product(cases, root, flavour="debug", config=cfg)
+            self.assertNotIn("skip", cases[0])
+            self.assertEqual(cases[0]["carrier_path"], clip)
+            for flavour, config, why in (("stable", cfg, "debug"), ("debug", cfg + ".gone", "PMS_HOST")):
+                with self.subTest(flavour=flavour, config=os.path.basename(config)):
+                    cases = [self.case()]
+                    run._resolve_uri_product(cases, root, flavour=flavour, config=config)
+                    self.assertIn(why, cases[0]["skip"])
+            # a sidecar subtitle beside the carrier would give the movie a subtitle stream
+            sidecar = os.path.join(root, "pipe_uri_carrier_720p24.srt")
+            open(sidecar, "w").close()
+            cases = [self.case()]
+            run._resolve_uri_product(cases, root, flavour="debug", config=cfg)
+            self.assertIn("sidecar", cases[0]["skip"])
+            os.unlink(sidecar)
+            # a Feed case is none of its business
+            feed = [{"name": "plain", "fixture": "x.mkv"}]
+            run._resolve_uri_product(feed, root, flavour="stable", config=cfg + ".gone")
+            self.assertNotIn("skip", feed[0])
+
+    # -- the run --
+
+    def _run(self, lines=None, *, stream=None, apply=None, case=None, endpoint=PMS, cfg_extra=None):
+        """`run_uri_product_case` with every seam patched. Returns (outcome, record)."""
+        # `make` is every `make` target the runner invoked, `order` the set-and-mock steps in the order
+        # they happened (`kill`, `mock-up`, `apply`, `stream`).
+        rec = {"ssh": [], "apply": [], "mock": [], "reported": [], "make": [], "order": []}
+        lines = lines if lines is not None else [self.SYN] + _product_run(66)
+        case = case or dict(self.case(), carrier_path="/packs/pipe_uri_carrier_720p24.mp4")
+
+        def fake_make(target_args, timeout, capture=True):
+            rec["make"].append(list(target_args))
+            rec["order"].append(target_args[0])
+            return mock.Mock(returncode=0)
+
+        class FakeMock:
+            def __init__(self, host, port, args=(), log_path=None):
+                rec["mock"].append(("new", host, port, list(args)))
+
+            def __enter__(self):
+                rec["mock"].append("enter")
+                rec["order"].append("mock-up")
+                return self
+
+            def __exit__(self, *exc):
+                rec["mock"].append("exit")
+                return False
+
+        def fake_stream(c, cfg, secs, early=True, **kw):
+            rec["mock"].append("stream")
+            rec["order"].append("stream")
+            if stream:
+                raise stream
+            return list(lines), 75.0, False, None
+
+        def fake_apply(tv, files, extra=None):
+            rec["apply"].append((list(files), extra))
+            rec["order"].append("apply")
+            if apply:
+                raise apply
+
+        cfg = {"tv": "192.0.2.99", "extra_triggers": (), **(cfg_extra or {})}
+        endpoint_patch = (mock.patch.object(run.mock_fps, "configured_endpoint", return_value=endpoint)
+                          if not isinstance(endpoint, BaseException) else
+                          mock.patch.object(run.mock_fps, "configured_endpoint", side_effect=endpoint))
+        with mock.patch.object(run, "RUNDIR", "/tmp/com.beb.plxnative.debug"), \
+                mock.patch.object(run, "require_tv"), mock.patch.object(run, "make", side_effect=fake_make), \
+                mock.patch.object(run, "ssh", side_effect=lambda tv, cmd, timeout=30: rec["ssh"].append(cmd)), \
+                mock.patch.object(run, "apply_triggers", side_effect=fake_apply), \
+                mock.patch.object(run, "stream_case", side_effect=fake_stream), \
+                mock.patch.object(run, "crash_gate", side_effect=lambda cfg, c, n, ls, p, r: (p, r)), \
+                mock.patch.object(run, "report_and_record",
+                                  side_effect=lambda *a, **k: rec["reported"].append(a[2:4])), \
+                mock.patch.object(run.mock_fps, "MockPms", FakeMock), \
+                mock.patch.object(run.mock_fps, "resolve_mock_token", return_value="plxnative-mock-guest"), \
+                endpoint_patch:
+            srv = mock.Mock()
+            reads = iter([(0, 0, 0), (36, 36, 2)] * 4)   # before the stream, then after it
+            srv.stats.side_effect = lambda: next(reads)
+            out = None
+            try:
+                out = run.run_uri_product_case(case, cfg, srv, "http://192.0.2.10:8020", False)
+            except Exception as e:  # noqa: BLE001 — the tests below assert on it
+                out = e
+        return out, rec
+
+    def test_a_healthy_run_arms_the_route_then_grades_and_takes_the_trigger_back(self):
+        out, rec = self._run()
+        self.assertEqual(out[0], True, out)
+        # the mock carries the carrier, on the configured address, alive across the stream
+        self.assertEqual(rec["mock"][0], ("new", self.HOST, self.PORT,
+                                          ["--extra-media", "/packs/pipe_uri_carrier_720p24.mp4"]))
+        self.assertEqual(rec["mock"][1:], ["enter", "stream", "exit"])
+        files, extra = rec["apply"][0]
+        got = dict(files)
+        # the pin is the origin the mock was started on: one source, the configured address
+        self.assertIn(f" pms={rec['mock'][0][1]}:{rec['mock'][0][2]} ", got["plxnative-uridev"])
+        self.assertNotIn("server=", got["plxnative-uridev"])
+        self.assertNotIn("plxnative-uriprobe", got)
+        # the token rides `extra=` so it never reaches stdout, and is the fabricated guest's
+        self.assertTrue(any("plxnative-token" in cmd and "plxnative-mock-guest" in cmd for cmd in extra))
+        self.assertNotIn("plxnative-mock-guest", " ".join(f"{n}={c}" for n, c in files))
+        self.assertEqual(rec["ssh"], ["rm -f /tmp/com.beb.plxnative.debug/plxnative-uridev"])
+        self.assertTrue(rec["reported"][0][0])
+
+    def test_the_previous_cases_app_is_closed_before_this_cases_mock_is_up(self):
+        """**A case starts where its carrier says (0) because no stale app is alive when its mock comes up.**
+
+        Nothing closes a case's app at the end of its own case, so it is still playing, and still
+        reporting, when the next case starts. A close answers with a `stopped` timeline carrying
+        the position (76795 ms in the 2026-11-05 TV run). Every case's mock listens on the same
+        configured address, so a close that comes AFTER the next case's mock is up delivers that
+        report to the FRESH mock, which stores it as the carrier's `viewOffset`, and the new app
+        resumes from it: `_bound_collapse` resumed at 76.8 s of its 90 s clip, ran 14 s to the end of
+        stream and never drained. This is `run_case`'s rule for the integration tier ("the close is what
+        makes the seed stick: the PREVIOUS case's app is still running"), kept here: close first,
+        then bring up the server state."""
+        out, rec = self._run()
+        self.assertTrue(out[0], out)
+        self.assertEqual(rec["make"], [["kill", "TV=192.0.2.99"]], "the previous app is closed once")
+        self.assertEqual(rec["order"], ["kill", "mock-up", "apply", "stream"],
+                         "the app is closed before the mock listens, and both before the triggers arm")
+
+    def test_the_dev_trigger_is_deleted_however_the_run_ends(self):
+        for what, kwargs in (("the stream raises", {"stream": RuntimeError("ssh died")}),
+                             ("arming raises", {"apply": RuntimeError("no route to host")})):
+            with self.subTest(what):
+                out, rec = self._run(**kwargs)
+                self.assertIsInstance(out, RuntimeError)
+                self.assertEqual(rec["ssh"], ["rm -f /tmp/com.beb.plxnative.debug/plxnative-uridev"])
+                self.assertEqual(rec["mock"][-1], "exit", "the mock is stopped too")
+
+    def test_a_log_that_does_not_prove_the_synthetic_mock_is_not_graded(self):
+        for what, lines in (("no server line", _product_run(66)),
+                            ("a real server", ["pms: server 0 version=1.40.1.8227 name=home"] + _product_run(66))):
+            with self.subTest(what):
+                out, rec = self._run(lines=lines)
+                self.assertFalse(out[0])
+                self.assertEqual(out[1][0][:2], ("synthetic_identity", False))
+                self.assertEqual(len(out[1]), 1, "refusing to grade means grading nothing else")
+                self.assertFalse(rec["reported"][0][0])
+                self.assertEqual(len(rec["ssh"]), 1, "the trigger is still taken back")
+
+    def test_a_setup_refusal_fails_the_case_instead_of_ending_the_suite(self):
+        out, rec = self._run(endpoint=SystemExit("--mock needs src/config.local.h for PMS_HOST"))
+        self.assertFalse(out[0])
+        self.assertEqual(out[1][0][:2], ("uri_product", False))
+        self.assertIn("PMS_HOST", out[1][0][2])
+        self.assertEqual((rec["apply"], rec["make"]), ([], []), "nothing was written to or closed on the set")
+        out, rec = self._run(cfg_extra={"extra_triggers": [("plxnative-uriprobe", "load")]})
+        self.assertFalse(out[0])
+        self.assertIn("uriprobe", out[1][0][2])
+        self.assertEqual((rec["apply"], rec["mock"], rec["make"]), ([], [], []),
+                         "refused before the mock started and before the set was touched")
+
+    def test_an_address_the_dev_route_cannot_pin_is_refused_before_the_mock_starts(self):
+        """The real PMS's port, and a configured host that is not a canonical dotted quad: the case FAILS
+        with the reason, and neither the mock nor the set is touched."""
+        for endpoint, why in (((self.HOST, run.REAL_PMS_PORT), "real PMS"),
+                              (("mac.local", self.PORT), "dotted quad"),
+                              (("192.0.2.05", self.PORT), "dotted quad")):
+            with self.subTest(endpoint=endpoint):
+                out, rec = self._run(endpoint=endpoint)
+                self.assertFalse(out[0])
+                self.assertEqual(out[1][0][:2], ("uri_product", False))
+                self.assertIn(why, out[1][0][2])
+                self.assertEqual((rec["apply"], rec["mock"], rec["ssh"], rec["make"]), ([], [], [], []))
+
+    def test_the_carrier_args_name_the_audio_stream_the_mock_selects(self):
+        carrier = run.mock_fps.carrier_server_args
+        self.assertEqual(carrier("/p/c.mp4"), ["--extra-media", "/p/c.mp4"], "unchanged without a knob")
+        self.assertEqual(carrier("/p/c.mp4", None), ["--extra-media", "/p/c.mp4"])
+        self.assertEqual(carrier("/p/c.mp4", 2), ["--extra-media", "/p/c.mp4", "--extra-media-audio", "2"])
+        for bad in (0, -1, True, "2", 1.5):
+            with self.subTest(audio=bad), self.assertRaises(ValueError) as why:
+                carrier("/p/c.mp4", bad)
+            self.assertIn("carrier_audio", str(why.exception))
+
+    def test_a_case_with_a_carrier_audio_starts_its_mock_on_that_selection(self):
+        case = dict(self.case(), carrier_path="/packs/pipe_uri_carrier_720p24_2a.mp4", carrier_audio=2)
+        out, rec = self._run(case=case)
+        self.assertEqual(out[0], True, out)
+        self.assertEqual(rec["mock"][0], ("new", self.HOST, self.PORT, [
+            "--extra-media", "/packs/pipe_uri_carrier_720p24_2a.mp4", "--extra-media-audio", "2"]))
+
+    def test_a_bad_carrier_audio_fails_the_case_before_the_mock_or_the_set_is_touched(self):
+        for bad in (0, "2", True):
+            with self.subTest(audio=bad):
+                case = dict(self.case(), carrier_path="/packs/x.mp4", carrier_audio=bad)
+                out, rec = self._run(case=case)
+                self.assertFalse(out[0])
+                self.assertEqual(out[1][0][:2], ("uri_product", False))
+                self.assertIn("carrier_audio", out[1][0][2])
+                self.assertEqual((rec["apply"], rec["mock"], rec["ssh"], rec["make"]), ([], [], [], []))
+
+    def test_the_suite_dispatches_a_product_case_to_the_product_runner(self):
+        with mock.patch.object(run, "run_uri_product_case", return_value=(True, [], [])) as product, \
+                mock.patch.object(run, "make") as make_, mock.patch.object(run, "require_tv"):
+            out = run.run_pipeline_case(self.case(), {"tv": "192.0.2.99"}, mock.Mock(), "http://192.0.2.10:8020",
+                                        False)
+        self.assertEqual(out, (True, [], []))
+        product.assert_called_once()
+        make_.assert_not_called()
+
+
+class UriModeGrading(unittest.TestCase):
+    """Cases that arm the URI probe play through the TV's native player, so the buffer-feed checks
+    grade lines it never writes. These tests pin the graders that replace them, on SYNTHETIC logs
+    (no device log is ever copied into the repo: they carry LAN addresses)."""
+
+    BOUND_CASE = {"name": "bound", "fixture": "pipe_hls_720p24_20m/index.m3u8",
+                  "triggers": {"uriprobe": "acb-control", "ptype": "0"},
+                  "operations": [{"op": "play"}],
+                  "expect": {"uri_playing": True, "uri_plane_bound": True,
+                             "uri_clock_past_s": 60, "uri_max_stall_s": 3}}
+
+    # -- dispatch --
+
+    def test_a_case_is_uri_mode_by_its_own_triggers_only(self):
+        self.assertTrue(run.uri_mode(self.BOUND_CASE))
+        self.assertFalse(run.uri_mode({"triggers": {"sinkmax": "4"}}))
+        self.assertFalse(run.uri_mode({"name": "plain"}))
+
+    def test_a_uri_case_runs_no_buffer_feed_check_and_keeps_the_wire_check(self):
+        log = _uri_run(66)
+        passed, results = run.evaluate_pipeline(self.BOUND_CASE, log, (36, 36, 2))
+        self.assertTrue(passed, results)
+        self.assertEqual({label for label, _, _ in results},
+                         {"uri_playing", "uri_plane_bound", "uri_clock_past", "uri_max_stall",
+                          "no_error", "server_wire"})
+        # ...and the same log graded as a Feed case fails on the lines a native player never writes
+        feed = dict(self.BOUND_CASE, triggers={}, expect={}, fixture="clip.mkv", declare={})
+        self.assertFalse(run.evaluate_pipeline(feed, log, (36, 36, 2))[0])
+
+    def test_a_refusal_fails_the_uri_gate_and_names_why(self):
+        log = [_uri(0, "armed variant=acb-control scheme=http kind=hls window=none"),
+               _uri(1000, SUMMARY.format(playing="no", moved="no", end="refused:acb"))]
+        passed, results = run.evaluate_pipeline(self.BOUND_CASE, log, (1, 1, 1))
+        self.assertFalse(passed)
+        self.assertEqual({label for label, ok, _ in results if not ok},
+                         {"uri_playing", "uri_plane_bound", "uri_clock_past", "uri_max_stall", "no_error"})
+
+    def test_a_mistyped_uri_expectation_fails_loudly_instead_of_grading_nothing(self):
+        case = dict(self.BOUND_CASE, expect={"uri_max_stal_s": 3})
+        passed, results = run.evaluate_pipeline(case, _uri_run(10), (1, 1, 1))
+        self.assertFalse(passed)
+        self.assertEqual(results[0][:2], ("uri_expect", False))
+        self.assertIn("uri_max_stal_s", results[0][2])
+
+    def test_a_uri_case_never_exits_early(self):
+        early, why = run.early_exit_allowed(self.BOUND_CASE, {})
+        self.assertFalse(early)
+        self.assertIn("window", why)
+        self.assertEqual(run.early_exit_allowed({"expect": {}, "operations": []}, {}), (True, ""))
+
+    def test_the_clock_a_case_must_reach_counts_as_the_depth_the_pack_needs(self):
+        self.assertEqual(run._case_depth_s({"expect": {"uri_clock_past_s": 60}}), 60)
+        self.assertEqual(run._case_depth_s({"expect": {"min_pos_climb_s": 8, "uri_clock_past_s": 3}}), 8)
+
+    # -- uri_playing --
+
+    def test_uri_playing_reads_the_terminal_summary_when_there_is_one(self):
+        ok = [_uri(9000, SUMMARY.format(playing="yes", moved="yes", end="timeout:currentTime"))]
+        self.assertTrue(run.a_uri_playing(ok)[0])
+        for playing, moved in (("no", "no"), ("yes", "no"), ("no", "yes")):
+            with self.subTest(playing=playing, moved=moved):
+                bad = [_uri(9000, SUMMARY.format(playing=playing, moved=moved, end="back"))]
+                self.assertFalse(run.a_uri_playing(bad)[0])
+        # the LAST summary is the terminal one
+        two = [_uri(1000, SUMMARY.format(playing="no", moved="no", end="refused:play")),
+               _uri(2000, SUMMARY.format(playing="yes", moved="yes", end="back"))]
+        self.assertTrue(run.a_uri_playing(two)[0])
+
+    def test_uri_playing_without_a_summary_reads_the_events(self):
+        # a healthy run has no summary: the probe never ends on its own, the harness stops at its cap
+        self.assertTrue(run.a_uri_playing(_uri_run(8))[0])
+        self.assertFalse(run.a_uri_playing([_uri(0, "armed variant=acb-control")])[0])
+        no_playing = [ln for ln in _uri_run(8) if "ev=playing" not in ln]
+        self.assertFalse(run.a_uri_playing(no_playing)[0])
+        frozen = _uri_run(8, clock=lambda sec: 500)
+        ok, why = run.a_uri_playing(frozen)
+        self.assertFalse(ok, "ev=playing with a clock that never advanced is not playing")
+        self.assertIn("never advanced", why)
+        self.assertFalse(run.a_uri_playing([])[0])
+
+    # -- uri_plane_bound --
+
+    def test_uri_plane_bound_wants_the_bound_line_and_acb_callbacks_1_to_4_all_ev_1(self):
+        self.assertTrue(run.a_uri_plane_bound(_uri_run(2))[0])
+        # task 5 is the release, not part of the bind
+        released = _uri_run(2) + ["acb callback task=5 ev=1 app=1 play=0",
+                                  "videoplane: unbound — ordinary idle rules from here"]
+        self.assertTrue(run.a_uri_plane_bound(released)[0])
+        cb = [f"acb callback task={n} ev=1 app=1 play=1" for n in (1, 2, 3, 4)]
+        self.assertFalse(run.a_uri_plane_bound(cb)[0], "callbacks alone are not a bound plane")
+        unbound = ["videoplane: unbound — ordinary idle rules from here"] + cb
+        self.assertFalse(run.a_uri_plane_bound(unbound)[0], "the match is case-sensitive")
+        for missing in (1, 2, 3, 4):
+            with self.subTest(missing=missing):
+                partial = ["videoplane: BOUND"] + [c for c in cb if f"task={missing} " not in c]
+                ok, why = run.a_uri_plane_bound(partial)
+                self.assertFalse(ok)
+                self.assertIn(str(missing), why)
+        refused = ["videoplane: BOUND"] + cb[:1] + ["acb callback task=2 ev=0 app=1 play=1"] + cb[2:]
+        ok, why = run.a_uri_plane_bound(refused)
+        self.assertFalse(ok)
+        self.assertIn("ev=1", why)
+
+    # -- uri_clock_past_s --
+
+    def test_uri_clock_past_is_the_largest_clock_sample(self):
+        log = _uri_run(66)
+        self.assertTrue(run.a_uri_clock_past(log, 60)[0])
+        self.assertTrue(run.a_uri_clock_past(_uri_run(61), 60)[0], "exactly 60 s counts")
+        ok, why = run.a_uri_clock_past(_uri_run(56), 60)
+        self.assertFalse(ok)
+        self.assertIn("55.0s", why)
+        self.assertFalse(run.a_uri_clock_past([_uri(0, "armed variant=at-load")], 1)[0])
+
+    # -- uri_max_stall_s --
+
+    def test_a_steady_clock_has_no_stall(self):
+        ok, why = run.a_uri_max_stall(_uri_run(66), 3)
+        self.assertTrue(ok, why)
+        self.assertIn("1.0s", why)
+
+    def test_a_clock_that_stands_still_mid_run_is_a_stall(self):
+        held = _uri_run(40, clock=lambda sec: min(sec, 19) * 1000 if sec < 27 else sec * 1000)
+        ok, why = run.a_uri_max_stall(held, 3)
+        self.assertFalse(ok)
+        self.assertIn("8.0s", why)
+        self.assertTrue(run.a_uri_max_stall(held, 8)[0])
+
+    def test_a_clock_that_stops_and_never_resumes_is_a_stall_by_its_trailing_stretch(self):
+        # the unbound arm's shape: every gap BETWEEN samples is a second, and then the samples repeat
+        for stopped in (lambda sec: min(sec, 14) * 1000, lambda sec: sec * 1000 if sec <= 14 else None):
+            with self.subTest():
+                log = _uri_run(31, clock=stopped)
+                ok, why = run.a_uri_max_stall(log, 3)
+                self.assertFalse(ok, why)
+                self.assertIn("16.0s", why)
+
+    def test_the_probes_closing_summary_extends_the_observation(self):
+        # nothing periodic after the clock stops: the summary is the probe's last word on when it quit
+        log = _uri_run(15, remaining=lambda sec: 12) + [
+            _uri(26000, SUMMARY.format(playing="yes", moved="yes", end="timeout:currentTime"))]
+        ok, why = run.a_uri_max_stall(log, 3)
+        self.assertFalse(ok, why)
+        self.assertIn("9.0s", why)
+
+    def test_a_pause_or_a_seek_the_case_drove_is_not_a_stall(self):
+        paused = _uri_run(40, clock=lambda sec: min(sec, 19) * 1000 if sec < 27 else (sec - 8) * 1000,
+                          extra={19: ["drive pause pos=19000", "call pause ok", "ev=paused"],
+                                 26: ["drive resume pos=19000"], 27: ["ev=playing"]})
+        self.assertTrue(run.a_uri_max_stall(paused, 3)[0])
+        # the same standing clock with nothing driving it is a stall
+        undriven = [ln for ln in paused if not any(w in ln for w in ("drive", "call pause", "ev=paused"))]
+        self.assertFalse(run.a_uri_max_stall(undriven, 3)[0])
+        # a seek BACK: the clock steps down and climbs again, and the gap over the seek is exempt
+        sought = _uri_run(40, clock=lambda sec: (sec * 1000 if sec < 20 else
+                                                 8000 if sec < 25 else (sec - 24) * 1000 + 8000),
+                          extra={20: ["drive seek target=8000", "call seek ok"], 21: ["ev=seekDone"]})
+        self.assertTrue(run.a_uri_max_stall(sought, 3)[0], run.a_uri_max_stall(sought, 3)[1])
+        unannounced = [ln for ln in sought if "seek" not in ln.lower()]
+        self.assertFalse(run.a_uri_max_stall(unannounced, 3)[0])
+
+    def test_uri_max_stall_needs_playback(self):
+        self.assertFalse(run.a_uri_max_stall([_uri(0, "armed variant=acb-control")], 3)[0])
+        no_clock = _uri_run(5, clock=lambda sec: None)
+        self.assertFalse(run.a_uri_max_stall(no_clock, 3)[0])
+
+    # -- uri_drain_warning_s --
+
+    @staticmethod
+    def _drain(series, tail=(), form="remaining"):
+        """The buffered lead, one `bufferRange` sample a second, then the stall's `bufferingStart`.
+
+        `form` is what the line carries: `remaining` (a `remainingTime` field), `window` (only
+        `beginTime`/`endTime`, as one TV session printed it, the position at `beginTime` and the lead
+        the gap to `endTime`) or `mixed` (the field on every other sample).
+        """
+        lines = [_uri(700, "ev=bufferingStart"), _uri(2000, "ev=bufferingEnd"), _uri(2000, "ev=playing")]
+        for i, r in enumerate(series):
+            with_field = form == "remaining" or (form == "mixed" and i % 2 == 0)
+            span = f"beginTime={i} endTime={i + r}" + (f" remainingTime={r} percent=1" if with_field else "")
+            lines.append(_uri(3000 + 1000 * i, f"ev=bufferRange {span}"))
+        return lines + [_uri(3000 + 1000 * len(series), "ev=bufferingStart")] + list(tail)
+
+    def test_a_buffer_that_drains_before_it_stalls_is_a_warning(self):
+        # fills to 12, holds, then falls about a second a second with repeats; the 10 s decline
+        # is counted from the last 12
+        log = self._drain([4, 6, 8, 10, 12, 12, 12, 12, 11, 11, 10, 9, 8, 8, 6, 5, 4, 3, 2])
+        ok, why = run.a_uri_drain_warning(log, 5)
+        self.assertTrue(ok, why)
+        self.assertIn("12 -> 2", why)
+        self.assertFalse(run.a_uri_drain_warning(log, 15)[0], "the threshold is a duration")
+
+    def test_a_full_buffer_that_just_stops_is_no_warning(self):
+        # the unbound arm's shape: remainingTime claims the same lead right up to the stall
+        flat = self._drain([4, 8, 12, 12, 12, 12, 12, 12, 12, 12])
+        ok, why = run.a_uri_drain_warning(flat, 5)
+        self.assertFalse(ok)
+        self.assertIn("12 -> 12", why)
+
+    def test_a_short_or_interrupted_decline_is_not_enough(self):
+        self.assertFalse(run.a_uri_drain_warning(self._drain([12, 12, 12, 12, 11, 10, 9]), 5)[0])
+        self.assertTrue(run.a_uri_drain_warning(self._drain([12, 12, 12, 12, 11, 10, 9]), 4)[0])
+        # 12 -> 9 over six seconds, but it rose once: only the run after the rise counts
+        risen = self._drain([12, 12, 11, 10, 9, 10, 9])
+        ok, why = run.a_uri_drain_warning(risen, 5)
+        self.assertFalse(ok)
+        self.assertIn("10 -> 9", why)
+
+    def test_the_lead_reads_the_buffer_window_when_the_field_is_absent(self):
+        # the field is not reliably printed on the 4.5 set (one session had it on every sample, the
+        # next on none): the window `endTime - beginTime` is the same lead on a bound plane
+        self.assertEqual(run._uri_lead("ev=bufferRange beginTime=33 endTime=35"), 2)
+        self.assertEqual(run._uri_lead("ev=bufferRange beginTime=0 endTime=4.5 percent=3"), 4.5)
+        self.assertEqual(run._uri_lead("ev=bufferRange beginTime=32 endTime=44 remainingTime=9 percent=1"), 9,
+                         "the field wins where the line has it")
+        self.assertIsNone(run._uri_lead("ev=currentTime value=1000"))
+        warned = [4, 6, 8, 10, 12, 12, 12, 12, 11, 11, 10, 8, 7, 5, 4, 3, 2]
+        for form in ("window", "mixed"):
+            with self.subTest(form=form, leg="drain"):
+                ok, why = run.a_uri_drain_warning(self._drain(warned, form=form), 5)
+                self.assertTrue(ok, why)
+                self.assertIn("12 -> 2", why)
+            with self.subTest(form=form, leg="full buffer that just stops"):
+                self.assertFalse(run.a_uri_drain_warning(
+                    self._drain([4, 8, 12, 12, 12, 12, 12, 12, 12, 12], form=form), 5)[0])
+            with self.subTest(form=form, leg="short decline"):
+                self.assertFalse(run.a_uri_drain_warning(self._drain([12, 12, 12, 12, 11, 10, 9], form=form), 5)[0])
+                self.assertTrue(run.a_uri_drain_warning(self._drain([12, 12, 12, 12, 11, 10, 9], form=form), 4)[0])
+            with self.subTest(form=form, leg="rise inside the decline"):
+                self.assertFalse(run.a_uri_drain_warning(self._drain([12, 12, 11, 10, 9, 10, 9], form=form), 5)[0])
+            with self.subTest(form=form, leg="no bufferRange sample at all"):
+                bare = [_uri(2000, "ev=playing"), _uri(9000, "ev=bufferingStart")]
+                self.assertFalse(run.a_uri_drain_warning(bare, 5)[0])
+
+    def test_a_field_that_disagrees_with_the_window_is_read_as_the_field(self):
+        # remainingTime drains while endTime - beginTime sits at 12: the field is the claim
+        series = [12, 12, 12, 12, 11, 10, 9, 8, 7, 6]
+        log = [_uri(2000, "ev=playing")]
+        log += [_uri(3000 + 1000 * i, f"ev=bufferRange beginTime={i} endTime={i + 12} remainingTime={r}")
+                for i, r in enumerate(series)]
+        log.append(_uri(13000, "ev=bufferingStart"))
+        self.assertTrue(run.a_uri_drain_warning(log, 5)[0])
+
+    def test_the_stall_must_be_a_mid_playback_one(self):
+        series = [12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2]
+        playing_only = self._drain(series)[:-1]
+        ok, why = run.a_uri_drain_warning(playing_only, 5)
+        self.assertFalse(ok, "the initial bufferingStart precedes ev=playing and is not the stall")
+        self.assertIn("bufferingStart", why)
+        self.assertFalse(run.a_uri_drain_warning([ln for ln in self._drain(series)
+                                                  if "ev=playing" not in ln], 5)[0])
+        bare = [_uri(2000, "ev=playing"), _uri(9000, "ev=bufferingStart")]
+        self.assertFalse(run.a_uri_drain_warning(bare, 5)[0], "no bufferRange samples to read")
+
+    # -- the manifest --
+
+    def _cases(self):
+        return {c["name"]: c for c in _manifest()["pipeline_cases"]}
+
+    def test_every_uri_expectation_is_known_and_sits_on_a_case_that_arms_the_probe(self):
+        feed_only = ("min_pos_climb_s", "codec", "video_size", "min_video_width", "reaches_eos",
+                     "replays", "require_video_bound", "abr_shape", "load_count_exact",
+                     "audio_stream_index", "presented_rate")
+        for case in _manifest()["pipeline_cases"]:
+            uri_keys = [k for k in case["expect"] if k.startswith("uri_")]
+            for key in uri_keys:
+                self.assertIn(key, run.URI_EXPECT_KEYS, f"{case['name']}: {key}")
+            if uri_keys:
+                self.assertTrue(run.uri_mode(case), f"{case['name']} has uri_* expectations that "
+                                                    f"would grade nothing: it never arms the probe")
+            if run.uri_mode(case):
+                self.assertFalse([k for k in feed_only if k in case["expect"]],
+                                 f"{case['name']}: buffer-feed expectations on a URI case grade nothing")
+                self.assertTrue(uri_keys, f"{case['name']} arms the probe and asserts nothing about it")
+
+    def test_the_bound_cases_arm_the_acb_arm_and_the_bound_plane(self):
+        cases = self._cases()
+        bound, collapse = cases["pipe_uri_hls_720p24_20m_bound"], cases["pipe_uri_hls_720p24_20m_bound_collapse"]
+        for case in (bound, collapse):
+            files = dict(run.triggers_for_case(case, url_base="http://fixture.invalid"))
+            self.assertEqual((files["plxnative-uriprobe"], files["plxnative-ptype"]), ("acb-control", "0"),
+                             case["name"])
+            self.assertEqual(json.loads(files["plxnative-playurl"])["url"],
+                             "http://fixture.invalid/pipe_hls_720p24_20m/index.m3u8")
+            self.assertTrue(case["expect"]["uri_playing"] and case["expect"]["uri_plane_bound"], case["name"])
+            self.assertEqual(case["run_secs"], 75)
+        self.assertEqual(bound["expect"]["uri_clock_past_s"], 60)
+        self.assertEqual(bound["expect"]["uri_max_stall_s"], 3)
+        self.assertEqual(collapse["expect"]["uri_drain_warning_s"], 5)
+        self.assertNotIn("uri_max_stall_s", collapse["expect"], "the clock stops in a collapse on purpose")
+        self.assertNotIn("network_profile", bound)
+        self.assertEqual(collapse["network_profile"], cases["pipe_abr_uri_ladder_collapse"]["network_profile"])
+        for key in ("declare", "triggers", "fixture", "operations"):
+            self.assertEqual(bound[key], collapse[key], key)
+
+    def test_the_bound_cases_name_the_stream_the_generator_builds(self):
+        bound = self._cases()["pipe_uri_hls_720p24_20m_bound"]
+        key = "pipe_hls_720p24_20m"
+        spec = fixturegen.PIPE_SHAPES[key]
+        self.assertEqual(bound["fixture"], f"{key}/{spec['entry']}")
+        self.assertEqual([p for _, p in fixturegen.out_paths(fixturegen.Path("/root"), key, spec)],
+                         [fixturegen.Path("/root") / key / "index.m3u8"])
+        for k in ("vcodec", "acodec", "fps"):
+            self.assertEqual(bound["declare"][k], spec["declare"][k], f"declare.{k} drifted from the shape")
+        # the ACB arm accepts a stream whose videoInfo is exactly 1280x720 at 24 fps
+        self.assertEqual((spec["video"]["size"], fixturegen.shape_fps(spec)), ("1280x720", 24))
+        self.assertGreaterEqual(spec["duration"] * 0.8, bound["expect"]["uri_clock_past_s"],
+                                "the stream must outlast the clock the case demands")
+        self.assertIn(key, fixturegen.PIPE_MBIT)
+
+    def test_the_ladder_instruments_assert_only_what_an_unbound_arm_can_carry(self):
+        cases = self._cases()
+        for name in ("pipe_abr_uri_ladder_collapse", "pipe_abr_uri_ladder_capped",
+                     "pipe_abr_uri_continuous_20000"):
+            case = cases[name]
+            self.assertEqual(case["expect"], {"no_playing_error": True, "uri_playing": True}, name)
+            for needle in ("INSTRUMENT", "UNBOUND", "pipe_uri_hls_720p24_20m_bound"):
+                self.assertIn(needle, case["_uri_note"], f"{name}: {needle}")
+
+    # -- the manifest and the carrier --
+
+    PRODUCT = ("pipe_uri_product_hls_720p24_20m_bound", "pipe_uri_product_hls_720p24_20m_bound_collapse")
+
+    def _product_cases(self):
+        cases = {c["name"]: c for c in _manifest()["pipeline_cases"]}
+        return [cases[n] for n in self.PRODUCT]
+
+    def test_the_product_pair_mirrors_the_probe_pair_and_adds_the_two_product_grades(self):
+        cases = {c["name"]: c for c in _manifest()["pipeline_cases"]}
+        for product, probe in zip(self._product_cases(), ("pipe_uri_hls_720p24_20m_bound",
+                                                          "pipe_uri_hls_720p24_20m_bound_collapse")):
+            probe = cases[probe]
+            for key in ("fixture", "declare", "network_profile", "run_secs", "operations"):
+                self.assertEqual(product.get(key), probe.get(key), f"{product['name']}: {key}")
+            self.assertEqual(product["uri_route"], "product")
+            want = dict(probe["expect"], uri_presented=True, uri_service_playing=True)
+            self.assertEqual(product["expect"], want, product["name"])
+            self.assertEqual(run.uri_route(product), "product")
+        bound, collapse = self._product_cases()
+        self.assertEqual((bound["expect"]["uri_clock_past_s"], bound["expect"]["uri_max_stall_s"]), (60, 3))
+        self.assertEqual(collapse["expect"]["uri_drain_warning_s"], 5)
+        self.assertNotIn("uri_max_stall_s", collapse["expect"], "the clock stops in a collapse on purpose")
+
+    def test_the_product_cases_arm_neither_the_probe_nor_the_dev_route_by_hand(self):
+        """`uridev` carries the carrier's part id, the mock's origin and the fixture URL, none
+        of which a manifest knows, so the RUNNER writes it; `uriprobe` would divert the very route under
+        test; `playurl` would play the Feed."""
+        for case in self._product_cases():
+            self.assertEqual(case["triggers"], {}, case["name"])
+            self.assertNotIn("rk", case, "the runner supplies the carrier's ratingKey")
+            self.assertEqual(case["carrier"], "pipe_uri_carrier_720p24.mp4")
+
+    def test_the_carrier_is_the_progressive_twin_the_dev_qualifier_needs(self):
+        spec = fixturegen.PIPE_SHAPES["pipe_uri_carrier_720p24"]
+        twin = fixturegen.PIPE_SHAPES["pipe_hls_720p24_20m"]
+        self.assertEqual((spec["ext"], spec["kind"]), ("mp4", "clip"))
+        self.assertNotIn("entry", spec, "a flat progressive file, not a playlist directory")
+        self.assertGreaterEqual(spec["duration"], twin["duration"], "the offer's duration bounds the clock")
+        self.assertEqual((spec["video"]["size"], fixturegen.shape_fps(spec)), ("1280x720", 24))
+        self.assertEqual(spec["video"]["codec"], twin["video"]["codec"])
+        self.assertEqual(len(spec["audio"]), 1, "ONE audio stream: the qualifier needs a selected audio track")
+        self.assertEqual(spec["subs"], [], "no subtitle stream: subtitle_choice Off is refused")
+        self.assertNotIn("sidecar", str(spec))
+        self.assertIn("pipe_uri_carrier_720p24", fixturegen.PIPE_MBIT)
+        self.assertEqual(fixturegen.out_paths(fixturegen.Path("/r"), "pipe_uri_carrier_720p24", spec),
+                         [("pipe_uri_carrier_720p24", fixturegen.Path("/r/pipe_uri_carrier_720p24.mp4"))])
+        for case in self._product_cases():
+            self.assertEqual(case["carrier"], f"pipe_uri_carrier_720p24.{spec['ext']}")
+
+    # -- the audio pair: a NON-DEFAULT audio track selected at startup, and its control --
+
+    AUDIO = ("pipe_uri_product_hls_720p24_2a_audio2", "pipe_uri_product_hls_720p24_2a_audio1")
+
+    def _audio_cases(self):
+        cases = {c["name"]: c for c in _manifest()["pipeline_cases"]}
+        return [cases[n] for n in self.AUDIO]
+
+    def test_the_audio_pair_plays_the_two_audio_stream_through_its_own_carrier(self):
+        stream, twin = fixturegen.PIPE_SHAPES["pipe_hls_720p24_2a"], fixturegen.PIPE_SHAPES["pipe_uri_carrier_720p24_2a"]
+        for case in self._audio_cases():
+            with self.subTest(case["name"]):
+                self.assertEqual(run.uri_route(case), "product")
+                self.assertEqual(case["fixture"], "pipe_hls_720p24_2a/index.m3u8")
+                self.assertEqual(case["carrier"], "pipe_uri_carrier_720p24_2a.mp4")
+                self.assertEqual(case["triggers"], {})
+                self.assertNotIn("rk", case, "the runner supplies the carrier's ratingKey")
+                for k in ("vcodec", "acodec", "fps"):
+                    self.assertEqual(case["declare"][k], stream["declare"][k], f"declare.{k} drifted from the shape")
+                self.assertEqual(case["operations"], [{"op": "play"}])
+                # the stream outlasts the cap, so no case ends in a finish's teardown
+                self.assertLess(case["run_secs"], stream["duration"])
+                self.assertLessEqual(case["expect"]["uri_clock_past_s"], case["run_secs"] - 10)
+                self.assertGreaterEqual(stream["duration"] * 0.8, case["expect"]["uri_clock_past_s"])
+                # every grade of the product pair, and no more of its link: nothing here is shaped
+                for key in ("no_playing_error", "uri_playing", "uri_plane_bound", "uri_presented",
+                            "uri_service_playing"):
+                    self.assertTrue(case["expect"][key], key)
+                self.assertEqual(case["expect"]["uri_max_stall_s"], 3)
+                self.assertNotIn("network_profile", case)
+                self.assertGreaterEqual(twin["duration"], stream["duration"])
+
+    def test_the_audio_pair_differs_only_in_what_the_mock_selects_and_what_the_backend_must_do(self):
+        second, first = self._audio_cases()
+        self.assertEqual(second["carrier_audio"], 2)
+        self.assertNotIn("carrier_audio", first, "the control keeps the file's own default selection")
+        self.assertEqual(second["expect"]["uri_audio_selected"], {"path": "select", "index": 1})
+        self.assertEqual(first["expect"]["uri_audio_selected"], {"path": "already", "index": 0})
+        strip = lambda c: {k: v for k, v in c.items()                                  # noqa: E731
+                           if k not in ("name", "title", "covers", "_uri_note", "carrier_audio", "expect")}
+        self.assertEqual(strip(second), strip(first))
+        self.assertEqual({k: v for k, v in second["expect"].items() if k != "uri_audio_selected"},
+                         {k: v for k, v in first["expect"].items() if k != "uri_audio_selected"})
+
+    def test_the_selected_audio_is_a_stream_the_carrier_has_and_not_the_one_the_file_defaults_to(self):
+        second, _ = self._audio_cases()
+        audio = fixturegen.PIPE_SHAPES["pipe_uri_carrier_720p24_2a"]["audio"]
+        n = second["carrier_audio"]
+        self.assertTrue(1 <= n <= len(audio))
+        self.assertFalse(audio[n - 1].get("default"), "the server's pick must differ from the file's default")
+        self.assertTrue(audio[0].get("default"))
+        # the grade's native index is the 0-based position of that stream (`audioInfo.track`'s numbering)
+        self.assertEqual(second["expect"]["uri_audio_selected"]["index"], n - 1)
+
+    def test_the_audio_pair_resolves_its_own_carrier_and_skips_without_it(self):
+        cases = [dict(c) for c in self._audio_cases()]
+        with tempfile.TemporaryDirectory() as root:
+            cfg = os.path.join(root, "config.local.h")
+            with open(cfg, "w") as f:
+                f.write('#define PMS_HOST "192.0.2.5"\n#define PMS_PORT 32499\n')
+            run._resolve_uri_product(cases, root, flavour="debug", config=cfg)
+            for case in cases:
+                self.assertIn("pipe_uri_carrier_720p24_2a.mp4", case["skip"])
+            clip = os.path.join(root, "pipe_uri_carrier_720p24_2a.mp4")
+            with open(clip, "wb") as f:
+                f.write(b"\0")
+            cases = [dict(c) for c in self._audio_cases()]
+            run._resolve_uri_product(cases, root, flavour="debug", config=cfg)
+            for case in cases:
+                self.assertNotIn("skip", case)
+                self.assertEqual(case["carrier_path"], clip)
+
+    def test_the_carrier_ids_are_the_mocks_first_extra_media_block(self):
+        with open(os.path.join(TESTS_DIR, "mock_pms.py"), encoding="utf-8") as fh:
+            text = fh.read()
+        rk = int(re.search(r"^EXTRA_MEDIA_RK_BASE = (\d+)", text, re.M).group(1))
+        part = int(re.search(r"^EXTRA_MEDIA_PART_ID_BASE = (\d+)", text, re.M).group(1))
+        self.assertEqual((run.mock_fps.CARRIER_RK, run.mock_fps.CARRIER_PART_ID), (rk, part))
+
+    # -- the fixture --
+
+    def test_a_static_playlist_needs_every_segment_it_names(self):
+        case = {"name": "bound", "fixture": "pipe_hls_720p24_20m/index.m3u8", "expect": {}}
+        with tempfile.TemporaryDirectory() as root:
+            cases = [dict(case)]
+            run._resolve_fixtures(cases, root)
+            self.assertIn("no fixture 'pipe_hls_720p24_20m/index.m3u8'", cases[0]["skip"])
+            self.assertIn("make fixtures-pipeline", cases[0]["skip"])
+            self.assertNotIn("path", cases[0])
+            stream = os.path.join(root, "pipe_hls_720p24_20m")
+            os.makedirs(stream)
+            with open(os.path.join(stream, "index.m3u8"), "w") as f:
+                f.write("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n" + "".join(
+                    f"#EXTINF:2.000000,\nseg_{i:03d}.ts\n" for i in range(4)) + "#EXT-X-ENDLIST\n")
+            with open(os.path.join(stream, "seg_000.ts"), "wb") as f:
+                f.write(b"\0")
+            cases = [dict(case)]
+            run._resolve_fixtures(cases, root)
+            self.assertIn("3 segment file(s)", cases[0]["skip"])
+            self.assertIn("seg_001.ts", cases[0]["skip"])
+            self.assertNotIn("path", cases[0])
+            for i in range(1, 4):
+                with open(os.path.join(stream, f"seg_{i:03d}.ts"), "wb") as f:
+                    f.write(b"\0")
+            cases = [dict(case)]
+            run._resolve_fixtures(cases, root)
+            self.assertNotIn("skip", cases[0])
+            self.assertEqual(cases[0]["path"], os.path.join(stream, "index.m3u8"))
+
+    def test_the_stream_is_built_by_the_recipe_that_played_on_the_television(self):
+        captured = []
+        key = "pipe_hls_720p24_20m"
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(fixturegen, "run",
+                                  side_effect=lambda argv, quiet=True: captured.append(list(argv)) or ""):
+            root = fixturegen.Path(d)
+            work = root / ".work"
+            work.mkdir()
+            dest = root / key / "index.m3u8"
+            fixturegen.build_hls_vod(mock.Mock(markers=False), key, fixturegen.PIPE_SHAPES[key], 90, None,
+                                     dest, work)
+            self.assertTrue(dest.parent.is_dir(), "the staged directory is renamed into place")
+            self.assertFalse((work / (key + "__hls")).exists())
+        argv = captured[0]
+        flat = " ".join(argv)
+
+        def after(flag):
+            return argv[argv.index(flag) + 1]
+
+        self.assertIn("testsrc2=size=1280x720:rate=24", flat)
+        self.assertIn("sine=frequency=440:sample_rate=48000", flat)
+        self.assertEqual(after("-t"), "90")
+        self.assertEqual([after(f) for f in ("-profile:v", "-level", "-pix_fmt", "-preset")],
+                         ["high", "4.1", "yuv420p", "veryfast"])
+        self.assertEqual({after(f) for f in ("-b:v", "-minrate", "-maxrate", "-bufsize")}, {"20M"})
+        self.assertEqual(after("-x264-params"), "nal-hrd=cbr")
+        self.assertEqual([after(f) for f in ("-g", "-keyint_min", "-sc_threshold")], ["48", "48", "0"])
+        self.assertEqual([after(f) for f in ("-c:a", "-b:a")], ["aac", "128k"])
+        self.assertEqual([after(f) for f in ("-hls_time", "-hls_playlist_type")], ["2", "vod"])
+        self.assertEqual([argv[i + 1] for i, a in enumerate(argv) if a == "-f"], ["lavfi", "lavfi", "hls"],
+                         "two lavfi inputs and the hls muxer")
+        self.assertTrue(after("-hls_segment_filename").endswith("seg_%03d.ts"))
+        self.assertTrue(argv[-1].endswith("index.m3u8"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe")
+                         and {"libx264", "aac"} <= set(fixturegen.ffmpeg_encoders()),
+                         "needs ffmpeg with libx264 and aac")
+    def test_a_built_stream_verifies_and_a_damaged_one_does_not(self):
+        key = "pipe_hls_720p24_20m"
+        spec = fixturegen.PIPE_SHAPES[key]
+        with tempfile.TemporaryDirectory() as d:
+            root = fixturegen.Path(d)
+            (root / ".work").mkdir()
+            dest = root / key / "index.m3u8"
+            fixturegen.build_hls_vod(mock.Mock(markers=False), key, spec, 6, None, dest, root / ".work")
+            rec, problems = fixturegen.verify(key, spec, 6, dest)
+            self.assertEqual(problems, [])
+            self.assertEqual((rec["segments"], rec["video"]["key_packets"]), (3, 3))
+            self.assertEqual((rec["video"]["width"], rec["video"]["height"]), (1280, 720))
+            self.assertTrue(rec["quick"], "6 s is shorter than the shape declares")
+            # asked for less than is on disk: the ONE complaint is the duration, which is what
+            # main() keys its keep-the-longer-file rule on
+            self.assertEqual([p.split()[0] for p in fixturegen.verify(key, spec, 2, dest)[1]], ["duration"])
+            text = dest.read_text()
+            dest.write_text(text.replace("#EXT-X-ENDLIST", ""))
+            self.assertTrue(any("complete VOD" in p for p in fixturegen.verify(key, spec, 6, dest)[1]))
+            dest.write_text(text)
+            (dest.parent / "seg_001.ts").unlink()
+            self.assertIn("not on disk", fixturegen.verify(key, spec, 6, dest)[1][0])
+
+    # -- the two-audio pair (W6: a NON-DEFAULT audio track selected at startup) --
+
+    TWO = "pipe_hls_720p24_2a"
+    TWIN = "pipe_uri_carrier_720p24_2a"
+
+    def test_the_two_audio_stream_is_the_20m_recipe_at_a_lower_rate_with_two_tagged_tones(self):
+        spec, base = fixturegen.PIPE_SHAPES[self.TWO], fixturegen.PIPE_SHAPES["pipe_hls_720p24_20m"]
+        for key in ("kind", "ext", "builder", "entry", "hls_seg_s", "declare"):
+            self.assertEqual(spec[key], base[key], key)
+        self.assertEqual({k: spec["video"][k] for k in ("codec", "size")},
+                         {k: base["video"][k] for k in ("codec", "size")})
+        self.assertEqual((spec["video"]["size"], fixturegen.shape_fps(spec)), ("1280x720", 24))
+        self.assertLess(spec["video"]["mbit"], base["video"]["mbit"], "nothing here needs 20 Mbit/s")
+        self.assertEqual([(a["codec"], a["lang"], a["pitch"], bool(a.get("default"))) for a in spec["audio"]],
+                         [("aac", "eng", 440, True), ("aac", "ger", 880, False)])
+        self.assertEqual(spec["subs"], [])
+        self.assertLessEqual(60, spec["duration"])
+        self.assertLessEqual(spec["duration"], 90)
+        self.assertIn(self.TWO, fixturegen.PIPE_MBIT)
+        self.assertEqual(fixturegen.out_paths(fixturegen.Path("/r"), self.TWO, spec),
+                         [(self.TWO, fixturegen.Path("/r") / self.TWO / "index.m3u8")])
+
+    def test_the_carrier_twin_has_the_same_two_audio_streams_in_the_same_order_and_no_subtitles(self):
+        spec, stream = fixturegen.PIPE_SHAPES[self.TWIN], fixturegen.PIPE_SHAPES[self.TWO]
+        self.assertEqual((spec["ext"], spec["kind"]), ("mp4", "clip"))
+        self.assertNotIn("entry", spec)
+        self.assertEqual(spec["subs"], [])
+        self.assertEqual([(a["codec"], a["lang"], a["pitch"], bool(a.get("default"))) for a in spec["audio"]],
+                         [(a["codec"], a["lang"], a["pitch"], bool(a.get("default"))) for a in stream["audio"]])
+        self.assertGreaterEqual(spec["duration"], stream["duration"], "the offer's duration bounds the clock")
+        self.assertEqual((spec["video"]["size"], fixturegen.shape_fps(spec)), ("1280x720", 24))
+        self.assertIn(self.TWIN, fixturegen.PIPE_MBIT)
+        self.assertEqual(fixturegen.out_paths(fixturegen.Path("/r"), self.TWIN, spec),
+                         [(self.TWIN, fixturegen.Path("/r") / (self.TWIN + ".mp4"))])
+
+    def _argv(self, key, dur=60):
+        captured = []
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(fixturegen, "run",
+                                  side_effect=lambda argv, quiet=True: captured.append(list(argv)) or ""):
+            root = fixturegen.Path(d)
+            (root / ".work").mkdir()
+            fixturegen.build_hls_vod(mock.Mock(markers=False), key, fixturegen.PIPE_SHAPES[key], dur, None,
+                                     root / key / "index.m3u8", root / ".work")
+        return captured[0]
+
+    def test_the_two_audio_stream_is_one_ffmpeg_run_with_both_tones_muxed_into_the_ts(self):
+        argv = self._argv(self.TWO)
+        flat = " ".join(argv)
+
+        def values(flag):
+            return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
+
+        self.assertEqual(flat.count("testsrc2="), 1)
+        self.assertEqual(values("-i"), ["testsrc2=size=1280x720:rate=24", "sine=frequency=440:sample_rate=48000",
+                                        "sine=frequency=880:sample_rate=48000"])
+        self.assertEqual(values("-map"), ["0:v", "1:a", "2:a"], "every stream named: the default map takes ONE audio")
+        self.assertEqual(values("-metadata:s:a:0"), ["language=eng"])
+        self.assertEqual(values("-metadata:s:a:1"), ["language=ger"])
+        self.assertEqual({values(f)[0] for f in ("-b:v", "-minrate", "-maxrate", "-bufsize")},
+                         {"%dM" % fixturegen.PIPE_SHAPES[self.TWO]["video"]["mbit"]})
+        self.assertEqual(values("-x264-params"), ["nal-hrd=cbr"])
+        self.assertEqual(values("-t"), ["60"])
+        self.assertEqual(values("-f"), ["lavfi", "lavfi", "lavfi", "hls"])
+        self.assertEqual(len([a for a in argv if a.startswith("-c:a")]), 1, "one audio codec for every stream")
+
+    def test_the_one_audio_recipe_is_byte_for_byte_what_it_was_and_maps_nothing(self):
+        argv = self._argv("pipe_hls_720p24_20m", 90)
+        self.assertNotIn("-map", argv)
+        self.assertFalse([a for a in argv if a.startswith("-metadata")], "no tags on the 20m stream")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe")
+                         and {"libx264", "aac"} <= set(fixturegen.ffmpeg_encoders()),
+                         "needs ffmpeg with libx264 and aac")
+    def test_a_built_two_audio_stream_verifies_and_its_audio_is_what_it_is_tagged_as(self):
+        key = self.TWO
+        spec = fixturegen.PIPE_SHAPES[key]
+        with tempfile.TemporaryDirectory() as d:
+            root = fixturegen.Path(d)
+            (root / ".work").mkdir()
+            dest = root / key / "index.m3u8"
+            fixturegen.build_hls_vod(mock.Mock(markers=False), key, spec, 6, None, dest, root / ".work")
+            rec, problems = fixturegen.verify(key, spec, 6, dest)
+            self.assertEqual(problems, [])
+            self.assertEqual([a["codec"] for a in rec["audio"]], ["aac", "aac"])
+            tags = json.loads(subprocess.check_output(
+                ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_tags=language",
+                 "-of", "json", str(dest)]))["streams"]
+            self.assertEqual([t["tags"]["language"] for t in tags], ["eng", "ger"])
+            for n, want_hz in ((0, 440), (1, 880)):
+                pcm = subprocess.check_output(
+                    ["ffmpeg", "-v", "error", "-nostdin", "-i", str(dest), "-map", f"0:a:{n}", "-t", "3",
+                     "-ac", "1", "-ar", "48000", "-f", "s16le", "-"])
+                samples = array.array("h")
+                samples.frombytes(pcm)
+                samples = samples[12000:]   # past the encoder's priming, which is not the tone
+                crossings = sum(1 for a, b in zip(samples, samples[1:]) if (a < 0) != (b < 0))
+                hz = crossings / 2 / (len(samples) / 48000)
+                self.assertAlmostEqual(hz, want_hz, delta=want_hz * 0.05, msg=f"audio stream {n}")
+            # a stream missing its second track does not verify
+            one = dict(spec, audio=spec["audio"][:1])
+            self.assertTrue(any("2 audio streams, wanted 1" in p for p in fixturegen.verify(key, one, 6, dest)[1]))
+            swapped = dict(spec, audio=[dict(spec["audio"][0], lang="ger"), dict(spec["audio"][1], lang="eng")])
+            self.assertTrue(any("language" in p for p in fixturegen.verify(key, swapped, 6, dest)[1]))
+
+
 class SharedLinkShaping(unittest.TestCase):
     """The fixture server's rate limiter must shape the LINK, not each response separately.
 
@@ -5405,7 +8237,7 @@ class ThePlaybackRateIsTheOnlyThingThatSeesASlowFilm(unittest.TestCase):
 
 
 class TheAbrCommitLineMatchesTheHarnessRegex(unittest.TestCase):
-    """**The commit line's format string, read out of `ff.rs` and matched against both regexes.**
+    """**The commit line's format string, read out of `adaptive.rs` and matched against both regexes.**
 
     Same contract as `TheAbrWindowLineMatchesTheHarnessRegex` and the same failure if it lapses:
     the app formats this on a television and the harness parses it on a Mac, and a drift shows up
@@ -5420,10 +8252,10 @@ class TheAbrCommitLineMatchesTheHarnessRegex(unittest.TestCase):
     append silently retired a grader (`RE_ABR_UP` parses this line too).
     """
 
-    FF_RS = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "ff.rs")
+    ADAPTIVE_RS = os.path.join(REPO_ROOT, "rust-modules", "media", "src", "adaptive.rs")
 
     def commit_format(self):
-        with open(self.FF_RS, encoding="utf-8") as fh:
+        with open(self.ADAPTIVE_RS, encoding="utf-8") as fh:
             source = fh.read()
         found = re.findall(r'"(abr: committed [^"\\]*)"', source)
         self.assertEqual(len(found), 1,
@@ -6015,6 +8847,66 @@ class PresentedRate(unittest.TestCase):
         self.assertTrue(ok, why)
         self.assertIn("median 25.0", why)
 
+# Set by `_ParallelSuite` when an interrupt (Ctrl-C, or SIGTERM through `_unwind_on_termination`)
+# ends it: a `DepGates` test still running on the pool then starts no further gate run.
+_run_stopped = threading.Event()
+
+# A rule of `ci/check-deps.sh` that prints nothing when it passes (`ci/check-deps.sh --list-rules`
+# names every rule; `test_every_rule_is_selectable_and_nothing_else_reports` pins this set).
+_DEPS_RULES_SILENT_WHEN_GREEN = frozenset({"allowlist-counts"})
+
+
+def _grades(*rules):
+    """The rules of `ci/check-deps.sh` a `DepGates` test runs: its self-test plants ONE violation, so
+    it runs the script with `--only <those rules>` (a few seconds) rather than every rule (~25 s of
+    CPU a run, which was ~70 runs and nine tenths of this module). Name the rule or rules whose
+    verdict the test asserts. `_run_check_deps` then refuses a run in which one of them printed no
+    verdict, and `_assert_flagged` refuses a rule the test did not select, so a test that selects
+    the wrong rule fails instead of passing against a rule that never ran."""
+    assert rules and len(set(rules)) == len(rules), rules
+
+    def mark(test):
+        test.deps_rules = rules
+        return test
+    return mark
+
+
+def _grades_whole_script(test):
+    """For a `DepGates` test that grades `ci/check-deps.sh` as a whole (it reads the exit code or
+    the summary of every rule), not one planted violation: it runs every rule."""
+    test.deps_rules = None
+    return test
+
+
+def _check_deps_verdict(r, rules):
+    """`r`, a finished `ci/check-deps.sh` run that selected `rules` (None: all), if it is a verdict.
+
+    It must exit 0 or 1 (2 is a usage or internal error), may not trip `set -u` (an unset prelude
+    read inside `$( ... )` kills only that subshell and its rule reads green), and must print a
+    verdict line for EVERY selected rule, so a selection that ran nothing, or not the rule the test
+    is about, is a failure here and not a quiet pass. The result carries `deps_rules`."""
+    out = r.stdout + r.stderr
+    if r.returncode not in (0, 1):
+        raise AssertionError(f"ci/check-deps.sh exited {r.returncode}, which is no verdict\n{out}")
+    if "unbound variable" in r.stderr:
+        raise AssertionError(f"ci/check-deps.sh read an unset variable (a rule reading a prelude it was not named for?)\n{out}")
+    for rule in rules or ():
+        if rule in _DEPS_RULES_SILENT_WHEN_GREEN:
+            continue
+        if not re.search(rf"^(  ok — |::error::check-deps: ){re.escape(rule)}(?=[ :(]|$)", r.stdout, re.M):
+            raise AssertionError(f"--only {rule} printed no verdict line for {rule}\n{out}")
+    r.deps_rules = rules
+    return r
+
+
+def _run_check_deps(root, rules):
+    """Run `root`'s `ci/check-deps.sh`: every rule when `rules` is None, else `--only <rules>`."""
+    cmd = [os.path.join(root, "ci", "check-deps.sh")]
+    if rules is not None:
+        cmd += ["--only", ",".join(rules)]
+    return _check_deps_verdict(subprocess.run(cmd, capture_output=True, text=True), rules)
+
+
 class DepGates(unittest.TestCase):
     """Restructure spec §15.2: `ci/check-deps.sh` is green, and every allowlist under ci/allow/
     declares the count it actually has — so an allowlist grows only by editing both lines, and a
@@ -6034,12 +8926,12 @@ class DepGates(unittest.TestCase):
         "ci",
         "rust-modules/src",
         # The layer crates split out of `src`: `ci/check-deps.sh` reads them as `SRC_BASE`,
-        # `SRC_MACHINE`, `SRC_NET`, `SRC_PLATFORM`, `SRC_GFX`, `SRC_UI`, `SRC_PLEX`, `SRC_TELEMETRY`, `SRC_DATA`, `SRC_SESSION` and `SRC_MEDIA`, so a copy without them grades a different
+        # `SRC_MACHINE`, `SRC_NET`, `SRC_OS`, `SRC_GFX`, `SRC_UI`, `SRC_PLEX`, `SRC_TELEMETRY`, `SRC_DATA`, `SRC_SESSION` and `SRC_MEDIA`, so a copy without them grades a different
         # tree than the checkout.
         "rust-modules/base/src",
         "rust-modules/machine/src",
         "rust-modules/net/src",
-        "rust-modules/platform/src",
+        "rust-modules/os/src",
         "rust-modules/gfx/src",
         "rust-modules/ui/src",
         "rust-modules/plex/src",
@@ -6047,8 +8939,15 @@ class DepGates(unittest.TestCase):
         "rust-modules/data/src",
         "rust-modules/session/src",
         "rust-modules/media/src",
+        # `SRC_PLAY_FEED`: the fork ledger holds the simulator's sink (`ffi_host.rs`), which lives here.
+        "rust-modules/play-feed/src",
         "rust-modules/appkit/src",
         "rust-modules/screens/src",
+        # `SRC_PLATFORM_WEBOS` / `SRC_PLATFORM_DESKTOP` / `SRC_PLATFORM_TIZEN`: the platform crates' sources. `fnlen` reads the webOS
+        # crate's `port.rs`, so a copy without it fails that rule for a reason the real tree does not share.
+        "rust-modules/platform-webos/src",
+        "rust-modules/platform-desktop/src",
+        "rust-modules/platform-tizen/src",
         "rust-modules/Cargo.toml",
         "rust-modules/build.rs",
         "rust-modules/net/Cargo.toml",
@@ -6061,21 +8960,37 @@ class DepGates(unittest.TestCase):
         "rust-modules/appkit/build.rs",
         "rust-modules/screens/Cargo.toml",
         "rust-modules/screens/build.rs",
-        "rust-modules/platform/Cargo.toml",
-        "rust-modules/platform/build.rs",
+        "rust-modules/os/Cargo.toml",
+        "rust-modules/os/build.rs",
         "rust-modules/gfx/Cargo.toml",
         "rust-modules/gfx/build.rs",
         "rust-modules/ui/Cargo.toml",
         "rust-modules/ui/build.rs",
         "rust-modules/storage/Cargo.toml",
         "rust-modules/storage/build.rs",
+        "rust-modules/platform-webos/Cargo.toml",
+        "rust-modules/platform-webos/build.rs",
+        "rust-modules/platform-desktop/Cargo.toml",
+        "rust-modules/platform-desktop/build.rs",
+        "rust-modules/platform-tizen/Cargo.toml",
+        "rust-modules/platform-tizen/build.rs",
         "rust-modules/.cargo",
         "Makefile",
     )
 
-    @functools.cached_property
+    @property
     def tree(self):
-        """The private copy of the gate's inputs; removed when the test ends."""
+        """The private copy of the gate's inputs. Every gate run builds its command from this, so a
+        stopped run (`_run_stopped`) raises here instead of starting one more `check-deps.sh` run:
+        the one `make check`'s stop signal never reached would outlive its 10 s grace and be
+        SIGKILLed with the copy still on disk."""
+        if _run_stopped.is_set():
+            raise KeyboardInterrupt("the run was stopped")
+        return self._private_copy
+
+    @functools.cached_property
+    def _private_copy(self):
+        """Removed when the test ends."""
         root = tempfile.mkdtemp(prefix="_check_deps_tree_")
         self.addCleanup(shutil.rmtree, root, True)
         for rel in self.TREE_INPUTS:
@@ -6090,10 +9005,147 @@ class DepGates(unittest.TestCase):
                 shutil.copy2(source, target)
         return root
 
+    def run(self, result=None):
+        """unittest skips `doCleanups` when a `KeyboardInterrupt` ends the test, which a serial run
+        (a named test, `PLX_TEST_JOBS=1`) takes on the main thread; the private copy would stay."""
+        try:
+            return super().run(result)
+        except KeyboardInterrupt:
+            self.doCleanups()
+            raise
+
+    _real_tree_lock = threading.Lock()
+    _real_tree_run = None
+
+    @classmethod
+    def _real_tree(cls):
+        """One run of the gate over the CHECKOUT, shared by the two tests that read it. Nothing in
+        this class edits the checkout (`test_self_tests_never_touch_the_real_tree`), so the second
+        reader would only repeat the first's ~25 s of CPU (every rule runs)."""
+        with cls._real_tree_lock:
+            if cls._real_tree_run is None:
+                cls._real_tree_run = _run_check_deps(cls.ROOT, None)
+            return cls._real_tree_run
+
+    def _deps(self):
+        """THE way a test runs `ci/check-deps.sh` over its private copy (every helper below ends here):
+        the rules its `_grades(...)` names, or all of them for `_grades_whole_script`. A test that
+        declares neither fails here, so none runs the whole script by default or a subset by accident."""
+        test = getattr(type(self), self._testMethodName)
+        if not hasattr(test, "deps_rules"):
+            raise AssertionError(f"{self._testMethodName} runs ci/check-deps.sh without saying which rules it "
+                                 "grades: decorate it with @_grades(<rule>...) or @_grades_whole_script")
+        return _run_check_deps(self.tree, test.deps_rules)
+
     def test_check_deps_is_green(self):
-        r = subprocess.run([os.path.join(self.ROOT, "ci", "check-deps.sh")], capture_output=True, text=True)
+        r = self._real_tree()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def _rule_names(self, root):
+        r = subprocess.run([os.path.join(root, "ci", "check-deps.sh"), "--list-rules"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        return r.stdout.split()
+
+    def test_every_rule_is_selectable_and_nothing_else_reports(self):
+        """The full run reports exactly the rules `--list-rules` names (in that order), so no rule can
+        sit outside the selector: a rule that prints a verdict but has no `want` guard (it would run
+        in every `--only` run and could never be selected) or a name with no rule behind it fails
+        here. The one rule that prints nothing when green is `_DEPS_RULES_SILENT_WHEN_GREEN`."""
+        known = self._rule_names(self.ROOT)
+        self.assertEqual(len(known), len(set(known)), known)
+        self.assertTrue(_DEPS_RULES_SILENT_WHEN_GREEN <= set(known), known)
+        reported = []
+        for name in re.findall(r"^  ok — ([a-z][a-z-]*)(?=[ :(]|$)", self._real_tree().stdout, re.M):
+            if name not in reported:
+                reported.append(name)
+        self.assertEqual(reported, [n for n in known if n not in _DEPS_RULES_SILENT_WHEN_GREEN])
+
+    def test_every_rule_prints_the_same_alone_as_in_the_full_run(self):
+        """Each rule run ALONE (`--only <rule>`) prints exactly the lines the full run printed for it,
+        and nothing to stderr. A rule block that leans on a variable another rule's block computed
+        (a "trapped definition"), or on a prelude it was not named for, reads an unset variable
+        inside `$( ... )` and reports green, which only a run of that rule by itself shows; an
+        unguarded block shows as an extra line. The rules run on a small pool inside this test."""
+        full = self._real_tree().stdout.splitlines()
+        self.assertEqual(full[0], "== check-deps ==")
+        segments, pending = {}, []
+        for line in full[1:-1]:
+            pending.append(line)
+            m = re.match(r"  ok — ([a-z][a-z-]*)(?=[ :(]|$)", line)
+            if m:
+                segments.setdefault(m.group(1), []).extend(pending)
+                pending = []
+        self.assertEqual((pending, full[-1]), ([], "check-deps: all gates green"))  # `wall`'s own line is in its segment
+        rules = self._rule_names(self.ROOT)
+
+        def alone(rule):
+            try:
+                return rule, _run_check_deps(self.tree, (rule,)), None
+            except AssertionError as e:
+                return rule, None, e
+        self.tree  # build the private copy once, here: its cached_property has no lock on Python 3.12+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(alone, rules))
+        for rule, r, error in results:
+            with self.subTest(rule=rule):
+                self.assertIsNone(error)
+                self.assertEqual((r.returncode, r.stderr), (0, ""))
+                self.assertEqual(r.stdout.splitlines(), ["== check-deps =="] + segments.get(rule, []) +
+                                 [f"check-deps: the selected gates are green (--only {rule})"])
+
+    def test_a_selection_runs_its_rules_in_the_scripts_order(self):
+        r = _run_check_deps(self.tree, ("fpflags", "present", "ticks"))
+        self.assertEqual(r.stdout.splitlines(),
+                         ["== check-deps ==", "  ok — ticks", "  ok — fpflags", "  ok — present: one worker door",
+                          "check-deps: the selected gates are green (--only fpflags,present,ticks)"])
+
+    def test_a_misspelt_or_empty_selector_is_an_error_not_a_green_run(self):
+        """A selector that names no rule, or a second --only, must not run less than asked and pass: exit 2, before any rule runs."""
+        script = os.path.join(self.ROOT, "ci", "check-deps.sh")
+        for argv in (["--only", "bloking"], ["--only", "libm,nope"], ["--only", ""], ["--only", "libm,"],
+                     ["--only", ",libm"], ["--only", "libm,,ticks"], ["--only"], ["--only=zzz"], ["--only=libm "],
+                     ["--list"], ["libm"], ["--only", "libm", "--bogus"],
+                     # a repeated --only would overwrite the first and run the smaller set, green
+                     ["--only", "wall", "--only", "libm"], ["--only=wall", "--only=libm"],
+                     ["--only", "wall", "--only=libm"]):
+            with self.subTest(argv=argv):
+                r = subprocess.run([script] + argv, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertEqual(r.stdout, "", "a rule ran")
+                self.assertIn("usage: ci/check-deps.sh", r.stderr)
+
+    @_grades("ticks")
+    def test_a_test_that_selects_the_wrong_rule_fails_instead_of_passing(self):
+        """The violation planted here is `libm`'s, and this test selects `ticks`: the run is green
+        because `libm` never ran, and grading it as `libm`'s verdict must fail."""
+        name = "_check_deps_selftest_wrong_rule.rs"
+        r = self._plant(name, "pub fn f(x: f32) -> f32 { x.powf(2.0) }\n")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("libm", r.stdout)
+        with self.assertRaises(AssertionError):
+            self._assert_flagged(r, "libm", [(name, "powf")])
+
+    def test_the_gate_runner_refuses_a_run_that_is_no_verdict_for_its_rules(self):
+        def fake(code, stdout, stderr=""):
+            return subprocess.CompletedProcess([], code, stdout=stdout, stderr=stderr)
+        green = "== check-deps ==\n  ok — ticks\n  ok — mutators-visibility\n"
+        self.assertEqual(_check_deps_verdict(fake(0, green), ("ticks",)).deps_rules, ("ticks",))
+        self.assertIsNone(_check_deps_verdict(fake(1, green), None).deps_rules)
+        # `mutators` is a prefix of the name of another rule, not a verdict line of it
+        for case, r, rules, why in (
+                ("no verdict line", fake(0, green), ("ticks", "libm"), "no verdict line for libm"),
+                ("a prefix of another rule", fake(0, green), ("mutators",), "no verdict line for mutators"),
+                ("usage error", fake(2, ""), ("ticks",), "no verdict"),
+                ("unset variable", fake(0, green, "check-deps.sh: line 9: x: unbound variable"), ("ticks",),
+                 "unset variable")):
+            with self.subTest(case):
+                with self.assertRaisesRegex(AssertionError, why):
+                    _check_deps_verdict(r, rules)
+        failed = fake(1, "== check-deps ==\n::error::check-deps: libm: 1 line(s) outside ci/allow/libm.txt\n")
+        self.assertEqual(_check_deps_verdict(failed, ("libm",)).returncode, 1)
+        _check_deps_verdict(fake(0, "== check-deps ==\n"), ("allowlist-counts",))  # silent when green
+
+    @_grades("browse-owner")
     def test_self_tests_never_touch_the_real_tree(self):
         """Red-first for the parallel gate self-tests: every planting helper below edits a private
         copy of the gate's inputs, never the checkout. A helper that wrote into the checkout
@@ -6105,13 +9157,15 @@ class DepGates(unittest.TestCase):
         self.assertEqual(self._prepend("browse/mod.rs", "\n").returncode, 0)
         self.assertEqual(os.stat(real).st_mtime_ns, before, "a self-test wrote into the real tree")
 
+    @_grades_whole_script
     def test_the_private_copy_grades_exactly_like_the_real_tree(self):
         """The copy must carry every input `ci/check-deps.sh` reads: a missing one makes a gate see
         nothing and pass (or fail) for a reason the real tree would not share."""
-        real = subprocess.run([os.path.join(self.ROOT, "ci", "check-deps.sh")], capture_output=True, text=True)
-        copy = subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")], capture_output=True, text=True)
+        real = self._real_tree()
+        copy = self._deps()
         self.assertEqual((copy.returncode, copy.stdout), (real.returncode, real.stdout), copy.stderr)
 
+    @_grades("fpflags")
     def test_the_private_copy_carries_every_fpflags_input(self):
         """The untouched copy above cannot see an input that was left out of `TREE_INPUTS` -- a
         gate that scans nothing is green. So plant what the `fpflags` rule looks for in each file
@@ -6120,20 +9174,21 @@ class DepGates(unittest.TestCase):
         All of them are planted at once and graded by ONE run: the rule prints one `path:line:text`
         match per offending file, so a file the rule did not scan (or the copy did not carry)
         is missing from the output and that input's subtest fails by name. Run one file at a
-        time this was 17 of the 73 `ci/check-deps.sh` runs in this class (about a quarter of
-        the module's CPU)."""
-        inputs = ("rust-modules/Cargo.toml", "rust-modules/build.rs", "rust-modules/net/Cargo.toml", "rust-modules/plex/Cargo.toml", "rust-modules/telemetry/Cargo.toml", "rust-modules/data/Cargo.toml", "rust-modules/session/Cargo.toml", "rust-modules/media/Cargo.toml", "rust-modules/appkit/Cargo.toml", "rust-modules/appkit/build.rs", "rust-modules/screens/Cargo.toml", "rust-modules/screens/build.rs", "rust-modules/platform/Cargo.toml",
-                  "rust-modules/platform/build.rs", "rust-modules/gfx/Cargo.toml",
+        time this was 17 of the 73 `ci/check-deps.sh` runs this class made when each ran every rule."""
+        inputs = ("rust-modules/Cargo.toml", "rust-modules/build.rs", "rust-modules/net/Cargo.toml", "rust-modules/plex/Cargo.toml", "rust-modules/telemetry/Cargo.toml", "rust-modules/data/Cargo.toml", "rust-modules/session/Cargo.toml", "rust-modules/media/Cargo.toml", "rust-modules/appkit/Cargo.toml", "rust-modules/appkit/build.rs", "rust-modules/screens/Cargo.toml", "rust-modules/screens/build.rs", "rust-modules/os/Cargo.toml",
+                  "rust-modules/os/build.rs", "rust-modules/gfx/Cargo.toml",
                   "rust-modules/gfx/build.rs", "rust-modules/ui/Cargo.toml", "rust-modules/ui/build.rs",
                   "rust-modules/storage/Cargo.toml",
-                  "rust-modules/storage/build.rs", "rust-modules/.cargo/config.toml", "Makefile")
+                  "rust-modules/storage/build.rs", "rust-modules/platform-webos/Cargo.toml", "rust-modules/platform-webos/build.rs",
+                  "rust-modules/platform-desktop/Cargo.toml", "rust-modules/platform-desktop/build.rs",
+                  "rust-modules/platform-tizen/Cargo.toml", "rust-modules/platform-tizen/build.rs",
+                  "rust-modules/.cargo/config.toml", "Makefile")
         for rel in inputs:
             target = os.path.join(self.tree, rel)
             self.assertTrue(os.path.exists(target), f"{rel} is not in the private copy (TREE_INPUTS)")
             with open(target, "a", encoding="utf-8") as f:
                 f.write("\nrustflags = [\"-C\", \"target-feature=+fma\"]\n")
-        r = subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                           capture_output=True, text=True)
+        r = self._deps()
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         self.assertIn("fpflags:", out)
@@ -6149,18 +9204,42 @@ class DepGates(unittest.TestCase):
         it is invisible to cargo (nothing declares it part of the crate) but not to `find … -name
         '*.rs'`, which is all these gates scan with — so this is the cheapest way to prove a gate
         catches a shape without touching a real, permanent source file."""
-        # `player/` and `route/` are the media layer crate's now (docs/module-layers.md, Split 11).
-        crate = crate_dir or ("media" if name.split("/")[0] in ("player", "route") else None)
-        target = os.path.join(self.tree, "rust-modules", *([crate] if crate else []), "src", name)
+        target = self._plant_target(name, crate_dir)
         self.assertFalse(os.path.exists(target), f"stale self-test artifact at {target} — remove it by hand")
         try:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(content)
-            return subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                                   capture_output=True, text=True)
+            return self._deps()
         finally:
             if os.path.exists(target):
                 os.remove(target)
+
+    def _plant_target(self, name, crate_dir=None):
+        """Where `_plant` writes `name` in the private copy."""
+        # `player/` and `route/` are the media layer crate's now (docs/module-layers.md, Split 11).
+        crate = crate_dir or ("media" if name.split("/")[0] in ("player", "route") else None)
+        return os.path.join(self.tree, "rust-modules", *([crate] if crate else []), "src", name)
+
+    def _plant_all(self, plants):
+        """`_plant` for several files at once, graded by ONE `ci/check-deps.sh` run.
+
+        `plants` is a list of `(name, content, crate_dir)`, each with its own file name, so the one
+        run still shows which variants the gate caught: a gate prints the `path:line:text` (or the
+        path) of every file it flags, and the caller requires each variant's file by name. Run
+        one variant at a time, a test with N variants cost N runs."""
+        written = []
+        try:
+            for name, content, crate_dir in plants:
+                target = self._plant_target(name, crate_dir)
+                self.assertFalse(os.path.exists(target), f"stale self-test artifact at {target} — remove it by hand")
+                written.append(target)
+                with open(target, "w", encoding="utf-8") as f:
+                    f.write(content)
+            return self._deps()
+        finally:
+            for target in written:
+                if os.path.exists(target):
+                    os.remove(target)
 
     def _mutate(self, relpath, needle, replacement):
         """Temporarily replace ONE occurrence of `needle` with `replacement` in a REAL tracked
@@ -6177,8 +9256,7 @@ class DepGates(unittest.TestCase):
         try:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(original.replace(needle, replacement, 1))
-            return subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                                   capture_output=True, text=True)
+            return self._deps()
         finally:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(original)
@@ -6199,8 +9277,7 @@ class DepGates(unittest.TestCase):
         try:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(content + original)
-            return subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                                  capture_output=True, text=True)
+            return self._deps()
         finally:
             with open(target, "w", encoding="utf-8") as f:
                 f.write(original)
@@ -6211,8 +9288,8 @@ class DepGates(unittest.TestCase):
         `fixtures` maps a store-relative path to the module-level text to prepend. Each variant
         a self-test wants to prove is rejected gets its OWN declaration (a distinct name), so the
         one run still shows which variants the gate caught: `_assert_flagged` requires every one
-        by name. Run one variant at a time these were 34 of the 73 gate runs in this class, and a
-        run is ~7 s of CPU."""
+        by name. Run one variant at a time these were 34 of the 73 gate runs this class made when
+        each ran every rule."""
         originals = {}
         try:
             for relpath, content in fixtures.items():
@@ -6221,8 +9298,7 @@ class DepGates(unittest.TestCase):
                     originals[target] = f.read()
                 with open(target, "w", encoding="utf-8") as f:
                     f.write(content + originals[target])
-            return subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                                  capture_output=True, text=True)
+            return self._deps()
         finally:
             for target, original in originals.items():
                 with open(target, "w", encoding="utf-8") as f:
@@ -6233,6 +9309,8 @@ class DepGates(unittest.TestCase):
         a `path:line:text` line of THAT file whose text holds `marker` -- so a variant the gate
         missed fails by name even though the others were caught in the same run."""
         out = r.stdout + r.stderr
+        self.assertTrue(r.deps_rules is None or rule in r.deps_rules,
+                        f"{rule} is not among the rules this test selected, {r.deps_rules}: it never ran\n{out}")
         self.assertNotEqual(r.returncode, 0, out)
         self.assertIn(f"{rule}:", out)
         for relpath, marker in flagged:
@@ -6241,6 +9319,7 @@ class DepGates(unittest.TestCase):
                     any(f"/src/{relpath}:" in line and marker in line for line in out.splitlines()),
                     f"{rule} did not flag {marker!r} in {relpath}\n{out}")
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_rejects_a_republished_free_mutator(self):
         """A valid module-level declaration is rejected even without a call site."""
         r = self._prepend("browse/mod.rs", "\npub(crate) fn set_cur(i: usize) {}\n")
@@ -6249,6 +9328,7 @@ class DepGates(unittest.TestCase):
         self.assertIn("browse-owner:", out)
         self.assertIn("fn set_cur", out)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_rejects_all_free_declaration_modifiers(self):
         declarations = (
             ("set_cur", "    pub(super) fn set_cur(i: usize) {}\n"),
@@ -6259,6 +9339,7 @@ class DepGates(unittest.TestCase):
         r = self._prepend_files({"browse/mod.rs": "".join("\n" + d for _, d in declarations)})
         self._assert_flagged(r, "browse-owner", [("browse/mod.rs", f"fn {n}") for n, _ in declarations])
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_rejects_attributes_and_split_free_declarations(self):
         declarations = (
             ("set_cur", "#[inline] pub(super) const fn set_cur(i: usize) {}\n"),
@@ -6267,11 +9348,13 @@ class DepGates(unittest.TestCase):
         r = self._prepend_files({"browse/mod.rs": "".join("\n" + d for _, d in declarations)})
         self._assert_flagged(r, "browse-owner", [("browse/mod.rs", name) for name, _ in declarations])
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_is_nonvacuous_for_indented_free_declarations(self):
         r = self._prepend("browse/mod.rs", "\n    pub fn set_cur(i: usize) {}\n")
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("browse/mod.rs", r.stdout + r.stderr)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_ignores_normal_string_braces_before_a_free_const_fn(self):
         """Compiling counterexample for the old raw brace counter: the `{` belongs to LABEL,
         so the indented const fn after it is still a module-level retired facade and must fail."""
@@ -6284,6 +9367,7 @@ class DepGates(unittest.TestCase):
         self.assertIn("browse-owner:", out)
         self.assertIn("const fn set_cur", out)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_ignores_every_rust_noncode_brace_before_a_free_fn(self):
         fixtures = (
             '// {\n',
@@ -6306,6 +9390,7 @@ class DepGates(unittest.TestCase):
         r = self._prepend_files({"browse/mod.rs": text})
         self._assert_flagged(r, "browse-owner", [("browse/mod.rs", f"fn {n}(") for n in names])
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_ignores_noncode_closing_braces_inside_an_impl(self):
         """A compiling impl fixture remains receiver-bound even when every Rust literal/comment
         form contains `}`. The old counter escaped the impl and falsely reported `cur`."""
@@ -6328,6 +9413,7 @@ impl BrowseScopeFixture {
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok — browse-owner", r.stdout)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_rejects_retired_transport_declarations(self):
         declarations = (
             ("browse/mod.rs", "LEGACY_ADAPTER", "    pub(crate) static LEGACY_ADAPTER: () = ();\n"),
@@ -6340,6 +9426,7 @@ impl BrowseScopeFixture {
         r = self._prepend_files(by_file)
         self._assert_flagged(r, "browse-owner", [(relpath, name) for relpath, name, _ in declarations])
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_rejects_retired_thread_local_selectors(self):
         selectors = (("browse/mod.rs", "LEGACY_ADAPTER"), ("stores/browse.rs", "ACTIVE"))
         r = self._prepend_files({
@@ -6347,6 +9434,7 @@ impl BrowseScopeFixture {
             for relpath, selector in selectors})
         self._assert_flagged(r, "browse-owner", [(relpath, f"static {selector}") for relpath, selector in selectors])
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_accepts_unrelated_thread_local_state(self):
         r = self._prepend(
             "browse/mod.rs",
@@ -6355,6 +9443,7 @@ impl BrowseScopeFixture {
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok — browse-owner", r.stdout)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_fails_closed_when_a_scanner_input_is_missing(self):
         target = self._store_file(os.path.join("browse", "view.rs"))
         hidden = target + ".check-deps-selftest"
@@ -6362,11 +9451,7 @@ impl BrowseScopeFixture {
         self.assertFalse(os.path.exists(hidden), f"stale self-test artifact at {hidden}")
         try:
             os.replace(target, hidden)
-            r = subprocess.run(
-                [os.path.join(self.tree, "ci", "check-deps.sh")],
-                capture_output=True,
-                text=True,
-            )
+            r = self._deps()
         finally:
             if os.path.exists(hidden):
                 os.replace(hidden, target)
@@ -6375,6 +9460,7 @@ impl BrowseScopeFixture {
         self.assertIn("browse declaration scanner failed", out)
         self.assertIn("browse-owner:", out)
 
+    @_grades("browse-owner")
     def test_browse_owner_gate_accepts_receiver_bound_owned_methods(self):
         """A BrowseState selector is safe when it requires an explicit receiver. GREEN:
         re-declare the owned `cur(&self)` method (already `pub` since the data crate split, so the
@@ -6388,6 +9474,7 @@ impl BrowseScopeFixture {
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok — browse-owner", r.stdout)
 
+    @_grades("viewstate-owner")
     def test_viewstate_owner_gate_rejects_a_republished_free_state_facade(self):
         """A free pump can only reach process state; the owned spelling requires a receiver."""
         declarations = (
@@ -6397,6 +9484,7 @@ impl BrowseScopeFixture {
         r = self._prepend_files({"viewstate.rs": "".join("\n" + d for _, d in declarations)})
         self._assert_flagged(r, "viewstate-owner", [("viewstate.rs", name) for name, _ in declarations])
 
+    @_grades("viewstate-owner")
     def test_viewstate_owner_gate_rejects_storage_transport_and_selector_statics(self):
         fixtures = (
             ("viewstate.rs", "QUEUE", "static mut QUEUE: Vec<()> = Vec::new();\n"),
@@ -6410,6 +9498,7 @@ impl BrowseScopeFixture {
         r = self._prepend_files(by_file)
         self._assert_flagged(r, "viewstate-owner", [(relpath, name) for relpath, name, _ in fixtures])
 
+    @_grades("viewstate-owner")
     def test_viewstate_owner_gate_accepts_receiver_bound_owned_methods(self):
         fixture = """
 struct ViewStateOwnerGateFixture;
@@ -6438,15 +9527,16 @@ impl ViewStateOwnerGateFixture {
             target = os.path.join(directory, "support.rs")
             with open(target, "w", encoding="utf-8") as output:
                 output.write('pub fn helper() { std::thread::spawn(|| {}); let _ = 0.5f32.powf(2.4); }\n')
-            result = subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")],
-                                    capture_output=True, text=True)
+            result = self._deps()
             return result, os.path.relpath(target, self.tree)
 
+    @_grades("threads", "libm")
     def test_cfg_test_path_modules_are_excluded_from_production_gates(self):
         result, target = self._module_path_fixture(False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn(target + ":", result.stdout)
 
+    @_grades("threads", "libm")
     def test_production_path_reference_prevents_test_file_exemption(self):
         result, target = self._module_path_fixture(True)
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -6454,6 +9544,7 @@ impl ViewStateOwnerGateFixture {
         self.assertIn("libm:", result.stdout)
         self.assertIn(target + ":", result.stdout)
 
+    @_grades("person-owner")
     def test_person_owner_gate_rejects_free_read_and_mutation_facades(self):
         declarations = (
             ("current", "pub(crate) fn current() -> Option<()> { None }\n"),
@@ -6463,6 +9554,7 @@ impl ViewStateOwnerGateFixture {
         r = self._prepend_files({"person.rs": "".join("\n" + d for _, d in declarations)})
         self._assert_flagged(r, "person-owner", [("person.rs", name) for name, _ in declarations])
 
+    @_grades("person-owner")
     def test_person_owner_gate_rejects_model_transport_and_selector_statics(self):
         fixtures = (
             ("person.rs", "CURRENT", "static mut CURRENT: Option<Person> = None;\n"),
@@ -6477,6 +9569,7 @@ impl ViewStateOwnerGateFixture {
         r = self._prepend_files(by_file)
         self._assert_flagged(r, "person-owner", [(relpath, name) for relpath, name, _ in fixtures])
 
+    @_grades("person-owner")
     def test_person_owner_gate_accepts_receiver_bound_owned_methods(self):
         fixture = """
 struct PersonOwnerGateFixture;
@@ -6490,6 +9583,17 @@ impl PersonOwnerGateFixture {
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok — person-owner", r.stdout)
 
+    @_grades("mutators")
+    def test_metadata_pure_builder_allowed_but_mutator_rejected_in_dev(self):
+        pure = "fn gate_fixture() { let _ = plx_data::metadata::alt_stand_in(); }\n"
+        r = self._plant("dev/_check_deps_metadata_builder.rs", pure)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self._plant("dev/_check_deps_metadata_builder.rs", pure +
+                        "fn gate_mutator() { plx_data::metadata::alt_install(); }\n")
+        self._assert_flagged(r, "mutators", [("dev/_check_deps_metadata_builder.rs", "alt_install(")])
+        self.assertNotIn("alt_stand_in(", r.stdout + r.stderr)
+
+    @_grades("threads")
     def test_threads_gate_catches_a_bare_thread_spawn_after_use_std_thread(self):
         """The gate used to match only the fully-qualified `std::thread::spawn(` spelling, so a
         file that does `use std::thread;` and then calls the bare `thread::spawn(` — exactly the
@@ -6504,6 +9608,38 @@ impl PersonOwnerGateFixture {
         self.assertIn("threads:", out)
         self.assertIn("_check_deps_selftest_threads.rs", out)
 
+    @_grades("threads")
+    def test_threads_gate_ignores_visible_test_modules_without_exempting_production(self):
+        files = {}
+        for i, visibility in enumerate(("pub", "pub(crate)", "pub(super)")):
+            for j, predicate in enumerate(('test', 'all(test, feature = "devtriggers")',
+                                           'all(any(test, feature = "test-support"), feature = "sim")')):
+                files[f"_check_deps_visible_test_{i}_{j}.rs"] = (
+                    f"#[cfg({predicate})]\n{visibility} mod fixture {{\n"
+                    "    fn work() { std::thread::spawn(|| {}); }\n}\n")
+        r = self._plant_many(files, "data")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self._plant("_check_deps_visible_production.rs",
+                        '#[cfg(any(test, feature = "devtriggers"))]\npub(super) mod fixture { fn work() { std::thread::spawn(|| {}); } }\n')
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("threads:", r.stdout + r.stderr)
+        self.assertIn("_check_deps_visible_production.rs", r.stdout + r.stderr)
+
+    @_grades("globals")
+    def test_globals_ledger_ignores_field_labels_without_hiding_value_reads(self):
+        fields = ("struct Captured { current_server: u32, client_for: u32, screen_input_revision: u32 }\n"
+                  "fn captured() -> Captured { Captured { current_server: 1, client_for: 2, screen_input_revision: 3 } }\n")
+        r = self._plant("_check_deps_captured_fields.rs", fields, "screens")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self._plant("_check_deps_captured_fields.rs", fields +
+                        "fn actual() { let _ = Captured { current_server: current_server(), client_for: client_for, screen_input_revision: 0 }; }\n", "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        key = "rust-modules/screens/src/_check_deps_captured_fields.rs::actual::"
+        self.assertIn(key + "current_server", out)
+        self.assertIn(key + "client_for", out)
+
+    @_grades("blocking")
     def test_blocking_gate_catches_a_new_allow_blocking_site(self):
         """A frame-thread blocking exception is a ledger entry in ci/allow/blocking.txt. RED: a new
         production `allow_blocking(` that the list does not name must fail `blocking`, naming the
@@ -6516,6 +9652,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("blocking:", out)
         self.assertIn("_check_deps_selftest_blocking.rs::sneaky", out)
 
+    @_grades("blocking")
     def test_blocking_gate_ignores_tests_comments_and_declarations(self):
         """GREEN: the same call inside a `#[cfg(test)] mod`, in a comment, or as an `fn` declaration
         is not a call site."""
@@ -6528,6 +9665,7 @@ impl PersonOwnerGateFixture {
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("ok — blocking", r.stdout)
 
+    @_grades("blocking")
     def test_blocking_gate_catches_an_aliased_allow_blocking(self):
         """The call-site grep cannot see `use ...::allow_blocking as x; x(..)` or `let f =
         allow_blocking;`. RED: a production mention of the bare identifier that is not a call, the
@@ -6540,6 +9678,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("blocking:", out)
         self.assertIn("_check_deps_selftest_blocking_alias.rs:1", out)
 
+    @_grades("blocking")
     def test_blocking_gate_catches_a_stale_entry(self):
         """The ledger only shrinks: an entry whose site is gone must fail `blocking`, so a migration
         has to delete its line (and a line cannot be left behind to excuse a later regrowth)."""
@@ -6552,7 +9691,7 @@ impl PersonOwnerGateFixture {
             stale += "rust-modules/media/src/route/decision.rs::no_such_fn\tgone\n"
             with open(allow, "w", encoding="utf-8") as f:
                 f.write(stale)
-            r = subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")], capture_output=True, text=True)
+            r = self._deps()
         finally:
             with open(allow, "w", encoding="utf-8") as f:
                 f.write(original)
@@ -6567,13 +9706,12 @@ impl PersonOwnerGateFixture {
     # in different areas never edit the same `# count:` header.
     LEDGER_RULES = ("workers", "globals", "forks", "fxlanes")
 
-    def _deps(self):
-        return subprocess.run([os.path.join(self.tree, "ci", "check-deps.sh")], capture_output=True, text=True)
 
     def _ledger_files(self, rule):
         root = os.path.join(self.tree, "ci", "allow", rule)
         return sorted(os.path.join(root, fn) for fn in os.listdir(root) if fn.endswith(".txt"))
 
+    @_grades("blocking")
     def test_blocking_ledger_keeps_its_multiset_shape_after_the_refactor(self):
         """`blocking` now runs on the shared ledger scanner and must grade as it always did: every
         call is its own ledger line (two calls in one fn are two lines), a call in a closure
@@ -6592,6 +9730,7 @@ impl PersonOwnerGateFixture {
         self.assertEqual(new, ["closure", "one_liner", "two", "two"], out)
         self.assertIn("new: 4, stale: 0, aliased: 0", out)
 
+    @_grades("workers")
     def test_workers_ledger_catches_a_new_worker_start_in_a_machine(self):
         """RED: a production worker start in a machine (a data/ store, a screen, the session owner ...)
         that no ci/allow/workers/<area>.txt names must fail `workers`, keyed by file, enclosing fn
@@ -6614,6 +9753,7 @@ impl PersonOwnerGateFixture {
                 self.assertIn(f"{key}::{site}", out)
         self.assertIn("ci/allow/workers/data-_check_deps_selftest_workers.txt", out)
 
+    @_grades("globals")
     def test_globals_ledger_catches_a_new_registry_read_in_a_machine(self):
         """RED: a production read of a process-global registry in a machine fails `globals`: the
         getters, the qualified `session::peek`, and a bare `peek` only because this file imports it
@@ -6641,6 +9781,7 @@ impl PersonOwnerGateFixture {
         self.assertEqual(out.count(f"{key}::peek  (ledger: "), 1, "`it.peek()` is not a registry read\n" + out)
         self.assertIn("ci/allow/globals/screens.txt", out)
 
+    @_grades("forks")
     def test_forks_ledger_catches_a_new_production_test_fork(self):
         """RED: a `#[cfg(not(test))]` / `cfg!(not(test))` / `not(feature = \"test-support\")` fork in
         any machine crate (data/, plex/, media/, session/, screens/, ui/, appkit/, machine/) that no
@@ -6664,6 +9805,7 @@ impl PersonOwnerGateFixture {
                 self.assertIn(f"{key}::{item}  (ledger: ", out)
         self.assertIn("ci/allow/forks/session.txt", out)
 
+    @_grades("forks")
     def test_forks_ledger_reads_every_machine_crate_not_only_the_four_that_own_the_data(self):
         """RED: a machine in screens/, ui/, appkit/ or machine/ forks on `cfg(test)` as surely as one in data/ does
         (`screens/src/legal.rs` `build_sha`, `screens/src/login.rs` `harness_driven` were the live cases), so the
@@ -6693,23 +9835,34 @@ impl PersonOwnerGateFixture {
                 with self.subTest(crate=crate, test_item=item):
                     self.assertNotIn(f"{key}::{item}", out, "an item only a test can see is no fork\n" + out)
 
+    @_grades("fxlanes")
     def test_fxlanes_ledger_fails_a_new_appfx_side_queue_but_not_a_deliver_arm(self):
-        """RED: in `Bridge::app_effect` an `AppFx` arm that pushes `Fx::Deliver(` rides the ordered
-        FIFO and costs nothing; an arm that parks its request on a side queue must be a ledger line,
-        so a NEW variant with a side queue fails `fxlanes` while a new Deliver arm does not."""
+        """Current typed inline deliveries and async ports pass; retaining either an inline
+        command or the taken external Loop request fails. Mutate real production execution,
+        not the removed boolean classifier/unreachable fallback."""
+        baseline = self._deps()
+        self.assertEqual(baseline.returncode, 0, baseline.stdout + baseline.stderr)
         r = self._mutate(
-            "app/bridge.rs", "AppFx::Loop(req) => self.reqs.push(req),",
-            "AppFx::Loop(req) => self.reqs.push(req),\n"
-            "            AppFx::Sneaky(req) => self.sneaky_reqs.push(req),\n"
-            "            AppFx::Orderly(cmd) => out.push(Fx::Deliver(MachineId::Consent,\n"
-            "                Delivery::Machine(AppMsg::Consent(cmd)))),")
+            "app/bridge.rs",
+            "InlineAppFx::Consent(command) => out.push(Fx::Deliver(\n"
+            "                MachineId::Consent, Delivery::Machine(AppMsg::Consent(command)))),",
+            "InlineAppFx::Consent(command) => self.pending.push(command),")
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         self.assertIn("fxlanes:", out)
-        self.assertIn("rust-modules/src/app/bridge.rs::AppFx::Sneaky", out)
-        self.assertNotIn("AppFx::Orderly", out)
+        self.assertIn("rust-modules/src/app/bridge.rs::AppFx::Consent", out)
+        self.assertNotIn("::AppFx::Store", out, "addressed Deliver arms remain on the FIFO")
         self.assertIn("ci/allow/fxlanes/app.txt", out)
+        r = self._mutate(
+            "app/bridge.rs",
+            "super::run::execute_loop_command(request, d, self, resources)",
+            "self.pending.push(request); AppCommandOutcome::Completed")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("app-command-routing: runner arm parks work", out)
+        self.assertIn("fxlanes: external FIFO proof failed", out)
 
+    @_grades("workers", "globals", "forks")
     def test_ledgers_ignore_tests_comments_strings_and_declarations(self):
         """GREEN: the same shapes inside a `#[cfg(test)] mod`, under a test-only `cfg(any(test, ..))`
         item, in a comment, a doc line or a string literal, are no site of any ledger -- so all
@@ -6730,7 +9883,7 @@ impl PersonOwnerGateFixture {
                 self.assertRegex(r.stdout, rf"ok — {rule} \(\d+ sites\)")
 
     def _plant_many(self, files, crate_dir):
-        """`_plant` for several orphan files of ONE crate, graded by a single gate run (a run is ~11 s):
+        """`_plant` for several orphan files of ONE crate, graded by a single gate run:
         each file isolates one import shape, because a `use` statement applies to its whole file."""
         written = []
         try:
@@ -6754,6 +9907,7 @@ impl PersonOwnerGateFixture {
             f.write(text)
         return self._deps()
 
+    @_grades("globals")
     def test_globals_ledger_sees_renamed_and_bare_keypin_and_grant_getters(self):
         """RED: `keypin::revision`, `keypin::blocked_for` and `grant::offers` are registry reads like
         `session::peek`, so the two ways to hide one from the call-site scan are shut the same way:
@@ -6787,11 +9941,13 @@ impl PersonOwnerGateFixture {
         self.assertEqual(out.count(f"{base}bare.rs::bare::revision  (ledger: "), 1,
                          "`it.revision()` is not a registry read\n" + out)
 
+    @_grades("globals")
     def test_globals_ledger_sees_the_player_transport_readers_in_a_machine(self):
-        """RED: `transport::paused`, `transport::viewer_paused` and `preview::paused` read `TX.paused` behind
-        a function (Sans-IO lifecycle PR B), so a machine that calls one reads the registry as surely as
-        `client_for` does. Qualified, bare-after-an-import (singly, in a group, through a glob) and the
-        rename that would hide the calls are all caught; the writers (`set_paused`, `set_transport_paused`)
+        """RED: `transport::viewer_paused` (the pause-hold claim) and `preview::paused` (the preview machine's
+        process-global phase) still read process-wide state, so a machine that calls one is a site, as a
+        `client_for` call is. `transport::paused` reads the session's readout and is NOT a site any more.
+        Qualified, bare-after-an-import (singly, in a group) and the rename that would hide the calls are all
+        caught; the writers (`set_paused`, `set_transport_paused`)
         and a file that merely has a local named `paused` are not registry reads. An import that only
         ENDS in one of the module names (`plx_appkit::scrub_preview::*`, `plx_ui::hud_transport::{..}`) is not
         an import of `preview` / `transport`, so a `paused` local beside it is no site either."""
@@ -6827,13 +9983,18 @@ impl PersonOwnerGateFixture {
         self.assertNotEqual(r.returncode, 0, out)
         self.assertIn("globals:", out)
         base = f"rust-modules/{crate}/src/_check_deps_selftest_"
-        for spelling in ("transport::paused", "transport::viewer_paused", "preview::paused"):
+        for spelling in ("transport::viewer_paused", "preview::paused"):
             with self.subTest(qualified=spelling):
                 self.assertIn(f"{base}qualified.rs::qualified::{spelling}  (ledger: ", out)
+        self.assertNotIn(f"{base}qualified.rs::qualified::transport::paused  (ledger: ", out,
+                         "`transport::paused` reads the session readout, not a registry\n" + out)
+        # The alias rule keys on the getter's bare name, and `paused` is still `preview::paused`'s, so renaming
+        # `transport::paused` stays refused too (conservative: an alias the ledger cannot count).
         for line in (1, 2, 3):
             with self.subTest(rename_line=line):
                 self.assertIn(f"{base}renamed.rs:{line}\n", out + "\n")
-        for fn, spelling in (("bare", "viewer_paused"), ("bare", "paused"), ("globbed", "paused")):
+        self.assertNotIn(f"{base}globbed.rs", out, "a glob of `transport` reaching `paused()` is no registry read\n" + out)
+        for fn, spelling in (("bare", "viewer_paused"), ("bare", "paused")):
             with self.subTest(fn=fn, spelling=spelling):
                 self.assertIn(f"{base}{fn}.rs::{fn}::{spelling}  (ledger: ", out)
         self.assertEqual(out.count(f"{base}bare.rs::bare::paused  (ledger: "), 1,
@@ -6844,6 +10005,7 @@ impl PersonOwnerGateFixture {
                 self.assertNotIn(f"{base}{stem}.rs", out,
                                  "`..._preview::*` / `..._transport::{..}` is not `preview` / `transport`\n" + out)
 
+    @_grades("globals")
     def test_globals_ledger_sees_the_capability_answer_readers_in_a_machine(self):
         """RED: `devcaps::caps()` is the device's capability answer, a process-wide registry read. It has been
         write-once since #1047: it is the boot snapshot, a stored refusal never moves it, and the stored rows reach
@@ -6858,28 +10020,28 @@ impl PersonOwnerGateFixture {
         r = self._plant_many({
             "_check_deps_selftest_qualified.rs": (
                 "pub fn qualified() {\n"
-                "    let _ = plx_platform::devcaps::caps();\n"
+                "    let _ = plx_os::devcaps::caps();\n"
                 "    let _ = plx_plex::plex::is_dp_audio(\"dca\", 6);\n"
                 "    let _ = plx_plex::plex::transcoder::is_dp_audio_track(\"dca\", 6, 48_000);\n"
                 "    let _ = plx_plex::plex::is_dp_audio_with(&c, \"dca\", 6);\n"
                 "    let _ = plx_plex::plex::is_dp_audio_track_with(&c, \"dca\", 6, 48_000);\n}\n"),
             "_check_deps_selftest_renamed.rs": (
-                "use plx_platform::devcaps as dc;\n"
-                "use plx_platform::devcaps::caps as device_caps;\n"
+                "use plx_os::devcaps as dc;\n"
+                "use plx_os::devcaps::caps as device_caps;\n"
                 "use plx_plex::plex::is_dp_audio as dp;\n\n"
                 "pub fn renamed() {\n    let _ = (dc::caps(), device_caps(), dp(\"dca\", 6));\n}\n"),
             "_check_deps_selftest_bare.rs": (
-                "use plx_platform::devcaps::{self, caps};\n"
+                "use plx_os::devcaps::{self, caps};\n"
                 "use plx_plex::plex::{is_dp_audio_track, is_dp_audio_with};\n\n"
                 "pub fn bare() {\n    let _ = caps();\n    let _ = it.caps();\n"
                 "    let _ = is_dp_audio_track(\"dca\", 6, 0);\n    let _ = is_dp_audio_with(&c, \"dca\", 6);\n}\n"),
             "_check_deps_selftest_globbed.rs": (
-                "use plx_platform::devcaps::*;\nuse plx_plex::plex::*;\n\n"
+                "use plx_os::devcaps::*;\nuse plx_plex::plex::*;\n\n"
                 "pub fn globbed() {\n    let _ = (caps(), is_dp_audio(\"dca\", 6));\n}\n"),
             "_check_deps_selftest_no_import.rs": (
                 "pub fn no_import(caps: &Caps) -> usize {\n    let n = caps.audio.len();\n    helper::caps(n)\n}\n"),
             "_check_deps_selftest_taken.rs": (
-                "use plx_platform::devcaps::Caps;\n\n"
+                "use plx_os::devcaps::Caps;\n\n"
                 "pub fn taken(caps: &Caps) -> bool {\n    caps.hevc\n}\n"),
         }, crate)
         out = r.stdout + r.stderr
@@ -6909,6 +10071,38 @@ impl PersonOwnerGateFixture {
                 self.assertNotIn(f"{base}{stem}.rs", out,
                                  "a `caps` parameter or an unimported `caps(` is not the capability answer\n" + out)
 
+    @_grades("globals")
+    def test_globals_ledger_sees_screen_input_revision_without_allowance(self):
+        r = self._plant_many({
+            "stores/_check_deps_screen_revision_direct.rs": "fn read() { plx_plex::plex::session::screen_input_revision(); }\n",
+            "stores/_check_deps_screen_revision_bare.rs": "use plx_plex::plex::session::screen_input_revision;\nfn read() { screen_input_revision(); }\n",
+            "stores/_check_deps_screen_revision_glob.rs": "use plx_plex::plex::session::*;\nfn read() { let reader = screen_input_revision; }\n",
+            "stores/_check_deps_screen_revision_alias.rs": "use plx_plex::plex::session::screen_input_revision as hidden;\nfn read() { hidden(); }\n",
+        }, "data")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/data/src/stores/_check_deps_screen_revision_"
+        self.assertIn(base + "direct.rs::read::session::screen_input_revision", out)
+        self.assertIn(base + "bare.rs::read::screen_input_revision", out)
+        self.assertIn(base + "glob.rs::read::screen_input_revision", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
+    def test_globals_ledger_sees_the_television_face_reader(self):
+        """The television face's boot reading is a process-global: a machine takes it from `ScreenInputs`."""
+        r = self._plant_many({
+            "_check_deps_tv_face_direct.rs": "fn read() { plx_media::player::text_style::system_face_letters(); }\n",
+            "_check_deps_tv_face_bare.rs": "use plx_media::player::text_style::system_face_letters;\nfn read() { system_face_letters(); }\n",
+            "_check_deps_tv_face_alias.rs": "use plx_media::player::text_style::system_face_letters as hidden;\nfn read() { hidden(); }\n",
+        }, "screens")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        base = "rust-modules/screens/src/_check_deps_tv_face_"
+        self.assertIn(base + "direct.rs::read::", out)
+        self.assertIn(base + "bare.rs::read::system_face_letters", out)
+        self.assertIn(base + "alias.rs:1", out)
+
+    @_grades("globals")
     def test_globals_ledger_sees_the_registry_readers_the_old_closed_list_missed(self):
         """RED: the server registry's roster readers (`server_ids`, `server_roster_gen`, `server_facts_gen`,
         `server_probe_result`), the session cache's two readers (`session::peek_settled`, `session::current_gen`)
@@ -6921,7 +10115,7 @@ impl PersonOwnerGateFixture {
         `plex/src/plex/session.rs` calls its own `peek_settled()` / `current_gen()` with no `use` to say so, as
         it always did for `peek`; a bare call planted there is a site. `data/src/stores/tape.rs` is the
         registry the stores call through, not a machine, so its own bare `active()` is NOT one. All of it is
-        graded by ONE gate run (a run is ~14 s)."""
+        graded by ONE gate run."""
         crate = "data"
         session = "rust-modules/plex/src/plex/session.rs"
         tape = "rust-modules/data/src/stores/tape.rs"
@@ -7008,6 +10202,7 @@ impl PersonOwnerGateFixture {
         self.assertEqual(len(naming), 1,
                          "`stores/tape.rs` is the registry, not a machine: its own bare `active()` is no site\n" + out)
 
+    @_grades("workers", "globals")
     def test_a_bare_name_that_ends_a_braced_import_is_still_imported(self):
         """RED: `use plx_base::task::{self, spawn};` imports `spawn` as surely as `{spawn, self}` does, and
         so for `submit` and `peek`; the import pattern used to eat the closing `}` of a group whose
@@ -7039,38 +10234,49 @@ impl PersonOwnerGateFixture {
                 self.assertIn(f"{base}{stem}.rs::{fn}::{spelling}  (ledger: ", out)
         self.assertNotIn(f"{base}other.rs", out, "`{self, spawn_small}` imports no bare `spawn`\n" + out)
 
+    @_grades("fxlanes")
     def test_fxlanes_ledger_sees_every_variant_of_an_arm_and_a_catch_all_arm(self):
-        """RED: an or-pattern arm (`AppFx::A(r) | AppFx::B(r) => ..`, on one line or wrapped) is a site
-        for EVERY variant on its head, and an arm with no `AppFx::` head (`other => ..`, `_ => ..`) is a
-        site of its own, keyed `AppFx::_`: both used to ride on the first variant's line, or on nothing.
-        An or-pattern arm that pushes `Fx::Deliver(` is on the ordered lane and costs nothing."""
+        """Every typed variant in a wrapped or-pattern and an untyped catch-all must be
+        guarded. Whole-effect bindings keep the or-pattern payload type valid even across
+        different command families; the external catch-all cannot bypass real named arms."""
         r = self._mutate(
-            "app/bridge.rs", "AppFx::Loop(req) => self.reqs.push(req),",
-            "AppFx::Loop(req) | AppFx::PlantedOr(req) => self.reqs.push(req),\n"
-            "            AppFx::PlantedFirst(req)\n"
-            "                | AppFx::PlantedWrapped(req) => self.planted_reqs.push(req),\n"
-            "            AppFx::PlantedOk(cmd) | AppFx::PlantedOk2(cmd) => out.push(Fx::Deliver(MachineId::Consent,\n"
-            "                Delivery::Machine(AppMsg::Consent(cmd)))),\n"
+            "app/bridge.rs",
+            "InlineAppFx::Consent(command) => out.push(Fx::Deliver(\n"
+            "                MachineId::Consent, Delivery::Machine(AppMsg::Consent(command)))),",
+            "effect @ InlineAppFx::Session(_) | effect @ InlineAppFx::Consent(_)\n"
+            "                | effect @ InlineAppFx::Huds(_) => self.pending.push(effect),\n"
             "            other => self.misc_reqs.push(other),")
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         key = "rust-modules/src/app/bridge.rs::AppFx::"
-        for variant in ("PlantedOr", "PlantedFirst", "PlantedWrapped", "_"):
+        for variant in ("Session", "Consent", "Huds", "_"):
             with self.subTest(variant=variant):
                 self.assertIn(f"{key}{variant}  (ledger: ci/allow/fxlanes/app.txt)", out)
-        self.assertNotIn("PlantedOk", out)
-        self.assertNotIn(f"{key}Loop", out, "the variant the ledger already holds is not new")
+        self.assertNotIn(f"{key}Store", out, "addressed Deliver arms remain on the FIFO")
+        r = self._mutate(
+            "app/bridge.rs", "Err(outcome) => outcome,",
+            "Err(outcome) => outcome,\n"
+            "            other => { self.pending.push(other); AppCommandOutcome::Completed },")
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("app-command-routing: runner must explicitly match external variants or Err", out)
+        self.assertIn("fxlanes: external FIFO proof failed", out)
 
+    @_grades("globals")
     def test_globals_ledger_sees_every_spelling_of_the_player_transport_in_lifecycle(self):
         """RED: lifecycle.rs, the machine, reads no `crate::player::TX` (the transport contract lives in
         player/transport.rs), and the spellings stay pinned there as a zero-guard: planting `super::TX`,
         a bare `TX` and a renamed import reaches the same atomic from that file. The first two are sites
-        of their own, the rename fails outright (the calls through it are invisible)."""
+        of their own, the rename fails outright (the calls through it are invisible). The pause itself
+        is the Feed backend's `plx_play_feed::shared::FEED_TX` (and `FEED_SHARED` its callback mailbox),
+        so those spellings are pinned there too, qualified and bare."""
         rel = "rust-modules/media/src/player/lifecycle.rs"
         with open(os.path.join(self.tree, rel), encoding="utf-8") as f:
             before = f.read().count("\n")
         appended = ("\nfn planted_super_tx() -> bool {\n    super::TX.paused.load(Relaxed)\n}\n"
                     "use super::TX;\nfn planted_bare_tx() {\n    TX.commit_paused(true);\n}\n"
+                    "fn planted_feed_tx() -> bool {\n    plx_play_feed::shared::FEED_TX.paused.load(Relaxed)\n}\n"
+                    "use plx_play_feed::shared::FEED_SHARED;\nfn planted_feed_shared() {\n    FEED_SHARED.pb_state.load(Relaxed);\n}\n"
                     "use super::TX as Transport2;\n")
         r = self._append_to(rel, appended)
         out = r.stdout + r.stderr
@@ -7078,9 +10284,12 @@ impl PersonOwnerGateFixture {
         self.assertIn("globals:", out)
         self.assertIn(f"{rel}::planted_super_tx::super::TX  (ledger: ci/allow/globals/media.txt)", out)
         self.assertIn(f"{rel}::planted_bare_tx::TX  (ledger: ci/allow/globals/media.txt)", out)
+        self.assertIn(f"{rel}::planted_feed_tx::shared::FEED_TX  (ledger: ci/allow/globals/media.txt)", out)
+        self.assertIn(f"{rel}::planted_feed_shared::FEED_SHARED  (ledger: ci/allow/globals/media.txt)", out)
         rename_line = before + appended.split("\n").index("use super::TX as Transport2;") + 1
         self.assertIn(f"{rel}:{rename_line}\n", out + "\n")
 
+    @_grades("workers", "globals", "forks")
     def test_a_cfg_test_fn_with_a_where_clause_is_skipped_whole(self):
         """RED: an item under `#[cfg(test)]` is skipped to the end of ITS body. A signature that spills
         over several lines -- a long parameter list, a `where` clause whose bounds end in a comma -- used
@@ -7101,6 +10310,7 @@ impl PersonOwnerGateFixture {
         self.assertNotIn(f"{key}::?", out, "a test fn's body was graded as production\n" + out)
         self.assertEqual(out.count(key), 1, out)
 
+    @_grades("forks")
     def test_forks_ledger_names_a_path_qualified_macro_item_and_counts_an_inline_cfg_test(self):
         """RED: `#[cfg(..)]` on `plx_base::devtrig::latched_flag!(..);` is an item named for its macro, like
         an unqualified `cache!` is, not the unnamed `?`. And `cfg!(test)` still counts as a fork whatever it
@@ -7129,6 +10339,7 @@ impl PersonOwnerGateFixture {
                             self.assertFalse(key.endswith("::?") or "::?::" in key,
                                              f"{os.path.relpath(path, self.tree)}: {key}")
 
+    @_grades("workers", "globals")
     def test_worker_and_global_aliases_fail_because_the_scan_cannot_count_them(self):
         """RED: `use ...::spawn_small as go;` renames a worker start or a registry getter, so every
         `go(..)` after it is invisible to the call-site scan: the `use ... as` line fails its rule
@@ -7150,6 +10361,7 @@ impl PersonOwnerGateFixture {
             with self.subTest(site=site):
                 self.assertIn(f"{path}::{site}  (ledger: ", out)
 
+    @_grades("workers", "globals", "forks", "fxlanes")
     def test_ledger_files_must_be_exact_stale_lines_and_misfiled_lines_fail(self):
         """Every ledger only shrinks: a line whose site is gone fails its rule (so a migration has to
         delete it), and a line filed under the wrong area fails too, so the layout cannot drift."""
@@ -7182,6 +10394,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("misfiled ledger line: rust-modules/gfx/src/_selftest_misfiled.rs::f", out)
         self.assertIn("belongs in ci/allow/forks/gfx.txt", out)
 
+    @_grades("allowlist-counts")
     def test_ledger_count_header_must_equal_its_entries_in_every_area_file(self):
         """The `# count:` header of every ci/allow/<rule>/<area>.txt is held to its entries, exactly
         like the flat allowlists: a line added or deleted without moving the header fails by name."""
@@ -7201,6 +10414,7 @@ impl PersonOwnerGateFixture {
             with self.subTest(rule=rule):
                 self.assertIn(f"{rel} declares count", out)
 
+    @_grades("tmppath")
     def test_tmppath_gate_catches_a_path_built_on_one_line_and_opened_on_the_next(self):
         """The gate used to require the literal and a filesystem-open verb on the SAME line, so a
         value built on one line and opened on the next passed silently. RED: planting that split
@@ -7215,6 +10429,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("tmppath:", out)
         self.assertIn("_check_deps_selftest_tmppath_open.rs", out)
 
+    @_grades("tmppath")
     def test_tmppath_gate_exempts_a_log_message_mention(self):
         """D4's own exemption: a `/tmp/plxnative-` literal that is only message text passed to
         `log`/`crate::eventlog::log`/`log!` must not fail the gate. GREEN: planting one, including a nested
@@ -7229,6 +10444,29 @@ impl PersonOwnerGateFixture {
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("ok — tmppath", out)
 
+    @_grades("menudoors")
+    def test_menudoors_gate_catches_a_menu_built_outside_the_component(self):
+        """Every menu goes through `plx_ui::menu::Menu`: `set_title(`, an assignment to `.compact`,
+        a `with_compact(` bool size class (the vocabulary is `menu::Class`), `PageStack::new` (turbofish too) and `PanelMotion::new` are spelled only in the component's own files.
+        RED: a ui-crate file (visibility cannot see one) that spells each fails `menudoors`; the
+        look-alikes `reset_title(`, a `.compact ==` comparison and `with_class(` (the sanctioned constructor) do not."""
+        r = self._plant(
+            "_check_deps_selftest_menudoors.rs",
+            "pub fn a(t: &mut X) { t.set_title(None); }\n"
+            "pub fn b(t: &mut X) { t.table.compact = true; }\n"
+            "pub fn c() { let _ = PageStack::new(); let _ = PanelMotion::new(); }\n"
+            "pub fn d() { let _ = PageStack::<u8, u8>::new(); }\n"
+            "pub fn e() -> TableView { TableView::with_compact(true) }\n"
+            "pub fn g() -> TableView { TableView::with_class(Class::Action) }\n"
+            "pub fn fine(t: &mut X) { t.reset_title(); if t.compact == true {} }\n",
+            crate_dir="ui",
+        )
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("menudoors: 5 line(s)", out)
+        self.assertIn("_check_deps_selftest_menudoors.rs", out)
+
+    @_grades("cards")
     def test_cards_gate_catches_a_screen_assembling_its_own_strip(self):
         """Shared-card-sections L1: a screen draws card sections with `plx_ui::cards::{Shelf, Grid}`.
         `card_row` / `poster_grid` are `pub(crate)`, so the gate polices what `plx_ui::cards`
@@ -7252,6 +10490,7 @@ impl PersonOwnerGateFixture {
         for line in (2, 4, 5, 6, 7, 8, 9):
             self.assertIn(f"_check_deps_selftest_cards_strip.rs:{line}", out)
 
+    @_grades("cards")
     def test_cards_gate_allows_the_shared_component(self):
         r = self._plant(
             "_check_deps_selftest_cards_ok.rs",
@@ -7262,28 +10501,213 @@ impl PersonOwnerGateFixture {
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("ok — cards", out)
 
+    @_grades("sink")
     def test_sink_gate_catches_the_video_sink_named_outside_the_player(self):
         """Step L15: the Starfish/ACB verbs are the player's alone. RED: a module outside
-        `player/`, `port.rs` and `tv/` that reaches `tv::sink::installed()` must fail `sink`."""
+        `player/`, the platform crates and `tv/` that reaches `tv::sink::installed()` must fail `sink`."""
         r = self._plant(
             "_check_deps_selftest_sink_out.rs",
-            "pub fn pause_it() {\n    let _ = plx_platform::tv::sink::installed();\n}\n",
+            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
         )
         out = r.stdout + r.stderr
         self.assertNotEqual(r.returncode, 0, out)
         self.assertIn("sink:", out)
         self.assertIn("_check_deps_selftest_sink_out.rs", out)
 
+    @_grades("sink")
     def test_sink_gate_allows_the_player_to_name_the_video_sink(self):
         """GREEN: the same call from a file under `player/` leaves `sink` (and the script) green."""
         r = self._plant(
             "player/_check_deps_selftest_sink_in.rs",
-            "pub fn pause_it() {\n    let _ = plx_platform::tv::sink::installed();\n}\n",
+            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
         )
         out = r.stdout + r.stderr
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("ok — sink", out)
 
+    @_grades("sink")
+    def test_sink_gate_reads_the_platform_crates_beyond_the_three_files_that_name_it(self):
+        """W7b: the exemption is `platform-webos`'s `webos/` and `port.rs` and `platform-desktop`'s `lib.rs`
+        (what `os/webos/*`, `port.rs` and `platform_desktop.rs` were before the platform crates), not the two
+        crates. RED: the webOS crate's other files (`system.rs`, `keymanager.rs`, `webos.rs` and `lib.rs`
+        sit beside `port.rs`) and the desktop crate's other files (the simulator binary among them) must
+        still fail `sink`, and each is named."""
+        call = "pub fn f() {\n    let _ = plx_os::tv::sink::installed();\n}\n"
+        r = self._plant_all([
+            ("_check_deps_selftest_sink_webos_root.rs", call, "platform-webos"),
+            ("_check_deps_selftest_sink_desktop_root.rs", call, "platform-desktop"),
+            ("bin/_check_deps_selftest_sink_desktop_bin.rs", call, "platform-desktop"),
+        ])
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        self.assertIn("sink:", out)
+        for name in ("platform-webos/src/_check_deps_selftest_sink_webos_root.rs",
+                     "platform-desktop/src/_check_deps_selftest_sink_desktop_root.rs",
+                     "platform-desktop/src/bin/_check_deps_selftest_sink_desktop_bin.rs"):
+            with self.subTest(file=name):
+                self.assertIn(name, out)
+
+    @_grades("sink")
+    def test_sink_gate_allows_the_native_webos_port_to_name_the_video_sink(self):
+        """GREEN: a file under `platform-webos`'s `webos/` (the native port) may name the sink."""
+        r = self._plant(
+            "webos/_check_deps_selftest_sink_in.rs",
+            "pub fn pause_it() {\n    let _ = plx_os::tv::sink::installed();\n}\n",
+            crate_dir="platform-webos",
+        )
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("ok — sink", out)
+
+    # The platform crates took `port.rs`, `system.rs`, `platform_desktop.rs` and `bin/sim.rs` out of the application crate
+    # and `keymanager.rs`, `webos.rs` and `webos/` out of `os`. A gate that read those crates' files at base and was not
+    # given the platform roots reads nothing of them now: the next tests plant the shape each such gate is for in the
+    # crates' files and require the gate to name each.
+    PLATFORM_PLANT_SITES = (
+        ("_check_deps_selftest_platform_webos.rs", "platform-webos"),
+        ("_check_deps_selftest_platform_desktop.rs", "platform-desktop"),
+        ("bin/_check_deps_selftest_platform_desktop_bin.rs", "platform-desktop"),
+        ("_check_deps_selftest_platform_tizen.rs", "platform-tizen"),
+    )
+
+    def _plant_in_platform_crates(self, body):
+        """`body` planted in a file of each platform crate (the webOS crate's root, the desktop crate's root and its
+        simulator binary's directory, and the Tizen crate's root), graded by ONE run. Returns the run and the planted file names."""
+        r = self._plant_all([(name, body, crate) for name, crate in self.PLATFORM_PLANT_SITES])
+        return r, [f"{crate}/src/{name}" for name, crate in self.PLATFORM_PLANT_SITES]
+
+    @_grades("browse-owner", "viewstate-owner", "person-owner", "search-owner", "hubs-owner", "metadata-owner")
+    def test_the_owner_gates_read_the_platform_crates(self):
+        """W7b: the six owner gates read `$SRC`, `data/`, `appkit/` and `screens/` through one shared prelude. RED (the
+        prelude without the platform roots): a retired free facade called from a platform crate's file passes all six."""
+        calls = {
+            "browse-owner": "plx_data::browse::legacy_adapter(",
+            "viewstate-owner": "plx_data::viewstate::apply(",
+            "person-owner": "plx_data::person::current(",
+            "search-owner": "plx_data::search::apply(",
+            "hubs-owner": "plx_data::pms::apply(",
+            "metadata-owner": "plx_data::metadata::apply(",
+        }
+        body = "pub fn retired() {\n" + "".join(f"    {call});\n" for call in calls.values()) + "}\n"
+        r, files = self._plant_in_platform_crates(body)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        for rule, call in calls.items():
+            self.assertIn(f"{rule}:", out)
+            for name in files:
+                with self.subTest(rule=rule, file=name):
+                    self.assertTrue(any(name in line and call in line for line in out.splitlines()),
+                                    f"{rule} did not name {name}\n{out}")
+
+    @_grades("nav", "owned-damage", "route", "textmeasure", "fxlanes")
+    def test_the_whole_tree_gates_read_the_platform_crates(self):
+        """W7b: `nav`, `owned-damage`, `route`, `textmeasure` and `fxlanes` read `$SRC` (and `owned-damage` `$SRC_OS`)
+        whole, and so read `port.rs`, `system.rs`, `keymanager.rs`, `webos/` and the simulator binary until those left
+        for the platform crates. RED (the roots without the platform crates): each shape planted in a platform
+        crate's file passes its gate; each is named now."""
+        shapes = {
+            "nav": "plx_ui::nav::page_alpha()",
+            "owned-damage": "plx_machine::motion::report::invalidate()",
+            "route": "pub enum Route { Home }",
+            "textmeasure": "plx_gfx::text::text_width(s.as_ptr(), 24, 0)",
+            "fxlanes": "fn app_effect(fx: AppFx) {\n    match fx {\n        AppFx::SelftestPlatform(r) => self.side.push(r),\n    }\n}",
+        }
+        body = (
+            "pub fn nav_reader() { let _ = plx_ui::nav::page_alpha(); }\n"
+            "pub fn repaint() { plx_machine::motion::report::invalidate(); }\n"
+            "pub enum Route { Home }\n"
+            "pub fn label_width(s: &std::ffi::CStr) -> f32 { plx_gfx::text::text_width(s.as_ptr(), 24, 0) }\n"
+            "fn app_effect(fx: AppFx) {\n    match fx {\n        AppFx::SelftestPlatform(r) => self.side.push(r),\n    }\n}\n"
+        )
+        r, files = self._plant_in_platform_crates(body)
+        out = r.stdout + r.stderr
+        self.assertNotEqual(r.returncode, 0, out)
+        for rule in shapes:
+            self.assertIn(f"{rule}:", out)
+        for name in files:
+            for rule, needle in (("nav", "plx_ui::nav::page_alpha"), ("owned-damage", "motion::report::invalidate"),
+                                 ("route", "enum Route"), ("textmeasure", "text_width"),
+                                 ("fxlanes", f"rust-modules/{name.split('/')[0]}/src/{name.split('/', 2)[2]}::AppFx::SelftestPlatform")):
+                with self.subTest(rule=rule, file=name):
+                    self.assertTrue(any(name.split("/", 2)[2] in line and needle in line for line in out.splitlines()),
+                                    f"{rule} did not name {name}\n{out}")
+
+    def test_a_gate_that_reads_the_whole_app_or_os_crate_reads_the_platform_crates(self):
+        """W7b, the class: a rule that names `$SRC` (the application crate) or `$SRC_OS` WHOLE read the files the
+        platform crates took out of them, and stops reading them if it is not given the platform roots. Every command in
+        `ci/check-deps.sh` that names either root whole names all three platform roots (`$SRC_PLATFORM_WEBOS`, `$SRC_PLATFORM_DESKTOP` and `$SRC_PLATFORM_TIZEN`).
+        The one allowance is the wholly-test classification prelude, one `rust_test_modules.py <root>` command per root,
+        which must have a line for each platform root instead. A rule scoped to a directory (`"$SRC/app"`) or a file
+        (`"$SRC_OS/tv/plane.rs"`) cannot reach the moved files and is not matched. This reads `check-deps.sh` only: the
+        Python scanners that name their roots (`ci/ui_boundaries.py`'s `EXTENSION_ROOTS`) have their own test beside them
+        (`ci/test_ui_boundaries.py`), and the two Rust walks (`plx_base`'s log-call scan, `plx_media`'s `fetch_update`
+        scan) list the workspace directory instead of naming crates."""
+        with open(os.path.join(self.ROOT, "ci", "check-deps.sh"), encoding="utf-8") as f:
+            physical = f.read().split("\n")
+        logical, current = [], ""
+        for line in physical:
+            if not current and line.lstrip().startswith("#"):
+                continue
+            if line.endswith("\\"):
+                current += line[:-1] + " "
+                continue
+            logical.append(current + line)
+            current = ""
+        whole_root = re.compile(r'"?\$SRC(?:_OS)?"?(?=[\s)]|$)')
+        prelude = re.compile(r'\s*python3 ci/rust_test_modules\.py "\$SRC(?:_OS)?"\s*')
+        platform_roots = ('"$SRC_PLATFORM_WEBOS"', '"$SRC_PLATFORM_DESKTOP"', '"$SRC_PLATFORM_TIZEN"')
+        offenders = [command.strip()[:140] for command in logical
+                     if whole_root.search(command) and not prelude.fullmatch(command)
+                     and not all(root in command for root in platform_roots)]
+        self.assertEqual(offenders, [], "these commands read the whole of `$SRC` or `$SRC_OS` and not the platform crates")
+        script = "\n".join(logical)
+        for root in platform_roots:
+            self.assertIn(f"python3 ci/rust_test_modules.py {root}", script, f"the wholly-test prelude has no line for {root}")
+
+    @_grades("frame")
+    def test_frame_gate_catches_a_shell_call_outside_the_loop(self):
+        """D4, and W2 of the platform plan: the window and the bus are the platform's `Shell`, and its
+        three privileged calls (`pump_bus`, `opaque_route`, `clear_opaque_region`) belong to
+        `app/run.rs` alone. RED: each way to spell a call on the shell, planted outside `run.rs`, must
+        fail `frame` and be named: on a receiver called `shell`, through the trait's path, and as a
+        chain broken onto a continuation line."""
+        plants = [
+            ("_check_deps_selftest_frame_receiver.rs",
+             "pub fn pump(app: &App) {\n    app.platform.shell.pump_bus();\n}\n", None),
+            ("_check_deps_selftest_frame_path.rs",
+             "pub fn route(shell: &dyn Shell) {\n    Shell::opaque_route(shell, true);\n}\n", None),
+            ("_check_deps_selftest_frame_chain.rs",
+             "pub fn clear(app: &App) {\n    app.platform\n        .shell\n        .clear_opaque_region();\n}\n", None),
+            ("_check_deps_selftest_frame_chain_tail.rs",
+             "pub fn pump(app: &App) {\n    app.platform.shell\n        .pump_bus();\n}\n", None),
+        ]
+        r = self._plant_all(plants)
+        self._assert_flagged(r, "frame", [
+            ("_check_deps_selftest_frame_receiver.rs", "pump_bus"),
+            ("_check_deps_selftest_frame_path.rs", "opaque_route"),
+            ("_check_deps_selftest_frame_chain.rs", "clear_opaque_region"),
+            ("_check_deps_selftest_frame_chain_tail.rs", "pump_bus"),
+        ])
+
+    @_grades("frame")
+    def test_frame_gate_ignores_a_rig_forward_a_string_and_a_comment(self):
+        """GREEN: `Rig` has `opaque_route` and `clear_opaque_region` of its own (`Bridge` forwards them, and
+        the dispatcher calls them on its `rig`, either on one line or wrapped onto a continuation line),
+        and a pin test spells the loop's calls as string data. None of those is a call on the shell."""
+        r = self._plant(
+            "_check_deps_selftest_frame_ok.rs",
+            "pub fn forward(bridge: &mut Bridge) {\n    bridge.opaque_route(true);\n"
+            "    self.bridge.clear_opaque_region();\n"
+            "    self.bridge\n        .opaque_route(true);\n"
+            "    rig\n        .clear_opaque_region();\n}\n"
+            'pub const PIN: &str = "    app.platform.shell.opaque_route(bound);";\n'
+            "// app.platform.shell.pump_bus();\n",
+        )
+        out = r.stdout + r.stderr
+        self.assertEqual(r.returncode, 0, out)
+        self.assertIn("ok — frame", out)
+
+    @_grades("textmeasure")
     def test_textmeasure_gate_catches_a_bare_call_outside_the_seam(self):
         """Phase 12, D4: `textmeasure` went from an allowlist to zero-tolerance. RED: a raw
         `crate::text::text_width(` call in a file that is neither one of the three seam files
@@ -7300,6 +10724,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("textmeasure:", out)
         self.assertIn("_check_deps_selftest_textmeasure_bare.rs", out)
 
+    @_grades("textmeasure")
     def test_textmeasure_gate_exempts_the_body_of_a_measure_impl(self):
         """The exemption is STRUCTURAL, not a path allowlist: any `impl … Measure for …` block,
         anywhere in the tree, may call the raw functions it wraps — `widgets.rs`'s `LegacyMeasure`
@@ -7319,6 +10744,7 @@ impl PersonOwnerGateFixture {
         self.assertEqual(r.returncode, 0, out)
         self.assertIn("ok — textmeasure", out)
 
+    @_grades("dt")
     def test_dt_gate_catches_a_raw_accumulator(self):
         """Phase 12, D4: `dt` went from a 12-file allowlist to zero-tolerance everywhere but
         `machine/src/motion.rs`. RED: a `self.t += dt;`-shaped accumulator in a new file must fail — this
@@ -7335,6 +10761,7 @@ impl PersonOwnerGateFixture {
         self.assertIn("dt:", out)
         self.assertIn("_check_deps_selftest_dt_accum.rs", out)
 
+    @_grades("dt")
     def test_dt_gate_catches_idle_dt_by_name(self):
         """`idle::dt()` is deleted from `machine/src/idle.rs` — the accessor callers used to sum themselves.
         RED: a call spelled `idle::dt()` anywhere must fail even with no `+=`/`-=` beside it, since
@@ -7348,6 +10775,66 @@ impl PersonOwnerGateFixture {
         self.assertIn("dt:", out)
         self.assertIn("_check_deps_selftest_dt_fn.rs", out)
 
+    @_grades("nav", "ui-owner-legacy")
+    def test_ui_owner_gate_rejects_retired_global_readers(self):
+        readers = (
+            ("nav", "plx_ui::nav::page_alpha()"),
+            ("press", "plx_ui::press::scale()"),
+            ("idle", "plx_machine::idle::invalidate()"),
+        )
+        result = self._plant_all([
+            (f"_check_deps_selftest_owner_{name}.rs", f"pub fn retired_reader() {{ {body}; }}\n", None)
+            for name, body in readers
+        ])
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        for name, _ in readers:
+            rule = "nav" if name == "nav" else "ui-owner-legacy"
+            with self.subTest(reader=name):
+                # The rule's own report, `path:line:text`, names each planted file: a reader the
+                # gate missed is absent from the one run's output by name.
+                self.assertIn(f"{rule}:", output)
+                self.assertTrue(
+                    any(f"_check_deps_selftest_owner_{name}.rs:" in line for line in output.splitlines()),
+                    f"{rule} did not flag the {name} reader\n{output}")
+
+    @_grades("ui-owner-files")
+    def test_ui_owner_gate_rejects_resurrected_modules(self):
+        modules = (("ui", "nav.rs"), ("ui", "press.rs"), ("machine", "idle.rs"))
+        result = self._plant_all([(name, "// Retired module must remain absent.\n", crate) for crate, name in modules])
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("ui-owner-files:", output)
+        for crate, name in modules:
+            with self.subTest(crate=crate, module=name):
+                self.assertIn(f"ui-owner-files: retired module rust-modules/{crate}/src/{name} exists", output)
+
+    @_grades("owned-damage")
+    def test_owned_damage_gate_rejects_a_retired_transport_call(self):
+        result = self._plant("_check_deps_selftest_damage_adapter.rs",
+                             "pub fn repaint() { plx_machine::motion::report::invalidate(); }\n")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("owned-damage:", output)
+
+    @_grades("owned-wake")
+    def test_owned_wake_gate_rejects_worker_door_from_ui(self):
+        result = self._plant("_check_deps_selftest_render_worker_door.rs",
+                             "pub fn deferred_draw() { plx_machine::present::wake_from_worker(); }\n", crate_dir="ui")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("owned-wake:", output)
+
+    @_grades("owned-damage")
+    def test_owned_damage_gate_rejects_a_report_global(self):
+        target = os.path.join(self.tree, "rust-modules", "machine", "src", "motion", "report.rs")
+        with open(target, "a", encoding="utf-8") as stream:
+            stream.write("\nstatic PAINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);\n")
+        result = self._deps()
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("owned-damage:", output)
+
     def test_check_statics_is_green(self):
         """Spec §0 done-criterion 1: `ci/check-statics.sh` — every `static mut` in the gated
         directories is named in ci/allow/statics.txt or sits in a legacy module still awaiting its
@@ -7355,6 +10842,57 @@ impl PersonOwnerGateFixture {
         rust-modules is named in ci/allow/statics.txt, and no allowlist entry is stale."""
         r = subprocess.run([os.path.join(self.ROOT, "ci", "check-statics.sh")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_search_static_scanner_excludes_only_test_code_and_literals(self):
+        source = '''
+#[cfg(test)]
+mod tests {
+    mod allocation_probe {
+        #[global_allocator]
+        static ALLOCATOR: CountAlloc = CountAlloc;
+    }
+}
+// static COMMENT: u8 = 0;
+const TEXT: &str = r###"
+static RAW: u8 = 0;
+} "###;
+#[cfg(all(test, target_os = "linux"))]
+static TEST_ONLY: u8 = 0;
+#[cfg(any(test, target_os = "linux"))]
+static MAYBE_PRODUCTION: u8 = 0;
+#[cfg(not(test))]
+static ALLOCATOR: CountAlloc = CountAlloc;
+pub(crate) static STORE: Mutex<()> = Mutex::new(());
+static mut MUTABLE: u8 = 0;
+'''
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "probe.rs")
+            with open(path, "w") as f:
+                f.write(source)
+            env = dict(os.environ, LG_MODE="static")
+            result = subprocess.run(["awk", "-f", os.path.join(self.ROOT, "ci", "ledger.awk"), path],
+                                    capture_output=True, text=True, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(set(result.stdout.splitlines()), {
+            path + "\t" + name for name in ("MAYBE_PRODUCTION", "ALLOCATOR", "STORE", "MUTABLE")})
+        planted = os.path.join(self.tree, "rust-modules", "data", "src", "search", "_static_probe.rs")
+        fixtures = (
+            ("static ALLOCATOR: CountAlloc = CountAlloc;\n", False),
+            ('#[cfg(any(test, target_os = "linux"))]\nstatic ALLOCATOR: CountAlloc = CountAlloc;\n', False),
+            (source[:source.index('#[cfg(any(test, target_os = "linux"))]')], True),
+        )
+        for contents, green in fixtures:
+            with self.subTest(source=contents):
+                with open(planted, "w") as f:
+                    f.write(contents)
+                result = subprocess.run([os.path.join(self.tree, "ci", "check-statics.sh")],
+                                        capture_output=True, text=True)
+                output = result.stdout + result.stderr
+                if green:
+                    self.assertEqual(result.returncode, 0, output)
+                else:
+                    self.assertNotEqual(result.returncode, 0, output)
+                    self.assertIn("ALLOCATOR", output)
 
     def _heap_statics(self, files, lines=False):
         """`{(path, NAME)}` that `ci/check-statics-heap.py` reports over a scratch checkout holding
@@ -7549,14 +11087,14 @@ impl PersonOwnerGateFixture {
         ci = os.path.join(self.ROOT, "ci")
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "ci", "allow"))
-            for fn in ("check-statics.sh", "check-statics-heap.py", "module_graph.py", "rust_test_modules.py"):
+            for fn in ("check-statics.sh", "check-statics-heap.py", "module_graph.py", "rust_test_modules.py", "ledger.awk"):
                 shutil.copy(os.path.join(ci, fn), os.path.join(root, "ci", fn))
             mod = os.path.join(root, "rust-modules")
-            for d in ("ui/src", "appkit/src", "screens/src", "data/src/metadata", "data/src/stores",
+            for d in ("ui/src/dispatch", "appkit/src", "screens/src", "data/src/metadata", "data/src/stores",
                       "data/src/search", "media/src/route", "media/src/player"):
                 os.makedirs(os.path.join(mod, d))
             for f in ("data/src/person.rs", "data/src/metadata.rs", "data/src/pms.rs",
-                      "media/src/route/decision.rs", "media/src/player/engine.rs", "ui/src/press.rs"):
+                      "media/src/route/decision.rs", "media/src/player/engine.rs", "ui/src/dispatch/press.rs"):
                 open(os.path.join(mod, f), "w").close()
             source = os.path.join(mod, "gfx", "src", "a.rs")
             os.makedirs(os.path.dirname(source))
@@ -7646,7 +11184,7 @@ impl PersonOwnerGateFixture {
         # The module-layer migration list (ci/check-module-layers.py, docs/module-layers.md): the
         # upward references that existed when the target crate graph was declared, 2026-10-02 (231),
         # less step L1's 72, which moved the event log out of lib.rs in the same change, less the
-        # remaining 159 that steps L2-L14 cleared: 231 - 72 - 159 = 0. Then `[port webos]` was
+        # remaining 159 that steps L2-L14 cleared: 231 - 72 - 159 = 0. Then `[platform webos]` was
         # declared (step L15), and the 42 (file, member) pairs that name it from outside became
         # that step's entries: 0 + 42 = 42. Merging main brought main's system toast (#392) and its
         # two callers: 42 + 2 = 44. Step L15 moved all 44 behind the `tv` interfaces and the port:
@@ -7666,7 +11204,7 @@ impl PersonOwnerGateFixture {
         "store-seams.txt": 0,
         "threads.txt": 0,
         "ticks.txt": 2,
-        "wall.txt": 3,
+        "wall.txt": 2,
     }
 
     # The Sans-IO ledgers' pins, one number per RULE (the sum over its area files): a ledger only
@@ -7692,7 +11230,10 @@ impl PersonOwnerGateFixture {
         # (`fetch_episodes`, `fetch_episode_page` `client_for`).
         # Metadata M3 (the Related tail window read leaves as `StoreJob::MetaRelated`): -1 here (`ask_related`'s
         # `spawn_small`), -1 on globals (its `client_for`).
-        "workers": 7,  # production worker starts inside machines (`ci/allow/workers/`)
+        # Metadata M4: alt sources leave as MetaAltSources (-1 worker, -8 globals, -3 forks).
+        # Notify retirement: -1 worker, -8 globals, -3 forks.
+        # W2 retires Watchlist resolve: -1 worker and -7 globals.
+        "workers": 4,  # production worker starts inside machines (`ci/allow/workers/`)
         # Sans-IO lifecycle PR B moved the pin by nothing: -3 (the three `lifecycle.rs` `player::TX` lines left with the
         # transport contract, `player/transport.rs`, the IO layer) and +3 (a relocation lowers no pin by itself, so the same
         # diff widened the spellings to the transport readers `transport::paused`, `transport::viewer_paused` and
@@ -7707,12 +11248,22 @@ impl PersonOwnerGateFixture {
         # `server_roster_gen`, `server_facts_gen`, `server_probe_result`, `session::peek_settled`,
         # `session::current_gen`, `tape::active`), +57 (57 -> 114); the forks rule gained the machine crates
         # screens/, ui/, appkit/ and machine/ (it read only data/, plex/, media/, session/), +17 (58 -> 75).
-        "globals": 114,  # production process-global reads inside machines (`ci/allow/globals/`)
+        # S4 Browse explicit roster inputs remove its 14 registry reads (103 -> 89).
+        # Retained screen inputs remove the screen family's remaining registry reads.
+        "globals": 19,  # Person -11, then Search -14 / Metadata -5 / PMS -3 / ViewState -2.
         # Dolby Vision setting (#1156): -1 on forks (`build_stream` takes the DV probe from `ResolveEnv`, captured
         # at the request, so its test/production read of `devcaps::dv::capability` is gone).
-        "forks": 74,  # production test/production forks in every machine crate: data/, plex/, media/, session/, screens/, ui/, appkit/, machine/ (`ci/allow/forks/`)
-        "fxlanes": 11,  # Bridge::app_effect arms that do not push Fx::Deliver (`ci/allow/fxlanes/`)
+        # Actual pre-M4 entries were 68 (the previous pin 71 was a loose ceiling).
+        "forks": 58,  # production test/production forks in every machine crate: data/, plex/, media/, session/, screens/, ui/, appkit/, machine/ (`ci/allow/forks/`)
+        "fxlanes": 0,  # all app families yield to the same FIFO runner (`ci/allow/fxlanes/`)
     }
+
+    def test_ui_boundary_positive_and_negative_controls(self):
+        for script in ('ci/test_ui_boundaries.py', 'ci/test_app_command_routing.py'):
+            with self.subTest(script=script):
+                result = subprocess.run([sys.executable, script], cwd=self.ROOT,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_ledger_totals_match_the_pinned_table(self):
         allow = os.path.join(self.ROOT, "ci", "allow")
@@ -7974,10 +11525,10 @@ class _ParallelSuite(unittest.TestSuite):
     """Runs its tests on a thread pool and replays each one's outcome into the real result.
 
     Only for tests whose work is a subprocess and that share no state (`DepGates`: each runs
-    `ci/check-deps.sh` over its own private copy of the tree, about 11 s apiece (a few of them run it
-    several times),
-    which was 630 of the 645 s this module took when they ran one after another). Threads are
-    enough because the time is spent waiting on the child. A test runs against a private
+    `ci/check-deps.sh` over its own private copy of the tree, which was 630 of the 645 s this
+    module took when they ran one after another and each ran every rule; now each selects only
+    the rule it plants for, `_grades`). Threads are enough because the time is spent waiting on
+    the child. A test runs against a private
     `TestResult`, then its counters and failure lists are folded into the shared one on the
     calling thread, so the shared result is only ever touched from one thread.
 
@@ -8019,6 +11570,9 @@ class _ParallelSuite(unittest.TestSuite):
                 if not (private.failures or private.errors or private.skipped):
                     result.addSuccess(test)
                 result.stopTest(test)
+        except BaseException:
+            _run_stopped.set()
+            raise
         finally:
             # Not `with`: its exit waits for EVERY queued test, so Ctrl-C would sit through the
             # whole class. Cancel what has not started; a running test cleans up its own copy.
@@ -8026,7 +11580,72 @@ class _ParallelSuite(unittest.TestSuite):
         return result
 
 
-import contextlib
+def _unwind_on_termination():
+    """Make SIGTERM and SIGHUP what SIGINT already is, a `KeyboardInterrupt` in the main thread, so
+    `_ParallelSuite` unwinds and each running test's cleanups run. Not `sys.exit`: unittest records
+    a `SystemExit` out of a test body as that test's error and carries on."""
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, signal.default_int_handler)
+
+
+class DepGatesLeaveNothingWhenStopped(unittest.TestCase):
+    """`make check` stops this module with SIGTERM when its sibling branch fails first
+    (`tools/check-parallel.py` signals the branch's whole process group), and an unhandled SIGTERM
+    ends Python on the spot: no `addCleanup`, no `finally`. Every `DepGates` test in flight (up to
+    8, `_ParallelSuite`) then left its 40 MB `_check_deps_tree_*` copy in `$TMPDIR`. A completed run
+    removes its trees; so does an interrupt now, on a pool (`_ParallelSuite` unwinds, each running
+    test cleans up, and none starts another gate run: the group signal does not reach one started
+    after it) and serially (`DepGates.run`). Ctrl-C already did the pool's first part."""
+
+    PROBE = r'''
+import io, os, sys, time, unittest
+sys.path.insert(0, sys.argv[1])
+import test_harness as harness
+
+
+class Hold(harness.DepGates):
+    def test_hold(self):
+        self.tree
+        probe = os.environ["PROBE_DIR"]
+        os.mkdir(os.path.join(probe, "held-%d" % id(self)))
+        deadline = time.monotonic() + 60
+        while not harness._run_stopped.is_set() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.tree  # what the next gate run builds its command from: it raises once the run is stopped
+        open(os.path.join(probe, "ran-after-stop"), "w").close()
+
+
+harness._unwind_on_termination()
+suite = harness._ParallelSuite([Hold("test_hold") for _ in range(int(os.environ["PLX_TEST_JOBS"]))])
+unittest.TextTestRunner(stream=io.StringIO()).run(suite)
+'''
+
+    def trees(self, tmp):
+        return sorted(name for name in os.listdir(tmp) if name.startswith("_check_deps_tree_"))
+
+    def test_a_run_stopped_by_sigterm_removes_the_trees_its_tests_hold(self):
+        # 3 tests on a pool of 3, then 1 test on the main thread (what a named test or one job does).
+        for jobs in (3, 1):
+            with self.subTest(jobs=jobs), tempfile.TemporaryDirectory() as scratch:
+                tmp, probe = os.path.join(scratch, "tmp"), os.path.join(scratch, "probe")
+                os.mkdir(tmp)
+                os.mkdir(probe)
+                env = dict(os.environ, TMPDIR=tmp, PROBE_DIR=probe, PLX_TEST_JOBS=str(jobs))
+                child = subprocess.Popen([sys.executable, "-I", "-c", self.PROBE, TESTS_DIR], env=env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                self.addCleanup(lambda c=child: c.poll() is None and os.killpg(c.pid, signal.SIGKILL))
+                deadline = time.monotonic() + 120
+                while len([name for name in os.listdir(probe) if name.startswith("held-")]) < jobs:
+                    self.assertIsNone(child.poll(), "the probe exited before its tests held a tree")
+                    self.assertLess(time.monotonic(), deadline, "the tests never held a tree")
+                    time.sleep(0.05)
+                self.assertEqual(len(self.trees(tmp)), jobs)
+                os.killpg(child.pid, signal.SIGTERM)  # what check-parallel's `stop` sends: the whole group
+                child.wait(timeout=120)
+                self.assertEqual(self.trees(tmp), [])
+                self.assertNotIn("ran-after-stop", os.listdir(probe))
+
+
 import copy
 import urllib.request
 
@@ -8054,7 +11673,7 @@ class FpsMock(unittest.TestCase):
             runnable, skipped = self.mf.partition_mock(list(self.scenes.values()), True)
         names = {s["name"] for s in runnable}
         self.assertEqual(names, {"home-grid", "home-grid-deep", "home-recent-paging", "home-recent-paging-held", "home-recent-paging-held-3g",
-                                 "home-recent-paging-held-remote-wan", "home-hint",
+                                 "home-recent-paging-held-remote-wan", "home-hint", "home-cw-row-walk",
                                  *self.PAGING_SURFACES,
                                  "library-shelves-deep", "library-burst", "library-hold",
                                  "library-recommended",
@@ -8071,7 +11690,7 @@ class FpsMock(unittest.TestCase):
     def test_without_mock_a_mock_only_scene_is_skipped_and_the_rest_unchanged(self):
         runnable, skipped = self.mf.partition_mock(list(self.scenes.values()), False)
         self.assertEqual([n for n, _ in skipped], ["home-grid-deep", "home-recent-paging",
-                                                   "home-recent-paging-held",
+                                                   "home-cw-row-walk", "home-recent-paging-held",
                                                    "home-recent-paging-held-3g",
                                                    "home-recent-paging-held-remote-wan",
                                                    *self.PAGING_SURFACES,
@@ -8081,7 +11700,7 @@ class FpsMock(unittest.TestCase):
                                                    "boost-remux-declares-source-rate"])
         self.assertIn("--mock", skipped[0][1])
         self.assertIn("home-grid", {s["name"] for s in runnable})
-        self.assertEqual(len(runnable), len(self.scenes) - 10 - len(self.PAGING_SURFACES))
+        self.assertEqual(len(runnable), len(self.scenes) - 11 - len(self.PAGING_SURFACES))
 
     def test_a_mock_scene_naming_a_library_item_carries_its_own_rating_key(self):
         # the overlay's ratingKey is the real server's; under --mock the scene opens `mock.rk`
@@ -8374,6 +11993,31 @@ class FpsMock(unittest.TestCase):
         self.assertEqual((sc["walk"]["row_down"], sc["walk"]["cards"]), (1, 96))
         self.assertEqual((sc["loop_floor"], sc["fps_floor"]), (deep["loop_floor"], deep["fps_floor"]))
         self.assertIn("./tests/run.py --fps --mock --filter home-recent-paging", sc["comment"])
+
+    def test_cw_row_walk_scene_is_a_mock_only_sideways_walk_of_the_continue_watching_row(self):
+        sc = self.scenes["home-cw-row-walk"]
+        self.assertEqual((sc["tier"], sc["route"]), ("ui", "home"))
+        self.assertEqual(sc["mock"], {"cw_art_fixture": True, "only": True})
+        self.assertEqual(self.mf.mock_server_args(sc), ["--cw-art-fixture"])
+        # `plxnative-grid` seats row 0, the Continue Watching row; the walk never leaves it
+        self.assertTrue(sc["triggers"]["plxnative-grid"])
+        self.assertTrue(self.mf.is_row_walk(sc["walk"]))
+        plan = self.mf.row_walk_plan(sc["walk"])
+        self.assertEqual(plan, ["right"] * 12 + ["left"] * 12)
+        for banned in ("ok", "enter", "back", "down", "up"):
+            self.assertNotIn(banned, plan)
+        # the row does not page, so the page-landing grade must not fail it; the reach grade does
+        self.assertEqual(sc["walk"]["min_page_landings"], 0)
+        self.assertEqual(sc["walk"]["reach"], {"route": "home", "min_global": 10})
+        self.assertIn("plxnative-focusx", sc["triggers"])
+        self.assertLessEqual(sc["walk"]["reach"]["min_global"], sc["walk"]["cards"])
+        self.assertLessEqual(self.mf.walk_secs_needed(sc), sc["run_secs"])
+        self.assertIn("./tests/run.py --fps --mock --filter home-cw-row-walk", sc["comment"])
+
+    def test_cw_art_fixture_key_is_only_ever_the_one_mock_flag(self):
+        self.assertEqual(self.mf.mock_server_args({"mock": {"cw_art_fixture": True}}), ["--cw-art-fixture"])
+        self.assertEqual(self.mf.mock_server_args({"mock": {"cw_art_fixture": False}}), [])
+        self.assertEqual(self.mf.mock_server_args({"mock": {}}), [])
 
     def test_row_walk_plan_is_down_right_left_and_nothing_else(self):
         walk = self.scenes["home-recent-paging"]["walk"]
@@ -9319,6 +12963,139 @@ class FpsMock(unittest.TestCase):
         self.assertIn("[mock ok]", grid[0])
 
 
+class MockRouteSideReader(unittest.TestCase):
+    """`pms_route: "mock"` (`pipe_side_reader_srt`): the app plays an item of the harness's mock PMS, and the
+    case is graded on the log alone: the side reader opened on the server-selected track, anchored, and drew
+    a cue. The lines are the app's own (`subside:` in `ff_subside.rs`, `sub cue` in `ass_source.rs`)."""
+
+    CASE = next(c for c in json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                       "manifest.json")))["pipeline_cases"]
+                if c["name"] == "pipe_side_reader_srt")
+    GOOD = [
+        "route: Normalize Loudness on",
+        "enhancement: applied boost=0 loudness=1",
+        "stream: /video/:/transcode/universal/start.mkv path=/video/:/transcode/universal/start.mkv"
+        "?directStream=1&directStreamAudio=1&subtitles=none",
+        "server-selected subtitle: sid=9910013 render_idx=0",
+        "subside: open tracks=1 ordinal=0 kbps=1400",
+        "subside: anchor match=exact part_kf_ms=0 remux_kf_ms=0 disp_base_ms=0 pts_shift_ms=0 delta_ms=0 "
+        "assumed_delta_ms=0 scan_bytes=1 scan_ms=1",
+        "sub cue [10000..18000ms] len=24",
+    ]
+
+    def test_the_case_is_a_mock_route_case_and_not_a_uri_one(self):
+        self.assertTrue(run.mock_route(self.CASE))
+        self.assertFalse(run.uri_mode(self.CASE))
+        self.assertEqual(self.CASE["carrier_subtitle"], 1)
+
+    def test_its_clips_exist_in_the_pipeline_table_and_agree_with_it(self):
+        spec, remux = fixturegen.PIPE_SHAPES["pipe_side_reader_srt"], fixturegen.PIPE_SHAPES["pipe_side_reader_remux"]
+        self.assertEqual(self.CASE["carrier"], "pipe_side_reader_srt." + spec["ext"])
+        self.assertEqual(self.CASE["fixture"], "pipe_side_reader_remux." + remux["ext"])
+        self.assertEqual([s["codec"] for s in spec["subs"]], ["subrip"], "one embedded SubRip track: ordinal 0")
+        self.assertEqual(remux["subs"], [], "the remux is what the server sends for subtitles=none")
+        self.assertEqual(spec["video"], remux["video"], "the same picture: the reader's keyframe anchor matches")
+        self.assertEqual(spec["duration"], remux["duration"])
+        self.assertEqual(remux["declare"]["acodec"], "ac3")
+        self.assertLess(fixturegen.PIPE_MBIT["pipe_side_reader_srt"] * 1000, 30000, "under SIDE_MAX_PART_KBPS")
+
+    def test_the_carrier_args_select_the_subtitle_and_serve_the_remux(self):
+        self.assertEqual(
+            run.mock_fps.carrier_server_args("/p/a.mkv", None, 1, "/p/b.mkv"),
+            ["--extra-media", "/p/a.mkv", "--extra-media-subtitle", "1", "--transcode-fixture", "/p/b.mkv"])
+        self.assertEqual(run.mock_fps.carrier_server_args("/p/a.mkv"), ["--extra-media", "/p/a.mkv"])
+        for bad in (0, -1, True, "1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run.mock_fps.carrier_server_args("/p/a.mkv", None, bad)
+
+    def test_the_triggers_pin_the_carrier_the_enhancement_and_no_other_route(self):
+        files = dict(run.mock_route_files(self.CASE))
+        self.assertEqual(files["plxnative-play"], str(run.mock_fps.CARRIER_RK))
+        self.assertEqual(files["plxnative-audioenh"], "loudness")
+        for name in ("plxnative-playurl", "plxnative-uridev", "plxnative-uriprobe", "plxnative-pms-origin"):
+            self.assertNotIn(name, files)
+        with self.assertRaises(run.UriProductRefused):
+            run.mock_route_files(self.CASE, [("plxnative-uriprobe", "load")])
+        with self.assertRaises(run.UriProductRefused):
+            run.mock_route_files(dict(self.CASE, triggers={"uridev": "x"}))
+
+    def grade(self, lines):
+        return dict((n, (ok, ev)) for n, ok, ev in run.evaluate_mock_route(
+            dict(self.CASE), lines + ["videoplane: BOUND"], ())[1])
+
+    def test_a_log_with_the_whole_chain_passes_the_side_reader_grades(self):
+        got = self.grade(self.GOOD)
+        self.assertTrue(got["side_reader"][0], got["side_reader"])
+        self.assertTrue(got["side_reader_anchor"][0], got["side_reader_anchor"])
+
+    def test_each_link_of_the_chain_is_graded_by_name(self):
+        for drop, side, anchor in (
+                ("subside: open", False, False), ("subside: anchor", True, False),
+                ("sub cue", False, True), ("server-selected", False, True), ("enhancement: applied", False, True)):
+            with self.subTest(drop=drop):
+                got = self.grade([ln for ln in self.GOOD if not ln.startswith(drop)])
+                self.assertEqual((got["side_reader"][0], got["side_reader_anchor"][0]), (side, anchor), got)
+
+    def test_a_cue_of_length_zero_and_a_failed_reader_are_not_a_drawn_cue(self):
+        self.assertFalse(self.grade([ln.replace("len=24", "len=0") for ln in self.GOOD])["side_reader"][0])
+        self.assertFalse(self.grade(self.GOOD[:5] + ["subside: failed"] + self.GOOD[5:])["side_reader"][0])
+
+    def test_the_wrong_track_is_refused(self):
+        self.assertFalse(self.grade([ln.replace("ordinal=0", "ordinal=1") for ln in self.GOOD])["side_reader"][0])
+
+    def test_a_missing_pack_or_a_release_install_skips_the_case(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.NamedTemporaryFile() as cfg:
+            c = dict(self.CASE)
+            run._resolve_mock_route([c], root, flavour="stable", config=cfg.name)
+            self.assertIn("debug install only", c["skip"])
+            c = dict(self.CASE)
+            run._resolve_mock_route([c], root, flavour="debug", config=cfg.name)
+            self.assertIn("pipe_side_reader_srt.mkv", c["skip"])
+            open(os.path.join(root, "pipe_side_reader_srt.mkv"), "w").close()
+            c = dict(self.CASE)
+            run._resolve_mock_route([c], root, flavour="debug", config=cfg.name)
+            self.assertNotIn("skip", c)
+            self.assertEqual(c["transcode_path"], os.path.join(root, "pipe_side_reader_remux.mkv"))
+
+
+class TheImageCueLineMatchesTheHarnessRegex(unittest.TestCase):
+    """Pin `subtitle_cue.rs`'s `image cue` log lines against `run.RE_IMGCUE` / `op_image_subtitle`.
+
+    PR #1651 changed `[<ms>ms]` to `[<ms>ms..<end>]`, breaking `RE_IMGCUE`. Reading the
+    Rust test module's `// wire-example` literals back out of source ensures the emitter and
+    the harness regex stay coupled for both timed (`until=1234ms`) and open-ended (`until=open`)
+    bitmap cues.
+    """
+
+    SUBTITLE_CUE_RS = os.path.join(
+        REPO_ROOT, "rust-modules", "media", "src", "player", "subtitle_cue.rs",
+    )
+
+    @classmethod
+    def wire_examples(cls):
+        with open(cls.SUBTITLE_CUE_RS, encoding="utf-8") as fh:
+            source = fh.read()
+        pattern = r'// wire-example\n\s*"((?:[^"\\]|\\[\s\S])*)"'
+        return [re.sub(r"\\\n\s*", "", body) for body in re.findall(pattern, source)]
+
+    def test_timed_and_open_examples_match_re_imgcue_and_op_image_subtitle(self):
+        examples = self.wire_examples()
+        self.assertGreaterEqual(len(examples), 2, f"no wire examples found in {self.SUBTITLE_CUE_RS}")
+        self.assertTrue(any("until=" in ln and ln.endswith("ms") for ln in examples), examples)
+        self.assertTrue(any(ln.endswith("until=open") for ln in examples), examples)
+        for line in examples:
+            with self.subTest(line=line):
+                self.assertIsNotNone(run.RE_IMGCUE.search(line), f"RE_IMGCUE missed {line!r}")
+                ok, why = run.op_image_subtitle([line])
+                self.assertTrue(ok, why)
+
+    def test_range_inside_brackets_is_rejected_by_op_image_subtitle(self):
+        broken = "image cue [1000ms..1234ms] 320x48 at 200,400 rects=2 canvas=720x480"
+        self.assertIsNone(run.RE_IMGCUE.search(broken))
+        ok, _ = run.op_image_subtitle([broken])
+        self.assertFalse(ok)
+
+
 def load_tests(loader, tests, pattern):
     """Whole-module runs (`python3 tests/test_harness.py`, `make check`) run `DepGates` in
     parallel; naming a test on the command line still runs it alone, in the foreground.
@@ -9336,4 +13113,5 @@ def load_tests(loader, tests, pattern):
 
 
 if __name__ == "__main__":
+    _unwind_on_termination()
     unittest.main(verbosity=1)

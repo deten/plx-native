@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 
 use super::{Landing, LandingClient, SourceBuild};
 
-pub const SHAPE: &str = "HubsResultV1{gen:u32,seq:u32,sid:u16,client:Option<u32>,token_gen:u32,build:Option<{cw:[{last_viewed_at:i64,m:PmsMovie}],shelves:[{title:str,hub_id:str,key:str,items:[PmsMovie],positions:[u64],total:u64,offset:u64,end:u64,more:bool}]}>};PmsMovie{sid:u16,sec:i64,title:str,year:i32,rating:str,dur_ns:i64,part:str,thumb:str,still:str,art:str,summary:str,rk:str,vcodec:str,acodec:str,blur:[[f32bits;3];4],has_blur:bool,kind:i32,resume_ms:i64,show_rk:str,season_index:i32,show_title:str,ep_index:i32,unwatched:bool,watched:bool,aired:str,child_count:i64}";
+pub const SHAPE: &str = "HubsResultV1{gen:u32,seq:u32,sid:u16,client:Option<u32>,token_gen:u32,build:Option<{cw:[{last_viewed_at:i64,m:PmsMovie}],shelves:[{title:str,hub_id:str,key:str,items:[PmsMovie],positions:[u64],total:u64,offset:u64,end:u64,more:bool,library:Option<Mixed|{One:i64}>}]}>};PmsMovie{sid:u16,sec:i64,title:str,year:i32,rating:str,dur_ns:i64,part:str,thumb:str,still:str,art:str,summary:str,rk:str,vcodec:str,acodec:str,blur:[[f32bits;3];4],has_blur:bool,kind:i32,resume_ms:i64,show_rk:str,season_index:i32,show_title:str,ep_index:i32,unwatched:bool,watched:bool,aired:str,child_count:i64}";
 
 pub fn encode(landing: &Landing) -> Value {
     let Landing { gen, seq, sid, client, token_gen, build } = landing;
@@ -97,7 +97,7 @@ pub(super) mod blur_bits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pms::{CwItem, PmsMovie, Shelf};
+    use crate::pms::{CwItem, PmsMovie, Shelf, ShelfLibrary};
     use std::sync::Arc;
 
     fn landing() -> Landing {
@@ -108,14 +108,15 @@ mod tests {
             sid: plx_plex::plex::ServerId::from_raw(3), sec: 8, title: "Episode".into(), year: 2026,
             rating: "TV-14".into(), dur_ns: i64::MAX, part: "/part".into(), thumb: "/poster".into(),
             still: "/still".into(), art: "/art".into(), summary: "Summary".into(), rk: "17".into(),
+            logo: Some("/library/metadata/10/clearLogo/1700000000".into()),
             vcodec: "hevc".into(), acodec: "aac".into(),
             blur: [[-0.0, f32::from_bits(0x7fc01234), f32::INFINITY]; 4], has_blur: true,
             kind: 3, resume_ms: 12345, show_rk: "10".into(), season_index: 2,
             show_title: "Show".into(), ep_index: 4, unwatched: false, watched: true,
             aired: "2026-09-08".into(), child_count: i64::MAX,
             guid: Some([1; 12]), show_guid: Some([2; 12]),
-            subtype: Some("movie".into()), smart: true, genre: Some("Drama".into()),
-            video_resolution: Some("4k".into()), hdr: true, audience_rating: Some(7.5),
+            subtype: Some("movie".into()), smart: true, genre: Some("Drama".into()), secondary_genre: Some("Crime".into()),
+            video_resolution: Some("4k".into()), hdr: true, dolby_vision: true, audience_rating: Some(7.5),
             leaf_count: Some(10), viewed_leaf_count: Some(4), added_at: Some(i64::MAX),
             sort_info: Some(crate::pms::SortInfo { rating: Some(9.1), user_rating: Some(8.0),
                 view_count: Some(7), bitrate_kbps: Some(8000), media_count: 2, ..Default::default() }),
@@ -128,7 +129,7 @@ mod tests {
             build: Some(SourceBuild {
                 lane: Default::default(),
                 cw: vec![CwItem { last_viewed_at: i64::MAX, m: Arc::new(m.clone()), position: 0 }],
-                shelves: vec![Shelf { epoch: 0, positions: Vec::new(), title: "Shelf".into(), hub_id: "provider.hub".into(),
+                shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0, positions: Vec::new(), title: "Shelf".into(), hub_id: "provider.hub".into(),
                     key: "/hub/key".into(), items: vec![Arc::new(m)], total: 0, offset: 0, end: 0, more: false, shown: 0, row: Default::default() }],
             }) }
     }
@@ -142,6 +143,7 @@ mod tests {
         let m = &decoded.build.as_ref().unwrap().shelves[0].items[0];
         assert_eq!(m.blur[0].map(f32::to_bits), [0x80000000, 0x7fc01234, 0x7f800000]);
         assert_eq!(m.dur_ns, i64::MAX);
+        assert_eq!(m.logo.as_deref(), Some("/library/metadata/10/clearLogo/1700000000"));
     }
 
     #[test]
@@ -149,6 +151,11 @@ mod tests {
         let l = landing();
         let row = &l.build.as_ref().unwrap().shelves[0].items[0];
         let value = serde_json::to_value(row).unwrap();
+        let mut legacy = value.clone();
+        legacy.as_object_mut().unwrap().remove("logo");
+        let legacy = serde_json::from_value::<PmsMovie>(legacy).unwrap();
+        assert!(legacy.logo.is_none());
+        assert!(serde_json::to_value(&legacy).unwrap().get("logo").is_none());
         let mut missing = value.clone();
         missing.as_object_mut().unwrap().remove("title");
         assert!(serde_json::from_value::<PmsMovie>(missing).is_err());

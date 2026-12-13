@@ -3,13 +3,13 @@
      (spec §6.2)`) and it previously lived only in a private plans directory, unreadable to every
      contributor. Copied verbatim; the status notes below were added at the move. -->
 
-> **STATUS (2026-09-20).** Phases 0–12 landed. This is the DESIGN RECORD, not a description of the
-> shipped tree — read it for the contract and the rationale, and `rust-modules/src/ui/CLAUDE.md`
-> for what actually exists. Known divergences: the containers shipped as `ui/containers/`, not
-> `ui/nav/` (§11); `ui/nav.rs` and `ui/press.rs` are still present though §11 lists them for
-> deletion (`ui/trail.rs` is gone); and `ui/present.rs` has not replaced `ui/idle.rs` — both
-> exist, at 233 and 1069 lines. §0's done-criterion 9 (`doc_claim_auditor` clean against §11's
-> prose list) is not yet met.
+> **STATUS.** This is a design record, not a claim that every ownership goal has landed.
+> For current UI guidance see `rust-modules/ui/src/CLAUDE.md`. Containers live under
+> `rust-modules/ui/src/containers/`. Root `nav.rs`, `press.rs`, `trail.rs` and the old
+> `machine/src/idle.rs` gate are removed. Navigation and press now use explicit frame
+> snapshots; `Dispatcher::present` owns admission and actual-swap accounting. The executed
+> ownership boundary is recorded in §11. Source migration does not itself establish full
+> runtime/device acceptance or close §0's broader documentation audit.
 
 # PlxNative UI restructure — specification v4
 
@@ -40,7 +40,7 @@ One owner for every state, event and resource; every rule defined in exactly one
 - Text: `text::text_width` returns `0.0` when `TEXT_OK == 0` (text.rs:885); `elide_compute` measures prefixes by binary search; `TextView::wrap` measures word by word (text_view.rs:239–306); `Column::height(i)` is animated per frame and feeds the scroll spring's target (ui/mod.rs:1012–1040); `profiles::footer_rect` and `route_screen`'s `cap_h` call text directly.
 - Springs: gfx.rs:1284/1307 use `f32::exp`/`sin_cos` (platform libm); the ARM target is armv7-a soft-float. `ui/idle.rs`: `DIRTY` is take-and-cleared by `should_present` (:164) so a draw-phase report survives; atomics are process-wide on purpose (:166–179), written by workers (`lab/upload.rs:94`); `note_spring` from inside the integrator (gfx.rs:1294/1320); `MotionScope`/`note_underlay_motion` keep a modal's foreground springs from re-taking the host snapshot; `idle::dt()` :382 is the global reader.
 - Memory/disk: `pkg/appinfo.json requiredMemory: 160`; a full-viewport `FrameCache` is 8.29 MB (popover.rs host doc refuses a second one); the shared partition has ~126 MB free; whether `/tmp` is tmpfs is unsettled. `diag/zlib.rs` is `lab-diagnostics`-gated and returns `None` without libz. `.claude/hooks/outbound-guard.py` matches only values from exact `PRIVATE_FILES` (:278–308, :808); `diag/scrub.rs` cannot recognise a title (its own design note). There is no mock PMS; `tests/serve_fixtures.py` serves media only. `dev.rs:838–853`: any non-DIAG `plxnative-*` FILE suppresses the who's-watching picker. Dev oscillators derive direction from wall-clock phase (app.rs:10287/10352/10456). Recorder feature story: nothing today.
-- Harness: `tests/run.py` selects heartbeat samples by the `route=(\w+)(?: overlay=(\w+))?` word (`LOOP_RE` :4736; `FPS_RE` :4773 additionally requires `fps=`) against `manifest.json`'s `route`/`overlay` words; the three player overlays carry only `loop_floor`; `--fps` implies `--server` (six scenes need a resolvable `item`). The panel rule (§15.3) is the OWNER's standing directive and is NOT yet written in `docs/agent-reference.md` — phase 0 documents it.
+- Harness: `tests/run.py` selects heartbeat samples by the `route=(\w+)(?: overlay=([\w-]+))?` word (`LOOP_RE` :4736; `FPS_RE` :4773 additionally requires `fps=`) against `manifest.json`'s `route`/`overlay` words; the three player overlays carry only `loop_floor`; `--fps` implies `--server` (six scenes need a resolvable `item`). The panel rule (§15.3) is the OWNER's standing directive and is NOT yet written in `docs/agent-reference.md` — phase 0 documents it.
 
 ## 2. Layers and ownership
 
@@ -301,6 +301,32 @@ The frame timer's origin moves to the TOP of the iteration; `Instruments::mark` 
 
 ## 11. Modules and prose
 `app/{boot,run,events,lifecycle,playback,effects,adapters/{mod,net,disk,sys,poster}}.rs` (`adapters/poster.rs` is today's `posters.rs` minus its GL half, §10); `ui/{machine,dispatch,screen,hit,focus,frame,motion,present,tex,rec,nav/{stack,tabs,modal,transition,legacy(temp),fixture}}.rs` (`ui/present.rs` replaces `ui/idle.rs`); `screens/{registry,home,library,search,detail,person,filmography,settings,legal,consent,onboard,login,profiles,player/{mod,input},account_menu,item_menu,track_menu,info_panel,chapters_panel,more_menu,alt_sources,tracks_panel,about_panel,person_bio,up_next,diagnostics,lab_toast,skip_pill,source_list}.rs`; `stores/mod.rs`; `player/{machine,adapter}.rs` (engine and threads as today); `dev/scenarios.rs`; `diag/heartbeat.rs`; `route/{plan,decision}.rs`; `ci/{check-statics,check-deps}.sh`; `tools/plxnative-rec`; `tests/{mock_pms.py,focusfp.sh,fixtures/replay/*}`. Deleted: `ui/nav.rs`, `ui/trail.rs`, `ui/press.rs` (into `ui/dispatch/press.rs`), the app.rs ladders. Test-module homes: `input_event_tests` → events; `foreground_resume_tests`, `transport_pause_contract_tests`, `root_back_tests` → lifecycle; `hud_visibility_tests` → player/screen; `repeat_gate_tests`, `failed_player_input_tests`, `overlay_transport_key_tests`, `player_return_tests` → player/input; `replay_budget_tests`, `script_schedule_tests` → dev/scenarios; `unsupported_key_tests`, `key_layout_tests` → dispatch; `settings_child_input_tests` → deleted (dissolves into `input_owner()`); `play_landing_order_tests`, `delete_local_data_tests` → playback; `host_page_lifecycle_tests` → the fold table; `route_tests` → split into `chrome()` and `Leave` tests. Prose to re-audit: `ui/CLAUDE.md` (table rows, containers, rule 12, focus/pointer sections), `docs/agent-reference.md` (triggers, scenes, recordings, panel policy), `docs/ui-viewtree-plan.md` §E superseded, `docs/async-model-decision.md` step 3 reversed (five copies were sound while a screen was a singleton; not once it can be popped mid-flight), `docs/retui-invalidation-design.md` implemented, `docs/ui-framework-improvements.md` §1.7 built, `task.rs` doc, `docs/ui-system-migration.md` §D, `PRIVACY.md` (recorder is dev-only).
+
+### Executed ownership boundary
+
+The workspace paths are now `ui/src/dispatch/press.rs`, `machine/src/present.rs` and
+`machine/src/motion/report.rs`. Root `ui/src/nav.rs`, `ui/src/press.rs` and
+`machine/src/idle.rs` are removed. `Input` owns press state and publishes explicit
+`PressRead` values; navigation presentation is derived from the owning `NavStack` and
+passed through `DrawFrame`, including consumers outside the page pass.
+
+`Dispatcher::present` is the sole runtime gate. The loop collects motion/damage, admits
+a frame without consuming pending work, and acknowledges only after an actual swap.
+Damage or worker wakes arriving after admission remain pending for the next frame.
+The report module collects scoped motion only, never generic damage. It has no keepalive,
+video-plane state or frame-admission authority. Actual store/publication deltas and resource
+outcomes reach the owned gate through their runner/effect boundaries. Only off-thread
+completions use the documented worker wake door.
+The shadow `App.input.press` and pointer-only
+`ArmControlRow` commit ladder are removed too: keyboard and pointer controls both arm
+the dispatcher and receive addressed commits. Removing the duplicated press digest
+advances the app recorder census to `AppFrameV5`; recordings with the previous
+fingerprint are refused unless the validated key-only V4 profile proves the retired press
+remained idle. That profile uses frozen V4 bytes for grading only, never a second input
+owner; current recordings retain the V5 composition.
+Settled screenshot decisions follow current-frame collection. Drawing is revalidated;
+late work re-arms the one-shot rather than capturing/exiting prematurely.
+Build/runtime/device acceptance is separate from this source-level ownership record.
 
 ## 12. Behaviour changes (an INDEX of what the user or a log reader can notice; each rule lives in the section cited)
 1. Background: route and trail no longer disagree; the player is a parked entry (§9). 2. `covered_by_child` becomes `Cover`/`Uncover` (§3.4). 3. Identity on detail landings, refusals and drops as events (§5.2); `idle::dt()` gone and press arms stamped from the input, so a commit may move by one frame (§4.1). 4. Springs' transcendental functions change in the last ~1e-6, below the rest test (§4.2). 5. Press, modal phase, present gate, focus and hit map each gain one owner; no pixel changes (§2.2). 6. Home's strip reachability and the pill→hero `Link` are unchanged in behaviour and declared as data (§6.2). 7. The one visible focus-policy change is that `Seat::Remembered` no longer depends on distance (§7.3 step 4); no group adopts `RememberedNear` at migration (Open question 1). 8. The GL upload + warm pair becomes a solo frame (§8.1); the poster quota is unchanged. 9. Committed fixtures are synthetic and the recorder is dev-only (§5.3, §5.6). 10. Legal stays a push inside the Settings family's own stack (§6.2 `SettingsSurface`; §10 "Legal declines" MasterDetail). 11. The `Job<T>` decision is reversed (§11).

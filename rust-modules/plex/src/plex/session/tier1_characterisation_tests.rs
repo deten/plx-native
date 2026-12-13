@@ -5,7 +5,7 @@
 //! * Item 5: sign-out on the DB8 path. Which stored keys survive `ClearTenure`.
 //! * Item 10: a queued account-data edit is dropped across a tenure change and across a
 //!   `client_id` / `account_token` change; an install write is refused while revoked.
-//! * Item 16: tier 1. A new build's extra preference keys, fed through the platform state codec
+//! * Item 16: tier 1. A new build's extra preference keys, fed through the os layer's state codec
 //!   and the OLD build's parse (`super::v0`), leave credentials and today's keys intact; and the
 //!   two structural traps (a new `PublicPayload` slot, a new top-level state field) are refused by
 //!   `decode`, which is why the plan forbids them. These tests do NOT assert that a new key
@@ -13,7 +13,7 @@
 use super::*;
 use super::test_support::{signed_in, STAMP};
 use super::v0;
-use plx_platform::storage::{client, state, wire::*};
+use plx_os::storage::{client, state, wire::*};
 
 // ---- a signed-in session with every preference at a non-default value -----------------------
 
@@ -44,12 +44,12 @@ fn rich() -> Session {
         "auto_sign_in": true, "trailer_autoplay": false,
         "last_hero_blur": [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3], [0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]
     })).unwrap();
-    session.language = plx_platform::i18n::Preference::Be;
+    session.language = plx_os::i18n::Preference::Be;
     session.prefs.playback_quality = Some(PlaybackQuality::P1080High);
     session.prefs.direct_play_mode = DirectPlayMode::Forced;
     session.prefs.subtitle_tone = SubtitleTone::Grey;
     session.prefs.subtitle_size = SubtitleSize::Large;
-    session.prefs.subtitle_position = SubtitlePosition::High;
+    session.prefs.subtitle_position = SubtitlePosition::HIGH;
     session.prefs.next_episode_mode = NextEpisodeMode::AfterCredits;
     session.prefs.skip_interval = SkipInterval::Seconds30;
     session.prefs.deck_press = DeckPress::Play;
@@ -74,7 +74,7 @@ struct Db8 {
     record: Option<Value>,
     puts: usize,
 }
-impl plx_platform::storage::keymanager::Rpc for Db8 {
+impl plx_os::storage::keymanager::Rpc for Db8 {
     fn call(&mut self, uri: &str, payload: &Value) -> Result<Value, ErrorCode> {
         match uri {
             "luna://com.palm.db/get" => Ok(
@@ -94,8 +94,8 @@ impl plx_platform::storage::keymanager::Rpc for Db8 {
     }
 }
 
-fn helper() -> plx_platform::storage::backend::Backend<Db8> {
-    plx_platform::storage::backend::Backend::new(
+fn helper() -> plx_os::storage::backend::Backend<Db8> {
+    plx_os::storage::backend::Backend::new(
         Db8::default(), state::Flavor::Stable, "com.beb.plxnative.storage".into())
 }
 
@@ -374,7 +374,7 @@ fn assert_credentials_intact(joined: &Session, original: &Session, case: &str) {
 }
 
 /// **Tier 1, DB8 path.** New-build extra keys in the public preferences (and a per-record
-/// `account` inside the offset records), well formed and malformed, through the platform codec
+/// `account` inside the offset records), well formed and malformed, through the os layer's codec
 /// (`encode` then `decode`, both validating), then the old build's preference parse and today's
 /// `join_canonical`: credentials intact, today's keys parse as before, extras land in opaque
 /// extensions and nowhere else.
@@ -503,7 +503,7 @@ fn tier1_legacy_file_extra_top_level_keys_leave_credentials_and_todays_keys_inta
 
 /// **A0 item 16, the real shape of `profile_prefs`.** The cases above feed tier 1 shapes nothing
 /// writes. This is the shape this build writes (an array of records, each with the profile, the
-/// account stamp and the values it picked), through the platform codec and the PREVIOUS build's
+/// account stamp and the values it picked), through the os layer's codec and the PREVIOUS build's
 /// frozen parse: credentials and today's keys intact, the key opaque, and the previous build's own
 /// rewrite of it byte-identical; this build then reads back exactly what it wrote. It also proves the
 /// frozen top-level keys are still the previous build's to read: a profile's pick never rewrote them.
@@ -587,20 +587,20 @@ fn tier1_negative_control_a_new_public_slot_or_state_field_fails_decode() {
 
 /// **Item 16, the real-shape case for stamped offsets (SO).** A's cases above use guessed shapes;
 /// this one serializes a REAL new-build session, whose offset record carries the account stamp it
-/// wrote itself, and feeds it to the old build's parse and to the platform codec. The stamp is a
+/// wrote itself, and feeds it to the old build's parse and to the os layer's codec. The stamp is a
 /// per-record key the old build keeps opaquely (`extensions`); credentials and today's keys are
 /// intact on both stores.
 #[test]
 fn tier1_real_shape_stamped_offsets_are_read_by_the_old_build_and_the_codec() {
     let original = rich();
-    let stamp = crate::plex::grant::account_key("tier1-account");
-    assert!(!stamp.is_empty());
+    let stamp = account_stamp(&original);
+    assert!(is_owner_stamp(&stamp), "the roster names an admin, so the stamp is the owner's");
     let (public, auth) = split_canonical(&original).unwrap();
     assert_eq!(public.preferences["subtitle_offsets"][0]["account"], serde_json::json!(stamp),
         "the real record is stamped with its own account");
     assert!(public.preferences["subtitle_offsets"][0]["items"][0].get("account").is_none(), "the entries are not");
 
-    // The DB8 path: the platform codec, then the old build's parse and join.
+    // The DB8 path: the os layer's codec, then the old build's parse and join.
     let bytes = canonical_state(&public, public.preferences.clone()).encode().expect("encode validates");
     let decoded = state::CanonicalState::decode(&bytes, state::Flavor::Stable).expect("decode validates");
     assert_eq!(decoded.public.preferences, public.preferences, "the codec keeps the preferences byte for byte");
@@ -624,13 +624,14 @@ fn tier1_real_shape_stamped_offsets_are_read_by_the_old_build_and_the_codec() {
 }
 
 /// **N7, at the persistence layer: a commit with a different account token carries the stored
-/// preferences through.** boot.rs :1105-1107 starts a QR sign-in with the stored session still on
-/// disk, so the new token replaces the old without a `ClearTenure`. `library_sorts` and
-/// `last_library` are cleared by sign-out (SO) but are not stamped, so THIS layer, which only writes
-/// what it is handed, keeps them. The login's own door clears them before it gets here
-/// (`memory_tests::a_login_over_another_accounts_session_does_not_inherit_its_library_views`). The
-/// stamped offsets do not pass either way: they stay in the file under the previous account's stamp,
-/// and read as nothing to the new one.
+/// preferences through.** boot.rs starts a QR sign-in with the stored session still on disk, so
+/// the new token replaces the old without a `ClearTenure`. `library_sorts` and `last_library`
+/// are cleared by sign-out but are not stamped, so THIS layer, which only writes what it is
+/// handed, keeps them. The login's own door clears them when the owner differs
+/// (`memory_tests::a_login_over_another_accounts_session_does_not_inherit_its_library_views`).
+/// Subtitle offsets are stamped with the owner, not the token, so the same roster keeps them
+/// readable under that stamp; a write adds to the record instead of pruning it. A different
+/// owner is dropped by the login door, not by this commit.
 #[test]
 fn relogin_without_clear_keeps_library_views() {
     use super::prefs::ProfileMemory;
@@ -655,13 +656,14 @@ fn relogin_without_clear_keeps_library_views() {
     }
     let offsets: Vec<SubtitleOffsets> = serde_json::from_value(after.preferences["subtitle_offsets"].clone()).unwrap();
     let key = (MACHINE.to_string(), "rk-1".to_string());
-    assert_eq!(offsets.get("u-7", &crate::plex::grant::account_key("tier1-account"), &key).map(|e| e.offset_ms), Some(1_500),
-        "the previous account's record is still in the file, under its own stamp");
+    let owner = account_stamp(&first);
+    assert_eq!(account_stamp(&second), owner, "the same roster is the same stamp");
+    assert_eq!(offsets.get("u-7", &owner, &key).map(|e| e.offset_ms), Some(1_500),
+        "the same owner's offset stays readable under the owner stamp");
     assert!(offsets.get("u-7", &crate::plex::grant::account_key("tier1-account-2"), &key).is_none(),
-        "and reads as nothing to the account that logged in over it");
+        "the new token's fingerprint is not the stamp");
 
-    // The new account's first writes: the view it inherited is still there beside its own, and the
-    // previous account's offsets are pruned by the write to the list.
+    // The same owner's next write adds an offset beside the one already stored.
     second.set_view_for("u-7", LibraryView {
         machine_id: MACHINE.into(), key: 2, sort: "titleSort".into(), desc: false, ..Default::default()
     });
@@ -674,8 +676,8 @@ fn relogin_without_clear_keeps_library_views() {
     assert_eq!(views.as_array().map(Vec::len), Some(2), "the inherited view stays beside the new one: {views}");
     assert_eq!(views[0]["sort"], serde_json::json!("addedAt"), "the previous account's view is still there");
     let offsets: Vec<SubtitleOffsets> = serde_json::from_value(written.preferences["subtitle_offsets"].clone()).unwrap();
-    assert_eq!(offsets.len(), 1, "the previous account's offsets are pruned: {offsets:?}");
-    assert_eq!(offsets[0].account, crate::plex::grant::account_key("tier1-account-2"));
-    assert_eq!(offsets[0].items.len(), 1);
-    assert_eq!(offsets[0].items[0].rating_key, "rk-2");
+    assert_eq!(offsets.len(), 1, "one profile, one record: {offsets:?}");
+    assert_eq!(offsets[0].account, account_stamp(&second));
+    let keys: Vec<_> = offsets[0].items.iter().map(|e| (e.rating_key.as_str(), e.offset_ms)).collect();
+    assert_eq!(keys, [("rk-1", 1_500), ("rk-2", 900)], "the same owner's earlier offset stays");
 }

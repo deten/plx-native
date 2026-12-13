@@ -2,9 +2,14 @@
 //! a frame can keep this publication across page arrivals, re-queries and account resets.
 //! Source rosters and section hubs are separate publications, not implied by this view.
 
+#[cfg(test)]
+#[path = "view_roster_tests.rs"]
+mod roster_tests;
+
 use std::ops::Range;
 
 use super::{Arc, GenreEntry, SecFetch, SecItems, ServerId, SortEntry};
+use crate::pms::PmsMovie;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ListingId {
@@ -208,7 +213,7 @@ impl ListingSnapshot {
                 sorts: Arc::new(vec![SortEntry {
                     desc_key: String::new(),
                     key: "titleSort".into(),
-                    title: plx_platform::i18n::msg::browse_library_title().into(),
+                    title: plx_os::i18n::msg::browse_library_title().into(),
                     default_desc: false,
                 }]),
                 genres: Arc::new(Vec::new()),
@@ -446,11 +451,50 @@ pub struct SectionView {
     pub row: super::SrcRow,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
 struct DirectoryData {
     sources: Vec<(ServerId, super::SrcGroup)>,
+    /// Browse's whole verdict per source ([`super::BrowseSource::verdict`]): what Home's roster orders
+    /// by, handed over as it is, so the two surfaces rank the sources by one rule
+    /// ([`super::source_rank`]) from one input, in one publication.
+    verdicts: Vec<(ServerId, super::SourceVerdict)>,
     sections: Vec<SectionView>,
     favorites: Vec<(ServerId, i64, bool)>,
+    /// Every `sections` index in the order to PRESENT (the profile's Library order over the
+    /// deterministic default). `sections` itself stays in table order: its indices are identities.
+    order: Vec<usize>,
+    /// The table in its default order: what `order` was laid out from ([`super::OrderSlot`]).
+    order_slots: Vec<super::OrderSlot>,
+    /// The favourites in presentation order (Settings' Library order's rows).
+    order_rows: Vec<super::LibraryOrderRow>,
+    /// What the profile's record is against the libraries present ([`super::OrderState`]): Settings'
+    /// Reset row is offered when one is saved, whether or not it moves anything now.
+    order_state: super::OrderState,
+    /// What Home's merge ranks its shelves by: the server order, or the favourites `(server,
+    /// section key)` (and Live TV) in presentation and server order while a record is in effect.
+    home_order: crate::pms::HomeOrder<Vec<crate::pms::HomeOrderEntry>>,
+    live_tv_channels: usize,
+    live_tv_source: Option<ServerId>,
+    live_tv_pinned: bool,
+}
+
+impl Default for DirectoryData {
+    fn default() -> Self {
+        Self {
+            sources: Vec::new(),
+            verdicts: Vec::new(),
+            sections: Vec::new(),
+            favorites: Vec::new(),
+            order: Vec::new(),
+            order_slots: Vec::new(),
+            order_rows: Vec::new(),
+            order_state: super::OrderState::default(),
+            home_order: crate::pms::HomeOrder::default(),
+            live_tv_channels: 0,
+            live_tv_source: None,
+            live_tv_pinned: true,
+        }
+    }
 }
 
 /// Retained by the Bridge-owned `BrowseStore` and captured from its `BrowseState`, never a new
@@ -460,17 +504,117 @@ struct DirectoryData {
 pub struct DirectorySnapshot {
     preferred: [Option<usize>; 2],
     kind_fetch: [SecFetch; 2],
-    stamp: Option<(u32, u32, usize, usize)>,
+    stamp: Option<(u32, u32, usize, usize, ServerId)>,
     data: Arc<DirectoryData>,
-    /// The current library's listing as it stands (an O(1) handle on its immutable pages), for a
-    /// page that illustrates the library without being on it ([`DirectoryView::sample`]).
-    items: super::SecItems,
+    /// The first posters in the widest cache the Browse store holds (the current library's listing,
+    /// then its shelves, then every other library's), at most [`SAMPLE_POSTERS`], for a page that
+    /// illustrates the library without being on it ([`DirectoryView::sample`]).
+    sample: Vec<PosterAt>,
+    /// The first poster of each kind (movie, show) anywhere the Browse store holds rows, for a page
+    /// that illustrates a kind without being on a library of it ([`DirectoryView::kind_poster`]).
+    kind_posters: [Option<PosterAt>; 2],
+    /// Whether each kind's preferred library has had its shelves read and committed
+    /// ([`DirectoryView::kind_shelves_published`]).
+    kind_shelves: [bool; 2],
     source: Option<usize>,
     source_fetch: SecFetch,
     discovery: SecFetch,
     refreshing: bool,
     sections_gen: u32,
     tabs_gen: u32,
+    pin_commit: super::PinCommit,
+    /// Where the Library order write stands (read every capture: a receipt lands with no table change).
+    order_write: super::WriteState,
+}
+
+/// Where a retained poster sits: an O(1) handle on the immutable rows that hold it, and its place
+/// in them, so the snapshot keeps no copy of the row and reads it where it lies.
+#[derive(Clone)]
+enum PosterAt {
+    /// Row `.1` of a section's listing.
+    Listing(SecItems, usize),
+    /// Card `.2` of shelf `.1` of a section's committed shelves.
+    Shelf(Arc<Vec<super::section_hubs::Shelf>>, usize, usize),
+}
+
+impl PosterAt {
+    fn get(&self) -> Option<&PmsMovie> {
+        match self {
+            Self::Listing(items, i) => items.get(*i),
+            Self::Shelf(shelves, shelf, i) => shelves.get(*shelf)?.items.get(*i),
+        }
+    }
+}
+
+/// How many posters [`DirectoryView::sample`] can hand a page: what the Settings fan draws.
+pub const SAMPLE_POSTERS: usize = 4;
+
+/// The index of `kind` in [`DirectorySnapshot::kind_posters`], for a kind a poster tile names.
+fn kind_slot(kind: std::os::raw::c_int) -> Option<usize> {
+    match kind {
+        crate::pms::KIND_MOVIE => Some(0),
+        crate::pms::KIND_SHOW => Some(1),
+        _ => None,
+    }
+}
+
+/// The first movie and the first show with a poster path of their own, in the widest cache the
+/// Browse store has: the current library first (its listing, then its shelves), then every other
+/// section's (a library the user left keeps its recent window and its shelves). A title with no
+/// poster path has no art to show, so it is not a candidate.
+fn scan_kind_posters(state: &super::BrowseState) -> ([Option<PosterAt>; 2], Vec<PosterAt>) {
+    let mut found: [Option<PosterAt>; 2] = [None, None];
+    let mut sample: Vec<PosterAt> = Vec::new();
+    let cur = state.cur();
+    let states = state.states();
+    for section in std::iter::once(cur).chain((0..states.len()).filter(|i| *i != cur)) {
+        let Some(st) = states.get(section) else { continue };
+        // A library lists titles of its own type, so its rows can only be a poster of that kind.
+        if let Some(sec) = state.sections().get(section) {
+            scan_listing(&st.items, if sec.kind == super::SecKind::Show { 1 } else { 0 }, &mut found);
+        }
+        for i in 0..st.items.len {
+            if sample.len() >= SAMPLE_POSTERS {
+                break;
+            }
+            if st.items.get(i).is_some_and(|m| !m.thumb.is_empty()) {
+                sample.push(PosterAt::Listing(st.items.clone(), i));
+            }
+        }
+        let shelves = &st.hubs.committed;
+        for (s, shelf) in shelves.iter().enumerate() {
+            for (i, m) in shelf.items.iter().enumerate() {
+                note_poster(&mut found, m, || PosterAt::Shelf(Arc::clone(shelves), s, i));
+                if sample.len() < SAMPLE_POSTERS && !m.thumb.is_empty() {
+                    sample.push(PosterAt::Shelf(Arc::clone(shelves), s, i));
+                }
+            }
+        }
+        if found.iter().all(Option::is_some) && sample.len() >= SAMPLE_POSTERS {
+            break;
+        }
+    }
+    (found, sample)
+}
+
+/// A listing's rows are candidates for `slot` (its library's own kind) until one is found; a kind
+/// already found costs nothing, so the scan stops at the first row with a poster path.
+fn scan_listing(items: &SecItems, slot: usize, found: &mut [Option<PosterAt>; 2]) {
+    for i in 0..items.len {
+        if found[slot].is_some() {
+            return;
+        }
+        if let Some(m) = items.get(i) {
+            note_poster(found, m, || PosterAt::Listing(items.clone(), i));
+        }
+    }
+}
+
+/// `m` is the poster of its kind if none is yet and it has a poster path of its own.
+fn note_poster(found: &mut [Option<PosterAt>; 2], m: &PmsMovie, at: impl FnOnce() -> PosterAt) {
+    if let Some(slot) = kind_slot(m.kind).filter(|slot| found[*slot].is_none() && !m.thumb.is_empty()) {
+        found[slot] = Some(at());
+    }
 }
 
 impl Default for DirectorySnapshot {
@@ -480,48 +624,67 @@ impl Default for DirectorySnapshot {
             kind_fetch: [SecFetch::Loading; 2],
             stamp: None,
             data: Arc::default(),
-            items: super::SecItems::default(),
+            sample: Vec::new(),
+            kind_posters: [None, None],
+            kind_shelves: [false; 2],
             source: None,
             source_fetch: SecFetch::Loading,
             discovery: SecFetch::Loading,
             refreshing: false,
             sections_gen: 0,
             tabs_gen: 0,
+            pin_commit: super::PinCommit::default(),
+            order_write: Default::default(),
         }
     }
 }
 
 impl DirectorySnapshot {
-    pub fn capture_from(&mut self, state: &mut super::BrowseState) {
+    pub fn capture_from(&mut self, state: &mut super::BrowseState, keys: &plx_plex::plex::ClientKeys) {
         let stamp = (
             state.table_epoch(),
             state.source_list_gen(),
             state.cur(),
             state.sources().len(),
+            keys.current(),
         );
         if self.stamp != Some(stamp) {
             self.data = Arc::new(DirectoryData {
                 sources: state.sources().iter().map(|s| s.sid)
                     .zip(state.source_groups()).collect(),
+                verdicts: state.sources().iter().map(|s| (s.sid, s.verdict())).collect(),
                 sections: state.sections().iter().zip(state.all_source_rows())
                     .map(|(section, row)| SectionView {
                         sid: state.sources().get(section.src).map(|source| source.sid),
                         key: section.key, kind: section.kind, row,
                     }).collect(),
                 favorites: state.favorite_sections(),
+                order: state.section_order(),
+                order_slots: state.order_slots(),
+                order_rows: state.library_order_rows(),
+                order_state: state.order_state(),
+                home_order: state.home_order(),
+                live_tv_channels: state.live_tv_channels,
+                live_tv_source: state.live_tv_source,
+                live_tv_pinned: state.live_tv_pinned,
             });
             self.stamp = Some(stamp);
         }
-        self.items = state.states().get(state.cur()).map(|section| section.items.clone()).unwrap_or_default();
-        self.source = state.cur_source_idx();
-        self.source_fetch = state.cur_source_state();
+        (self.kind_posters, self.sample) = scan_kind_posters(state);
+        self.source = state.cur_source_idx(keys.current());
+        self.source_fetch = state.cur_source_state(keys.current());
         self.discovery = state.discovery_state();
         self.refreshing = state.sources().iter().any(|source| source.reachable() && !source.sections_done);
         self.sections_gen = state.sections_gen();
         self.tabs_gen = state.tabs_gen();
+        self.pin_commit = state.pin_commit();
+        self.order_write = state.order_write();
         for (i, kind) in [super::SecKind::Movie, super::SecKind::Show].into_iter().enumerate() {
-            self.preferred[i] = state.tab_of_kind(kind).and_then(|tab| state.tab_section(tab));
+            self.preferred[i] = state.tab_of_kind(kind).and_then(|_| state.section_of_kind_in(kind, &self.data.order));
             self.kind_fetch[i] = state.kind_state(kind);
+            self.kind_shelves[i] = self.preferred[i]
+                .and_then(|section| state.states().get(section))
+                .is_some_and(|st| st.hubs.is_published());
         }
     }
 
@@ -535,26 +698,84 @@ impl DirectorySnapshot {
         Self {
             preferred: [None; 2],
             kind_fetch: [fetch; 2],
-            stamp: Some((epoch, 0, 0, 1)),
+            stamp: Some((epoch, 0, 0, 1, sid)),
             data: Arc::new(DirectoryData {
                 sources: vec![(sid, source)],
+                verdicts: Vec::new(),
                 sections: Vec::new(),
                 favorites: Vec::new(),
+                order: Vec::new(),
+                order_slots: Vec::new(),
+                order_rows: Vec::new(),
+                order_state: super::OrderState::Server,
+                home_order: Default::default(),
+                live_tv_channels: 0,
+                live_tv_source: None,
+                live_tv_pinned: true,
             }),
-            items: super::SecItems::default(),
+            sample: Vec::new(),
+            kind_posters: [None, None],
+            kind_shelves: [false; 2],
             source: Some(0),
             source_fetch: fetch,
             discovery: fetch,
             refreshing: fetch == SecFetch::Loading,
             sections_gen: 0,
             tabs_gen: 0,
+            pin_commit: super::PinCommit::default(),
+            order_write: Default::default(),
         }
+    }
+
+    /// This directory publishing a Library order: `rows` (the favourites in presentation order,
+    /// what [`DirectoryView::library_order`] reads), `slots` (EVERY library of the table in the
+    /// server's own order, favourites or not: what [`DirectoryView::library_order_slots`] reads),
+    /// what the profile's record is and where its last write stands. For a page test that has no
+    /// store to drive; [`super::library_order_publication`] is the real store's.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_library_order(mut self, rows: Vec<super::LibraryOrderRow>, slots: Vec<super::OrderSlot>,
+        state: super::OrderState, write: super::WriteState) -> Self {
+        let data = Arc::make_mut(&mut self.data);
+        data.order_slots = slots;
+        data.order_rows = rows;
+        data.order_state = state;
+        self.order_write = write;
+        self
+    }
+
+    /// This directory with `kind`'s library's shelves read and committed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_kind_shelves_published(mut self, kind: super::SecKind) -> Self {
+        self.kind_shelves[if kind == super::SecKind::Show { 1 } else { 0 }] = true;
+        self
     }
 
     /// This directory with `items` as the current library's listing (what [`DirectoryView::sample`] reads).
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_sample(mut self, items: Vec<crate::pms::PmsMovie>) -> Self {
-        self.items = super::SecItems::from_vec(items.into_iter().map(Some).collect());
+        let items = super::SecItems::from_vec(items.into_iter().map(Some).collect());
+        for (i, m) in (0..items.len).filter_map(|i| items.get(i).map(|m| (i, m))) {
+            note_poster(&mut self.kind_posters, m, || PosterAt::Listing(items.clone(), i));
+            if self.sample.len() < SAMPLE_POSTERS && !m.thumb.is_empty() {
+                self.sample.push(PosterAt::Listing(items.clone(), i));
+            }
+        }
+        self
+    }
+
+    /// This directory with `cards` as the first shelf a library OTHER than the current one has
+    /// committed (what [`DirectoryView::kind_poster`] reads after the current listing).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_shelf_sample(mut self, cards: Vec<crate::pms::PmsMovie>) -> Self {
+        let shelves = Arc::new(vec![super::section_hubs::Shelf { items: cards, ..Default::default() }]);
+        for (s, shelf) in shelves.iter().enumerate() {
+            for (i, m) in shelf.items.iter().enumerate() {
+                note_poster(&mut self.kind_posters, m, || PosterAt::Shelf(Arc::clone(&shelves), s, i));
+                if self.sample.len() < SAMPLE_POSTERS && !m.thumb.is_empty() {
+                    self.sample.push(PosterAt::Shelf(Arc::clone(&shelves), s, i));
+                }
+            }
+        }
         self
     }
 
@@ -588,23 +809,78 @@ impl DirectorySnapshot {
             section.sid.map(|sid| (sid, section.key, section.row.pinned))
         }).collect();
         let source_count = sources.len();
+        let order = (0..sections.len()).collect();
         Self {
             preferred,
             kind_fetch: [SecFetch::Ready; 2],
-            stamp: Some((epoch, 0, current, source_count)),
+            stamp: Some((epoch, 0, current, source_count, ServerId::UNSET)),
             data: Arc::new(DirectoryData {
                 sources,
+                verdicts: Vec::new(),
                 sections,
                 favorites,
+                order,
+                order_slots: Vec::new(),
+                order_rows: Vec::new(),
+                order_state: super::OrderState::Server,
+                home_order: Default::default(),
+                live_tv_channels: 0,
+                live_tv_source: None,
+                live_tv_pinned: true,
             }),
-            items: super::SecItems::default(),
+            sample: Vec::new(),
+            kind_posters: [None, None],
+            kind_shelves: [false; 2],
             source: None,
             source_fetch: SecFetch::Ready,
             discovery: SecFetch::Ready,
             refreshing: false,
             sections_gen: 0,
             tabs_gen: 0,
+            pin_commit: super::PinCommit::default(),
+            order_write: Default::default(),
         }
+    }
+
+    /// This directory with `verdicts` as Browse's verdict per source: what a fixture's Home roster ranks by.
+    #[cfg(test)]
+    pub(crate) fn with_source_verdicts(mut self, verdicts: Vec<(ServerId, super::SourceVerdict)>) -> Self {
+        let mut data = (*self.data).clone();
+        data.verdicts = verdicts;
+        self.data = Arc::new(data);
+        self
+    }
+
+    /// This directory with Live TV channel count and favourite flag.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_live_tv(mut self, channels: usize, pinned: bool) -> Self {
+        let mut data = (*self.data).clone();
+        data.live_tv_channels = channels;
+        data.live_tv_source = None;
+        data.live_tv_pinned = pinned;
+        self.data = Arc::new(data);
+        self
+    }
+
+    /// This directory with Live TV channels provided by a single server `source`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_live_tv_from(mut self, channels: usize, pinned: bool, source: ServerId) -> Self {
+        let mut data = (*self.data).clone();
+        data.live_tv_channels = channels;
+        data.live_tv_source = Some(source);
+        data.live_tv_pinned = pinned;
+        self.data = Arc::new(data);
+        self
+    }
+
+    /// This directory presenting its sections in `order` (table indices): a Library order a fixture
+    /// holds without a store behind it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_presentation_order(mut self, order: Vec<usize>) -> Self {
+        let mut data = (*self.data).clone();
+        data.order = order;
+        self.data = Arc::new(data);
+        self
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -629,12 +905,36 @@ impl<'a> DirectoryView<'a> {
 
     #[allow(dead_code)] // Wave 0 publication contract; consumer lanes take these accessors.
     pub fn section_count(self) -> usize { self.sections().len() }
-    /// The first `n` rows of the current library's listing that are loaded: the cached items a page
-    /// outside the Library shows as that library's posters (Settings > Under posters). Fewer than
-    /// `n` while the listing is short or its first page has not landed; none before a library is
-    /// chosen. Reads what the Library already holds and starts no fetch.
+    /// The first `n` (at most [`SAMPLE_POSTERS`]) posters the Browse store holds: the cached items a
+    /// page outside the Library shows as the libraries' posters (Settings > Favorite libraries). They
+    /// come from the SAME widest cache [`Self::kind_poster`] reads (the current library's listing,
+    /// then its shelves, then every other library's retained rows and shelves), never from the
+    /// current listing alone: a page entered from Home, which lists shelves and not a library, has
+    /// no listing of its own yet. Fewer than `n` while the cache holds fewer titles with a poster
+    /// path; none before anything has landed. Reads what the store holds and starts no fetch.
     pub fn sample(self, n: usize) -> impl Iterator<Item = &'a crate::pms::PmsMovie> {
-        (0..n).filter_map(move |i| self.0.items.get(i))
+        self.0.sample.iter().take(n).filter_map(PosterAt::get)
+    }
+    /// **The first poster of `kind`** (`pms::KIND_MOVIE` or `KIND_SHOW`, with a poster path of its
+    /// own) in the widest cache the Browse store holds: the current library's listing and shelves,
+    /// then those of every other library it still holds rows of. A page that illustrates a kind
+    /// without being on a library of it (Settings > Under posters) reads this, so a user whose last
+    /// opened library lists only Movies still sees a real show. `None` only when nothing the store
+    /// holds is a poster of that kind (a new install, offline, a server with one kind of library).
+    /// Reads what the store already holds and starts no fetch.
+    pub fn kind_poster(self, kind: std::os::raw::c_int) -> Option<&'a PmsMovie> {
+        self.0.kind_posters.get(kind_slot(kind)?)?.as_ref()?.get()
+    }
+    /// **Has the library a page would show for `kind` had its shelves read and committed?** True once
+    /// the store has published that library's hubs, even when they hold no title of the kind, so a
+    /// page that asked for the shelves to find a poster (Settings > Under posters) knows the answer
+    /// is in and stops asking. False while the read is out, staged or has failed, and for a kind with
+    /// no library.
+    pub fn kind_shelves_published(self, kind: super::SecKind) -> bool {
+        self.0.kind_shelves[match kind {
+            super::SecKind::Movie => 0,
+            super::SecKind::Show => 1,
+        }]
     }
     #[allow(dead_code)]
     pub fn source_list_gen(self) -> u32 { self.0.stamp.map_or(0, |stamp| stamp.1) }
@@ -645,10 +945,62 @@ impl<'a> DirectoryView<'a> {
     #[allow(dead_code)]
     pub fn pinned_count(self) -> usize {
         self.sections().iter().filter(|section| section.row.pinned).count()
+            + usize::from(self.0.data.live_tv_channels > 0 && self.0.data.live_tv_pinned)
+    }
+    pub fn has_live_tv(self) -> bool {
+        self.0.data.live_tv_channels > 0
+    }
+    pub fn live_tv_channels(self) -> usize {
+        self.0.data.live_tv_channels
+    }
+    pub fn live_tv_source(self) -> Option<ServerId> {
+        self.0.data.live_tv_source
+    }
+    pub fn live_tv_pinned(self) -> bool {
+        self.0.data.live_tv_pinned
     }
     #[allow(dead_code)]
     pub fn favorite_sections(self) -> &'a [(ServerId, i64, bool)] {
         &self.0.data.favorites
+    }
+    /// **The favourite libraries in the profile's Library order**, first shown first, for Settings'
+    /// Library order page (across servers; `handle` names a share's owner). Empty before any
+    /// library has landed.
+    pub fn library_order(self) -> &'a [super::LibraryOrderRow] {
+        &self.0.data.order_rows
+    }
+    /// **The libraries (and Live TV, when available) in their default order**, the input the store
+    /// laid the order out from ([`super::presented_targets`]): a page that lays out another order
+    /// (the one a held item would leave with) calls [`super::presented_targets_named`] over this,
+    /// and gets what the store will publish.
+    pub fn library_order_slots(self) -> &'a [super::OrderSlot] {
+        &self.0.data.order_slots
+    }
+    /// **What the profile's record is** ([`super::OrderState`]): `Server` when there is none (Reset has
+    /// nothing to delete), `Recorded { in_effect }` when one is shown or still stored. `in_effect`
+    /// is false while it moves no favourite shown (a friend's server offline, the one library it
+    /// moved unfavourited, a Reset not yet saved), where Reset still has a record to delete. Whether
+    /// the last write reached the disk is [`Self::library_order_write`].
+    pub fn library_order_state(self) -> super::OrderState {
+        self.0.data.order_state
+    }
+    /// Where the profile's last Library order write stands ([`super::WriteState`]), so Settings can
+    /// tell an order that is saved from one that stands for this run only (`Failed`).
+    pub fn library_order_write(self) -> super::WriteState {
+        self.0.order_write
+    }
+    /// The table indices in the order the Library header presents them. A reorder moves this and
+    /// nothing else the header reads, so the header's fingerprint hashes it.
+    pub fn presentation_order(self) -> &'a [usize] {
+        &self.0.data.order
+    }
+    /// Browse's verdict per source, which Home's roster is ordered by (`browse::source_rank`).
+    pub(crate) fn source_verdicts(self) -> &'a [(ServerId, super::SourceVerdict)] {
+        &self.0.data.verdicts
+    }
+    /// What Home ranks its shelves by (see `DirectoryData::home_order`).
+    pub(crate) fn home_order(self) -> crate::pms::HomeOrder<&'a [crate::pms::HomeOrderEntry]> {
+        self.0.data.home_order.as_slices()
     }
     #[allow(dead_code)]
     pub fn tab_kind(self, tab: usize) -> Option<super::SecKind> {
@@ -721,13 +1073,16 @@ impl<'a> DirectoryView<'a> {
     pub fn discovery(self) -> SecFetch {
         self.0.discovery
     }
+    /// The outcome of the last Favorite libraries commit the store ran ([`super::PinCommit`]).
+    pub fn pin_commit(self) -> super::PinCommit {
+        self.0.pin_commit
+    }
     /// Press-time section, not necessarily the committed one during a page fade.
     /// Includes `section` itself even when unpinned so jumping to an unpinned library from
     /// Sort & Filter still surfaces its pill in the Library header while viewing it.
     pub fn rows_for(self, section: usize) -> impl Iterator<Item = &'a super::SrcRow> {
         let kind = self.sections().get(section).map(|s| s.kind);
-        self.sections()
-            .iter()
+        self.0.data.order.iter().filter_map(move |&at| self.sections().get(at))
             .filter(move |s| Some(s.kind) == kind && (s.row.pinned || s.row.section == section))
             .map(|s| &s.row)
     }
@@ -745,6 +1100,69 @@ impl<'a> DirectoryView<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// **A page that illustrates a kind reads the widest cache**: the current library lists only
+    /// movies, and the first show with a poster is a card of ANOTHER library's retained listing.
+    #[test]
+    fn kind_poster_reads_the_current_library_first_then_every_other_one() {
+        let _g = plx_base::testlock::serial();
+        let mut state = super::super::BrowseState::default();
+        super::super::seed_two_source_table_for_owner_test(&mut state);
+        let titled = |title: &str, kind, thumb: &str| crate::pms::PmsMovie {
+            title: title.into(), kind, thumb: thumb.into(), ..Default::default()
+        };
+        let put = |state: &mut super::super::BrowseState, sec: usize, rows: Vec<crate::pms::PmsMovie>| {
+            state.state_mut(sec).expect("seeded section").items = SecItems::from_vec(rows.into_iter().map(Some).collect());
+        };
+        let cur = state.cur();
+        let other = (0..state.sections().len()).find(|i| *i != cur).unwrap();
+        put(&mut state, cur, vec![
+            titled("No art", crate::pms::KIND_MOVIE, ""),
+            titled("Alpha", crate::pms::KIND_MOVIE, "/a"),
+            titled("Episode", crate::pms::KIND_EPISODE, "/e"),
+        ]);
+        // This projection test has a synthetic table and no registry current slot.
+        let mut keys = plx_plex::plex::ClientKeys::default();
+        keys.refill_roster(ServerId::UNSET, 0, 0,
+            state.sources().iter().map(|source| source.sid), |_| None, |_| None, |_| None);
+        let mut snapshot = DirectorySnapshot::default();
+        snapshot.capture_from(&mut state, &keys);
+        let title = |kind| snapshot.view().kind_poster(kind).map(|m| m.title.clone());
+        assert_eq!(title(crate::pms::KIND_MOVIE).as_deref(), Some("Alpha"), "the first movie WITH a poster path");
+        assert_eq!(title(crate::pms::KIND_SHOW), None, "nothing cached is a show: no art anywhere");
+        assert_eq!(title(crate::pms::KIND_EPISODE), None, "only the two kinds a poster tile names");
+        put(&mut state, other, vec![titled("Other film", crate::pms::KIND_MOVIE, "/o"), titled("Sitcom", crate::pms::KIND_SHOW, "/s")]);
+        snapshot.capture_from(&mut state, &keys);
+        let title = |kind| snapshot.view().kind_poster(kind).map(|m| m.title.clone());
+        assert_eq!(title(crate::pms::KIND_MOVIE).as_deref(), Some("Alpha"), "the current library still wins its kind");
+        assert_eq!(title(crate::pms::KIND_SHOW).as_deref(), Some("Sitcom"), "the show comes from the other library's rows");
+    }
+
+    /// **A page waiting for a library's shelves can tell when the answer is in**: false until the
+    /// store has committed that library's hubs (staged is not published), then true, even when the
+    /// hubs hold nothing; and false for a kind with no library.
+    #[test]
+    fn kind_shelves_are_published_only_once_the_libraries_hubs_are_committed() {
+        let _g = plx_base::testlock::serial();
+        let mut state = super::super::BrowseState::default();
+        super::super::seed_two_source_table_for_owner_test(&mut state);
+        // This projection test has a synthetic table and no registry current slot.
+        let mut keys = plx_plex::plex::ClientKeys::default();
+        keys.refill_roster(ServerId::UNSET, 0, 0,
+            state.sources().iter().map(|source| source.sid), |_| None, |_| None, |_| None);
+        let mut snapshot = DirectorySnapshot::default();
+        snapshot.capture_from(&mut state, &keys);
+        let kind = [super::super::SecKind::Movie, super::super::SecKind::Show].into_iter()
+            .find(|kind| snapshot.view().preferred(*kind).is_some()).expect("the seeded table lists a library of some kind");
+        let section = snapshot.view().preferred(kind).unwrap();
+        assert!(!snapshot.view().kind_shelves_published(kind), "nothing read yet");
+        state.state_mut(section).unwrap().hubs.stage_for_test(Vec::new());
+        snapshot.capture_from(&mut state, &keys);
+        assert!(!snapshot.view().kind_shelves_published(kind), "a landed read is only staged");
+        state.state_mut(section).unwrap().hubs.commit_staged(true);
+        snapshot.capture_from(&mut state, &keys);
+        assert!(snapshot.view().kind_shelves_published(kind), "committed, even with no shelf in it");
+    }
+
     use super::*;
 
     #[test]
@@ -791,10 +1209,14 @@ mod tests {
         state.source_mut(0).unwrap().sid = ServerId::from_raw(0);
         state.source_mut(1).unwrap().sid = ServerId::from_raw(1);
         state.set_cur(0);
+        // Synthetic registry current is source 0; section selection may move independently.
+        let mut keys = plx_plex::plex::ClientKeys::default();
+        keys.refill_roster(ServerId::from_raw(0), 0, 0,
+            state.sources().iter().map(|source| source.sid), |_| None, |_| None, |_| None);
         let mut directory = DirectorySnapshot::default();
-        directory.capture_from(&mut state);
+        directory.capture_from(&mut state, &keys);
         let old = directory.clone();
-        directory.capture_from(&mut state);
+        directory.capture_from(&mut state, &keys);
         assert!(Arc::ptr_eq(&old.data, &directory.data));
         let view = old.view();
         assert_eq!(view.sections()[0].key, view.sections()[2].key);
@@ -802,7 +1224,7 @@ mod tests {
         assert_eq!(view.sources().len(), 2);
         assert_eq!(view.current(), Some(0));
         assert_eq!(view.source().unwrap().0, view.sections()[0].sid.unwrap());
-        assert_eq!(view.source_fetch(), state.cur_source_state());
+        assert_eq!(view.source_fetch(), state.cur_source_state(keys.current()));
         assert_eq!(view.discovery(), state.discovery_state());
         assert_eq!(
             view.rows_for(0).cloned().collect::<Vec<_>>(),
@@ -828,16 +1250,16 @@ mod tests {
         assert_eq!(view.rows_for(999).count(), 0);
         state.source_mut(0).unwrap().name = "Changed".into();
         state.bump_source_facts_gen();
-        directory.capture_from(&mut state);
+        directory.capture_from(&mut state, &keys);
         assert_eq!(directory.view().sources()[0].1.name, "Changed");
         assert_ne!(old.view().sources()[0].1.name, "Changed");
         state.set_cur(1);
-        directory.capture_from(&mut state);
+        directory.capture_from(&mut state, &keys);
         assert_eq!(directory.view().current(), Some(1));
         assert!(directory.view().sections()[1].row.current);
         assert!(!directory.view().sections()[0].row.current);
         state.reset();
-        directory.capture_from(&mut state);
+        directory.capture_from(&mut state, &keys);
         assert_ne!(directory.view().epoch(), old.view().epoch());
         assert!(directory.view().sections().is_empty());
         assert!(directory.view().current().is_none());
@@ -855,7 +1277,7 @@ mod tests {
             section.sorts = Arc::new(vec![SortEntry {
                 desc_key: String::new(),
                 key: "titleSort".into(),
-                title: plx_platform::i18n::msg::browse_library_title().into(),
+                title: plx_os::i18n::msg::browse_library_title().into(),
                 default_desc: false,
             }]);
             section.genres = Arc::new(vec![GenreEntry {

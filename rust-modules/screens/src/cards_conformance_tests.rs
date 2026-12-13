@@ -11,6 +11,9 @@ const EXPECTED: &str = include_str!("../../../ci/allow/cards-conformance.txt");
 /// shelves), Home and Detail's four shelves (Related is `detail_shelves`) are in scope; the rest are in [`PENDING`].
 fn table() -> Vec<(&'static str, Mount)> {
     vec![
+        ("livetv", super::livetv::cards_harness::mount as Mount),
+        ("livetv_recent", super::livetv::cards_harness::mount_recent as Mount),
+        ("livetv_channels", super::livetv::cards_harness::mount_channels as Mount),
         ("collection", super::collection::cards_harness::mount as Mount),
         ("person", super::person::cards_harness::mount as Mount),
         ("search", super::search::cards_harness::mount as Mount),
@@ -27,7 +30,7 @@ fn table() -> Vec<(&'static str, Mount)> {
 
 /// In-scope screens whose harness is not built yet; the registry test keeps the two lists whole.
 const PENDING: &[&str] = &[];
-const IN_SCOPE: &[&str] = &["collection", "person", "search", "library_grid", "library_shelves", "home", "detail_shelves", "detail_collection", "detail_extras", "detail_cast", "watchlist"];
+const IN_SCOPE: &[&str] = &["livetv", "livetv_recent", "livetv_channels", "collection", "person", "search", "library_grid", "library_shelves", "home", "detail_shelves", "detail_collection", "detail_extras", "detail_cast", "watchlist"];
 
 #[test]
 fn every_in_scope_card_screen_is_in_the_table_or_pending() {
@@ -69,6 +72,8 @@ fn cards_arriving_in_the_tick_of_a_focus_change_keep_the_view_in_place() {
     let _policy = crate::registry::captions::PolicyPin::default_setting();
     let mut bad = Vec::new();
     for (screen, mount) in table() {
+        // The Recent row holds five tiles at most (the handoff's), and this case mounts forty.
+        if screen == "livetv_recent" { continue; }
         let outcome = shifted_under_a_focus_change(mount);
         eprintln!("{screen:18} {outcome:?}");
         let must = ["search", "library_shelves", "library_grid"].contains(&screen);
@@ -90,7 +95,7 @@ fn cards_arriving_in_the_tick_of_a_focus_change_keep_the_view_in_place() {
 /// it. Without the pin the policy-reading harnesses move by the 32 px between the bands.
 #[test]
 fn every_card_harness_follows_the_pin_not_the_live_setting() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+    use plx_plex::plex::session::{UnderPosters, UnderPostersLadder};
     use plx_ui::screen::By;
     /// Puts the live cell back on its default, a panic included.
     struct Live;
@@ -112,7 +117,7 @@ fn every_card_harness_follows_the_pin_not_the_live_setting() {
         h.tick(1);
         h.drawn_rect(cards[7.min(cards.len() - 1)], 1.0).map(|rect| rect.y)
     };
-    let two_lines = UnderPosters { title: true, details: UnderPostersDetails::Genre, sort_value: false };
+    let two_lines = UnderPosters { title: true, details: UnderPostersLadder::Genre.movie_parts(), show_details: UnderPostersLadder::Genre.show_parts(), sort_value: false };
     let mut moved = Vec::new();
     for (screen, mount) in table() {
         let (default, held) = (lower_card_y(UnderPosters::DEFAULT, mount), lower_card_y(two_lines, mount));

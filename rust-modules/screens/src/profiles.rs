@@ -44,7 +44,8 @@
 //! **The digits are handled in `step`; no raw `key(sym)` function survives** (spec open question
 //! 2). A number key types straight into the PIN without moving the visual cursor (the remote's
 //! digit buttons carry the same 48-57 ASCII range in `sym`/`wcode` the legacy `digit_of` read, and
-//! that pure function is unchanged); OK on a keypad cell presses whatever cell the cursor is on,
+//! that pure function is unchanged and now lives in `plx_ui::consts` as `pin_digit`); OK on a keypad
+//! cell presses whatever cell the cursor is on,
 //! delivered as an ordinary `ScreenEvent::Activate` — the keys are `ElemKind::Bare`, so the engine
 //! fires that on the key-DOWN edge with no press arm at all, exactly as a `Card`/`Control` MUST
 //! NOT (see the next paragraph).
@@ -92,6 +93,7 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use plx_session::auth::{self, Phase};
+use plx_ui::a11y::{A11y, A11yPath, Role, Seg};
 use plx_ui::cards::AvatarRow;
 use plx_ui::frame::Budget;
 use plx_ui::geom;
@@ -153,8 +155,7 @@ const PAD_DOT: f32 = 18.0; // entry-dot diameter
 const PAD_DOT_GAP: f32 = (PAD_TITLE_GRID - PAD_DOT) * 0.5;
 /// The air between neighbouring PIN entry dots.
 const PIN_DOT_GAP: f32 = 34.0;
-const PIN_ERR_S: f32 = 1.4; // wrong-PIN red-flash duration (s)
-const PIN_ERR_HALF_S: f32 = 0.175; // …and one half-cycle of it, so the window is four full blinks
+use plx_ui::error_flash::{lit as pin_flash, FLASH_S as PIN_ERR_S};
 
 /// Keypad layout: 4 rows × 3 cols. `b'D'` = delete (bottom-right, where every phone dial pad puts
 /// it); `None` = the one empty, unfocusable cell. Ported verbatim from `ui/profiles.rs::KEYS`.
@@ -176,11 +177,13 @@ const FOOTER: u32 = 0x1000_0000;
 /// The roster read-out's *Back* — the primary of its control row, with *Sign out* (still
 /// [`FOOTER`]) beside it. Offered only while BACK from the read-out would resume a session.
 const READOUT_BACK: u32 = 0x1000_0001;
+/// The read-out's *Try again* — the primary, ahead of [`READOUT_BACK`].
+const READOUT_RETRY: u32 = 0x1000_0002;
 /// Keypad cell `(r, c)` is `PAD_BASE + r * PAD_COLS + c`.
 const PAD_BASE: u32 = 0x2000_0000;
 
 // The screen's carved namespaces must stay above the plain-index range `reconcile` clamps in.
-const _: () = assert!(FOOTER >= geom::NAMESPACE_FLOOR && READOUT_BACK > FOOTER && PAD_BASE > READOUT_BACK);
+const _: () = assert!(FOOTER >= geom::NAMESPACE_FLOOR && READOUT_BACK > FOOTER && READOUT_RETRY > READOUT_BACK && PAD_BASE > READOUT_RETRY);
 
 const ROSTER_GROUP: GroupId = GroupId(1);
 
@@ -193,6 +196,8 @@ const ROSTER_GROUP: GroupId = GroupId(1);
 enum Commit {
     /// The read-out's *Back*: exactly the BACK key's request.
     Back,
+    /// The read-out's *Try again*: raise the picker again, which asks for the roster again.
+    Retry,
     SignOut,
     Select(usize),
     Nothing,
@@ -213,50 +218,61 @@ fn commit_action(pad_open: bool, elem: Option<u32>, roster_n: usize) -> Commit {
         None => Commit::Nothing,
         Some(FOOTER) => Commit::SignOut,
         Some(READOUT_BACK) => Commit::Back,
+        Some(READOUT_RETRY) => Commit::Retry,
         Some(e) if (e as usize) < roster_n => Commit::Select(e as usize),
         Some(_) => Commit::Nothing,
     }
 }
 const FOOTER_GROUP: GroupId = GroupId(2);
 const PAD_GROUP: GroupId = GroupId(3);
-/// The roster read-out's control row — *Back* then *Sign out*, or *Sign out* alone — in place of
-/// the footer while the read-out is up.
+/// The roster read-out's control row — *Try again*, then *Back* (when BACK resumes something) and
+/// *Sign out* — in place of the footer while the read-out is up.
 const READOUT_GROUP: GroupId = GroupId(4);
 
 /// **The roster read-out, built once for both its uses** — the draw, and the geometry the focus
 /// engine and the pointer read ([`readout_rects`]) — so the pills and their stops are one
 /// expression (`screens::login::readout_overlay`'s rule). It fills the page, so it hangs from
 /// `StatusOverlay::FULL_ANCHOR_TOP` with the reason and the row stacked under it, like every other
-/// failed page read-out. `back` puts *Back* first and *Sign out* second; without it *Sign out* is
-/// the row's one control.
-fn readout_overlay(reason: &std::ffi::CStr, back: bool) -> StatusOverlay<'_> {
+/// failed page read-out. *Try again* leads (the one control that can change the outcome); `back`
+/// puts *Back* between it and *Sign out*, and without it the row is *Try again* then *Sign out*.
+/// `retry` is false for a dev-token session, whose Session refuses the switch outright
+/// ([`ProfilesScreen::readout_retry`]): a focused primary that does nothing is withheld, and the row
+/// is the one it was before *Try again* existed.
+fn readout_overlay(reason: &std::ffi::CStr, back: bool, retry: bool) -> StatusOverlay<'_> {
     // A profile switch failing is `IncidentKind::ProfileSwitch` by construction — this screen
     // never draws the read-out for any other cause — so the glyph is the fixed one that kind maps
     // to rather than a re-derivation through an `IncidentContext` this screen doesn't hold.
-    let o = StatusOverlay::new(Rect::FULL, plx_platform::i18n::msg::settings_profiles_failed_c(), StatusKind::Failed)
+    let o = StatusOverlay::new(Rect::FULL, plx_os::i18n::msg::settings_profiles_failed_c(), StatusKind::Failed)
         .page(plx_ui::icons::Icon::PeopleBadgeAlert)
         .reason(reason);
-    if back {
-        o.action(plx_platform::i18n::msg::settings_back_c()).secondary(Some(plx_platform::i18n::msg::settings_account_sign_out_c()))
-    } else {
-        o.action(plx_platform::i18n::msg::settings_account_sign_out_c())
+    let (retry_label, back_label, sign_out) = (
+        plx_os::i18n::msg::browse_action_retry_c(),
+        plx_os::i18n::msg::settings_back_c(),
+        plx_os::i18n::msg::settings_account_sign_out_c(),
+    );
+    match (retry, back) {
+        (true, true) => o.row(&[retry_label, back_label, sign_out]),
+        (true, false) => o.row(&[retry_label, sign_out]),
+        (false, true) => o.row(&[back_label, sign_out]),
+        (false, false) => o.row(&[sign_out]),
     }
 }
 
 /// The read-out row's elements in walk (and slot) order.
-fn readout_elems(back: bool) -> &'static [u32] {
-    if back {
-        &[READOUT_BACK, FOOTER]
-    } else {
-        &[FOOTER]
+fn readout_elems(back: bool, retry: bool) -> &'static [u32] {
+    match (retry, back) {
+        (true, true) => &[READOUT_RETRY, READOUT_BACK, FOOTER],
+        (true, false) => &[READOUT_RETRY, FOOTER],
+        (false, true) => &[READOUT_BACK, FOOTER],
+        (false, false) => &[FOOTER],
     }
 }
 
 /// Each read-out element's rect, by slot — the widget's own placement through `Measure`. The
 /// reason TEXT does not move the row (a `Failed` reason is a reserved two-line slot), so an empty
 /// one places it exactly where the draw does.
-fn readout_rects(measure: &dyn Measure, back: bool) -> [Option<Rect>; 2] {
-    readout_overlay(c"", back).action_frames_measured(measure)
+fn readout_rects(measure: &dyn Measure, back: bool, retry: bool) -> [Option<Rect>; plx_ui::widgets::STATUS_ROW_MAX] {
+    readout_overlay(c"", back, retry).row_frames_measured(measure)
 }
 
 fn pad_rc(elem: u32) -> Option<(usize, usize)> {
@@ -265,6 +281,31 @@ fn pad_rc(elem: u32) -> Option<(usize, usize)> {
 }
 fn pad_elem(r: usize, c: usize) -> u32 {
     PAD_BASE + (r * PAD_COLS + c) as u32
+}
+
+/// **The pad key `(r, c)`'s id**, relative to the screen: `pad.digit.<n>` for a digit key (the
+/// index is the digit it types) and `pad.delete` for the delete key. The hole has none.
+fn pad_a11y_path(r: usize, c: usize) -> Option<A11yPath> {
+    let pad = A11yPath::new().name("pad");
+    match KEYS[r][c]? {
+        b'D' => Some(pad.name("delete")),
+        digit => Some(pad.name("digit").index(usize::from(digit - b'0'))),
+    }
+}
+
+/// The inverse of [`pad_a11y_path`]: the cell's element for a pad key's path, `None` for any
+/// other path (a digit past 9, an extra segment, a name the pad does not have).
+fn pad_a11y_find(path: &A11yPath) -> Option<u32> {
+    let mut segs = path.segs();
+    let want = match (segs.next(), segs.next(), segs.next(), segs.next()) {
+        (Some(Seg::Name("pad")), Some(Seg::Name("delete")), None, _) => b'D',
+        (Some(Seg::Name("pad")), Some(Seg::Name("digit")), Some(Seg::Index(d)), None) if d <= 9 => b'0' + d as u8,
+        _ => return None,
+    };
+    (0..PAD_ROWS)
+        .flat_map(|r| (0..PAD_COLS).map(move |c| (r, c)))
+        .find(|&(r, c)| KEYS[r][c] == Some(want))
+        .map(|(r, c)| pad_elem(r, c))
 }
 
 /// The PIN keypad overlay state (open for a protected profile) — a field of the screen, not a
@@ -302,21 +343,6 @@ impl Pad {
     }
 }
 
-/// Which half of the wrong-PIN flash cycle the pad is in — `None` once the flash is over, `Some(true)`
-/// on a lit half. Pure, ported verbatim from `ui/profiles.rs`: phased off ELAPSED time (not the
-/// remainder) so a rejected PIN is red on the very frame it is rejected, at any duration.
-fn pin_flash(error_s: f32) -> Option<bool> {
-    (error_s > 0.0).then(|| (((PIN_ERR_S - error_s) / PIN_ERR_HALF_S) as i32) % 2 == 0)
-}
-
-/// Remote number key → keypad digit, ported verbatim: SDL gives a printable key its ASCII sym and
-/// the webOS remote's number buttons carry the same 48-57 ('0'-'9') range in `wcode`.
-fn digit_of(sym: u32, wcode: u32) -> Option<u8> {
-    [sym, wcode]
-        .into_iter()
-        .find(|v| (48..=57).contains(v))
-        .map(|v| v as u8)
-}
 
 /// Avatar-row geometry: (first tile's left x before scroll, per-tile stride). Centred when the
 /// roster fits, else left-aligned so `CardRow` can scroll it. No `Measure` needed — every input is
@@ -334,7 +360,7 @@ fn row_geom(n: usize) -> (f32, f32) {
 /// `text::text_width(..., 1)` — `Measure::width` takes a real bold flag, unlike `cap_h`/`line_h`
 /// below, so this one needs no approximation at all.
 fn footer_rect(measure: &dyn Measure) -> Rect {
-    let tw = measure.width(plx_platform::i18n::msg::settings_account_sign_out_c(), theme::size::BODY, true);
+    let tw = measure.width(plx_os::i18n::msg::settings_account_sign_out_c(), theme::size::BODY, true);
     let w = tw + 76.0;
     Rect::new((SCR_W as f32 - w) * 0.5, FOOTER_Y, w, FOOTER_H)
 }
@@ -697,9 +723,10 @@ pub struct ProfilesScreen {
     /// Its margin is this frame's centring offset (`row_geom`'s `start_x`), refreshed every
     /// `tick` and at construction.
     row: AvatarRow,
-    /// The controls' focus pop — slot 0 the footer (or the read-out's primary), slot 1 the
-    /// read-out's secondary — owned rather than `ui/profiles.rs`'s `static mut FOOTER_POP`.
-    footer_pop: CtlPop<2>,
+    /// The controls' focus pop — slot 0 the footer (or the read-out's primary), slots 1 and 2 the
+    /// read-out's second and third control (*Try again*, *Back*, *Sign out* in row order, or the
+    /// shorter row [`readout_elems`] answers) — owned rather than `ui/profiles.rs`'s `static mut FOOTER_POP`.
+    footer_pop: CtlPop<3>,
     /// Free-running rotation clock for the spinner (empty roster, PIN verification, a profile
     /// switch in flight), in ms — cached each tick from [`spin_phase`](Self::spin_phase)'s
     /// `advance`. Render-only, never hashed.
@@ -716,6 +743,12 @@ pub struct ProfilesScreen {
     /// The Session's [`readout_back_resumes`](auth::owner::SessionSnapshot::readout_back_resumes):
     /// whether the read-out's *Back* is offered at all.
     back_resumes: bool,
+    /// The Session's [`picker`](auth::owner::SessionSnapshot::picker): the kind the read-out's
+    /// *Try again* raises the picker as again.
+    picker: auth::Picker,
+    /// The Session's [`dev_session`](auth::owner::SessionSnapshot::dev_session): a dev-token
+    /// session, whose Session refuses *Try again*'s `StartSwitch`.
+    dev_session: bool,
     /// Focus has been seated on the read-out's row since it came up — cleared when it goes, so
     /// the next read-out seats again. The container's mount-time `Enter` ran against whatever
     /// `groups()` answered THEN; a read-out landing later has to ask for focus itself.
@@ -752,6 +785,8 @@ impl ProfilesScreen {
             phase: snapshot.phase,
             error: Arc::clone(&snapshot.error),
             back_resumes: snapshot.readout_back_resumes,
+            picker: snapshot.picker,
+            dev_session: snapshot.dev_session,
             readout_seated: false,
             // The mounter carries `DismissPinError` beside construction. The local first paint
             // must already be fresh while that command is still in the drain.
@@ -796,9 +831,9 @@ impl ProfilesScreen {
         self.users.iter().position(|u| !self.seated.is_empty() && *u.uuid == *self.seated)
     }
 
-    fn avatar_art(u: &auth::UserTile) -> Art<'_> {
+    fn avatar_art(u: &auth::UserTile, sid: plx_plex::plex::ServerId) -> Art<'_> {
         Art::Thumb {
-            sid: plx_plex::plex::current_server().raw(),
+            sid: sid.raw(),
             key: &u.thumb,
             res: (300, 300),
         }
@@ -842,22 +877,19 @@ impl ProfilesScreen {
     /// Advance the wrong-PIN flash by one frame, and invalidate on the phase FLIPS alone — the two
     /// halves `ui/CLAUDE.md` demands of anything that animates from a CLOCK rather than a spring
     /// (`Xfade::tick`/`Spinner::draw`'s own standing hazard). Ported from `ui/profiles.rs`'s
-    /// `step_pin_flash`, `plx_machine::idle::invalidate()` replaced by `Effects::invalidate` — this screen
+    /// `step_pin_flash`, `plx_machine::motion::report::invalidate()` replaced by `Effects::invalidate` — this screen
     /// has no `plx_machine::idle` gate to report to; the dispatcher's own `Present` is fed exclusively
     /// through `Effects`/`fx.note`.
     fn step_pin_flash<H: AppLike>(pad: &mut Pad, dt: f32, fx: &mut Effects<'_, H>) {
-        if pad.error_s <= 0.0 {
-            return;
-        }
-        let was = pin_flash(pad.error_s);
-        pad.error_s = (pad.error_s - dt).max(0.0);
-        if pin_flash(pad.error_s) != was {
+        if plx_ui::error_flash::step(&mut pad.error_s, dt) {
             fx.invalidate(Provenance::Input);
         }
     }
 
     fn resync(&mut self, auth: auth::SessionRead<'_>) {
         let snapshot = auth.0;
+        self.picker = snapshot.picker;
+        self.dev_session = snapshot.dev_session;
         self.users = Arc::clone(&snapshot.users);
         self.seated = Arc::clone(&snapshot.seated);
         self.phase = snapshot.phase;
@@ -881,12 +913,19 @@ impl ProfilesScreen {
         auth::owner::is_roster_readout(self.phase, &self.users, &self.error)
     }
 
-    /// **The read-out leads with *Back***, whose OK is the BACK key — the way out it used to leave
-    /// unsaid, with *Sign out* its only visible (and destructive) control. Offered only when the
+    /// **The read-out offers *Back***, whose OK is the BACK key, between *Try again* and *Sign out*
+    /// (the destructive one it used to be alone with). Offered only when the
     /// Session says BACK resumes something inside the app; otherwise the key hands the screen to
     /// the television, and a *Back* pill claiming to stay would be the lie.
     fn readout_back(&self) -> bool {
         self.roster_readout() && self.back_resumes
+    }
+
+    /// **Is *Try again* offered?** Not in a dev-token session: it has no account to list a roster
+    /// with, so the Session answers the `StartSwitch` by raising this same read-out again, and a
+    /// focused primary that changes nothing is the dead end this control exists to remove.
+    fn readout_retry(&self) -> bool {
+        !self.dev_session
     }
 
     /// The read-out row's position of `elem`, while the read-out is up.
@@ -894,7 +933,7 @@ impl ProfilesScreen {
         if !self.roster_readout() {
             return None;
         }
-        readout_elems(self.back_resumes).iter().position(|e| *e == elem)
+        readout_elems(self.back_resumes, self.readout_retry()).iter().position(|e| *e == elem)
     }
 
     fn tick<H: AuthLike>(&mut self, t: Tick, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
@@ -920,7 +959,7 @@ impl ProfilesScreen {
         // The read-out just came up: seat focus on its primary (see `readout_seated`).
         let readout = self.roster_readout() && !self.pad.open;
         if readout && !self.readout_seated {
-            let first = readout_elems(self.back_resumes)[0];
+            let first = readout_elems(self.back_resumes, self.readout_retry())[0];
             let me = fx.from();
             fx.push(Fx::Deliver(
                 me,
@@ -1065,8 +1104,10 @@ impl ProfilesScreen {
         let target = self.pad.target as u32;
         self.pad = Pad::new();
         self.pending_selection = None;
-        self.sync_pin_state();
+        // Clear the verdict BEFORE publishing: a closed pad must never be published beside a
+        // standing `pin_denied`.
         self.pin_denied = false;
+        self.sync_pin_state();
         if dismiss_pin_error {
             fx.push(Fx::App(AppFx::Session(auth::SessionCmd::DismissPinError)));
         }
@@ -1230,6 +1271,16 @@ impl ProfilesScreen {
         self.sync_pin_state();
     }
 
+    /// **The read-out's *Try again***: raise the same picker again — `StartSwitch` is what Change
+    /// profile, the boot gate and the stored-session boot all send, and from a read-out it
+    /// re-opens the picker as the kind it already is ([`SessionSnapshot::picker`](auth::owner::SessionSnapshot::picker),
+    /// so BACK keeps skipping exactly what it did) with its error cleared and a fresh roster
+    /// request out. The screen stays mounted and shows the spinner until that request ends in a
+    /// roster or in this read-out again.
+    fn request_roster_again<H: AppLike>(&mut self, fx: &mut Effects<'_, H>) {
+        fx.push(Fx::App(AppFx::Session(auth::SessionCmd::StartSwitch(self.picker))));
+    }
+
     fn draw_name(
         p: Painter,
         u: &auth::UserTile,
@@ -1268,7 +1319,7 @@ impl ProfilesScreen {
             .get(self.pad.target)
             .map(|u| u.title.as_str())
             .unwrap_or("");
-        if let Ok(t) = CString::new(plx_platform::i18n::msg::settings_profiles_pin(&name)) {
+        if let Ok(t) = CString::new(plx_os::i18n::msg::settings_profiles_pin(&name)) {
             p.text(
                 t.as_ptr(),
                 SCR_W as f32 * 0.5,
@@ -1295,7 +1346,7 @@ impl ProfilesScreen {
                 let i = span.i;
                 let filled = i < self.pad.entry.len();
                 let col = match flash {
-                    Some(lit) => theme::with_a(theme::DANGER, if lit { 1.0 } else { 0.16 }),
+                    Some(lit) => plx_ui::error_flash::danger(lit),
                     None => theme::with_a(theme::TEXT_PRIMARY, if filled { 1.0 } else { 0.28 }),
                 };
                 p.rect(
@@ -1397,7 +1448,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
         }
         if self.roster_readout() {
             // The read-out's row replaces the footer: *Sign out* moves onto it, beside *Back*.
-            let rects = readout_rects(cx.measure, self.back_resumes);
+            let rects = readout_rects(cx.measure, self.back_resumes, self.readout_retry());
             let extent = rects.iter().flatten().copied().reduce(|a, b| a.union(b));
             out.push(GroupSpec {
                 id: READOUT_GROUP,
@@ -1407,7 +1458,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
                 // nothing else is focusable while the read-out is up
                 edge: [EdgeRule::Stop; 4],
                 extent: extent.unwrap_or(Rect::FULL),
-                len: readout_elems(self.back_resumes).len(),
+                len: readout_elems(self.back_resumes, self.readout_retry()).len(),
                 elem: ElemKind::Control,
             });
             return;
@@ -1443,7 +1494,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
             return pad_neighbour(key.entry, key.elem, dir);
         }
         if let Some(at) = self.readout_slot(key.elem) {
-            let elems = readout_elems(self.back_resumes);
+            let elems = readout_elems(self.back_resumes, self.readout_retry());
             let next = match dir {
                 Dir::Left => at.checked_sub(1),
                 Dir::Right => Some(at + 1).filter(|&i| i < elems.len()),
@@ -1469,7 +1520,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
             return pad_place(cx.measure, *key);
         }
         if let Some(slot) = self.readout_slot(*key) {
-            let r = readout_rects(cx.measure, self.back_resumes)[slot]?;
+            let r = readout_rects(cx.measure, self.back_resumes, self.readout_retry())[slot]?;
             return Some(Placed {
                 rect: r,
                 rest_rect: r,
@@ -1503,7 +1554,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
             }
             return plx_machine::machine::FocusKey {
                 entry: self.entry,
-                elem: readout_elems(self.back_resumes)[0],
+                elem: readout_elems(self.back_resumes, self.readout_retry())[0],
             };
         }
         if want.elem == FOOTER {
@@ -1534,7 +1585,7 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
         if g == READOUT_GROUP {
             return plx_machine::machine::FocusKey {
                 entry: self.entry,
-                elem: readout_elems(self.back_resumes)[0],
+                elem: readout_elems(self.back_resumes, self.readout_retry())[0],
             };
         }
         if g == FOOTER_GROUP {
@@ -1545,6 +1596,73 @@ impl<H: AppLike> Focusable<H> for ProfilesView<'_> {
         }
         let n = self.n;
         Focusable::<H>::seat(&self.shelf(n), g, from, cx)
+    }
+    /// **The ids** (relative; the host qualifies them with `profiles`), by the group the view
+    /// answers for now: the roster is `roster.<the shelf's id>` (the shared `geom::Shelf` names
+    /// each tile; the screen only prefixes the collection and labels the tile with its profile's
+    /// name), the footer and the read-out's *Sign out* are `sign_out`, the read-out's *Back* is
+    /// `back`, its *Try again* is `retry`, and the keypad is `pad.digit.<n>` / `pad.delete`. A key whose group the view is not
+    /// answering for (the roster under the pad, a pad key with the pad shut) has no id.
+    fn a11y(&self, key: &u32, cx: &Cx<'_, H>) -> Option<A11y<'_>> {
+        let group = Focusable::<H>::group_of(self, key, cx)?;
+        if group == PAD_GROUP {
+            let (r, c) = pad_rc(*key)?;
+            return Some(A11y::new(pad_a11y_path(r, c)?, Role::Button));
+        }
+        if group == READOUT_GROUP || group == FOOTER_GROUP {
+            let (name, label) = match *key {
+                READOUT_RETRY => ("retry", plx_os::i18n::msg::browse_action_retry_c()),
+                READOUT_BACK => ("back", plx_os::i18n::msg::settings_back_c()),
+                _ => ("sign_out", plx_os::i18n::msg::settings_account_sign_out_c()),
+            };
+            let a = A11y::new(A11yPath::new().name(name), Role::Button);
+            return Some(match label.to_str() {
+                Ok(text) => a.with_label(text),
+                Err(_) => a,
+            });
+        }
+        let n = self.n;
+        let A11y { path, role, label, subject, loaded } =
+            Focusable::<H>::a11y(&self.shelf(n), key, cx)?.into_owned();
+        let name = self.users.get(*key as usize).map(|u| Cow::Borrowed(u.title.as_str()));
+        let label: Option<Cow<'_, str>> = name.or(label);
+        Some(A11y { path: A11yPath::new().name("roster").join(&path), role, label, subject, loaded })
+    }
+    fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, H>, out: &mut Vec<u32>) {
+        // The same three cases `groups` answers: the pad alone, the read-out alone, or the roster
+        // (when there is one) over the footer.
+        if self.pad.open {
+            if g == PAD_GROUP {
+                for r in 0..PAD_ROWS {
+                    for c in 0..PAD_COLS {
+                        if KEYS[r][c].is_some() {
+                            out.push(pad_elem(r, c));
+                        }
+                    }
+                }
+            }
+        } else if self.roster_readout() {
+            if g == READOUT_GROUP {
+                out.extend_from_slice(readout_elems(self.back_resumes, self.readout_retry()));
+            }
+        } else if g == FOOTER_GROUP {
+            out.push(FOOTER);
+        } else if g == ROSTER_GROUP && self.n > 0 {
+            Focusable::<H>::a11y_elems(&self.shelf(self.n), g, cx, out);
+        }
+    }
+    fn a11y_find(&self, path: &A11yPath, cx: &Cx<'_, H>) -> Option<u32> {
+        let elem = match path.segs().next()? {
+            Seg::Name("pad") => pad_a11y_find(path)?,
+            Seg::Name("sign_out") if path.len() == 1 => FOOTER,
+            Seg::Name("retry") if path.len() == 1 => READOUT_RETRY,
+            Seg::Name("back") if path.len() == 1 => READOUT_BACK,
+            Seg::Name("roster") => Focusable::<H>::a11y_find(&self.shelf(self.n), &path.tail(1), cx)?,
+            _ => return None,
+        };
+        // The element must be one the view answers for now (the pad shut, no read-out, or the
+        // roster hidden under the pad, has no such id).
+        Focusable::<H>::group_of(self, &elem, cx).map(|_| elem)
     }
 }
 
@@ -1580,6 +1698,17 @@ impl<H: AppLike> Focusable<H> for ProfilesScreen {
         cx: &Cx<'_, H>,
     ) -> plx_machine::machine::FocusKey<u32> {
         Focusable::<H>::seat(&self.focus_view(), group, from, cx)
+    }
+    // The view is a temporary built for this query, so the projection is handed back owning its
+    // text (the shape `focusable_via_view!` gives).
+    fn a11y(&self, key: &u32, cx: &Cx<'_, H>) -> Option<A11y<'_>> {
+        Focusable::<H>::a11y(&self.focus_view(), key, cx).map(A11y::into_owned)
+    }
+    fn a11y_elems(&self, g: GroupId, cx: &Cx<'_, H>, out: &mut Vec<u32>) {
+        Focusable::<H>::a11y_elems(&self.focus_view(), g, cx, out)
+    }
+    fn a11y_find(&self, path: &A11yPath, cx: &Cx<'_, H>) -> Option<u32> {
+        Focusable::<H>::a11y_find(&self.focus_view(), path, cx)
     }
 }
 
@@ -1626,6 +1755,7 @@ impl<H: AuthLike> Machine<H> for ProfilesScreen {
                 match commit_action(self.pad.open, elem, roster_n) {
                     // the same request the BACK key's arm below makes — one door, two ways in
                     Commit::Back => self.request_root_back(fx),
+                    Commit::Retry => self.request_roster_again(fx),
                     Commit::SignOut => {
                         fx.push(Fx::App(AppFx::Session(auth::SessionCmd::SignOut)));
                     }
@@ -1668,7 +1798,7 @@ impl<H: AuthLike> Machine<H> for ProfilesScreen {
                         // own `pad_key`
                         return Handled::Yes;
                     }
-                    if let Some(d) = digit_of(*sym, *wcode) {
+                    if let Some(d) = plx_ui::consts::pin_digit(*sym, *wcode) {
                         self.press(d, fx);
                         return Handled::Yes;
                     }
@@ -1736,7 +1866,7 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
         let readout = self.roster_readout();
         // The read-out's verdict owns the page; "Who's watching?" over nobody would be a question
         // the screen has just said it cannot ask.
-        if let Some(t) = (!readout).then(|| CString::new(plx_platform::i18n::msg::settings_profiles_title()).ok()).flatten() {
+        if let Some(t) = (!readout).then(|| CString::new(plx_os::i18n::msg::settings_profiles_title()).ok()).flatten() {
             p.text(
                 t.as_ptr(),
                 SCR_W as f32 * 0.5,
@@ -1771,7 +1901,7 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
                 focused_i = Some(i);
                 continue; // draw the focused tile last (ring over neighbours)
             }
-            let rect = self.row.draw(p, i, base, Self::avatar_art(u), false, f.measure);
+            let rect = self.row.draw(p, i, base, Self::avatar_art(u, H::screen_inputs(f.cx).current_server), false, f.measure, &f.press, &plx_machine::machine::FocusKey { entry: self.entry, elem: i as u32 });
             Self::draw_name(p, u, cx_, false, f.measure);
             f.stop(
                 p,
@@ -1799,7 +1929,7 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
             );
             Self::draw_name(p, u, cx_, true, f.measure);
             // the click dip folds into the focused avatar's pop (1.0 when idle)
-            let rect = self.row.draw(p, i, base, Self::avatar_art(u), true, f.measure);
+            let rect = self.row.draw(p, i, base, Self::avatar_art(u, H::screen_inputs(f.cx).current_server), true, f.measure, &f.press, &plx_machine::machine::FocusKey { entry: self.entry, elem: i as u32 });
             f.stop(
                 p,
                 Stop {
@@ -1835,16 +1965,17 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
         if readout {
             // Nobody to offer and nothing left to wait for: the shared failed read-out — the same
             // widget, placement and neutral ink as the sign-in screen's (never red) — with its
-            // controls on its own row: *Back* (what the BACK key does, focused) and *Sign out*
-            // beside it, or *Sign out* alone when BACK would leave the app (`readout_back`).
+            // controls on its own row: *Try again* (focused: the one that can change the outcome),
+            // *Back* (what the BACK key does) and *Sign out*, or no *Back* when BACK would leave
+            // the app (`readout_back`).
             let reason = CString::new(self.error.as_ref()).unwrap_or_default();
-            let press = f.press.scale;
-            let overlay = readout_overlay(&reason, self.back_resumes)
+            let press = f.press;
+            let overlay = readout_overlay(&reason, self.back_resumes, self.readout_retry())
                 .focus(cur.and_then(|e| self.readout_slot(e)))
-                .scales([0, 1].map(|i| self.footer_pop.scale_with(i, press)));
+                .scales([0, 1, 2].map(|i| self.footer_pop.scale_with(i, press)));
             overlay.draw_measured(&Env::inert(), p, f.measure);
-            let frames = overlay.action_frames_measured(f.measure);
-            for (elem, rect) in readout_elems(self.back_resumes).iter().zip(frames) {
+            let frames = overlay.row_frames_measured(f.measure);
+            for (elem, rect) in readout_elems(self.back_resumes, self.readout_retry()).iter().zip(frames) {
                 if let Some(rect) = rect {
                     stop(f, *elem, rect);
                 }
@@ -1853,9 +1984,9 @@ impl<H: AuthLike> Screen<H> for ProfilesScreen {
             // "Sign out" — the picker is the only surface a user who doesn't recognise these
             // profiles ever sees, so it must offer a way out of the account.
             let footer_r = footer_rect(f.measure);
-            Button::new(plx_platform::i18n::msg::settings_account_sign_out_c().as_ptr(), theme::size::BODY, footer_r)
+            Button::new(plx_os::i18n::msg::settings_account_sign_out_c().as_ptr(), theme::size::BODY, footer_r)
                 .focused(footer_focused)
-                .scale(self.footer_pop.scale(0))
+                .scale(self.footer_pop.scale(0, f.press))
                 .palette(self.ground.palette())
                 .draw(&Env::inert(), p);
             stop(f, FOOTER, footer_r);
@@ -1924,7 +2055,7 @@ mod test_support;
 
 #[cfg(test)]
 #[path = "profiles_selection_tests.rs"]
-mod selection_tests;
+pub(crate) mod selection_tests;
 
 #[cfg(test)]
 #[path = "profiles_session_tests.rs"]
@@ -1937,3 +2068,21 @@ mod pin_tests;
 #[cfg(test)]
 #[path = "profiles_pad_geometry_tests.rs"]
 mod pad_geometry_tests;
+
+#[cfg(test)]
+mod retained_input_tests {
+    use super::*;
+    #[test]
+    fn avatars_use_the_supplied_server_even_without_a_client() {
+        let user = auth::UserTile { thumb: "avatar".into(), ..Default::default() };
+        let server = plx_plex::plex::ServerId::from_raw(71);
+        match ProfilesScreen::avatar_art(&user, server) {
+            Art::Thumb { sid, key, res } => {
+                assert_eq!(sid, server.raw());
+                assert_eq!(key, "avatar");
+                assert_eq!(res, (300, 300));
+            }
+            _ => panic!("a profile avatar uses its retained server"),
+        }
+    }
+}

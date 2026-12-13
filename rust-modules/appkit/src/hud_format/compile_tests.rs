@@ -3,7 +3,7 @@
 //! The headline is `compiled_classic_matches_the_hand_written_layout`: the shipped classic package,
 //! compiled, reports the SAME rects as the hand-written layout (`classic::geometry`, since deleted) reported, field for field and
 //! to the exact `f32`, in every compact slot, for a movie and an episode, with and without chapters, in
-//! every shipped language and under both measurers (`FixtureMeasure`, whose advances are arithmetic, and
+//! the eleven historical languages and under both measurers (`FixtureMeasure`, whose advances are arithmetic, and
 //! `ShippedMeasure`, the real fonts' advances, which is headless here). A mismatch means the compiler or
 //! the fixture is wrong, never the frozen numbers. (The deleted layout's numbers are pinned as literals:
 //! see `frozen_classic_geometry`.) Then every fixture compiles in every state
@@ -14,7 +14,7 @@ use plx_base::fontcov::advances::ShippedMeasure;
 use plx_data::metadata::{Marker, MarkerKind};
 use plx_machine::machine::Measure;
 use plx_media::player::text_style::HudBand;
-use plx_platform::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
+use plx_os::i18n::{language_on_this_thread_for_test, msg, Preference, SHIPPED};
 use plx_ui::consts::{MARGIN_X, SCR_H, SCR_W};
 use plx_ui::fixture::FixtureMeasure;
 use plx_ui::{theme, Rect};
@@ -47,7 +47,7 @@ fn labels() -> AppLabels {
         tab_info: msg::widgets_player_info().to_owned(),
         tab_chapters: msg::widgets_player_chapters().to_owned(),
         next_episode: msg::widgets_next_episode().to_owned(),
-        next_seconds: AppLabels::in_language(plx_platform::i18n::current()).next_seconds,
+        next_seconds: AppLabels::in_language(plx_os::i18n::current()).next_seconds,
         watch_credits: msg::widgets_next_credits().to_owned(),
         skip_intro: msg::widgets_skip_intro().to_owned(),
         watch_intro: msg::widgets_watch_intro().to_owned(),
@@ -55,7 +55,7 @@ fn labels() -> AppLabels {
         from_beginning: msg::widgets_info_from_beginning().to_owned(),
         go_to_show: msg::widgets_info_go_show().to_owned(),
         go_to_movie: msg::widgets_info_go_movie().to_owned(),
-        commands: AppLabels::in_language(plx_platform::i18n::current()).commands,
+        commands: AppLabels::in_language(plx_os::i18n::current()).commands,
     }
 }
 
@@ -67,7 +67,7 @@ fn marker(kind: MarkerKind, final_seg: bool) -> Marker {
     Marker { kind, start_ms: 1_000, end_ms: 2_000, final_seg }
 }
 
-const PAIR: Controls = Controls { previous: true, next: true, restart: false };
+const PAIR: Controls = Controls { previous: true, next: true };
 
 /// Every field of two geometries that differ, as text; empty when they are equal.
 fn diff(got: &HudGeometry, want: &HudGeometry) -> Vec<String> {
@@ -103,6 +103,17 @@ fn diff(got: &HudGeometry, want: &HudGeometry) -> Vec<String> {
 /// are the same in every case are literals in [`frozen_base`].
 const FROZEN_CLASSIC_GEOMETRY: &str = include_str!("fixtures/classic-geometry.golden.tsv");
 
+fn frozen_golden_languages() -> Vec<Preference> {
+    SHIPPED
+        .iter()
+        .copied()
+        .filter(|language| {
+            let prefix = format!("{language:?}/");
+            FROZEN_CLASSIC_GEOMETRY.lines().any(|line| line.starts_with(&prefix))
+        })
+        .collect()
+}
+
 /// The slot-independent facts of the hand-written layout, the same in all 352 frozen cases.
 fn frozen_base() -> HudGeometry {
     HudGeometry {
@@ -114,7 +125,7 @@ fn frozen_base() -> HudGeometry {
         tab_row: Rect::new(96.0, 949.0, 0.0, 64.0),
         title: Rect::new(96.0, 768.0, 0.0, 0.0),
         tabs: [None; 2],
-        band: HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 200.0, rise: [0.0; 3] },
+        band: HudBand { ceil_y: 780.0, controls_top_y: 792.0, lift: 200.0, rise: [0.0; plx_plex::plex::session::SubtitlePosition::RUNGS] },
         open_height: 0.0,
     }
 }
@@ -144,9 +155,10 @@ fn frozen_classic_geometry(key: &str) -> HudGeometry {
 #[test]
 fn compiled_classic_matches_the_hand_written_layout() {
     let measures: [(&str, &dyn Measure); 2] = [("FixtureMeasure", &FM), ("ShippedMeasure", &ShippedMeasure)];
+    let frozen_languages = frozen_golden_languages();
     let mut mismatches = Vec::new();
     let mut compared = 0;
-    for language in SHIPPED {
+    for language in frozen_languages.iter().copied() {
         let _language = language_on_this_thread_for_test(language);
         for (measure_name, measure) in measures {
             let compiled = build(CLASSIC, measure);
@@ -173,9 +185,9 @@ fn compiled_classic_matches_the_hand_written_layout() {
             }
         }
     }
-    // 11 languages x 2 measurers x (movie, episode) x (without, with chapters) x (Discs, Up Next, Skip at
-    // each label): a count, so a loop that quietly compares less cannot pass.
-    assert_eq!(compared, SHIPPED.len() * 2 * 2 * 2 * 4, "the golden's comparisons");
+    // Every language represented in the frozen golden x 2 measurers x (movie, episode) x (without, with chapters)
+    // x (Discs, Up Next, Skip at each label): a count, so a loop that quietly compares less cannot pass.
+    assert_eq!(compared, frozen_languages.len() * 2 * 2 * 2 * 4, "the golden's comparisons");
     assert_eq!(FROZEN_CLASSIC_GEOMETRY.lines().count(), compared, "the frozen file holds one line per case");
     assert!(mismatches.is_empty(), "{} mismatches:\n{}", mismatches.len(), mismatches.join("\n"));
 }
@@ -225,9 +237,10 @@ fn compiled_classic_title_yields_to_the_skip_pill_actually_shown() {
         })
     };
     let measures: [(&str, &dyn Measure); 2] = [("FixtureMeasure", &FM), ("ShippedMeasure", &ShippedMeasure)];
+    let frozen_languages = frozen_golden_languages();
     let mut differing = 0;
     let mut compared = 0;
-    for language in SHIPPED {
+    for language in frozen_languages.iter().copied() {
         let _language = language_on_this_thread_for_test(language);
         for (measure_name, measure) in measures {
             let compiled = build(CLASSIC, measure);
@@ -245,7 +258,7 @@ fn compiled_classic_title_yields_to_the_skip_pill_actually_shown() {
             }
         }
     }
-    assert_eq!(compared, SHIPPED.len() * 2 * 2 * 2, "the comparisons");
+    assert_eq!(compared, frozen_languages.len() * 2 * 2 * 2, "the comparisons");
     assert_eq!(FROZEN_CLASSIC_TITLE_RIGHT.lines().count(), compared + 4, "the frozen file holds one line per case");
     assert!(differing > 0, "the two pills must differ somewhere, or this test pins nothing");
 }
@@ -1128,6 +1141,31 @@ fn the_playbars_clocks_stand_where_the_playbar_draws_them_as_wide_as_the_widest_
     }
 }
 
+#[test]
+fn an_installed_playbar_can_reserve_a_lane_for_the_end_time() {
+    let text = REFERENCE.replacen(r#""clock_size": "CAPTION""#,
+        r#""clock_size": "CAPTION", "end_time_width": 320"#, 1);
+    let old = super::fixtures::parse_for("reference", text.as_bytes());
+    assert!(old.findings.iter().any(|f| f.code == "HUD-E0107" && f.pointer.ends_with("/end_time_width")));
+    let compiled = build(&text, &FM);
+    let (track, clocks, _, _) = bar_of(compact(&compiled, Slot::Discs));
+    let lane = clocks.end_time.expect("declared lane");
+    assert_eq!(lane.rect, Rect::new(track.x + track.w - 320.0, clocks.remaining.y, 320.0, clocks.remaining.h));
+    let original = build(REFERENCE, &FM);
+    assert!(bar_of(compact(&original, Slot::Discs)).1.end_time.is_none());
+}
+
+/// **The finish-time capability is the declared lane**, which only HUD format 1.1 can name: the *Estimated
+/// end time* setting and the app's projection ask the compiled HUD, so a package that does not declare the lane
+/// is never offered a switch that does nothing.
+#[test]
+fn only_a_package_that_declares_the_end_time_lane_supports_the_end_time() {
+    let declared = REFERENCE.replacen(r#""clock_size": "CAPTION""#, r#""clock_size": "CAPTION", "end_time_width": 320"#, 1);
+    assert!(build(&declared, &FM).declares_end_time(), "the lane is declared");
+    assert!(!build(REFERENCE, &FM).declares_end_time(), "a playbar with no lane");
+    assert!(!Compiled::default().declares_end_time(), "no state at all");
+}
+
 /// **The bands are placed in `z` order, equal `z` in declared order.** `z_order` replaced a stable sort by key;
 /// every sequence of up to five bands over three `z` values (duplicates included) comes out the same.
 #[test]
@@ -1145,7 +1183,8 @@ fn bands_fill_in_z_order_and_equal_z_keep_their_declared_order() {
     assert_eq!(seen, 1 + 3 + 9 + 27 + 81 + 243);
 }
 
-/// Marker faces with equal rects share a layout; every distinct rect gets its own title exclusion.
+/// Marker faces with equal occupancy (the filled pill and the Watch button beside an Automatic one) share a
+/// layout; every distinct one gets its own title exclusion.
 #[test]
 fn a_skip_state_carries_a_credits_layout_exactly_when_its_pill_rects_differ() {
     let mut alt = 0;
@@ -1153,10 +1192,12 @@ fn a_skip_state_carries_a_credits_layout_exactly_when_its_pill_rects_differ() {
         let compiled = build(text, &FM);
         for state in compiled.states().iter().filter(|s| s.key.slot == Slot::Skip) {
             let rects = state.standin.skip.expect("a Skip state places the pill");
-            let unique = rects.iter().enumerate().filter(|(i, rect)| !rects[..*i].contains(rect)).count();
+            let faces = SkipKind::ALL.map(|kind| state.standin.face(kind));
+            let unique = faces.iter().enumerate().filter(|(i, face)| !faces[..*i].contains(face)).count();
             assert_eq!(state.skip_alt.len() + 1, unique, "{:?}", state.key);
             for kind in SkipKind::ALL {
-                assert_eq!(state.geometry(kind).items[0], Some(rects[kind as usize]));
+                let automatic = matches!(kind, SkipKind::WatchIntro | SkipKind::WatchCredits);
+                assert_eq!(state.geometry(kind).items[usize::from(automatic)], Some(rects[kind as usize]));
             }
             alt += state.skip_alt.len();
         }
@@ -1164,7 +1205,9 @@ fn a_skip_state_carries_a_credits_layout_exactly_when_its_pill_rects_differ() {
     assert!(alt > 0, "no Skip state differs between the two labels: the test saw nothing");
 }
 
-/// Watch labels reserve their own width without changing the Manual baseline.
+/// **The Automatic faces are the Up Next pair's arrangement** (one rule for both timed prompts): the unfilled
+/// Watch button is item 0 and sits left of the filled Skip, item 1, `PILL_GAP` apart on one baseline, and the
+/// Watch label's own width sizes the Watch button, not the filled one.
 #[test]
 fn watch_faces_use_their_own_hit_and_title_exclusion_geometry() {
     let mut labels = labels();
@@ -1173,20 +1216,33 @@ fn watch_faces_use_their_own_hit_and_title_exclusion_geometry() {
     let package = package(CLASSIC);
     let compiled = compile(&package, &FM, CompileCtx { labels });
     for state in compiled.states().iter().filter(|s| s.key.slot == Slot::Skip) {
-        let rects = state.standin.skip.unwrap();
-        assert!(rects[2].w > rects[0].w && rects[3].w > rects[1].w);
+        let (rects, watch) = (state.standin.skip.unwrap(), state.standin.watch.unwrap());
+        assert_eq!(rects[2], rects[0], "the filled Skip intro is the manual pill, whatever Watch reads");
+        assert_eq!(rects[3], rects[1]);
+        assert!(watch[3].w > watch[2].w, "the longer Watch label makes the wider Watch button");
+        assert!(watch[0].w == 0.0 && watch[1].w == 0.0, "the manual faces have no Watch button");
         for kind in SkipKind::ALL {
             let shown = state.skip_variant(kind);
             let rect = rects[kind as usize];
-            assert_eq!(state.geometry(kind).items[0], Some(rect));
+            let automatic = matches!(kind, SkipKind::WatchIntro | SkipKind::WatchCredits);
+            let items = state.geometry(kind).items;
+            assert_eq!(items[usize::from(automatic)], Some(rect));
+            let mut left = rect.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE).x;
+            if automatic {
+                let w = watch[kind as usize];
+                assert_eq!(items[0], Some(w));
+                assert!(w.x + w.w < rect.x, "Watch is left of the filled Skip, so LEFT reaches it");
+                assert_eq!((w.y, w.h), (rect.y, rect.h), "one baseline");
+                left = left.min(w.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE).x);
+            }
             for op in &shown.ops {
                 if let DrawOp::Text { bind, rect: title, .. } = op {
                     if bind == "title.main" {
-                        assert!(title.x + title.w <= rect.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE).x);
+                        assert!(title.x + title.w <= left, "{kind:?}: the title stops short of the first button");
                     }
                 }
             }
-            assert!(shown.ops.iter().any(|op| matches!(op, DrawOp::SkipPill { rects: painted } if painted[kind as usize] == rect)));
+            assert!(shown.ops.iter().any(|op| matches!(op, DrawOp::SkipPill { rects: painted, .. } if painted[kind as usize] == rect)));
         }
     }
 }

@@ -7,7 +7,7 @@
 //! (`svg`, which calls into `src/svg.c`), and the GPU instruments: the async timer queries
 //! (`gpu_timer`), the Mali counter reader (`hwcnt`) and the per-draw-class overdraw ledger
 //! (`overdraw`, which lived in `ui` until the split). It is the `gfx` layer of
-//! `ci/module-layers.ini`: it uses `base` and `machine` (and may use `platform`, which nothing
+//! `ci/module-layers.ini`: it uses `base` and `machine` (and may use `os`, which nothing
 //! here names today).
 //!
 //! The crate declares the `extern "C"` blocks (GLES2, EGL, SDL2_ttf, nanosvg) and one `dynlib!`
@@ -24,6 +24,7 @@
 
 pub mod dump; // dump mode's gfx half: prewarm drains to empty, GPU readiness forced (default off)
 pub mod egl; // boot-time EGL capability probe (extensions, swap behaviour, buffer age) — diagnostic only
+mod gl_boundary; // the GL imports, with an inert host-test half: no host test has a GL context (see its //!)
 pub mod gfx;
 #[cfg(feature = "devtriggers")]
 pub mod gpu_timer; // async EXT_disjoint_timer_query timing; no glFinish on the timing path
@@ -35,3 +36,4 @@ pub mod svg; // runtime SVG rasterizer FFI (src/svg.c / nanosvg) — vector icon
 pub mod text;
 // Arabic and Hebrew: FriBidi + HarfBuzz runs through the bundled libass-plx's UI text facade
 mod rtl;
+pub mod caption_run; // a caption line in an arbitrary face (the subtitle style page's font preview)

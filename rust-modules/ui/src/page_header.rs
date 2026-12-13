@@ -1,5 +1,5 @@
 //! **PageHeader** — the one row of plain-text controls a library page wears under the top bar:
-//! the library names on the left (with a "+N" for the ones that do not fit) or a breadcrumb
+//! the library names on the left (the ones that do not fit fold behind a trailing ⋯, `more_item`) or a breadcrumb
 //! ("Films › Collections"), and the page's own controls on the right ("Collections · 12",
 //! "Recommended", "≡ Date added ⌄"; the Library's own cluster is the board's: "Collections
 //! · 24 ›  Recommended ›  |  ≡ Date added ⌄", places with a chevron ([`HeaderItem::place`]), a
@@ -44,6 +44,7 @@ use std::ffi::CString;
 
 use plx_machine::machine::{EntryId, FocusKey, GroupId, Measure};
 
+use super::a11y::{A11y, A11yPath, Role};
 use super::breadcrumb::{self, Crumb};
 use super::hstack::{Align, Flow, HStack, Item};
 use super::page_regions::row_neighbour;
@@ -52,6 +53,12 @@ use super::widgets::{focus_pill_popped, paint_inked, CtlPop, PillInk, SelMark, T
 use super::xfade::Xfade;
 use super::{icons::{self, Icon}, theme, Painter, Rect, Spring};
 
+/// **The flat fill of a header control that is focused** — the pill [`PageHeader::draw_opener`]
+/// paints under the control a menu opened from (and the focus capsule the row draws is the same
+/// accent). The menus those controls open pass it to `Popover::opener_fill` so the close's
+/// re-forming blob whitens toward exactly this colour, and the pill the lift then paints is the
+/// one the blob already wears.
+pub const OPENER_FILL: [f32; 4] = crate::ACCENT;
 /// Left text edge of the first library name.
 pub const TEXT_X0: f32 = 96.0;
 /// Right text edge of the last right-cluster item.
@@ -137,6 +144,11 @@ pub struct HeaderItem {
     /// item's text); the row keeps its one [`GAP`] between the divider's two neighbours and the
     /// divider adds its own width and two [`DIVIDER_MARGIN`]s to it.
     pub divider: bool,
+    /// **The control's accessibility name** (`sort`, `collections`): one lowercase word
+    /// (`[a-z][a-z0-9_]*`, unique in its row) a UI test reaches the control by, `<page>.header.sort`.
+    /// `None` leaves the control to its position (`header.right.<n>`, `header.left.<n>`), which moves
+    /// when a read-out comes or goes; a library name is runtime text and keeps its position.
+    pub a11y: Option<&'static str>,
 }
 
 impl HeaderItem {
@@ -152,7 +164,7 @@ impl HeaderItem {
     pub fn sort_control(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             label: name.into(), value: Some(value.into()), glyph: Some(Icon::Sort), value_only: true,
-            fold_glyph: true, fold_quiet: true, focusable: true, ..Default::default()
+            fold_glyph: true, fold_quiet: true, focusable: true, a11y: Some("sort"), ..Default::default()
         }
     }
 }
@@ -331,6 +343,180 @@ pub fn cluster_width(items: &[HeaderItem], measure: &dyn Measure) -> f32 {
     HStack::new(&cluster_items(items, measure), GAP, Align::Leading(0.0)).budget_w()
 }
 
+/// A plain focusable pill: the one builder of a row's name items (a library name, a sibling page),
+/// so the Library's header and any other row of names (Settings' Library order preview) build the
+/// same item.
+pub fn item(label: impl Into<String>) -> HeaderItem {
+    HeaderItem { label: label.into(), focusable: true, ..Default::default() }
+}
+
+/// **The ⋯ item that opens the libraries menu** at the end of a row of names: the More glyph alone
+/// (its label is its name, never drawn), named `libraries` for the accessibility ids.
+pub fn more_item() -> HeaderItem {
+    HeaderItem {
+        glyph: Some(Icon::More), value_only: true, a11y: Some("libraries"),
+        ..item(plx_os::i18n::msg::browse_library_libraries())
+    }
+}
+
+/// The width the names `picks` (then, with `more_w`, the options after them) stand in, one [`GAP`]
+/// apart: [`HStack::width`]. [`PageHeader::layout`] places the names with the same stack and the
+/// same gap, so what is packed here and where the names stand share the gap rule (not one
+/// construction: this takes measured widths, the layout takes spec items).
+fn names_w(widths: &[f32], picks: &[usize], more_w: Option<f32>) -> f32 {
+    let names: Vec<Item> = picks.iter().map(|&i| widths[i]).chain(more_w).map(Item::new).collect();
+    HStack::new(&names, GAP, Align::Leading(0.0)).width()
+}
+
+/// Which of `n` names show when the row cannot hold them all (`budget` is text edge to text edge
+/// for names plus options). Keep a stable prefix of favorites, reserving room for the options
+/// action. Choosing another library never reorders these shortcuts.
+pub fn pack_names(widths: &[f32], _selected: usize, budget: f32, more_w: f32, cap: usize) -> Vec<usize> {
+    let mut picks = Vec::new();
+    for i in 0..widths.len().min(cap) {
+        let mut next = picks.clone();
+        next.push(i);
+        if names_w(widths, &next, Some(more_w)) > budget { break; }
+        picks = next;
+    }
+    picks
+}
+
+/// How a row of names packs: which names show, what each reads, and the room the visiting name has.
+pub struct NamesPlan {
+    /// Every name, fitted to its slot ([`Self::picks`] index into it).
+    pub labels: Vec<String>,
+    /// The names that show, in order (a stable prefix, [`pack_names`]).
+    pub picks: Vec<usize>,
+    /// The ⋯ item that follows them ([`more_item`]).
+    pub more: HeaderItem,
+    /// The width left for the visiting name when the current one is not among `picks`.
+    pub current_room: f32,
+}
+
+/// **The ONE packing of a row of names**, shared by the Library's header and anything that must
+/// show what that header would do: `budget` is [`HeaderLayout::left_budget`]; `visit_slot` reserves
+/// a slot for a current name that is not a shortcut (so a visit never shifts the shortcuts);
+/// `labels_at(room)` reads every name fitted to `room` (an owner credit is atomic, which only the
+/// caller knows); `cap` is the most names ever shown.
+pub fn plan_names(budget: f32, visit_slot: bool, cap: usize, measure: &dyn Measure, labels_at: impl FnOnce(f32) -> Vec<String>) -> NamesPlan {
+    let more = more_item();
+    let more_w = cluster_width(&[more.clone()], measure);
+    // Reserve a current-name slot whenever the roster can require one, whether or not it is in use,
+    // so a visit never shifts or displaces the shortcuts. Shared measurement/elision bounds every label.
+    let slots = if visit_slot { 3.0 } else { 2.0 };
+    let name_budget = ((budget - more_w - slots * GAP) / slots).max(0.0);
+    let labels = labels_at(name_budget);
+    let widths: Vec<f32> = labels.iter().map(|label| cluster_width(&[item(label.as_str())], measure)).collect();
+    let reserve = if visit_slot { name_budget + GAP } else { 0.0 };
+    let picks = pack_names(&widths, 0, budget - reserve, more_w, cap);
+    let current_room = (budget - names_w(&widths, &picks, Some(more_w)) - GAP).max(0.0);
+    NamesPlan { labels, picks, more, current_room }
+}
+
+/// **How the ⋯ stands in a names row.** The Library header's ⋯ is also the way to its library
+/// options, so it is always there; a picture of that header (Settings' Library order preview) draws
+/// it only when it holds folded names. Both pack the names against the SAME reserved room for it
+/// ([`plan_names`]), so the picture folds exactly where the header does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoreOpener {
+    /// The row always ends its shortcuts with the ⋯ (the Library header).
+    Always,
+    /// The ⋯ is drawn only when a name is folded behind it ([`NamesRow::overflowed`]).
+    WhenFolded,
+}
+
+/// What one slot of a laid-out names row holds: a name (by its handle) or the ⋯ item.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NameSlot<K> {
+    Pill(K),
+    More,
+}
+
+/// A names row laid out as the Library header would lay it: see [`names_row`].
+pub struct NamesRow<K> {
+    pub page: PageHeader,
+    pub layout: HeaderLayout,
+    /// The left slots in layout order, one per `page.spec().left` item (`Slot::Left(i)` is
+    /// `slots[i]`): the shortcuts that fit, the ⋯ ([`MoreOpener`]), then the visiting name when the
+    /// current one is not a shortcut.
+    pub slots: Vec<NameSlot<K>>,
+    /// The names that did not fit and are not the current one: they go behind the ⋯.
+    pub folded: Vec<K>,
+}
+impl<K> NamesRow<K> {
+    /// Did any name overflow into the ⋯? The ONE answer to "is something behind the ⋯", for the
+    /// opener ([`MoreOpener::WhenFolded`]) and for the note a picture says about it.
+    pub fn overflowed(&self) -> bool {
+        !self.folded.is_empty()
+    }
+}
+
+/// The most names a row of them ever shows; the rest go behind the ⋯.
+pub const MAX_NAMES: usize = 8;
+
+/// A name and, when someone else's, its owner's handle as one name: the title, then the handle. The
+/// one place the join is spelled.
+pub fn joined_name(title: &str, owner: &str) -> String {
+    if owner.is_empty() { title.to_owned() } else { format!("{title} {owner}") }
+}
+
+/// **A name fitted to `room`.** An owner credit is atomic: it shows whole or not at all, and an
+/// oversized credit gives its room back to the title, which uses the ordinary single-line fit.
+pub fn fit_name(title: &str, owner: &str, room: f32, measure: &dyn Measure) -> String {
+    let size = theme::size::BODY;
+    let full = joined_name(title, owner);
+    if measure.width_str(&full, size, false) <= room {
+        return full;
+    }
+    measure.fit_line(title, room, size, false).to_string_lossy().into_owned()
+}
+
+/// What [`names_row`] lays out. `pills` are the shortcuts in order, `current` the library on view (a
+/// shortcut, which is plated, or else a visitor after them; `None`: none is on view), `visit_slot` whether the roster can need
+/// a slot for a visitor ([`plan_names`]), `right` and `widest` the controls that share the row (they
+/// size the room the names get).
+pub struct NamesIn<'a, K> {
+    pub pills: &'a [K],
+    pub current: Option<&'a K>,
+    pub visit_slot: bool,
+    pub more: MoreOpener,
+    pub right: Vec<HeaderItem>,
+    pub widest: &'a [HeaderItem],
+}
+
+/// **Lay out a row of names, exactly as the Library header does** ([`plan_names`], at most
+/// [`MAX_NAMES`] shown): the ONE assembly both the header and any picture of it go through. `label_at`
+/// reads a name fitted to a room ([`fit_name`], which only the caller can say: an owner's credit is
+/// atomic). The result says which names showed and whether any overflowed into the ⋯.
+pub fn names_row<K: Clone + PartialEq>(
+    names: NamesIn<'_, K>, measure: &dyn Measure, label_at: impl Fn(&K, f32) -> String,
+) -> NamesRow<K> {
+    let NamesIn { pills, current, visit_slot, more, right, widest } = names;
+    let width = crate::consts::SCR_W;
+    let budget = PageHeader::new(PageHeaderSpec { right: right.clone(), ..Default::default() }, widest, measure).layout(width, measure).left_budget;
+    let plan = plan_names(budget, visit_slot, MAX_NAMES, measure, |room| pills.iter().map(|pill| label_at(pill, room)).collect());
+    let at = current.and_then(|current| pills.iter().position(|pill| pill == current));
+    let folded: Vec<K> = pills.iter().enumerate().filter(|(i, _)| !plan.picks.contains(i) && Some(*i) != at).map(|(_, k)| k.clone()).collect();
+    let mut left = Vec::new();
+    let mut slots = Vec::new();
+    for &pick in &plan.picks {
+        left.push(HeaderItem { selected_plate: Some(pick) == at, ..item(plan.labels[pick].as_str()) });
+        slots.push(NameSlot::Pill(pills[pick].clone()));
+    }
+    if more == MoreOpener::Always || !folded.is_empty() {
+        left.push(plan.more.clone());
+        slots.push(NameSlot::More);
+    }
+    if let Some(current) = current.filter(|_| !at.is_some_and(|at| plan.picks.contains(&at))) {
+        left.push(HeaderItem { selected_plate: true, ..item(label_at(current, plan.current_room)) });
+        slots.push(NameSlot::Pill(current.clone()));
+    }
+    let page = PageHeader::new(PageHeaderSpec { left, right, ..Default::default() }, widest, measure);
+    let layout = page.layout(width, measure);
+    NamesRow { page, layout, slots, folded }
+}
+
 impl PageHeader {
     /// `widest` is the right cluster in its widest case (every value at its longest): it sizes the
     /// cluster's BUDGET (`cluster_w`, and so `left_budget`), whatever `spec.right` holds now. The
@@ -431,11 +617,11 @@ impl PageHeader {
     /// `layout.items` (`-1`: none; focus off the row closes the pop). The span a capsule follows is
     /// the item's plate, the same geometry the row is laid out and hit-tested with.
     ///
-    /// **Decoration, not layout** ([`plx_machine::idle::decorative`]): the capsules and the pop move
+    /// **Decoration, not layout** ([`plx_machine::motion::report::decorative`]): the capsules and the pop move
     /// nothing but themselves, so they wake the present gate and never hold a pushed page's
     /// snapshot, which the page-freeze keeps until the page's LAYOUT stops moving.
     pub fn step(layout: &HeaderLayout, selected: i32, focused: i32, capsules: &mut TabStrip, pop: &mut CtlPop<1>, dt: f32) {
-        plx_machine::idle::decorative(|| {
+        plx_machine::motion::report::decorative(|| {
             capsules.update(selected, focused, |i| layout.items.get(i).map(|r| (r.plate.x, r.plate.w)), SelMark::Travels, dt);
             pop.step((focused >= 0).then_some(0), dt);
         });
@@ -465,13 +651,25 @@ impl PageHeader {
     /// painted as it says (a value cross-fading in place, a control leaving or arriving), every
     /// other face as `draw` paints it.
     pub fn draw_with(&self, p: Painter, layout: &HeaderLayout, capsules: &TabStrip, pop: f32, lifted: Option<usize>, swap: &HeaderSwap) {
+        self.draw_items(p, layout, capsules, pop, lifted, swap, |_| true);
+    }
+
+    /// **Only the left group** (the names, the `+N` / ⋯): the row as a picture of the names that
+    /// would show, without the controls that share the real row (a preview of the header, beside
+    /// a page that is not it). The layout is the real one, so the names stand where they would.
+    pub fn draw_names(&self, p: Painter, layout: &HeaderLayout, capsules: &TabStrip, pop: f32) {
+        self.draw_items(p, layout, capsules, pop, None, &HeaderSwap::new(), |r| !matches!(r.slot, Slot::Right(_)));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_items(&self, p: Painter, layout: &HeaderLayout, capsules: &TabStrip, pop: f32, lifted: Option<usize>, swap: &HeaderSwap, keep: impl Fn(&ItemRect) -> bool) {
         let ground = TabGround::Bare { pop, focus: lifted.is_none() };
         capsules.draw(p, layout.top(), HEIGHT, ground);
         if let Some(glyph) = layout.glyph {
             icons::draw(p, Icon::Chevron, glyph, breadcrumb::GLYPH_INK);
         }
         for (index, r) in layout.items.iter().enumerate() {
-            if lifted == Some(index) { continue; }
+            if lifted == Some(index) || !keep(r) { continue; }
             let face = self.face_in(r, swap);
             // Inked by what is under each pixel: a label a capsule's arc is crossing wears the
             // capsule's ink on its side of the arc and the resting one on the other.
@@ -506,7 +704,7 @@ impl PageHeader {
         let face = self.face_in(r, swap);
         let lead = face.fade.map_or(0.0, |fade| fade.lead);
         let pill = focus_pill_popped(Rect::new(r.plate.x + lead, r.plate.y, r.plate.w - lead, r.plate.h), pop);
-        face.fade.map_or(p, |fade| p.alpha(fade.face)).rrect(pill, pill.h * 0.5, pill.h * 0.5, crate::ACCENT);
+        face.fade.map_or(p, |fade| p.alpha(fade.face)).rrect(pill, pill.h * 0.5, pill.h * 0.5, OPENER_FILL);
         self.draw_face_at(p, r.text, &face, (0.0, 0.0), (1.0, 0.0));
     }
 
@@ -697,6 +895,68 @@ impl HeaderRow {
         Self { page, layout, stops }
     }
 
+    /// The spec item a laid-out slot is: the "+N" and a crumb's parts are the row's own, not items.
+    fn spec_item(&self, slot: Slot) -> Option<&HeaderItem> {
+        match slot {
+            Slot::Left(i) => self.page.spec().left.get(i),
+            Slot::Right(i) => self.page.spec().right.get(i),
+            Slot::Overflow | Slot::CrumbRoot | Slot::CrumbPage => None,
+        }
+    }
+
+    /// **The id of the control in `slot`, and what it is**, under `header`: its own name when the
+    /// item has one (`header.sort`), else its position in its family (`header.left.<n>` for a
+    /// library name, `header.right.<n>`), `header.more` for the "+N" and `header.crumb` for a
+    /// breadcrumb's root. A crumb's page name is a title and no control: `None`.
+    fn a11y_path(&self, slot: Slot) -> Option<(A11yPath, Role)> {
+        let head = A11yPath::new().name("header");
+        let named = |family: &'static str, i: usize| match self.spec_item(slot).and_then(|item| item.a11y) {
+            Some(name) => head.clone().name(name),
+            None => head.clone().name(family).index(i),
+        };
+        Some(match slot {
+            Slot::Left(i) => (named("left", i), Role::Tab),
+            Slot::Right(i) => (named("right", i), Role::Button),
+            Slot::Overflow => (head.clone().name("more"), Role::Button),
+            Slot::CrumbRoot => (head.clone().name("crumb"), Role::Button),
+            Slot::CrumbPage => return None,
+        })
+    }
+
+    /// **The accessibility projection of stop `elem`** (the page's own key for the stop, as
+    /// [`HeaderFocus`] knows it): its id under `header` (see [`Self::a11y_path`]), its role and its
+    /// words as the label. The page answers its `Focusable::a11y` with this for a key that
+    /// [`HeaderFocus::contains`], so every page that wears a header names its controls the same way.
+    pub fn a11y(&self, elem: u32) -> Option<A11y<'_>> {
+        let (_, index) = self.stops.iter().find(|(stop, _)| *stop == elem)?;
+        let slot = self.layout.items.get(*index)?.slot;
+        let (path, role) = self.a11y_path(slot)?;
+        let label = match slot {
+            Slot::CrumbRoot => self.page.spec().crumb.as_ref().map(|c| c.root.as_str()),
+            _ => self.spec_item(slot).map(|item| item.label.as_str()),
+        };
+        let a = A11y::new(path, role);
+        Some(match label.filter(|l| !l.is_empty()) {
+            Some(label) => a.with_label(label),
+            None => a,
+        })
+    }
+
+    /// Every stop of the row, in focus order: what the page's `Focusable::a11y_elems` lists for the
+    /// header's group.
+    pub fn a11y_elems(&self, out: &mut Vec<u32>) {
+        out.extend(self.stops.iter().map(|(elem, _)| *elem));
+    }
+
+    /// The stop whose id is `path` (relative to the page: `header.sort`), the inverse of
+    /// [`Self::a11y`]. It compares projected paths, so it cannot disagree with them.
+    pub fn a11y_find(&self, path: &A11yPath) -> Option<u32> {
+        self.stops.iter().find_map(|(elem, index)| {
+            let slot = self.layout.items.get(*index)?.slot;
+            (self.a11y_path(slot)?.0 == *path).then_some(*elem)
+        })
+    }
+
     /// The plate (focus and hit rect) of `elem` in document space.
     pub fn plate(&self, elem: u32) -> Option<Rect> {
         let (_, index) = self.stops.iter().find(|(stop, _)| *stop == elem)?;
@@ -713,6 +973,17 @@ impl HeaderRow {
     pub fn selected_stop(&self) -> Option<u32> {
         let selected = usize::try_from(self.page.selected(&self.layout)).ok()?;
         self.stops.iter().find(|(_, index)| *index == selected).map(|(elem, _)| *elem)
+    }
+
+    /// A selected stop inserted or removed by a rebuild changes the row's geometry. Let its
+    /// selection arrive on the new layout without a streak across the slot that came or went.
+    /// When both stops survive, keep the ordinary selection travel and the live focus spring.
+    pub fn reflow_selection(&self, old: &Self, capsules: &mut TabStrip) {
+        if let (Some(before), Some(after)) = (old.selected_stop(), self.selected_stop()) {
+            if self.plate(before).is_none() || old.plate(after).is_none() {
+                capsules.restart_selection();
+            }
+        }
     }
 
     /// The row as one focus group for `entry`, at the page's scroll (`(drawn, target)`) and
@@ -740,7 +1011,8 @@ impl HeaderRow {
     /// paint of an opener for every header menu (Sort & Filter, `+N`): the page's pass leaves the
     /// control out of the row ([`Self::draw`]'s `lifted`) and `Screen::redraw_focused` calls this
     /// from the dispatcher's lift pass, which runs after the last surface on every plan (above the
-    /// dim AND the menu's panel; `Z::OPENER`), so the panel never covers it. `pop` is the
+    /// dim AND the menu's panel; `Z::OPENER`), at the alpha `p` carries: a morphing menu's
+    /// `opener_alpha`, 0 while the panel stands over the opener. `pop` is the
     /// row's [`CtlPop`] factor, so the pill follows the press spring as the menu opens.
     pub fn draw_opener(&self, p: Painter, scroll: f32, pop: f32, elem: u32) {
         self.draw_opener_with(p, scroll, pop, elem, &HeaderSwap::new());
@@ -1095,14 +1367,14 @@ impl HeaderSwap {
     }
 
     /// One frame of the swap's clocks: the dissolve's, and the slide's spring on the tab bar's own
-    /// stiffness. **Decoration, not layout** ([`plx_machine::idle::decorative`]).
+    /// stiffness. **Decoration, not layout** ([`plx_machine::motion::report::decorative`]).
     pub fn step(&mut self, dt: f32) {
         if self.running {
-            plx_machine::idle::decorative(|| { self.clock.tick(dt, true); });
+            plx_machine::motion::report::decorative(|| { self.clock.tick(dt, true); });
             if !self.clock.is_swapping() { self.end_dissolve(); }
         }
         if self.is_sliding() {
-            plx_machine::idle::decorative(|| self.slide.step(1.0, crate::widgets::K_TAB_CAP, dt));
+            plx_machine::motion::report::decorative(|| self.slide.step(1.0, crate::widgets::K_TAB_CAP, dt));
             if self.slide.land(1.0, dt) { self.settle(); }
         }
     }

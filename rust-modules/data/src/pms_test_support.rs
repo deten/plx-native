@@ -65,8 +65,9 @@ pub(super) fn hub_source(state: &PmsState, i: usize) -> &str {
     hubs(state).get(i).map(|h| h.source.as_str()).unwrap_or("")
 }
 
-/// whether hub `i` is the merged Continue Watching shelf (its tiles play on OK and wear the ▶ only
-/// under `DeckPress::Play`). Matched on the locale-independent hubIdentifier, through the one identity function the publication itself uses.
+/// whether hub `i` is the merged Continue Watching shelf (its tiles play on OK under `DeckPress::Play`,
+/// which the focused still's footer cue shows as a play glyph; the default opens the page and shows an
+/// info glyph). Matched on the locale-independent hubIdentifier, through the one identity function the publication itself uses.
 pub(super) fn hub_is_continue(state: &PmsState, i: usize) -> bool {
     hubs(state)
         .get(i)
@@ -95,9 +96,10 @@ pub(super) fn seed(state: &mut PmsState, mut srcs: Vec<Src>) {
     let build = merge(&srcs);
     state.srcs = srcs;
     // leave `sync_roster` idle — both halves, see `seed_for_test`
-    remember_roster(state, &BrowseScope::standalone());
-    state.seen_facts = facts_key();
-    commit(state, build);
+    let scope = BrowseScope::standalone();
+    remember_roster(state, &scope);
+    state.seen_facts = facts_key(&scope);
+    commit(state, build, None);
 }
 
 /// A landing from the worker this source has out right now (current generation and seq) — what
@@ -137,7 +139,7 @@ fn plain_row(slot: u16, rk: &str) -> PmsMovie {
 }
 
 pub(super) fn shelf(slot: u16, title: &str, hub_id: &str, rks: &[&str]) -> Shelf {
-    Shelf { epoch: 0,
+    Shelf { library: ShelfLibrary::Unknown, epoch: 0,
         title: title.into(),
         hub_id: hub_id.into(),
         key: String::new(),
@@ -154,7 +156,29 @@ pub(super) fn shelf_in(slot: u16, sec: i64, title: &str, hub_id: &str, rks: &[&s
     for m in &mut sh.items {
         Arc::make_mut(m).sec = sec;
     }
+    sh.library = ShelfLibrary::projected(&sh.hub_id, &sh.key, &sh.items);
     sh
+}
+
+/// What one PMS answers `/hubs` with when the household owns TWO TV libraries: a SEPARATE
+/// `home.television.recent` hub per library, each with the library folded into its title
+/// (`docs/pms-api.md` §3). `librarySectionTitle` is present on every real item (§2), so the
+/// "Recently Added in {library}" override reproduces PMS's own disambiguation. The one fixture for
+/// everything that reads that shape (the merge, the titles, Library order on Home).
+pub(super) fn twin_tv_libraries_home() -> plx_plex::plex::MediaContainer {
+    const BODY: &str = r#"{"MediaContainer":{"Hub":[
+        {"type":"show","hubIdentifier":"home.television.recent",
+         "title":"Recently Added in TV","key":"/hubs/home/recentlyAdded?type=2&sectionID=1",
+         "Metadata":[{"ratingKey":"101","librarySectionID":"1","librarySectionTitle":"TV",
+                      "type":"show","title":"TV Show","thumb":"/tv.jpg","art":"/tv-art.jpg"}]},
+        {"type":"show","hubIdentifier":"home.television.recent",
+         "title":"Recently Added in TV HDR","key":"/hubs/home/recentlyAdded?type=2&sectionID=2",
+         "Metadata":[{"ratingKey":"202","librarySectionID":"2","librarySectionTitle":"TV HDR",
+                      "type":"show","title":"HDR Show","thumb":"/hdr.jpg","art":"/hdr-art.jpg"}]}
+    ]}}"#;
+    serde_json::from_str::<plx_plex::plex::Envelope>(BODY)
+        .expect("the two-library PMS response parses")
+        .media_container
 }
 
 /// A source's projection: `(lastViewedAt, rk)` deck entries plus whole shelves.

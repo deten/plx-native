@@ -13,7 +13,7 @@ use super::composed_tests::{consent_opened, frame, opened, path, settle_frames, 
 use super::*;
 use super::test_support::*;
 use plx_plex::plex::account::{AudioPreferences, PreferenceRequest};
-use super::super::family::PickerKind;
+use super::super::family::{PickerKind, PosterKind};
 use crate::registry;
 use plx_ui::dispatch::Dispatcher;
 use plx_ui::fixture::{key, tick};
@@ -93,7 +93,7 @@ fn assert_every_nav_item_pushes_exactly_its_dest(label: &str, items: &[(u32, Set
 }
 
 fn root_items() -> Vec<(u32, SettingsPage)> {
-    let page = RootPage::new(EntryId(0), plx_data::stores::browse::DirectoryView::empty_for_test());
+    let page = RootPage::new(EntryId(0), plx_data::stores::browse::DirectoryView::empty_for_test(), &crate::registry::capture_fixture());
     nav_items(&page.form)
 }
 
@@ -121,11 +121,11 @@ fn every_playback_field_pushes_its_picker() {
     let _sess = seated_scratch_session("nav-structure-playback");
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::Playback, None);
     assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(),
-        [SettingsPage::Picker(PickerKind::Quality), SettingsPage::Picker(PickerKind::DirectPlay),
-         SettingsPage::Picker(PickerKind::SubtitleSize), SettingsPage::Picker(PickerKind::SubtitlePosition),
-         SettingsPage::Picker(PickerKind::HdrOverlay), SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::PassoutProtection),
-         SettingsPage::Picker(PickerKind::DeckPress),
-         SettingsPage::Picker(PickerKind::SkipInterval), SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::DolbyVision), SettingsPage::PlayerHud]);
+        [SettingsPage::Picker(PickerKind::Quality), SettingsPage::Picker(PickerKind::DirectPlay), SettingsPage::Picker(PickerKind::DolbyVision), SettingsPage::Picker(PickerKind::UriEngine),
+         SettingsPage::Picker(PickerKind::SkipInterval), SettingsPage::Picker(PickerKind::InstantDpadSeeking), SettingsPage::Picker(PickerKind::HdrOverlay), SettingsPage::Picker(PickerKind::RemoteControl),
+         SettingsPage::PlayerHud,
+         SettingsPage::Picker(PickerKind::NextEpisode), SettingsPage::Picker(PickerKind::PassoutProtection), SettingsPage::Picker(PickerKind::DeckPress)],
+        "Video: quality, direct play, Dolby Vision, playback engine. Player: skip interval, D-pad seeking, HDR overlay, remote control, the HUD page. Up next: next episode, passout protection, continue watching");
     assert_every_nav_item_pushes_exactly_its_dest("playback", &items, &|| consent_opened(SettingsPage::Playback));
 }
 
@@ -165,14 +165,17 @@ fn every_audio_and_subtitles_field_pushes_its_picker() {
     let previous = plx_plex::plex::session::current_snapshot();
     struct Restore(std::sync::Arc<plx_plex::plex::session::CurrentProfile>);
     impl Drop for Restore {
-        fn drop(&mut self) { plx_plex::plex::session::publish_profile_for_test(self.0.user.clone(), self.0.generation); }
+        fn drop(&mut self) { plx_plex::plex::session::publish_seat_for_test(self.0.user.clone(), self.0.generation, self.0.stamp.clone()); }
     }
     let _restore = Restore(previous);
-    let user = plx_plex::plex::session::UserRef { id: 7, uuid: "nav-structure-audio".into(), ..Default::default() };
-    plx_plex::plex::session::publish_profile_for_test(Some(user.clone()), 81);
-    let (request, snapshot) = PreferenceRequest::fixture_for_test(user, 81, AudioPreferences::default());
+    let user = plx_plex::plex::session::UserRef { id: 7, uuid: "nav-structure-audio".into(), plex_tv_token: Some("synthetic-token".into()), ..Default::default() };
+    // seated: the Style rows (this app's own per-profile picks) are read-only for nobody
+    plx_plex::plex::session::publish_seat_for_test(Some(user.clone()), 81, "nav-structure-stamp".into());
+    let (_, snapshot) = PreferenceRequest::fixture_for_test(user, 81, AudioPreferences::default());
+    let request = PreferenceRequest::capture().expect("the host captures the stamped fixture seat");
     let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&AudioPreferences::default()));
-    assert_eq!(items.len(), 4, "{items:?}");
+    assert_eq!(items.len(), 5, "the four account fields and the Style group's Style editor row: {items:?}");
+    assert!(items.iter().any(|(_, dest)| *dest == SettingsPage::SubtitleStyle), "{items:?}");
     assert_every_nav_item_pushes_exactly_its_dest("audio & subtitles", &items, &|| {
         let (mut d, mut rig, id) = consent_opened(SettingsPage::AudioSubtitles);
         frame(&mut d, &mut rig, 32, vec![]);
@@ -185,12 +188,18 @@ fn every_audio_and_subtitles_field_pushes_its_picker() {
     });
 }
 
+/// Library order's rows are actions, not doors: the page declares no row that pushes another page.
 #[test]
-fn the_under_posters_details_row_pushes_its_picker() {
+fn the_library_order_page_declares_no_door() {
+    assert_eq!(super::library_order::nav_items_for_test(), [], "its rows pick a library up or reset the order");
+}
+
+#[test]
+fn the_under_posters_details_rows_push_their_pickers() {
     let _g = plx_base::testlock::serial();
     let _sess = seated_scratch_session("nav-structure-under-posters");
     let items = super::under_posters::nav_items_for_test();
-    assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(), [SettingsPage::UnderPostersDetails]);
+    assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(), [SettingsPage::UnderPostersDetails(PosterKind::Movie), SettingsPage::UnderPostersDetails(PosterKind::Show)]);
     assert_every_nav_item_pushes_exactly_its_dest("under posters", &items, &|| consent_opened(SettingsPage::UnderPosters));
 }
 
@@ -241,17 +250,16 @@ impl Walk {
     fn on(&self, page: &str) -> bool { path(&self.d, self.id).contains(page) }
 }
 
-/// **A picker pushed by OK opens with the cursor on the line that is checked**, whatever line that
-/// is: the Details picker lists Nothing first, so a stored Genre must seat on the second row and a
-/// stored Nothing on the first. (The page asks for that seat when it mounts; the surface's own
-/// seat for a pushed page must not land after it and put the cursor back on the first row.)
+/// **A details picker opens on its FIRST part**, whatever is ticked: it is a list of switches, not a
+/// single choice, so there is no one checked line to seat on. OK ticks or unticks the part under the
+/// cursor and STAYS on the page (the cursor does not move, nothing pops).
 #[test]
-fn the_details_picker_opens_seated_on_the_stored_line_not_its_first_row() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+fn the_details_picker_opens_on_its_first_part_and_ok_toggles_and_stays() {
+    use plx_plex::plex::session::{DetailPart, DetailParts, UnderPosters};
     let _g = plx_base::testlock::serial();
     let _sess = seated_scratch_session("nav-walk-under-posters-seat");
-    for stored in [UnderPostersDetails::Genre, UnderPostersDetails::AgeRatingScore, UnderPostersDetails::None] {
-        let _cell = UnderPostersCell::holding(UnderPosters { title: false, details: stored, sort_value: false });
+    for kind in [PosterKind::Movie, PosterKind::Show] {
+        let _cell = UnderPostersCell::holding(UnderPosters { title: false, sort_value: false, ..UnderPosters::DEFAULT });
         let (d, rig, id) = opened();
         let mut w = Walk { d, rig, id, ms: 0 };
         w.ms = settle_frames(&mut w.d, &mut w.rig, 16);
@@ -259,10 +267,30 @@ fn the_details_picker_opens_seated_on_the_stored_line_not_its_first_row() {
         w.ms = walk_to(&mut w.d, &mut w.rig, w.ms, row);
         w.press(Key::Ok);
         w.press(Key::Down);
-        assert_eq!(w.elem(), Some(2), "Down from Title reaches Details");
+        assert_eq!(w.elem(), Some(2), "Down from Title reaches Movie details");
+        if kind == PosterKind::Show {
+            w.press(Key::Down);
+            assert_eq!(w.elem(), Some(4), "Down from Movie details reaches TV show details");
+        }
         w.press(Key::Ok);
         assert!(w.on("under_posters_details"), "OK on Details pushed the picker: {}", path(&w.d, w.id));
-        assert_eq!(w.elem(), Some(super::under_posters::details_elem_for_test(stored)), "{stored:?}: the picker opens on its checked line");
+        assert_eq!(w.elem(), Some(super::under_posters::details_elem_for_test(DetailPart::Year)), "{kind:?}: the picker opens on its first part");
+        // The second part (Length for a movie, Seasons for a show) is ticked by default: OK unticks it.
+        w.press(Key::Down);
+        let second = match kind { PosterKind::Movie => DetailPart::Length, PosterKind::Show => DetailPart::Seasons };
+        assert_eq!(w.elem(), Some(super::under_posters::details_elem_for_test(second)));
+        w.press(Key::Ok);
+        let year_only = DetailParts::of(&[DetailPart::Year]);
+        let want = match kind {
+            PosterKind::Movie => UnderPosters { details: year_only, sort_value: false, ..UnderPosters::DEFAULT },
+            PosterKind::Show => UnderPosters { show_details: year_only, sort_value: false, ..UnderPosters::DEFAULT },
+        };
+        assert_eq!(w.answer(), [want], "{kind:?}: OK unticks the part, one write");
+        assert!(w.on("under_posters_details"), "{kind:?}: the picker stays after a tick: {}", path(&w.d, w.id));
+        assert_eq!(w.elem(), Some(super::under_posters::details_elem_for_test(second)), "{kind:?}: and so does the cursor");
+        // …and OK again ticks it back.
+        w.press(Key::Ok);
+        assert_eq!(w.answer(), [UnderPosters { sort_value: false, ..UnderPosters::DEFAULT }], "{kind:?}: OK ticks it again");
     }
 }
 
@@ -272,10 +300,14 @@ struct PlaybackCells {
     direct_play: plx_media::route::DirectPlayMode,
     size: plx_media::route::SubtitleSize,
     position: plx_media::route::SubtitlePosition,
+    font: plx_media::route::SubtitleFont,
+    tone: plx_plex::plex::session::SubtitleTone,
     hdr: plx_media::route::HdrOverlayBrightness,
     next_episode: plx_media::route::NextEpisodeMode,
     passout_protection: plx_plex::plex::session::PassoutProtection,
     instant_dpad_seeking: plx_plex::plex::session::InstantDpadSeeking,
+    remote_control: plx_plex::plex::session::RemoteControl,
+    uri_engine: plx_plex::plex::session::UriEngine,
     dolby_vision: plx_plex::plex::session::DolbyVisionMode,
     deck_press: plx_media::route::DeckPress,
     skip: plx_media::route::SkipInterval,
@@ -284,8 +316,7 @@ impl PlaybackCells {
     fn capture() -> Self {
         use plx_media::route as r;
         PlaybackCells { quality: r::quality(), direct_play: r::direct_play_mode(), size: r::subtitle_size(),
-            position: r::subtitle_position(), hdr: r::hdr_overlay_brightness(), next_episode: r::next_episode_mode(), passout_protection: r::passout_protection(),
-            instant_dpad_seeking: r::instant_dpad_seeking(),
+            position: r::subtitle_position(), font: r::subtitle_font(), tone: plx_media::player::subtitle_tone(), hdr: r::hdr_overlay_brightness(), next_episode: r::next_episode_mode(), passout_protection: r::passout_protection(), instant_dpad_seeking: r::instant_dpad_seeking(), remote_control: r::remote_control(), uri_engine: r::uri_engine(),
             dolby_vision: r::dolby_vision_mode(), deck_press: r::deck_press(), skip: r::skip_interval() }
     }
 }
@@ -293,9 +324,9 @@ impl Drop for PlaybackCells {
     fn drop(&mut self) {
         use plx_media::route as r;
         r::restore_quality(self.quality); r::restore_direct_play_mode(self.direct_play);
-        r::restore_subtitle_size(self.size); r::restore_subtitle_position(self.position);
-        r::restore_hdr_overlay_brightness(self.hdr); r::restore_next_episode_mode(self.next_episode); r::restore_passout_protection(self.passout_protection);
-        r::restore_instant_dpad_seeking(self.instant_dpad_seeking);
+        r::restore_subtitle_size(self.size); r::restore_subtitle_position(self.position); r::restore_subtitle_font(self.font);
+        plx_media::player::restore_subtitle_tone(self.tone);
+        r::restore_hdr_overlay_brightness(self.hdr); r::restore_next_episode_mode(self.next_episode); r::restore_passout_protection(self.passout_protection); r::restore_instant_dpad_seeking(self.instant_dpad_seeking); r::restore_remote_control(self.remote_control); r::restore_uri_engine(self.uri_engine);
         r::restore_dolby_vision_mode(self.dolby_vision); r::restore_deck_press(self.deck_press); r::restore_skip_interval(self.skip);
     }
 }
@@ -323,9 +354,9 @@ fn assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(
 /// `RouteSurface::request` queues the destination's default first-row seat BEFORE that mount runs;
 /// queued after, it put every one of them back on the first row. Each row stores the LAST line of
 /// its ladder, so a first-row seat is a red row:
-/// Playback (Quality, Direct play, Subtitle size, Subtitle position, HDR overlay, Next episode,
-/// Deck press, Skip interval, Instant D-pad seeking), Audio & Subtitles (Audio language, Subtitle mode, Subtitle language,
-/// Forced subtitles), Under posters (Details), the Settings root (Language). The Interface
+/// Video & playback (Quality, Direct play, Dolby Vision, Playback engine, HDR overlay, Next episode, Continue Watching,
+/// Skip interval, Instant D-pad seeking), Audio & subtitles (Audio language, Subtitle mode, Subtitle language,
+/// Forced subtitles; the Style group's one row, Style editor, opens a full-screen page, not a picker), the Settings root (Language). The Interface
 /// resolution picker is not in the table: its row exists only where the platform offers it.
 #[test]
 fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
@@ -342,45 +373,53 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     r::restore_direct_play_mode(r::DirectPlayMode::Disabled);
     r::restore_subtitle_size(*ses::SubtitleSize::LADDER.last().unwrap());
     r::restore_subtitle_position(*ses::SubtitlePosition::LADDER.last().unwrap());
+    plx_media::player::restore_subtitle_tone(*ses::SubtitleTone::LADDER.last().unwrap());
+    r::restore_subtitle_font(*ses::SubtitleFont::LADDER.last().unwrap());
     r::restore_hdr_overlay_brightness(*ses::HdrOverlayBrightness::LADDER.last().unwrap());
     r::restore_next_episode_mode(*ses::NextEpisodeMode::LADDER.last().unwrap());
     r::restore_passout_protection(*ses::PassoutProtection::LADDER.last().unwrap());
     r::restore_deck_press(*ses::DeckPress::LADDER.last().unwrap());
     r::restore_skip_interval(*ses::SkipInterval::LADDER.last().unwrap());
     r::restore_instant_dpad_seeking(*ses::InstantDpadSeeking::LADDER.last().unwrap());
+    r::restore_remote_control(*ses::RemoteControl::LADDER.last().unwrap());
+    r::restore_uri_engine(*ses::UriEngine::LADDER.last().unwrap());
     r::restore_dolby_vision_mode(*ses::DolbyVisionMode::LADDER.last().unwrap());
+    let captured = ses::ProfilePrefs {
+        playback_quality: Some(quality), direct_play_mode: Some(r::DirectPlayMode::Disabled),
+        subtitle_size: ses::SubtitleSize::LADDER.last().copied(), subtitle_position: ses::SubtitlePosition::LADDER.last().copied(),
+        subtitle_tone: ses::SubtitleTone::LADDER.last().copied(), hdr_overlay_brightness: ses::HdrOverlayBrightness::LADDER.last().copied(),
+        next_episode_mode: ses::NextEpisodeMode::LADDER.last().copied(), passout_protection: ses::PassoutProtection::LADDER.last().copied(),
+        deck_press: ses::DeckPress::LADDER.last().copied(),
+        skip_interval: ses::SkipInterval::LADDER.last().copied(), instant_dpad_seeking: ses::InstantDpadSeeking::LADDER.last().copied(),
+        remote_control: ses::RemoteControl::LADDER.last().copied(),
+        uri_engine: ses::UriEngine::LADDER.last().copied(), dolby_vision_mode: ses::DolbyVisionMode::LADDER.last().copied(),
+        ..Default::default()
+    };
     let lines = |kind: PickerKind| match kind {
         PickerKind::Quality => ladder_last(r::available_quality_ladder().len()),
         PickerKind::DirectPlay => 2,
-        PickerKind::SubtitleSize => ladder_last(ses::SubtitleSize::LADDER.len()),
-        PickerKind::SubtitlePosition => ladder_last(ses::SubtitlePosition::LADDER.len()),
         PickerKind::HdrOverlay => ladder_last(ses::HdrOverlayBrightness::LADDER.len()),
         PickerKind::NextEpisode => ladder_last(ses::NextEpisodeMode::LADDER.len()),
         PickerKind::PassoutProtection => ladder_last(ses::PassoutProtection::LADDER.len()),
         PickerKind::DeckPress => ladder_last(ses::DeckPress::LADDER.len()),
         PickerKind::SkipInterval => ladder_last(ses::SkipInterval::LADDER.len()),
         PickerKind::InstantDpadSeeking => ladder_last(ses::InstantDpadSeeking::LADDER.len()),
+        PickerKind::RemoteControl => ladder_last(ses::RemoteControl::LADDER.len()),
+        PickerKind::UriEngine => ladder_last(ses::UriEngine::LADDER.len()),
         PickerKind::DolbyVision => ladder_last(ses::DolbyVisionMode::LADDER.len()),
-        other => panic!("{other:?} is not a Playback picker"),
+        other => panic!("{other:?} is not a local picker"),
     };
     let playback = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::Playback, None);
     assert_eq!(playback.len(), 12, "every Playback picker and the Player HUD page are in the table: {playback:?}");
-    assert_eq!(playback.last().map(|(_, d)| *d), Some(SettingsPage::PlayerHud), "the Player HUD row is the last, and not a picker");
+    assert_eq!(playback.iter().filter(|(_, d)| *d == SettingsPage::PlayerHud).count(), 1, "the Player HUD row is the one that is not a picker");
     for &(row, dest) in playback.iter().filter(|(_, d)| *d != SettingsPage::PlayerHud) {
         let SettingsPage::Picker(kind) = dest else { panic!("a Playback row pushes a picker: {dest:?}") };
         assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(
-            &format!("playback {kind:?}"), &|| consent_opened(SettingsPage::Playback), row, dest, lines(kind));
-    }
-
-    // Under posters: Details, the fourth ladder line.
-    {
-        use ses::{UnderPosters, UnderPostersDetails};
-        let _cell = UnderPostersCell::holding(UnderPosters { title: false, details: UnderPostersDetails::AgeRatingScore, sort_value: false });
-        let items = super::under_posters::nav_items_for_test();
-        assert_eq!(items.len(), 1, "{items:?}");
-        let (row, dest) = items[0];
-        assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row("under posters", &|| consent_opened(SettingsPage::UnderPosters), row, dest,
-            super::under_posters::details_elem_for_test(UnderPostersDetails::AgeRatingScore));
+            &format!("playback {kind:?}"), &|| {
+                let (d, mut rig, id) = consent_opened(SettingsPage::Playback);
+                rig.preferences = Some(captured.clone());
+                (d, rig, id)
+            }, row, dest, lines(kind));
     }
 
     // Audio & Subtitles: the account's stored answers.
@@ -389,19 +428,22 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
         let previous = ses::current_snapshot();
         struct Restore(std::sync::Arc<ses::CurrentProfile>);
         impl Drop for Restore {
-            fn drop(&mut self) { ses::publish_profile_for_test(self.0.user.clone(), self.0.generation); }
+            fn drop(&mut self) { ses::publish_seat_for_test(self.0.user.clone(), self.0.generation, self.0.stamp.clone()); }
         }
         let _restore = Restore(previous);
-        let user = ses::UserRef { id: 7, uuid: "nav-structure-checked-lines".into(), ..Default::default() };
-        ses::publish_profile_for_test(Some(user.clone()), 81);
+        let user = ses::UserRef { id: 7, uuid: "nav-structure-checked-lines".into(), plex_tv_token: Some("synthetic-token".into()), ..Default::default() };
+        ses::publish_seat_for_test(Some(user.clone()), 81, "nav-structure-stamp".into());
         let language_line = |code: &str| 1 + plx_plex::plex::languages::picker().position(|l| l.code == code)
             .unwrap_or_else(|| panic!("{code} is in the language picker")) as u32;
         let prefs = AudioPreferences { stated_language: Some("fr".into()), subtitle_language: Some("de".into()),
             subtitle_mode: 2, subtitle_forced: 3, ..Default::default() };
-        let (request, snapshot) = PreferenceRequest::fixture_for_test(user, 81, prefs.clone());
+        let (_, snapshot) = PreferenceRequest::fixture_for_test(user, 81, prefs.clone());
+        let request = PreferenceRequest::capture().expect("the host captures the stamped fixture seat");
         let items = super::super::preferences::nav_items_for_test(super::super::preferences::Kind::AudioSubtitles, Some(&prefs));
-        assert_eq!(items.len(), 4, "every Audio & Subtitles picker is in the table: {items:?}");
+        assert_eq!(items.len(), 5, "every Audio & Subtitles picker, and Subtitle style, is in the table: {items:?}");
         for &(row, dest) in &items {
+            // Subtitle style is a page, not a picker: it has no checked line
+            if dest == SettingsPage::SubtitleStyle { continue; }
             let SettingsPage::Picker(kind) = dest else { panic!("an Audio row pushes a picker: {dest:?}") };
             let line = match kind {
                 PickerKind::AudioLanguage => language_line("fr"),
@@ -412,6 +454,7 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
             };
             assert_a_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row(&format!("audio {kind:?}"), &|| {
                 let (mut d, mut rig, id) = consent_opened(SettingsPage::AudioSubtitles);
+                rig.preferences = Some(captured.clone());
                 frame(&mut d, &mut rig, 32, vec![]);
                 let Some(registry::PreferenceCmd::Load { reply }) = rig.preference_commands.pop() else {
                     panic!("the page asks its host for the load");
@@ -437,22 +480,22 @@ fn every_pushed_picker_opens_on_its_checked_line_and_pops_to_its_row() {
     }
 }
 
-struct SavedLanguageForTest(plx_platform::i18n::Preference);
+struct SavedLanguageForTest(plx_os::i18n::Preference);
 impl SavedLanguageForTest {
-    fn new(value: plx_platform::i18n::Preference) -> Self { Self(plx_platform::i18n::saved_preference_for_test(value)) }
+    fn new(value: plx_os::i18n::Preference) -> Self { Self(plx_os::i18n::saved_preference_for_test(value)) }
 }
 impl Drop for SavedLanguageForTest {
-    fn drop(&mut self) { plx_platform::i18n::saved_preference_for_test(self.0); }
+    fn drop(&mut self) { plx_os::i18n::saved_preference_for_test(self.0); }
 }
 
 /// **Settings > Libraries > Under posters, walked with the remote** (`routes.md` R13): from the
 /// Settings root, Down to the row and OK; the Title switch toggles; Details opens the picker, BACK
-/// from it re-seats Details with nothing written; a pick writes, pops when durable and the row reads
-/// it; Reset restores both; BACK leaves to the root, on the row that opened the page, and BACK again
+/// from it re-seats Details with nothing written; a tick writes, the picker stays and the row reads
+/// it on return; Reset restores both; BACK leaves to the root, on the row that opened the page, and BACK again
 /// dismisses the surface.
 #[test]
-fn the_under_posters_page_walks_title_details_reset_and_back_with_keys() {
-    use plx_plex::plex::session::{UnderPosters, UnderPostersDetails};
+fn the_under_posters_page_walks_title_both_details_reset_and_back_with_keys() {
+    use plx_plex::plex::session::{DetailPart, DetailParts, UnderPosters};
     let _g = plx_base::testlock::serial();
     let _sess = seated_scratch_session("nav-walk-under-posters");
     let _cell = UnderPostersCell::reset();
@@ -467,11 +510,11 @@ fn the_under_posters_page_walks_title_details_reset_and_back_with_keys() {
 
     // The Title switch.
     w.press(Key::Ok);
-    assert_eq!(w.answer(), [UnderPosters { title: true, details: UnderPostersDetails::YearLength, sort_value: true }], "OK on Title asks for the switch on");
+    assert_eq!(w.answer(), [UnderPosters { title: true, ..UnderPosters::DEFAULT }], "OK on Title asks for the switch on");
     assert!(plx_media::route::under_posters().title);
     assert!(w.on("title=true"), "the page reads the stored value: {}", path(&w.d, w.id));
 
-    // Details: BACK from the picker writes nothing and re-seats the row.
+    // Movie details: BACK from the picker writes nothing and re-seats the row.
     w.press(Key::Down);
     assert_eq!(w.elem(), Some(2), "Down from Title reaches Details");
     w.press(Key::Ok);
@@ -481,30 +524,54 @@ fn the_under_posters_page_walks_title_details_reset_and_back_with_keys() {
     assert_eq!(w.elem(), Some(2));
     assert!(w.answer().is_empty(), "BACK from the picker wrote nothing");
 
-    // A pick: Down from the checked line to the next, OK writes it and the picker pops once durable.
+    // A tick: Down from the first part to Genre, OK writes it and the picker STAYS.
     w.press(Key::Ok);
-    let year_length = super::under_posters::details_elem_for_test(UnderPostersDetails::YearLength);
-    let genre = super::under_posters::details_elem_for_test(UnderPostersDetails::Genre);
-    assert_eq!(w.elem(), Some(year_length), "the picker opens seated on the checked line (Year / Length), not its first row");
+    let year = super::under_posters::details_elem_for_test(DetailPart::Year);
+    let length = super::under_posters::details_elem_for_test(DetailPart::Length);
+    let genre = super::under_posters::details_elem_for_test(DetailPart::Genre);
+    assert_eq!(w.elem(), Some(year), "the picker opens on its first part (Year)");
     w.press(Key::Down);
-    assert_eq!(w.elem(), Some(genre), "Down moves to the next line (Genre)");
+    assert_eq!(w.elem(), Some(length), "Down moves to the next part (Length)");
+    w.press(Key::Down);
+    assert_eq!(w.elem(), Some(genre), "and the next (Genre)");
     w.press(Key::Ok);
-    assert_eq!(w.answer(), [UnderPosters { title: true, details: UnderPostersDetails::Genre, sort_value: true }], "the pick is one write, title kept");
-    assert!(w.on("under_posters sel=2 "), "a durable pick pops the picker onto the Details row: {}", path(&w.d, w.id));
-    assert_eq!(plx_media::route::under_posters().details, UnderPostersDetails::Genre);
-    assert!(w.on("details=1"), "the Details row reads the pick (Genre, ladder index 1): {}", path(&w.d, w.id));
+    let with_genre = DetailParts::of(&[DetailPart::Year, DetailPart::Length, DetailPart::Genre]);
+    assert_eq!(w.answer(), [UnderPosters { title: true, details: with_genre, ..UnderPosters::DEFAULT }], "the tick is one write, title and the show line kept");
+    assert!(w.on("under_posters_details"), "a tick leaves the picker where it is: {}", path(&w.d, w.id));
+    assert_eq!(w.elem(), Some(genre), "and the cursor on the part");
+    assert_eq!(plx_media::route::under_posters().details, with_genre);
+    w.press(Key::Back);
+    assert!(w.on("under_posters sel=2 "), "BACK pops onto the Details row: {}", path(&w.d, w.id));
+    assert!(w.on(&format!("details={} ", with_genre.bits())), "the Details row reads the ticks: {}", path(&w.d, w.id));
 
     // The page writes from what is stored, not from what it last wrote: a Title toggle after the
-    // pick keeps the pick.
+    // tick keeps the tick.
     w.press(Key::Up);
     assert_eq!(w.elem(), Some(1), "Up from Details reaches Title");
     w.press(Key::Ok);
-    assert_eq!(w.answer(), [UnderPosters { title: false, details: UnderPostersDetails::Genre, sort_value: true }], "a Title toggle after the pick keeps the picked details");
+    assert_eq!(w.answer(), [UnderPosters { title: false, details: with_genre, ..UnderPosters::DEFAULT }], "a Title toggle after the tick keeps the ticked details");
+
+    // TV show details: its own picker, its own parts, the movie parts kept.
+    w.press(Key::Down);
+    w.press(Key::Down);
+    assert_eq!(w.elem(), Some(4), "Down from Movie details reaches TV show details");
+    w.press(Key::Ok);
+    assert!(w.on("under_posters_details"), "OK on TV show details pushed its picker: {}", path(&w.d, w.id));
+    assert_eq!(w.elem(), Some(year), "the show picker opens on its first part");
+    w.press(Key::Down);
+    w.press(Key::Down);
+    assert_eq!(w.elem(), Some(genre), "a show offers Year, Seasons, Genre in that order");
+    w.press(Key::Ok);
+    let show_with_genre = DetailParts::of(&[DetailPart::Year, DetailPart::Seasons, DetailPart::Genre]);
+    assert_eq!(w.answer(), [UnderPosters { title: false, details: with_genre, show_details: show_with_genre, sort_value: true }],
+        "the show tick writes the show parts only");
+    w.press(Key::Back);
+    assert!(w.on("under_posters sel=4 "), "BACK pops onto the TV show details row: {}", path(&w.d, w.id));
+    assert!(w.on(&format!("show_details={} ", show_with_genre.bits())), "the row reads the ticks: {}", path(&w.d, w.id));
 
     // Reset restores both.
     w.press(Key::Down);
-    w.press(Key::Down);
-    assert_eq!(w.elem(), Some(3), "Down from Details reaches Sort value");
+    assert_eq!(w.elem(), Some(3), "Down from TV show details reaches Sort value");
     w.press(Key::Ok);
     assert!(!w.answer()[0].sort_value, "the default is On, so OK asks for Off");
     w.press(Key::Down);
@@ -528,7 +595,7 @@ fn the_under_posters_page_walks_title_details_reset_and_back_with_keys() {
 fn every_language_nav_item_pushes_exactly_its_dest() {
     let _g = plx_base::testlock::serial();
     let _sess = scratch_session("nav-structure-language");
-    let items = nav_items(&LanguagePage::new(EntryId(0)).form);
+    let items = nav_items(&LanguagePage::new(EntryId(0), &crate::registry::capture_fixture()).form);
     assert_eq!(items.iter().map(|(_, d)| *d).collect::<Vec<_>>(), [SettingsPage::Contribute]);
     for &(elem, dest) in &items {
         for method in [Method::Ok, Method::Right] {

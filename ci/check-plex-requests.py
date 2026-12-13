@@ -5,7 +5,7 @@ A REQUEST SITE is a call to one of the HTTP doors of rust-modules/plex/src/plex/
 non-test function. The doors are the request methods of the server client (`impl Client`, in
 client.rs: `self.get_json(…)` and its siblings, called from any receiver), the request methods of
 `impl AccountClient` (plex.tv: `self.get(…)`, `self.get_evidence(…)`, `self.post_raw(…)`, called
-as `self.` inside that impl), and the transport calls the account code makes directly
+as `self.` inside that impl, and `send_account_request(…)`), and the transport calls the account code makes directly
 (`plx_net::net::request_evidence(…)`, `http::request_*`). A call from inside a door's own body is
 plumbing — the outer caller is the site — so a door is never a site for its own body.
 
@@ -68,14 +68,16 @@ DISCOVER_HOME = 'rust-modules/plex/src/plex/account.rs'
 CLIENT_DOORS = frozenset({
     'get_json', 'get_json_with_headers', 'get_json_with_headers_until', 'get_json_status',
     'get_bytes', 'get_sidecar_bytes', 'get_void', 'get_ok', 'get_status', 'get_status_until',
-    'post_status', 'post_status_until', 'put', 'post_ok', 'post_json', 'fetch_built',
-    'fetch_built_outcome',
+    'post_status', 'post_status_until', 'delete_status', 'put', 'post_ok', 'post_body',
+    'post_body_cancellable_for_grant', 'post_json',
+    'post_value', 'fetch_built', 'fetch_built_outcome',
 })
 # The server client's private transport. A call is a site only as `self.name(` inside `impl Client`,
 # and never from a door's own body (`get_json_status` reads through `send_bulk`).
 CLIENT_TRANSPORT = frozenset({'send', 'send_until', 'send_bulk', 'body_2xx', 'body_2xx_bulk'})
 # `impl AccountClient`'s request methods, called as `self.name(` inside that impl.
-ACCOUNT_DOORS = frozenset({'get', 'get_evidence', 'get_evidence_with', 'get_raw', 'post_raw'})
+ACCOUNT_SHARED_DOOR = 'send_account_request'
+ACCOUNT_DOORS = frozenset({'get', 'get_evidence', 'get_evidence_with', 'get_raw', 'post_raw', ACCOUNT_SHARED_DOOR})
 # Transport calls made directly, path-qualified by the crate or module that owns them.
 FREE_DOORS = {
     'request_evidence': frozenset({'net'}),
@@ -98,16 +100,34 @@ def code(tokens, i):
 
 
 def item_end(tokens, ends, j):
-    """The index that closes the item beginning at token j: its `;`, or the `}` of its body."""
+    """The last token of a cfg-gated item or field, without consuming its enclosing scope."""
     n = len(tokens)
+    start = j
+    while code(tokens, start) == '#' and code(tokens, start + 1) == '[' and start + 1 in ends:
+        start = ends[start + 1] + 1
+    if code(tokens, start) == 'pub':
+        start += 1
+        if code(tokens, start) == '(':
+            start = ends.get(start, n - 1) + 1
+    field = bool(WORD.match(code(tokens, start) or '')) and code(tokens, start + 1) == ':' \
+        and code(tokens, start + 2) != ':'
+    angle = 0
     while j < n:
         if tokens[j][0] == 'code':
             text = tokens[j][1]
             if text == '#' and code(tokens, j + 1) == '[' and (j + 1) in ends:
                 j = ends[j + 1] + 1; continue
             if text == ';': return j
-            if text == '{': return ends.get(j, n - 1)
-            if text in ('(', '['): j = ends.get(j, n - 1) + 1; continue
+            if text == '=' and code(tokens, j + 1) == '>': field = True
+            if field:
+                # Commas inside generic field types are not field separators. A following named
+                # field still ends a comparison expression such as hidden: x < 2, live: value.
+                if text == '}': return j - 1
+                if text == ',' and (angle == 0 or code(tokens, j + 2) == ':'): return j
+                if text == '<': angle += 1
+                elif text == '>': angle = max(0, angle - 1)
+            if text == '{' and not field: return ends.get(j, n - 1)
+            if text in ('(', '[', '{'): j = ends.get(j, n - 1) + 1; continue
         j += 1
     return n - 1
 
@@ -202,6 +222,7 @@ def door_for(tokens, i, text, prev, fn, owner):
     receiver = code(tokens, i - 2)
     if prev == '.':
         if text in CLIENT_DOORS: return text
+        if text == ACCOUNT_SHARED_DOOR: return text
         if text in CLIENT_TRANSPORT and receiver == 'self' and impl == 'Client': return text
         if text in ACCOUNT_DOORS and receiver == 'self' and impl == 'AccountClient': return text
         return None

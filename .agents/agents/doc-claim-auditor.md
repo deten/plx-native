@@ -94,14 +94,14 @@ Ranked by blast radius, which is also the order to report findings in:
 
 1. **`AGENTS.md`** (root). Loaded into every Codex session and imported by Claude, so a false claim
    here is repeated to every agent. A finding here outranks the identical finding anywhere else.
-2. **`docs/agent-reference.md` and the nested module guides**: a `CLAUDE.md` under
-   `rust-modules/ui/src/`, `rust-modules/screens/src/`, `rust-modules/plex/src/plex/` and
-   `rust-modules/media/src/player/`, and `rust-modules/data/src/AGENTS.md` (its `CLAUDE.md` imports it
-   and `docs/sans-io-guide.md`). The long-form
+2. **`docs/agent-reference.md` and the nested module guides**: an `AGENTS.md` (with a `CLAUDE.md`
+   `@AGENTS.md` shim) under `rust-modules/ui/src/`, `rust-modules/screens/src/`,
+   `rust-modules/plex/src/plex/`, `rust-modules/media/src/player/`, and `rust-modules/data/src/`
+   (its `CLAUDE.md` also imports `docs/sans-io-guide.md`). The long-form
    reference is imported by Claude and routed from `AGENTS.md`; each nested guide is the "read this
    before touching X" file for its directory,
    and the root file delegates whole subjects to them (the Starfish/ACB ABI and bind-order rules
-   live *only* in `player/CLAUDE.md`).
+   live *only* in `player/AGENTS.md`).
 3. **`.agents/skills/*/SKILL.md`** — count them yourself, `ls -d .agents/skills/*/ | wc -l`. This
    line carried a hard number for exactly one day: it said "9 of them" while eleven sat on disk,
    because two more skills were being written in the same batch as this file. Every one of them
@@ -153,7 +153,7 @@ recall, so be exhaustive rather than tidy:
 - **string literals with a life of their own**: trigger names (`plxnative-*`), event-log field
   names (`loop=`, `fps=`, `pos=`, `vgap=`), manifest gate keys (`loop_floor`, `fps_floor`,
   `fps_ceiling`), make goals and variables (`FLAVOR`, `RELEASE`, `RUN_SECS`), cargo features
-  (`devtools`, `devtriggers`, `hostsim`), remote-FIFO tokens, JSON payload keys.
+  (`devtools`, `devtriggers`, `sim`), remote-FIFO tokens, JSON payload keys.
 - **numbers**: counts, ports, timeouts, sizes, version majors, measured milliseconds.
 - **behaviour verbs** in the diff's own commit message or code comments — "now", "no longer",
   "instead of", "was", "refuses", "defaults to". A doc asserting the old default is the classic.
@@ -250,6 +250,10 @@ Confirmed present in the tree, 2026-08-23:
    false claim about the suite but a true one about July. A measurement, count or code line-number
    inside a dated review is out of scope. What stays IN scope there is a *live instruction* —
    "run X", "the file is at Y" — because a reader following it today goes somewhere wrong.
+6. **Certificate-pinned files (`ci/proofs/*.json`).** Never recommend comment or doc edits inside
+   `Cargo.toml`, `Cargo.lock`, `.cargo/*`, or sources pinned in `ci/proofs/*.json` (e.g.
+   `os/src/i18n/mod.rs`); any byte change breaks `ci/test_readonly_generated.py` and
+   `ci/test_readonly_dependencies.py`.
 
 ## Traps in doing this job
 

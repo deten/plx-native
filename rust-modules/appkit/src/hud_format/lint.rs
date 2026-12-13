@@ -62,7 +62,7 @@
 pub use super::lint_text::{metrics as text_metrics, Metric as TextMetric};
 
 use plx_machine::machine::Measure;
-use plx_platform::i18n::{LocaleContext, Preference};
+use plx_os::i18n::{LocaleContext, Preference};
 use plx_ui::Rect;
 
 use super::compile::{
@@ -86,7 +86,7 @@ pub struct LintLang {
 }
 
 impl LintLang {
-    /// The eleven shipped languages, in the order of `locales/languages.json`.
+    /// The fifteen shipped languages, in the order of `locales/languages.json`.
     pub fn shipped() -> Vec<LintLang> {
         Preference::SHIPPED.into_iter().map(LintLang::of).collect()
     }
@@ -512,7 +512,7 @@ pub(super) mod testing {
         pub base: Base,
         /// `(find, replace)` pairs, each `find` occurring exactly once in the text as it stands, applied in order
         pub edits: &'static [(&'static str, &'static str)],
-        /// the languages to lint in (tags); empty is all eleven
+        /// the languages to lint in (tags); empty is all fifteen
         pub langs: &'static [&'static str],
         /// `LintOptions::text_skew` for this case
         pub skew: f32,

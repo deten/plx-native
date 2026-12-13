@@ -133,14 +133,19 @@ Recorded **2026-08-21**: a lane was branched from an unrelated `backdrop-blur` c
 integration branch, so the symbol its task depended on did not exist.
 
 ```sh
-MAIN=/Users/gleblinnik/Developer/plex/plex-native-poc
+MAIN=/Users/gleblinnik/Developer/plx-native
+FLEET=${PLX_FLEET_DIR:-$MAIN/.claude/worktrees}          # the external fleet volume when one is configured
 git -C "$MAIN" fetch origin                              # `git log --all` reads only refs you HOLD
 BASE=$(git -C "$MAIN" rev-parse origin/main)             # or the integration branch
-git -C "$MAIN" worktree add -b fleet/<lane> "$MAIN/.claude/worktrees/<lane>" "$BASE"
+git -C "$MAIN" worktree add -b fleet/<lane> "$FLEET/<lane>" "$BASE"
 ```
 
 `.claude/worktrees/` is gitignored (`.gitignore:31`) and is where this project's agent worktrees
-already live — three of them on 2026-08-23, beside the main checkout. Verify **from inside the
+already live — three of them on 2026-08-23, beside the main checkout. A machine with
+`$PLX_FLEET_DIR` set to a second volume instead places the WHOLE lane there: the invariant is
+not the directory, it is that a lane's build trees live inside its own checkout (see below), and
+`make disk`, `tools/build-gc.sh --orphans` and the disk-budget planner all read
+`$PLX_FLEET_DIR`, so external lanes are visible to the same reclaims. Verify **from inside the
 lane**, before any work; the worker prompt makes this the first command:
 
 ```sh
@@ -188,7 +193,7 @@ What keeps that in check:
   else and the main checkout keeps its cache. `CARGO_INCREMENTAL=1` in the environment still
   overrides both — the right call only for a lane genuinely doing long iterative work, and for the
   host unit loop that opt-in is `make test-fast` (own `rust-modules/target-fast`, ~2.7 GB, reclaimed
-  by `tools/build-gc.sh --incremental` or `--lanes`), and for the app crate's `hostsim` tests
+  by `tools/build-gc.sh --incremental` or `--lanes`), and for the app crate's `sim`-feature tests
   `make test-hostsim` (own `rust-modules/target-hostsim`, reclaimed the same way), rather than
   exporting it everywhere or pointing a hand-run `cargo` at a `/tmp` dir nothing tracks.
 - **A fresh lane's first build is seeded with an APFS clone of the third-party output**
@@ -254,7 +259,7 @@ Only two are worth copying, and the list is shorter than it looks because the to
 reaches back to the main checkout:
 
 ```sh
-WT=$MAIN/.claude/worktrees/<lane>
+WT=$FLEET/<lane>
 cp "$MAIN/src/config.local.h"        "$WT/src/"          # PMS host + token
 cp "$MAIN/tests/manifest.local.json" "$WT/tests/"        # only for ./tests/run.py --server
 ```
@@ -312,7 +317,7 @@ cannot be reached once they are running — a hazard you meant to mention is a h
    `tools/tv-session.sh`, no `tools/capture-screen.sh` (a PreToolUse hook refuses them). Verify on
    the simulator — the `ui-sim` skill — with your own root: `make sim-shot SIM_DIR=/tmp/sim-<lane>`.
 3. GATES. Iterate with `make test-crate C=<crate> [T=filter]` (and `make test-hostsim [C=<crate>]
-   T=<filter>` for `hostsim` tests) on the crates you touch, and nothing wider: no local
+   T=<filter>` for `sim`-feature tests) on the crates you touch, and nothing wider: no local
    `make check`, `make check-nodef` or `make check-replay`. Commit and push; the PR's CI is the gate,
    and it merges only on a fully green CI. Never bare `make`, `make all`, `make deploy`, `make ipk`
    — each cross-builds FFmpeg into this worktree (a built lane here measures 1.2–4.8 GB). Still
@@ -325,6 +330,10 @@ cannot be reached once they are running — a hazard you meant to mention is a h
    `git status --short`.
 6. You cannot be reached mid-run. If this prompt is wrong or blocked, stop and report it; do not
    improvise around it.
+7. PARALLEL HYGIENE. Kill only processes you started by PID (or `TaskStop`); never `pkill -f` or
+   `killall` on a shared tool name (`pgrep -f` can also self-match its waiter shell). Write PR
+   bodies and logs under a lane-specific subdirectory (never shared filenames), check the PR number
+   before `gh pr edit`, and redirect long builds/gates to a log to poll progress by artifact.
 ```
 
 ## If two lanes collide anyway
