@@ -740,6 +740,11 @@ pub trait Rig<H: Host> {
     /// input and on the DOWN edge, so a held key that runs a row to its start stops there rather
     /// than opening anything.
     fn edge_surface(&mut self, _arg: &H::Arg, _dir: Dir) -> Option<(H::Arg, super::containers::modal::Style)> { None }
+    /// **A page that wears no bar but still takes the chrome pass**: the application's own chrome
+    /// for it ([`Rig::draw_chrome`]) is drawn over the top page as a bar page's is. `false` by
+    /// default, so the pass stays the bar pages' alone; the optional Shield layout's rail stands on
+    /// Detail this way.
+    fn page_chrome(&self, _arg: &H::Arg) -> bool { false }
 }
 
 /// **The shared top bar as the page on top presents it this frame, or `None` when it is not drawn.**
@@ -2571,6 +2576,9 @@ where
             let draws_below = nav.tabs.stack.transition.draws_below() && !video_plane;
             let n = nav.tabs.stack.entries.len();
             let top_entry = nav.tabs.stack.top().map(|entry| entry.id);
+            // The application's chrome on a page that wears no bar (`Rig::page_chrome`), asked before
+            // the pages borrow the rig.
+            let top_page_chrome = nav.tabs.stack.top().is_some_and(|entry| rig.page_chrome(&entry.arg));
             let from = if draws_below { n.saturating_sub(2) } else { n.saturating_sub(1) };
             // The page beneath each drawn page, read before the entries are borrowed mutably: at
             // most two are drawn (the top and, under a push or pop, the level below it).
@@ -2662,7 +2670,7 @@ where
                     }
                     set.pages += 1;
                     set.bytes += inst.screen.render_report().bytes;
-                    if Z::CHROME < ceiling && top_entry == Some(e.id) && wears_bar::<H>(&e.arg, &*inst.screen) {
+                    if Z::CHROME < ceiling && top_entry == Some(e.id) && (wears_bar::<H>(&e.arg, &*inst.screen) || top_page_chrome) {
                         let mut chrome_parts = parts.clone();
                         chrome_parts.owner = InputOwner::Entry(e.id);
                         chrome_parts.focus = input.engine.read(chrome_parts.owner);

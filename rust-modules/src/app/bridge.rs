@@ -3761,6 +3761,7 @@ impl Rig<AppHost> for CommandRig<'_, '_, '_> {
     fn edge_surface(&mut self, arg: &AppArg, dir: plx_ui::screen::Dir) -> Option<(AppArg, Style)> {
         self.bridge.edge_surface(arg, dir)
     }
+    fn page_chrome(&self, arg: &AppArg) -> bool { self.bridge.page_chrome(arg) }
 }
 
 impl Rig<AppHost> for Bridge<'_> {
@@ -3768,14 +3769,16 @@ impl Rig<AppHost> for Bridge<'_> {
         nav: plx_ui::screen::NavPresentation,
         glass: Option<&mut plx_ui::frame::glass::GlassPlan>,
         lifted: Option<u32>) {
-        if !Self::draws_chrome_for(arg) { return; }
+        let bar = Self::draws_chrome_for(arg);
+        if !bar && !shield_rail_page(arg) { return; }
         let Some(glass) = glass else { return };
         let p = plx_ui::Painter::root().alpha(nav.chrome_alpha).translate(0.0, -nav.chrome_lift);
         if shield_layout() {
             // The Shield layout's chrome: the collapsed rail and the clock, in place of the bar.
-            // The pill is the one clock on screen: the bar's clock face is not drawn with it.
+            // The pill is the one clock on screen: the bar's clock face is not drawn with it. A
+            // Detail page wears the rail alone, as the Android TV app's does.
             plx_ui::shield_nav::draw_rail(p, self.retained.chrome.profile());
-            if let Some((text, width)) = self.retained.shield_clock.reading() {
+            if let Some((text, width)) = self.retained.shield_clock.reading().filter(|_| bar) {
                 plx_ui::shield_nav::draw_clock(p, text, width);
             }
             return;
@@ -3813,14 +3816,19 @@ impl Rig<AppHost> for Bridge<'_> {
         let p = plx_ui::Painter::root().alpha(presented.chrome_alpha).translate(0.0, -presented.chrome_lift);
         plx_ui::widgets::lift_profile_chip(p, chrome.profile, chrome.chip_expand, material, ground);
     }
-    /// **The Shield layout's side panel**: LEFT off the left-most content of a bar-wearing page
-    /// presents it, opened on that page's row. Nothing else, and nothing at all in the Standard
-    /// layout, where the press stays inert as it always was.
+    /// **The Shield layout's side panel**: LEFT off the left-most content of a bar-wearing page, or
+    /// of a page that wears the rail without the bar (Detail), presents it, opened on that page's
+    /// row. Nothing else, and nothing at all in the Standard layout, where the press stays inert as
+    /// it always was.
     fn edge_surface(&mut self, arg: &AppArg, dir: plx_ui::screen::Dir) -> Option<(AppArg, Style)> {
-        if dir != plx_ui::screen::Dir::Left || !shield_layout() || !Self::draws_chrome_for(arg) {
+        if dir != plx_ui::screen::Dir::Left || !shield_layout() || !(Self::draws_chrome_for(arg) || shield_rail_page(arg)) {
             return None;
         }
         Some((AppArg::ShieldNav(self.shield_nav_arg(arg)), Style::Sheet))
+    }
+    /// The Shield layout's rail on a page that wears no bar ([`shield_rail_page`]).
+    fn page_chrome(&self, arg: &AppArg) -> bool {
+        shield_rail_page(arg)
     }
     fn navigation_presentation(&self, nav: &plx_ui::containers::Navigation<AppHost>) -> plx_ui::screen::NavPresentation {
         plx_ui::screen::NavPresentation::from_transition(
@@ -5765,6 +5773,12 @@ pub(crate) fn shield_nav_go(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, go: p
 
 /// Whether the seated profile wears the Shield layout (Settings > Libraries > Layout): the one
 /// question the application's chrome asks of it.
+/// **A page that wears the Shield layout's rail but not the bar**: Detail (a film, a show, a season,
+/// an episode), in the Shield layout only. Every Standard page answers `false`.
+pub(crate) fn shield_rail_page(arg: &AppArg) -> bool {
+    shield_layout() && matches!(arg, AppArg::Content(plx_screens::registry::ContentArg::Detail { .. }))
+}
+
 pub(crate) fn shield_layout() -> bool {
     plx_media::route::layout().is_shield()
 }

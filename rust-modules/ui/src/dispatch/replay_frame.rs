@@ -59,4 +59,5 @@ impl<H: Host> Rig<H> for ReplayFrame<'_, H> {
     fn edge_surface(&mut self, arg: &H::Arg, dir: super::super::screen::Dir) -> Option<(H::Arg, super::super::containers::modal::Style)> {
         self.rig.edge_surface(arg, dir)
     }
+    fn page_chrome(&self, arg: &H::Arg) -> bool { self.rig.page_chrome(arg) }
 }

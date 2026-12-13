@@ -159,8 +159,8 @@ fn the_standard_layout_opens_nothing_on_left() {
     assert!(rig.edge_surface(&AppArg::Home, plx_ui::screen::Dir::Left).is_none());
 }
 
-/// The Rig's answer: only LEFT, only Shield, only a bar-wearing page, and the argument names that
-/// page's row.
+/// The Rig's answer: only LEFT, only Shield, only a bar-wearing page or a page that wears the rail
+/// (Detail), and the argument names that page's row.
 #[test]
 fn only_left_off_a_bar_wearing_page_in_shield_presents_the_panel() {
     use plx_screens::shield_nav::Current;
@@ -195,9 +195,31 @@ fn only_left_off_a_bar_wearing_page_in_shield_presents_the_panel() {
         assert!(matches!(rig.edge_surface(&AppArg::Library, plx_ui::screen::Dir::Left),
             Some((AppArg::ShieldNav(s), _)) if matches!(s.current, Current::Library { .. })),
             "inside a library the panel opens on that library");
-        for arg in [AppArg::Player, detail_arg("1"), AppArg::Settings(SettingsPage::Root)] {
+        assert!(matches!(rig.edge_surface(&detail_arg("1"), plx_ui::screen::Dir::Left),
+            Some((AppArg::ShieldNav(s), Style::Sheet)) if s.current == Current::Home),
+            "Detail wears the rail, and LEFT off it opens the panel");
+        for arg in [AppArg::Player, AppArg::Settings(SettingsPage::Root)] {
             assert!(rig.edge_surface(&arg, plx_ui::screen::Dir::Left).is_none(), "a page with no bar has no panel");
         }
+    });
+}
+
+/// **Detail wears the rail in Shield and nothing in Standard**: the chrome pass takes the page that
+/// wears no bar only for the Shield layout's Detail, so every Standard page's chrome is as it was.
+#[test]
+fn only_a_shield_detail_page_takes_the_chrome_pass_without_the_bar() {
+    let _guard = plx_base::testlock::serial();
+    let mut owner = Harness::new(|| 0);
+    let rig = owner.bridge();
+    let pages = [AppArg::Home, AppArg::Player, detail_arg("1"), AppArg::Settings(SettingsPage::Root)];
+    for (i, arg) in pages.iter().enumerate() {
+        assert!(!rig.page_chrome(arg), "Standard: page {i} takes no extra chrome");
+    }
+    wearing(Layout::Shield, || {
+        for (i, arg) in pages.iter().enumerate() {
+            assert_eq!(rig.page_chrome(arg), matches!(arg, AppArg::Content(ContentArg::Detail { .. })), "Shield: page {i}");
+        }
+        assert!(!Bridge::draws_chrome_for(&detail_arg("1")), "Detail still wears no bar (no strip, no clock)");
     });
 }
 
