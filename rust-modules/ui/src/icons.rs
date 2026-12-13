@@ -267,6 +267,8 @@ pub enum Icon {
     Gear,
     /// A loudspeaker sounding: the Shield layout's audio-track chip on Detail.
     Speaker,
+    /// An open bracket under the line: the space bar of the Shield layout's on-screen keyboard.
+    Space,
     /// Permanent deletion, distinct from the reversible Remove actions' X.
     Trash,
 }
@@ -399,6 +401,7 @@ fn src(id: Icon) -> &'static str {
         Icon::Tv => include_str!("../../../assets/icons/tv.svg"),
         Icon::Gear => include_str!("../../../assets/icons/gear.svg"),
         Icon::Speaker => include_str!("../../../assets/icons/speaker.svg"),
+        Icon::Space => include_str!("../../../assets/icons/space.svg"),
     }
 }
 
