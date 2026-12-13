@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Bibliotheken",
   "shield.nav.watchlist": "Kijklijst",
   "shield.library.browse": "Bladeren",
-  "shield.library.categories": "Categorieën"
+  "shield.library.categories": "Categorieën",
+  "shield.detail.more_actions": "Meer acties",
+  "shield.detail.resume_left": "Hervatten • {left}",
+  "shield.detail.watch_episode": "{episode} kijken",
+  "shield.detail.resume_episode": "{episode} hervatten"
 }

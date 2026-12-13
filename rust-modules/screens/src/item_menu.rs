@@ -987,11 +987,12 @@ impl ItemMenuScreen {
             Host::BesideGlass { anchor: arg.anchor }
         };
         let mut menu = Menu::new(host, Class::Action, crate::registry::BAND);
-        // The Shield layout's menu is its right-side panel, titled with the card it was opened on (else
-        // with the menu's own first heading).
+        // The Shield layout's menu is its right-side panel, titled with the card it was opened on, More
+        // Actions from a Detail page's More button (else with the menu's own first heading).
         if crate::registry::layout::shield() {
             menu.present_side(Some(match &arg.kind {
                 ItemMenuKind::Card { row, .. } => row.title.clone(),
+                ItemMenuKind::HeroOverflow { .. } => plx_os::i18n::msg::shield_detail_more_actions().to_owned(),
                 _ => String::new(),
             }));
         }
@@ -3596,5 +3597,8 @@ pub(crate) mod tests {
             assert_eq!((placed.rect.x, placed.rect.w), (plx_ui::side_panel::ITEM_X, plx_ui::side_panel::ITEM_W));
             assert_eq!(s.menu.side_title(), Some("A film"), "a card's menu is titled with the card");
         });
+        let more = crate::registry::layout::with_layout(PageLayout::Shield, hero_menu);
+        assert_eq!(more.menu.side_title(), Some(plx_os::i18n::msg::shield_detail_more_actions()),
+            "a Detail page's More menu is titled More Actions");
     }
 }

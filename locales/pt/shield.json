@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Bibliotecas",
   "shield.nav.watchlist": "Lista para ver",
   "shield.library.browse": "Explorar",
-  "shield.library.categories": "Categorias"
+  "shield.library.categories": "Categorias",
+  "shield.detail.more_actions": "Mais ações",
+  "shield.detail.resume_left": "Retomar • {left}",
+  "shield.detail.watch_episode": "Ver {episode}",
+  "shield.detail.resume_episode": "Retomar {episode}"
 }

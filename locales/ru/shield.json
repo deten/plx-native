@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Библиотеки",
   "shield.nav.watchlist": "Список просмотра",
   "shield.library.browse": "Обзор",
-  "shield.library.categories": "Категории"
+  "shield.library.categories": "Категории",
+  "shield.detail.more_actions": "Другие действия",
+  "shield.detail.resume_left": "Продолжить • {left}",
+  "shield.detail.watch_episode": "Смотреть {episode}",
+  "shield.detail.resume_episode": "Продолжить {episode}"
 }

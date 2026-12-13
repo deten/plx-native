@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Könyvtárak",
   "shield.nav.watchlist": "Figyelőlista",
   "shield.library.browse": "Böngészés",
-  "shield.library.categories": "Kategóriák"
+  "shield.library.categories": "Kategóriák",
+  "shield.detail.more_actions": "További műveletek",
+  "shield.detail.resume_left": "Folytatás • {left}",
+  "shield.detail.watch_episode": "Megtekintés: {episode}",
+  "shield.detail.resume_episode": "Folytatás: {episode}"
 }

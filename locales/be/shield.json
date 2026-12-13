@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Бібліятэкі",
   "shield.nav.watchlist": "Спіс для прагляду",
   "shield.library.browse": "Агляд",
-  "shield.library.categories": "Катэгорыі"
+  "shield.library.categories": "Катэгорыі",
+  "shield.detail.more_actions": "Іншыя дзеянні",
+  "shield.detail.resume_left": "Працягнуць • {left}",
+  "shield.detail.watch_episode": "Глядзець {episode}",
+  "shield.detail.resume_episode": "Працягнуць {episode}"
 }

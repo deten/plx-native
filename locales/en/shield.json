@@ -38,5 +38,30 @@
   "shield.library.categories": {
     "value": "Categories",
     "description": "The Shield layout's library tab that lists the library's genres as tiles, beside the Recommended and Browse tabs"
+  },
+  "shield.detail.more_actions": {
+    "value": "More Actions",
+    "description": "Title of the side panel the Shield layout opens from the More (three dots) button on a film's or a show's page, listing the actions that are not on the page's button row"
+  },
+  "shield.detail.resume_left": {
+    "value": "Resume • {left}",
+    "args": {
+      "left": "str"
+    },
+    "description": "The play pill on a Shield layout Detail page for a film or an episode already started: Resume, a bullet, then the time left as the app words it elsewhere (for example 36m left). The pill grows with its label, but keep it short"
+  },
+  "shield.detail.watch_episode": {
+    "value": "Watch {episode}",
+    "args": {
+      "episode": "str"
+    },
+    "description": "The play pill on a Shield layout show page: watch the show's next episode, named by its short season and episode address (for example S1 E2)"
+  },
+  "shield.detail.resume_episode": {
+    "value": "Resume {episode}",
+    "args": {
+      "episode": "str"
+    },
+    "description": "The play pill on a Shield layout show page when the next episode is already started: resume it, named by its short season and episode address (for example S1 E2)"
   }
 }

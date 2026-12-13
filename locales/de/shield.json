@@ -8,5 +8,9 @@
   "shield.nav.libraries": "Mediatheken",
   "shield.nav.watchlist": "Merkliste",
   "shield.library.browse": "Durchsuchen",
-  "shield.library.categories": "Kategorien"
+  "shield.library.categories": "Kategorien",
+  "shield.detail.more_actions": "Weitere Aktionen",
+  "shield.detail.resume_left": "Fortsetzen • {left}",
+  "shield.detail.watch_episode": "{episode} ansehen",
+  "shield.detail.resume_episode": "{episode} fortsetzen"
 }

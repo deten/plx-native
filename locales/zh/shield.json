@@ -8,5 +8,9 @@
   "shield.nav.libraries": "媒体库",
   "shield.nav.watchlist": "待看清单",
   "shield.library.browse": "浏览",
-  "shield.library.categories": "分类"
+  "shield.library.categories": "分类",
+  "shield.detail.more_actions": "更多操作",
+  "shield.detail.resume_left": "继续播放 • {left}",
+  "shield.detail.watch_episode": "观看 {episode}",
+  "shield.detail.resume_episode": "继续播放 {episode}"
 }
