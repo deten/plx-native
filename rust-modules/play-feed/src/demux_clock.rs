@@ -63,7 +63,7 @@ impl<S: DemuxSubtitle + Send + 'static> FeedDemuxSession<S> {
         let observer = Arc::new(FeedDemuxObserver { attempt, native_epoch });
         Box::new(Self {
             clock: FeedDemuxClock { observer: observer.clone(), hls_pause: None, original_pause: None },
-            media: FeedDemuxMedia { native_epoch, hooks },
+            media: FeedDemuxMedia { native_epoch, hooks, anchor_run: crate::side_reader::anchor_run() },
             subtitle: subtitle(observer.clone() as Arc<dyn DemuxObserver>),
             observer,
         })
@@ -373,6 +373,9 @@ impl DemuxAdaptive for FeedDemuxClock {
 pub struct FeedDemuxMedia {
     native_epoch: u32,
     hooks: DemuxMediaHooks,
+    /// The side reader's engine run this attempt belongs to, captured with the session: once a stop
+    /// has ended it, this worker's subtitle anchor is refused ([`crate::side_reader::publish_anchor`]).
+    anchor_run: u64,
 }
 
 impl DemuxMedia for FeedDemuxMedia {
@@ -416,7 +419,9 @@ impl DemuxMedia for FeedDemuxMedia {
                 previous_names = Some((self.hooks.replace_track_names)(TrackNames { audio, subs }));
             }
             DemuxEffect::SideAnchor(anchor) => {
-                *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner()) = anchor;
+                if !crate::side_reader::publish_anchor(self.anchor_run, anchor) && anchor.is_some() {
+                    plx_base::eventlog::log("subside: anchor of a stopped run dropped");
+                }
             }
             DemuxEffect::ContainerHdr(hdr) => {
                 *FEED_SHARED.container_hdr.lock().unwrap() = hdr;
@@ -590,6 +595,46 @@ mod tests {
         assert_eq!(observer.hls_buffer_clocks(), None);
         assert_eq!(next.clock().playpos_sampler()(), Some(22_000_000));
         assert_eq!(next.clock().remaining_playback_sampler()(), Some(178));
+    }
+
+    /// A quick second seek: the first remux's demux worker reads its first keyframe just after the
+    /// teardown's side-reader stop cleared the anchor and before the join. That stale anchor must
+    /// not reach the next run's reader (it would map every cue a constant few seconds off), and the
+    /// next run's own anchor must.
+    #[test]
+    fn a_stopped_runs_demux_worker_cannot_put_its_anchor_back() {
+        use plx_playback_contract::subtitle::Anchor;
+        let _serial = plx_base::testlock::serial();
+        let epoch = FEED_SHARED.begin_native_session().expect("fixture owns native session");
+        struct Restore(u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FEED_SHARED.retire_native_session(self.0);
+                *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        let _restore = Restore(epoch);
+        let anchor = || *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner());
+
+        let first = Anchor::of(83_000_000, &[1, 2, 3, 4]);
+        let mut old = capture(AttemptId::new(4, 7), epoch);
+        old.media().publish(DemuxEffect::SideAnchor(None));
+        old.media().publish(DemuxEffect::SideAnchor(Some(first)));
+        assert_eq!(anchor(), Some(first), "a live run publishes its first keyframe");
+
+        crate::side_reader::stop("reload");
+        assert_eq!(anchor(), None, "the stop clears the run's anchor");
+        old.media().publish(DemuxEffect::SideAnchor(Some(first)));
+        assert_eq!(anchor(), None, "the stopped run's late keyframe is dropped, not put back");
+
+        let second = Anchor::of(83_000_000, &[5, 6, 7, 8]);
+        let mut next = capture(AttemptId::new(4, 8), epoch);
+        next.media().publish(DemuxEffect::SideAnchor(None));
+        assert_eq!(anchor(), None);
+        next.media().publish(DemuxEffect::SideAnchor(Some(second)));
+        assert_eq!(anchor(), Some(second), "the next run's own anchor lands");
+        old.media().publish(DemuxEffect::SideAnchor(None));
+        assert_eq!(anchor(), Some(second), "nor can the stopped run clear the next run's anchor");
     }
 
     #[test]
