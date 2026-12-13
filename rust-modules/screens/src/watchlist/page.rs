@@ -45,6 +45,8 @@ use super::readout::{draw_readout, unreachable_overlay, Readout};
 use super::tiles;
 use crate::registry::{AppFx, ContentArg, ContentLike, ContentReq, HomeTab};
 
+mod shield;
+
 /// One row of the snapshot the page draws: the stored row, its committed tile state and the
 /// matched copy a press opens (if any). Built by the app from `WatchlistView`.
 #[derive(Clone, Debug, PartialEq)]
@@ -297,11 +299,25 @@ struct Page {
     /// begun from the rebuild itself ([`Page::header_row`], `SharedRow::get_replacing`) and sits
     /// behind the same kind of cell. Decoration, never canon: not in `SHAPE` or `write_canon`.
     header_swap: std::cell::RefCell<plx_ui::page_header::HeaderSwap>,
+    /// The layout the page is dressed for (`registry::layout::shield()`, followed on every event:
+    /// [`shield`]). Not part of the state hash.
+    shield: bool,
 }
 
 impl Page {
     fn touch(&mut self) {
         self.rev += 1;
+    }
+
+    /// The grid's spec in the layout the page wears.
+    fn grid_spec(&self) -> GridSpec {
+        if self.shield { shield::grid_spec() } else { grid_spec() }
+    }
+
+    /// The cards' caption policy: the Under posters setting, or in the Shield layout every card
+    /// captioned.
+    fn card_policy<H: ContentLike>(&self, cx: &Cx<'_, H>) -> plx_ui::caption_policy::CaptionPolicy {
+        if self.shield { shield::CAPTIONS } else { crate::registry::captions::policy_for(H::screen_inputs(cx)) }
     }
 
     /// The caption of the tile at `i` under the Under posters setting: its row and state, and the
@@ -636,14 +652,14 @@ impl<H: ContentLike> StackPage<H> for Page {
 
     fn sections(&self, cx: &Cx<'_, H>, out: &mut Vec<SectionSpec<Sec>>) {
         out.push(
-            SectionSpec::new(Sec::Head, Kind::Custom { height: GRID_TOP, focusable: true }, HEADER_GROUP)
+            SectionSpec::new(Sec::Head, Kind::Custom { height: if self.shield { shield::HEAD_H } else { GRID_TOP }, focusable: true }, HEADER_GROUP)
                 .ranked(1)
                 .named("header"),
         );
         // DS4: a removal plays (survivors spring to their cells) instead of cutting.
         out.push(SectionSpec::new(
             Sec::Items,
-            Kind::Grid { spec: grid_spec().animate_landings(true) },
+            Kind::Grid { spec: self.grid_spec().animate_landings(true) },
             GRID_GROUP,
         ).seated(plx_ui::page_regions::CONTENT_HEAD_SEAT).named("grid"));
         // The unreachable read-out's Try again is the one focusable thing in the status section.
@@ -662,8 +678,7 @@ impl<H: ContentLike> StackPage<H> for Page {
     }
 
     fn cards<'a>(&'a self, cx: &'a Cx<'_, H>, k: Sec) -> Option<Titles<'a>> {
-        (k == Sec::Items && !self.cells.is_empty()).then_some(Titles { page: self,
-            policy: crate::registry::captions::policy_for(H::screen_inputs(cx)) })
+        (k == Sec::Items && !self.cells.is_empty()).then_some(Titles { page: self, policy: self.card_policy(cx) })
     }
 
     /// A reserved cell whose row has landed: the title now keyed in the same cell stands for it.
@@ -699,6 +714,10 @@ impl<H: ContentLike> StackPage<H> for Page {
         match k {
             // The drawn pill's own rect: the header's, from the same frame `custom_draw` paints.
             // The drawn control's own plate: the row's, shifted to where the section stands.
+            Sec::Head if self.shield => {
+                let chip = shield::Head::new(self, cx.measure).chip();
+                Rect::new(chip.x, chip.y + section.y, chip.w, chip.h)
+            }
             Sec::Head => {
                 let plate = self.header_row(cx.measure).plate();
                 Rect::new(plate.x, plate.y + section.y, plate.w, plate.h)
@@ -710,7 +729,7 @@ impl<H: ContentLike> StackPage<H> for Page {
     /// DS4: the removed tile fades where it stood, under the survivors that spring over its cell.
     fn paint_ghosts(&self, _k: Sec, grid: &Grid, f: &mut DrawFrame<'_, '_, H>, p: Painter) {
         let ghosts = GhostTitles {
-            policy: crate::registry::captions::policy_for(H::screen_inputs(f.cx)),
+            policy: self.card_policy(f.cx),
             tiles: grid.ghost_keys().map(|key| self.ghosts.get(&key)).collect(),
             #[cfg(test)]
             drawn: &self.ghost_draws,
@@ -722,6 +741,9 @@ impl<H: ContentLike> StackPage<H> for Page {
 
     /// The grid's focused band follows the Under posters setting, as the Library's does.
     fn caption_policy(&self, cx: &Cx<'_, H>, k: Sec) -> Option<plx_ui::caption_policy::CaptionPolicy> {
+        if self.shield {
+            return (k == Sec::Items).then_some(shield::NO_BAND);
+        }
         (k == Sec::Items).then(|| crate::registry::captions::status_policy(&crate::registry::captions::policy_for(H::screen_inputs(cx))))
     }
 
@@ -754,6 +776,11 @@ impl<H: ContentLike> StackPage<H> for Page {
     fn custom_draw(&self, k: Sec, f: &mut DrawFrame<'_, '_, H>, r: Rect, _scroll: f32) {
         let p = f.painter.alpha(f.page_alpha);
         match k {
+            Sec::Head if self.shield => {
+                let lifted = f.lifted.is_some_and(|key| key.entry == self.entry && key.elem == PILL_ELEM);
+                let focused = f.focus.current.is_some_and(|key| key.entry == self.entry && key.elem == PILL_ELEM);
+                shield::Head::new(self, f.measure).draw(p, r.y, focused, lifted);
+            }
             Sec::Head => {
                 // The row rides the page: its frame is the section's own top, scroll included.
                 // While the Sort & Filter menu is up the control is the opener lift's (its `opener`,
@@ -896,6 +923,7 @@ impl WatchlistScreen {
             handoff: plx_ui::scroll_chrome::Handoff::new(),
             header_rows: plx_ui::page_header::SharedRow::new(),
             header_swap: std::cell::RefCell::new(plx_ui::page_header::HeaderSwap::new()),
+            shield: crate::registry::layout::shield(),
         };
         page.rebuild();
         Self {
@@ -983,6 +1011,11 @@ impl WatchlistScreen {
     /// the row would not.
     fn redraw_opener<H: ContentLike>(&self, f: &mut DrawFrame<'_, '_, H>) {
         let Some(placed) = Focusable::<H>::place(self, &PILL_ELEM, f.cx, plx_ui::screen::At::Drawn) else { return };
+        if self.page.shield {
+            let head = shield::Head::new(&self.page, f.measure);
+            head.draw_chip(f.painter.alpha(f.page_alpha), placed.rect.y - head.chip().y, true);
+            return;
+        }
         let row = self.page.header_row(f.measure);
         let dy = placed.rect.y - row.plate().y;
         let p = f.painter.alpha(f.page_alpha).alpha(self.page.handoff.head_alpha(dy));
@@ -992,6 +1025,9 @@ impl WatchlistScreen {
     /// The Sort & Filter control as the focused pill draws it, in the page's document space: the
     /// rect the menu's morph grows out of.
     pub fn pill_rect(&self, measure: &dyn plx_machine::machine::Measure) -> Rect {
+        if self.page.shield {
+            return shield::Head::new(&self.page, measure).chip();
+        }
         self.page.header_row(measure).pill()
     }
 
@@ -1167,7 +1203,7 @@ impl WatchlistScreen {
         // After the row is current: a rebuild this tick began the swap, and it takes its first step now.
         self.page.header_swap.get_mut().step(t.dt());
         // The stack stepped the scroll on this tick already (`step` runs it first).
-        self.page.handoff.step(t.dt(), self.stack.scroll(), self.stack.target(), grid_spec().pitch(), false);
+        self.page.handoff.step(t.dt(), self.stack.scroll(), self.stack.target(), self.page.grid_spec().pitch(), false);
         let held = self.ground_seeded && self.landing_in_flight();
         let target = self.ground_target();
         self.ground_applied = target;
@@ -1366,7 +1402,7 @@ impl WatchlistScreen {
     pub(crate) fn jump_scroll(&mut self, y: f32) {
         self.stack.jump_to(y);
         // A jump lands on the decided state, as the next tick's step would see it.
-        self.page.handoff.step(0.0, y, y, grid_spec().pitch(), false);
+        self.page.handoff.step(0.0, y, y, self.page.grid_spec().pitch(), false);
     }
 
     /// Test support: the alpha the header row is drawn with at the page's scroll (it leaves with the
@@ -1525,6 +1561,7 @@ impl<H: ContentLike> Machine<H> for WatchlistScreen {
     type Ev = ScreenEvent<H>;
 
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.sync_layout();
         // **The page damages itself for what it draws that moved, and for nothing else.** A page that
         // comes back from under a cover (`Uncover`, `Enter(Restored)`, a focus restored onto the
         // key it already holds) raises none: typed page damage retakes a frozen host's snapshot, which
@@ -1661,9 +1698,10 @@ impl<H: ContentLike> Screen<H> for WatchlistScreen {
     fn name(&self) -> &'static str {
         Self::WORD
     }
-    /// The top chrome tucks away as the first row scrolls off (the Library's rule).
+    /// The top chrome tucks away as the first row scrolls off (the Library's rule). The Shield
+    /// layout's rail and clock stay while the grid scrolls, as the Android TV app's do.
     fn chrome_tuck(&self) -> f32 {
-        self.tuck()
+        if self.page.shield { 0.0 } else { self.tuck() }
     }
     fn state(&self) -> &dyn LogicalState {
         self
@@ -1679,7 +1717,9 @@ impl<H: ContentLike> Screen<H> for WatchlistScreen {
         let p = f.painter.alpha(f.page_alpha);
         self.ground.draw(p, Rect::FULL);
         self.stack.view(&self.page).paint(f);
-        self.draw_chrome(f);
+        if !self.page.shield {
+            self.draw_chrome(f);
+        }
     }
     fn render(&self) -> RenderStrategy {
         RenderStrategy::Page
