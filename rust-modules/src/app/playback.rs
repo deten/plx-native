@@ -934,7 +934,7 @@ pub(crate) fn commit_track(
         }
         // The route commits the pick and performs the sidecar half of it too
         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
-        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
+        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, sidecar_auto_sync, memo } => {
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
                 // Off names no native track: a driver that hands its cues to the app carries it (`select_uri_subtitle`:
                 // the app no longer draws them), and only a refusal re-resolves it. Any other driver re-resolves Off.
@@ -943,14 +943,14 @@ pub(crate) fn commit_track(
                     || pa.uri_maps_track(ps, plx_playback_contract::TrackKind::Subtitle,
                         stream_id) == Some(false)))
                     || !pa.commit_subtitle_track(ps, render_ordinal, stream_id,
-                        sidecar_key.clone(), sidecar_codec.clone(), memo.clone()) {
+                        sidecar_key.clone(), sidecar_codec.clone(), sidecar_auto_sync, memo.clone()) {
                     let mode = if stream_id == 0 { plx_media::route::SubMode::Off }
                         else { plx_media::route::SubMode::Track };
                     return reconfigure_uri_subtitle(ps, pa, meta, stream_id, mode, None, memo);
                 }
                 return true;
             }
-            return pa.commit_subtitle_track(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, memo);
+            return pa.commit_subtitle_track(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, sidecar_auto_sync, memo);
         }
         // Forced only (FO): the panel matched the forced track for the playing audio (or nothing),
         // the route holds the mode and remembers `ForcedOnly { lang }` when it changed, and drops
@@ -967,6 +967,8 @@ pub(crate) fn commit_track(
             pa.commit_forced_only_track(ps, render_ordinal, stream_id, &lang, changed);
         }
         TrackCommit::SubtitleTone(tone) => plx_media::player::set_subtitle_tone(tone),
+        // the preference, the refetch of the selected sidecar and the offset it invalidates
+        TrackCommit::SubtitleAutoSync(v) => plx_media::route::commit_subtitle_auto_sync(ps, v),
         // live first, persisted after, nothing republished on completion (`route::select_subtitle_size`)
         TrackCommit::SubtitleSize(size) => plx_media::route::select_subtitle_size(size, None),
         TrackCommit::SubtitlePosition(position) => plx_media::route::select_subtitle_position(position, None),
@@ -1039,6 +1041,7 @@ pub(crate) fn commit_track_pair(
                 stream_id,
                 sidecar_key,
                 sidecar_codec,
+                sidecar_auto_sync,
                 memo: s_memo,
             }),
         ) = (audio.as_ref(), subtitle.as_ref())
@@ -1086,6 +1089,7 @@ pub(crate) fn commit_track_pair(
                 *stream_id,
                 sidecar_key.clone(),
                 sidecar_codec.clone(),
+                *sidecar_auto_sync,
                 s_memo.clone(),
             ) {
                 return reconfigure_uri_tracks_pair(
@@ -2705,7 +2709,7 @@ mod uri_subtitle_off_tests {
         let mut meta = plx_data::stores::metadata::MetadataStore::default();
 
         assert!(super::commit_track(&mut ps, &mut pa, &mut meta, TrackCommit::Subtitle { render_ordinal: -1,
-            stream_id: 0, sidecar_key: None, sidecar_codec: String::new(),
+            stream_id: 0, sidecar_key: None, sidecar_codec: String::new(), sidecar_auto_sync: false,
             memo: Some(plx_plex::plex::session::prefs::SubtitleMemo::Off) }), "the Off pick is accepted");
         let offs: Vec<_> = handle.dispatched().into_iter().filter(|(attempt, _, operation)|
             *attempt == route.contract_id() && *operation == Operation::SelectTrack { kind: TrackKind::Subtitle,
@@ -3359,6 +3363,7 @@ mod commit_track_pair_tests {
             stream_id,
             sidecar_key: None,
             sidecar_codec: String::new(),
+            sidecar_auto_sync: false,
             memo: None,
         }
     }

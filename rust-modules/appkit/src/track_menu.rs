@@ -159,6 +159,10 @@ pub enum TrackRow {
     Timing,
     /// The Style drill-in on the Subtitles root ([`TrackPage::Style`]).
     Style,
+    /// The Auto-sync toggle on the Subtitles root (Plex Pass subtitle auto-sync): present only while
+    /// the selected subtitle is an external file the app draws and the server says it can re-time
+    /// it (`player::sidecar::auto_sync_status`).
+    AutoSync,
     /// The Other languages drill-in on the Subtitles root ([`TrackPage::OtherLanguages`]).
     OpenOther,
     /// Other languages page: a multi-track language's drill-in ([`TrackPage::Language`]). Carries
@@ -319,6 +323,7 @@ impl FormId for TrackRow {
             TrackRow::Sub(i) => 0x0004_0000 + i as u32,
             TrackRow::Timing => 0x0005_0000,
             TrackRow::Style => 0x0005_0001,
+            TrackRow::AutoSync => 0x0005_0002,
             TrackRow::OpenField(f) => 0x0006_0000 + f.ordinal(),
             TrackRow::StyleEditor => 0x0006_0100,
             TrackRow::Choice(f, i) => rung(f, i),
@@ -338,7 +343,7 @@ impl TrackRow {
     /// the PMS (`route`'s `select_streams`, `PUT /library/parts/{id}`: the transcoder encodes the SELECTED audio and burns
     /// the SELECTED subtitle) and a search result installs its subtitle on the item (`PUT /library/metadata/{rk}/subtitles`),
     /// so the overlay screen names the title playing on those rows (the harness's `press ... --rk`). Every other row
-    /// opens a page, picks a local setting (Style, Timing, the search language) or reconfigures the live stream (Boost
+    /// opens a page, picks a local setting (Style, Timing, Auto-sync, the search language) or reconfigures the live stream (Boost
     /// dialog, Normalize loudness) and writes nothing of the title's. An exhaustive match, so a new row cannot compile
     /// without the decision.
     pub fn writes_title(&self) -> bool {
@@ -348,6 +353,7 @@ impl TrackRow {
             | TrackRow::Loudness
             | TrackRow::Timing
             | TrackRow::Style
+            | TrackRow::AutoSync
             | TrackRow::OpenOther
             | TrackRow::OpenLang(_)
             | TrackRow::OpenField(_)
@@ -363,7 +369,7 @@ impl TrackRow {
     /// **The row's name in the menu's accessibility ids** (`plx_ui::a11y`), relative to the menu:
     /// what the row IS, and the index it already carries when it is one of a list (`audio.<i>`,
     /// `sub.<i>`, `hit.<i>`, `lang.<slot>`, `language.<i>`). A singleton is its word: `boost`,
-    /// `loudness`, `off`, `forced`, `timing`, `style`, `other`, `search`, `search_language`, `retry`.
+    /// `loudness`, `off`, `forced`, `timing`, `style`, `auto_sync`, `other`, `search`, `search_language`, `retry`.
     /// The Style page's drill-ins are `field.<size|position|color|font>`, its editor button
     /// `style_editor`, and a picker's rungs `<field>.<rung>`. A page shows one of these sets at a time, so no two rows of a view share
     /// an id. An exhaustive match, so a new row cannot compile without a name, as it cannot without
@@ -379,6 +385,7 @@ impl TrackRow {
             TrackRow::Sub(i) => path.name("sub").index(i),
             TrackRow::Timing => path.name("timing"),
             TrackRow::Style => path.name("style"),
+            TrackRow::AutoSync => path.name("auto_sync"),
             TrackRow::OpenField(field) => path.name("field").name(field.a11y_name()),
             TrackRow::StyleEditor => path.name("style_editor"),
             TrackRow::Choice(field, i) => path.name(field.a11y_name()).index(i),
@@ -479,6 +486,9 @@ struct SubSig {
     /// ([`sub_layout::forced_only_readout`]); `None` off the mode. The row's check, the single
     /// checkmark and the read-out all follow it, and the language moves with the playing audio.
     forced_only: Option<String>,
+    /// The selected sidecar's auto-sync state (`player::sidecar::auto_sync_status`): whether the
+    /// Auto-sync row is offered, where it stands and the note under it.
+    auto_sync: Option<plx_media::player::sidecar::AutoSyncStatus>,
     /// The active subtitle's language, its tag and the name the track list reads (`None` with no
     /// subtitle on): the Style page says beside a font that lacks its letters
     /// ([`plx_media::player::text_style::falls_back`]).
@@ -559,6 +569,10 @@ pub struct TrackCore {
     /// eventual hand-off starts from what THIS panel showed, not from a commit the loop has not
     /// yet performed.
     offset_ms: i64,
+    /// The Auto-sync switch's state as this panel last flipped it, `None` until OK on the row: what
+    /// the row reads while the loop has not yet selected the sidecar again under the new preference
+    /// ([`Self::auto_sync_shown`]), so a run of presses inside one open counts from what was drawn.
+    auto_sync_flip: Option<bool>,
     /// The caption tone the Color rows read out and check — seeded from the player on open, same
     /// reasoning as [`Self::offset_ms`]: what this panel last drew must not depend on the global
     /// the loop has not yet written (`TrackCommit::SubtitleTone` is dispatched to the loop, not
@@ -686,6 +700,9 @@ pub enum TrackCommit {
         stream_id: i64,
         sidecar_key: Option<String>,
         sidecar_codec: String,
+        /// The picked sidecar's `metadata::Stream::can_auto_sync` (false for anything else):
+        /// `player::sidecar` asks for the server's re-timed copy when the viewer's preference is on.
+        sidecar_auto_sync: bool,
         memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
     },
     /// **Forced only** (FO): the panel matched the forced track in the
@@ -701,6 +718,10 @@ pub enum TrackCommit {
     /// loop that performs it (`player::set_subtitle_tone` saves through the one write door, `route::choose`),
     /// like the two above.
     SubtitleTone(SubtitleTone),
+    /// The Subtitles root's Auto-sync toggle: the viewer's new preference
+    /// (`route::commit_subtitle_auto_sync`, which also clears a timing offset tuned against the
+    /// other copy of the file).
+    SubtitleAutoSync(plx_plex::plex::session::SubtitleAutoSync),
     /// The caption's size, picked on the Style > Size page: the loop publishes it live and
     /// persists it (`route::select_subtitle_size`).
     SubtitleSize(SubtitleSize),
@@ -744,6 +765,7 @@ impl TrackCommit {
                 stream_id: 0,
                 sidecar_key: None,
                 sidecar_codec: String::new(),
+                sidecar_auto_sync: false,
                 memo: None,
             });
         }
@@ -754,6 +776,7 @@ impl TrackCommit {
             stream_id: sid,
             sidecar_key: stream.sidecar_renderable().then(|| stream.key.clone()),
             sidecar_codec: stream.codec.clone(),
+            sidecar_auto_sync: stream.sidecar_renderable() && stream.can_auto_sync,
             memo: None,
         })
     }
@@ -979,6 +1002,7 @@ impl TrackCore {
             effect,
             memory_note: plx_media::route::cur_memory_note(ps),
             forced_only,
+            auto_sync: plx_media::player::sidecar::auto_sync_status(),
             lang: active_sub.map(|s| (s.lang_code.clone(), s.lang.clone())),
         }
     }
@@ -1058,6 +1082,7 @@ impl TrackCore {
                 stream_id: self.sub_stream_id(meta),
                 sidecar_key: sidecar.map(|s| s.key.clone()),
                 sidecar_codec: sidecar.map(|s| s.codec.clone()).unwrap_or_default(),
+                sidecar_auto_sync: sidecar.is_some_and(|s| s.can_auto_sync),
                 // Off is a choice of its own, remembered as Off; a track is remembered by what it
                 // IS. A row with no stream behind it remembers nothing, and neither does a pick
                 // that changed nothing.
@@ -1073,6 +1098,33 @@ impl TrackCore {
             },
             keep_open: false,
         }
+    }
+
+    /// **OK on Auto-sync**: flip the viewer's preference. The switch moves at once and the panel
+    /// stays, as for the Audio tab's toggles; the Timing row reads 0 from here, because the commit
+    /// clears an offset tuned against the other copy of the file (`route::commit_subtitle_auto_sync`).
+    fn toggle_auto_sync(&mut self) -> TrackOk {
+        let on = self.auto_sync_shown().is_none_or(|s| s == plx_media::player::sidecar::AutoSyncStatus::Off);
+        self.auto_sync_flip = Some(on);
+        self.offset_ms = 0;
+        TrackOk::Commit {
+            commit: TrackCommit::SubtitleAutoSync(plx_plex::plex::session::SubtitleAutoSync::of(on)),
+            keep_open: true,
+        }
+    }
+
+    /// The Auto-sync switch as this panel shows it: the selected sidecar's state
+    /// (`player::sidecar::auto_sync_status`), with this panel's own last flip standing in while the
+    /// sidecar has not been selected again under it (the loop performs the commit after OK answers).
+    fn auto_sync_shown(&self) -> Option<plx_media::player::sidecar::AutoSyncStatus> {
+        use plx_media::player::sidecar::AutoSyncStatus;
+        let live = plx_media::player::sidecar::auto_sync_status()?;
+        Some(match self.auto_sync_flip {
+            Some(on) if on != (live != AutoSyncStatus::Off) => {
+                if on { AutoSyncStatus::Pending } else { AutoSyncStatus::Off }
+            }
+            _ => live,
+        })
     }
 
     /// **OK on Forced only**: match the forced track for the audio that plays, commit it (or
@@ -1286,6 +1338,7 @@ impl TrackCore {
             sdh: picked.is_some_and(|h| h.hearing_impaired),
             forced: picked.is_some_and(|h| h.forced),
             external: true,
+            can_auto_sync: stream.can_auto_sync,
             ..Default::default()
         };
         let sidecar = sub.sidecar_renderable();
@@ -1294,6 +1347,7 @@ impl TrackCore {
             stream_id: stream.id,
             sidecar_key: sidecar.then(|| stream.key.clone()),
             sidecar_codec: if sidecar { stream.codec.clone() } else { String::new() },
+            sidecar_auto_sync: sidecar && stream.can_auto_sync,
             // A subtitle the viewer fetched is the viewer's pick too: remembered by what it is.
             memo: Some(plx_media::route::memo_of_subtitle(&sub)),
         };
@@ -1519,7 +1573,15 @@ impl TrackCore {
         let show_timing = !plx_media::route::is_transcoding(ps)
             || presenter != plx_media::route::SubtitlePresenter::None;
         let model = self.sub_model(ps, meta, show_timing);
-        let route = SubtitleRoute { offset_ms: self.offset_ms, burn, memory_note: plx_media::route::cur_memory_note(ps) };
+        // Auto-sync applies to a sidecar the app draws: under a server burn the text is in the
+        // picture already, and the server is not asked to re-time what it burns.
+        let auto_sync = if burn.is_none() { self.auto_sync_shown() } else { None };
+        let route = SubtitleRoute {
+            offset_ms: self.offset_ms,
+            burn,
+            memory_note: plx_media::route::cur_memory_note(ps),
+            auto_sync,
+        };
         let mut page = track_rows::subtitles_page(&self.cx(forced), &model, Some(&route));
         if self.search.is_some() {
             // offered on direct play AND during a transcode: a downloaded sidecar is drawn by the
@@ -1617,6 +1679,7 @@ impl TrackMenuState {
             forced_only: false,
             forced_lang: String::new(),
             offset_ms: plx_media::player::subtitle_offset_ms(),
+            auto_sync_flip: None,
             tone: plx_media::player::subtitle_tone(),
             size,
             position,
@@ -1952,6 +2015,13 @@ impl TrackMenuState {
             // no rebuild) must make the next OK on Timing open the capsule.
             TrackRow::Timing if self.active_sub >= 0 => TrackOk::OpenTiming,
             TrackRow::Timing => TrackOk::Inert, // dim and inert while subtitles are Off
+            TrackRow::AutoSync => {
+                let ok = self.toggle_auto_sync();
+                // the switch reads its new state at once, before the sidecar is selected again under it: the root
+                // is built again, the cursor kept on the row
+                self.step_full(ps, meta, Event::Refresh { keep: Some(TrackRow::AutoSync) }, RootCtx::default());
+                ok
+            }
             TrackRow::SubOff => self.commit_sub(-1, meta),
             TrackRow::SubForcedOnly => self.commit_forced_only(meta),
             TrackRow::Sub(i) => self.commit_sub(i as c_int, meta),
@@ -2535,7 +2605,7 @@ mod tests {
             audio: None,
             sub: if active_sub < 0 { SubState::Off } else { SubState::Track(active_sub as usize) },
         };
-        let route = SubtitleRoute { offset_ms, burn: None, memory_note: false };
+        let route = SubtitleRoute { offset_ms, burn: None, memory_note: false, auto_sync: None };
         built.set(track_rows::subtitles_page(&cx, &model, Some(&route)).form, None);
         let ids = (0..built.table.n_rows() as usize).map(|i| built.id_at(i).copied()).collect();
         (std::mem::take(&mut built.table.sections), ids)
@@ -2940,6 +3010,7 @@ mod tests {
                     stream_id: 42,
                     sidecar_key: Some("/library/streams/42.srt".into()),
                     sidecar_codec: "srt".into(),
+                    sidecar_auto_sync: false,
                     memo: Some(plx_plex::plex::session::prefs::SubtitleMemo::Track(
                         plx_plex::plex::session::prefs::SubtitleTrackMemo {
                             lang: "fre".into(),
@@ -5398,6 +5469,7 @@ mod focus_tests {
             forced_only: false,
             forced_lang: String::new(),
             offset_ms: 0,
+            auto_sync_flip: None,
             tone: SubtitleTone::White,
             size: SubtitleSize::Medium,
             position: SubtitlePosition::LOW,
@@ -7300,7 +7372,8 @@ mod motion_tests {
     fn an_installed_download_commits_once_as_a_sidecar_pick() {
         let _g = plx_base::testlock::serial();
         let installed = DownloadPhase::Installed { hit: 0, stream: plx_data::subsearch::InstalledStream {
-            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into() } };
+            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into(),
+            can_auto_sync: false } };
         let waiting = DownloadPhase::Waiting { hit: 0, before: vec![1], attempts: 0 };
         let (mut menu, _store) = on_search_page(snap(SearchStatus::Ready, None, vec![hit("rel")], waiting));
         assert!(menu.take_search_commit().is_none(), "nothing installed yet");
@@ -7308,6 +7381,7 @@ mod motion_tests {
         let (stream, commit) = menu.take_search_commit().expect("the install is handed over");
         assert_eq!(commit, TrackCommit::Subtitle { render_ordinal: -1, stream_id: 1929519,
             sidecar_key: Some("/library/streams/1929519".into()), sidecar_codec: "srt".into(),
+            sidecar_auto_sync: false,
             // remembered by what it IS: the dutch sidecar's language, kind and title, as the hit
             // read it (the `hit("rel")` helper's own badges are not forced and not SDH)
             memo: Some(plx_plex::plex::session::prefs::SubtitleMemo::Track(
@@ -7328,7 +7402,8 @@ mod motion_tests {
     fn a_panel_opened_after_the_install_never_auto_selects_it_again() {
         let _g = plx_base::testlock::serial();
         let installed = DownloadPhase::Installed { hit: 0, stream: plx_data::subsearch::InstalledStream {
-            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into() } };
+            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into(),
+            can_auto_sync: false } };
         let ps = plx_media::route::PlaybackSession::IDLE;
         let store = store_with(vec![metadata::Stream { id: 1, index: 0, lang: "English".into(),
             lang_code: "eng".into(), codec: "srt".into(), ..Default::default() }]);
@@ -7348,7 +7423,8 @@ mod motion_tests {
         let flagged = SubHit { hearing_impaired: true, forced: true, ..hit("rel") };
         let waiting = DownloadPhase::Waiting { hit: 0, before: vec![1], attempts: 0 };
         let installed = DownloadPhase::Installed { hit: 0, stream: plx_data::subsearch::InstalledStream {
-            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into() } };
+            id: 1929519, key: "/library/streams/1929519".into(), codec: "srt".into(), language_code: "nld".into(),
+            can_auto_sync: false } };
         let (mut menu, _store) = on_search_page(snap(SearchStatus::Ready, None, vec![flagged.clone()], waiting));
         menu.set_search(snap(SearchStatus::Ready, None, vec![flagged], installed));
         let (stream, _) = menu.take_search_commit().expect("the install is handed over");
@@ -7698,6 +7774,7 @@ mod classic_placement_tests {
                 stream_id: 0,
                 sidecar_key: None,
                 sidecar_codec: String::new(),
+                sidecar_auto_sync: false,
                 memo: None,
             })
         );
@@ -7709,6 +7786,7 @@ mod classic_placement_tests {
                 stream_id: 201,
                 sidecar_key: None,
                 sidecar_codec: "srt".into(),
+                sidecar_auto_sync: false,
                 memo: None,
             })
         );
@@ -7720,6 +7798,7 @@ mod classic_placement_tests {
                 stream_id: 202,
                 sidecar_key: Some("/library/streams/202".into()),
                 sidecar_codec: "srt".into(),
+                sidecar_auto_sync: false,
                 memo: None,
             })
         );
@@ -7731,6 +7810,7 @@ mod classic_placement_tests {
                 stream_id: 203,
                 sidecar_key: None,
                 sidecar_codec: "pgs".into(),
+                sidecar_auto_sync: false,
                 memo: None,
             })
         );
@@ -7742,8 +7822,151 @@ mod classic_placement_tests {
                 stream_id: 204,
                 sidecar_key: None,
                 sidecar_codec: "vobsub".into(),
+                sidecar_auto_sync: false,
                 memo: None,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod auto_sync_tests {
+    //! The Subtitles root's Auto-sync row (Plex Pass subtitle auto-sync): offered only for a
+    //! sidecar the server can re-time, its switch and note follow the sidecar's state, OK flips the
+    //! preference and keeps the panel, and a pick carries the track's capability to the sidecar.
+    use super::tests::store_with;
+    use super::*;
+    use plx_media::player::sidecar;
+    use plx_os::i18n::msg;
+
+    fn syncable_sidecar() -> metadata::Stream {
+        metadata::Stream {
+            id: 42, index: 0, lang: "English".into(), lang_code: "eng".into(), codec: "srt".into(),
+            external: true, key: "/library/streams/42".into(), can_auto_sync: true,
+            ..Default::default()
+        }
+    }
+
+    fn menu() -> (TrackMenuState, plx_data::stores::metadata::MetadataStore) {
+        let ps = plx_media::route::PlaybackSession::IDLE;
+        let store = store_with(vec![syncable_sidecar()]);
+        let menu = TrackMenuState::new(&ps, store.view(), 1, vec!["eng".into()]);
+        (menu, store)
+    }
+
+    fn rows(menu: &TrackMenuState) -> Vec<&Row> {
+        menu.menu.form().table.sections.iter().flat_map(|s| &s.rows).collect()
+    }
+
+    fn auto_sync_row(menu: &TrackMenuState) -> Option<&Row> {
+        menu.menu.form().index_of(&TrackRow::AutoSync).map(|i| rows(menu)[i])
+    }
+
+    fn notes(menu: &TrackMenuState) -> Vec<String> {
+        rows(menu).into_iter().filter(|r| r.is_note()).map(|r| r.label.clone()).collect()
+    }
+
+    #[test]
+    fn the_row_is_offered_only_for_a_sidecar_the_server_can_sync() {
+        let _g = plx_base::testlock::serial();
+        sidecar::reset();
+        assert!(auto_sync_row(&menu().0).is_none(), "nothing selected: no row");
+        sidecar::select_without_fetch_for_test(42);
+        assert!(auto_sync_row(&menu().0).is_none(), "a sidecar the server cannot sync: no row");
+
+        sidecar::select_syncable_for_test(42, false, Some(false));
+        let (m, _store) = menu();
+        let ids = m.ids();
+        let at = ids.iter().position(|r| *r == TrackRow::AutoSync).expect("the Auto-sync row");
+        assert!(ids.iter().position(|r| *r == TrackRow::Style).unwrap() < at, "after Timing and Style");
+        assert_eq!(auto_sync_row(&m).and_then(|r| r.toggle), Some(false));
+        assert!(notes(&m).is_empty(), "off says nothing");
+
+        sidecar::select_syncable_for_test(42, true, None);
+        let (m, _store) = menu();
+        assert_eq!(auto_sync_row(&m).and_then(|r| r.toggle), Some(true));
+        assert!(notes(&m).is_empty(), "asked, not arrived: nothing to say yet");
+
+        sidecar::select_syncable_for_test(42, true, Some(true));
+        assert_eq!(notes(&menu().0), vec![msg::widgets_tracks_auto_sync_note_synced()]);
+        sidecar::select_syncable_for_test(42, true, Some(false));
+        assert_eq!(notes(&menu().0), vec![msg::widgets_tracks_auto_sync_note_not_synced()]);
+        sidecar::reset();
+    }
+
+    #[test]
+    fn ok_flips_the_preference_keeps_the_panel_and_reads_timing_from_zero() {
+        let _g = plx_base::testlock::serial();
+        sidecar::reset();
+        plx_media::player::restore_subtitle_auto_sync(plx_plex::plex::session::SubtitleAutoSync::Off);
+        plx_media::player::set_subtitle_offset(1_500);
+        sidecar::select_syncable_for_test(42, false, Some(false));
+        let (mut m, store) = menu();
+        assert!(m.focus_id(TrackRow::AutoSync));
+        assert_eq!(
+            m.on_ok(store.view()),
+            TrackOk::Commit {
+                commit: TrackCommit::SubtitleAutoSync(plx_plex::plex::session::SubtitleAutoSync::On),
+                keep_open: true,
+            }
+        );
+        assert_eq!(auto_sync_row(&m).and_then(|r| r.toggle), Some(true), "the switch moves at once");
+        assert_eq!(m.offset_ms, 0, "the offset tuned against the other copy is cleared with the commit");
+        plx_media::player::set_subtitle_offset(0);
+        sidecar::reset();
+    }
+
+    #[test]
+    fn a_picked_sidecar_carries_its_auto_sync_capability() {
+        let _g = plx_base::testlock::serial();
+        sidecar::reset();
+        let (mut m, store) = menu();
+        assert!(m.focus_id(TrackRow::Sub(0)));
+        match m.on_ok(store.view()) {
+            TrackOk::Commit { commit: TrackCommit::Subtitle { sidecar_auto_sync, sidecar_key, .. }, .. } => {
+                assert!(sidecar_auto_sync);
+                assert_eq!(sidecar_key.as_deref(), Some("/library/streams/42"));
+            }
+            other => panic!("expected a subtitle commit, got {other:?}"),
+        }
+    }
+
+    /// The Auto-sync row and both of its notes fit the Subtitles panel in every shipped language,
+    /// at the shared menu cap and at the hugged width, with the real font measure.
+    #[test]
+    fn the_row_and_its_notes_fit_the_panel_in_every_shipped_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            for synced in [true, false] {
+                let _g = plx_base::testlock::serial();
+                let _guard = language_on_this_thread_for_test(language);
+                sidecar::select_syncable_for_test(42, true, Some(synced));
+                let (m, _store) = menu();
+                assert!(auto_sync_row(&m).is_some(), "{language:?}");
+                out.extend(m.menu.form().table.menu_cap_failure(&plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+                out.extend(m.menu.form().table.app_fit_failures(plx_ui::table::MENU_MAX_W, language.tag()));
+                out.extend(m.menu.form().table.app_fit_failures_hugged(language.tag()));
+                sidecar::reset();
+            }
+        }
+        plx_ui::table::assert_no_fit_failures(&out);
+    }
+
+    /// The row and its notes say what happens in plain words in every shipped language, and the row
+    /// never reads the same as Timing, the row beside it.
+    #[test]
+    fn the_words_never_use_jargon_and_differ_from_timing() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            assert_ne!(msg::widgets_tracks_auto_sync(), msg::widgets_tracks_timing(), "{language:?}");
+            for text in [msg::widgets_tracks_auto_sync_note_synced(), msg::widgets_tracks_auto_sync_note_not_synced()] {
+                let lower = text.to_lowercase();
+                for jargon in ["sidecar", "srt", "voice activity", "autoadjust"] {
+                    assert!(!lower.contains(jargon), "{language:?}: {text}");
+                }
+            }
+        }
     }
 }

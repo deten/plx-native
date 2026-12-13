@@ -1046,14 +1046,14 @@ impl PlayerAdapter {
 
     pub fn commit_subtitle_track(&mut self, ps: &mut crate::route::PlaybackSession,
         ordinal: i32, stream_id: i64, sidecar_key: Option<String>, sidecar_codec: String,
-        memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
+        sidecar_auto_sync: bool, memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
         if let Some(accepted) = self.select_uri_subtitle(ps, ordinal, stream_id,
             sidecar_key.is_some(), memo.clone()) {
             return accepted;
         }
         if !ps.backends().feed { return false; }
         crate::route::commit_subtitle_and_sidecar(ps, ordinal, stream_id,
-            sidecar_key, sidecar_codec, memo);
+            sidecar_key, sidecar_codec, sidecar_auto_sync, memo);
         true
     }
 

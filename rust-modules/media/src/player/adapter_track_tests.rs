@@ -95,7 +95,7 @@ fn external_sidecar_with_positive_native_id_never_dispatches_a_uri_track() {
     let _serial = plx_base::testlock::serial();
     let (mut ps, mut pa, handle, _) = opened();
     assert!(!pa.commit_subtitle_track(&mut ps, 2, 77,
-        Some("/library/parts/sidecar".into()), "srt".into(), None));
+        Some("/library/parts/sidecar".into()), "srt".into(), false, None));
     assert!(selects(&handle).is_empty());
     assert_eq!(crate::route::cur_sub_sid(&ps), 0);
     assert!(pa.pending_uri_subtitle.is_none());
@@ -148,7 +148,7 @@ fn queued_and_settled_uri_picks_keep_the_prior_route_until_exact_confirmation() 
     assert_eq!(crate::route::cur_audio_sid(&ps), 42);
     assert!(matches!(pa.take_uri_track_fallback(), Some(UriTrackFallback::Audio { audio, .. })
         if audio.sid == 43), "only the latest refused command can ask the resolver");
-    assert!(pa.commit_subtitle_track(&mut ps, 5, 77, None, String::new(), None),
+    assert!(pa.commit_subtitle_track(&mut ps, 5, 77, None, String::new(), false, None),
         "a later interactive refusal cannot poison another selected track");
     let subtitle = *selects(&handle).last().expect("the subtitle command");
     handle.queue([DriverEvent::Observation { attempt, observation: Observation::TrackSelected(
@@ -175,7 +175,7 @@ fn uri_subtitle_pick_commits_only_after_the_driver_settles_that_command() {
     let _serial = plx_base::testlock::serial();
     let (mut ps, mut pa, handle, route) = opened();
     let attempt = route.contract_id();
-    assert!(pa.commit_subtitle_track(&mut ps, 5, 77, None, String::new(), None));
+    assert!(pa.commit_subtitle_track(&mut ps, 5, 77, None, String::new(), false, None));
     let command = pa.pending_uri_subtitle.as_ref().expect("queued subtitle command").command;
     assert_eq!(selects(&handle), [command]);
     assert_eq!(crate::route::cur_sub_sid(&ps), 0);

@@ -183,7 +183,7 @@ pub fn root_form(set: TrackSet<'_>, now: Chosen) -> PickForm {
 }
 
 /// A row of the shared builders' alphabet as this panel's: the rows a [`TrackCx::Preplay`] page declares. The rest
-/// (Boost, Loudness, Forced only, Timing, Style and the search rows) act on a session, are never declared for it
+/// (Boost, Loudness, Forced only, Timing, Style, Auto-sync and the search rows) act on a session, are never declared for it
 /// and have no row here.
 fn pick_row(id: &TrackRow) -> Option<PickRow> {
     Some(match *id {
@@ -197,6 +197,7 @@ fn pick_row(id: &TrackRow) -> Option<PickRow> {
         | TrackRow::SubForcedOnly
         | TrackRow::Timing
         | TrackRow::Style
+        | TrackRow::AutoSync
         | TrackRow::StyleEditor
         | TrackRow::OpenField(_)
         | TrackRow::Choice(..)
