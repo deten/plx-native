@@ -82,6 +82,8 @@
   "browse.menu.remove_deck": "Verwijderen uit Verder kijken",
   "browse.menu.select_version": "Versie kiezen…",
   "browse.menu.select_version_title": "Versie kiezen",
+  "browse.menu.shuffle_season": "Seizoen willekeurig afspelen",
+  "browse.menu.shuffle_show": "Serie willekeurig afspelen",
   "browse.login.deleted": "Lokale gegevens gewist",
   "browse.login.deleted_detail": "Inloggegevens, voorkeuren, telemetrie en lokale diagnosegegevens zijn verwijderd.",
   "browse.login.partial": "Uitgelogd en de meeste lokale gegevens gewist",

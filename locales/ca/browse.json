@@ -81,6 +81,8 @@
   "browse.menu.remove_deck": "Treu de Continua mirant",
   "browse.menu.select_version": "Selecciona la versió…",
   "browse.menu.select_version_title": "Selecciona la versió",
+  "browse.menu.shuffle_season": "Reprodueix la temporada aleatòriament",
+  "browse.menu.shuffle_show": "Reprodueix la sèrie aleatòriament",
   "browse.login.deleted": "Dades locals eliminades",
   "browse.login.deleted_detail": "S'han eliminat les credencials, les preferències, la telemetria i els diagnòstics locals.",
   "browse.login.partial": "Sessió tancada i la majoria de les dades locals eliminades",

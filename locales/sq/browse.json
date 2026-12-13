@@ -81,6 +81,8 @@
   "browse.menu.remove_deck": "Hiq nga Në vijim",
   "browse.menu.select_version": "Zgjidh versionin…",
   "browse.menu.select_version_title": "Zgjidh versionin",
+  "browse.menu.shuffle_season": "Luaj sezonin rastësisht",
+  "browse.menu.shuffle_show": "Luaj serialin rastësisht",
   "browse.login.deleted": "Të dhënat lokale u fshinë",
   "browse.login.deleted_detail": "Kredencialet, preferencat, telemetria dhe diagnostikimi lokal u hoqën.",
   "browse.login.partial": "Dole dhe shumica e të dhënave lokale u fshinë",

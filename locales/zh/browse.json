@@ -81,6 +81,8 @@
   "browse.menu.remove_deck": "从继续观看中移除",
   "browse.menu.select_version": "选择版本…",
   "browse.menu.select_version_title": "选择版本",
+  "browse.menu.shuffle_season": "随机播放本季",
+  "browse.menu.shuffle_show": "随机播放整部剧集",
   "browse.login.deleted": "本地数据已删除",
   "browse.login.deleted_detail": "凭据、偏好设置、遥测数据和本地诊断信息均已移除。",
   "browse.login.partial": "已退出登录，大部分本地数据已删除",

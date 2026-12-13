@@ -910,6 +910,15 @@ pub enum StoreJob {
     MetaRelated(plx_machine::job::Job<crate::metadata::MetaRelatedReq>, crate::metadata::MetaRelatedPort),
     /// Ordered multi-server GUID read fenced by the whole captured key snapshot. Never taped.
     MetaAltSources(plx_machine::job::Job<crate::metadata::MetaAltSourcesReq>, crate::metadata::MetaAltSourcesPort),
+    /// One Shuffle Show / Shuffle Season (`MetadataCmd::RequestShuffle`): the POST that makes the
+    /// server's shuffled PlayQueue of the container's episodes, addressed by the request's
+    /// generation. A newer request supersedes it. The runner resolves the container's server to its
+    /// client at the launch; a server with none answers the failure without a request. Not on the
+    /// tape.
+    MetaShuffle(
+        plx_machine::job::Job<crate::metadata::shuffle::MetaShuffleReq>,
+        crate::metadata::shuffle::MetaShufflePort,
+    ),
 }
 
 /// How the runner admits a job before it starts it: the policy a job kind belongs to, stated on
@@ -969,12 +978,16 @@ impl StoreJob {
             // metadata command"), so no controlled run or replay emits one and the launch is the
             // whole decision (as for the season switch and the episode pages beside it).
             Self::MetaRelated(..) | Self::MetaAltSources(..) => Admission::Direct,
+            // A Shuffle is asked for by `MetadataCmd::RequestShuffle`, which `bootstrap/effects.rs`
+            // has no arm for either, so the launch is the whole decision.
+            Self::MetaShuffle(..) => Admission::Direct,
         }
     }
 
     pub fn store(&self) -> StoreId {
         match self {
-            Self::Detail(..) | Self::MetaSeason(..) | Self::MetaEpisodes(..) | Self::MetaRelated(..) | Self::MetaAltSources(..) => StoreId::Metadata,
+            Self::Detail(..) | Self::MetaSeason(..) | Self::MetaEpisodes(..) | Self::MetaRelated(..) | Self::MetaAltSources(..)
+            | Self::MetaShuffle(..) => StoreId::Metadata,
             Self::Collection(..) => StoreId::Collection,
             Self::LiveTv(..) => StoreId::LiveTv,
             Self::Person(..) => StoreId::Person,
