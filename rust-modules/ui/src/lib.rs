@@ -94,6 +94,7 @@ pub mod shield_rows; // the optional Shield layout's poster rows: their fixed sl
 pub mod shield_header; // the optional Shield layout's focused-item header: its column, its facts and the tinted ground under it
 pub mod side_panel; // the optional Shield layout's right-side menu panel: its fixed frame, its rows and their paint
 pub mod shield_browse; // the optional Shield layout's library pages: the page tabs, the Browse controls, the captioned grid and the genre tiles
+pub mod shield_detail; // the optional Shield layout's Detail page: its hero column, the action row, the media chips and where the sections start
 pub mod page_header; // the page header row: one layout, paint, focus group and motion for the Library, Collections, Recommended and Watchlist pages
 pub mod page_regions; // the column NAV/HEADER/CONTENT/RAIL: one table for the pages' links, BACK and first seat
 pub mod time_grid; // every row of a list against one clock: the Live TV Guide's board (axis, cells, overlap travel, paging, paint)

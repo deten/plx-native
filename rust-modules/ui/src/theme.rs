@@ -1568,6 +1568,10 @@ pub const SHIELD_CAPTION_TITLE: [f32; 4] = WHITE;
 pub const SHIELD_CAPTION_SUB: [f32; 4] = with_a(WHITE, 0.60);
 /// A Categories tile's genre name.
 pub const SHIELD_TILE_INK: [f32; 4] = WHITE;
+/// A Detail page media chip (`shield_detail`): a dark plate, black about 70% over the page...
+pub const SHIELD_DETAIL_CHIP_FILL: [f32; 4] = with_a(BLACK, 0.70);
+/// ...and its white label.
+pub const SHIELD_DETAIL_CHIP_INK: [f32; 4] = with_a(WHITE, 0.85);
 // Genre washes: muted mid-dark hues with exactly one job, the Categories tiles, where each genre
 // wears a solid wash of its own in place of artwork. Every stop carries the tile's white bold name
 // above the 3:1 large-text floor (`shield_browse`'s `every_category_tint_carries_white_type`).
