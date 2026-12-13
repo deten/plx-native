@@ -156,6 +156,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         layout_pinned: std::cell::Cell::new(false),
         spot_facts: SpotFacts::default(),
         hold_hint: plx_ui::hold_hint::HoldHint::new(),
+        shield: false,
     };
     screen.sync_keys(test_store().view());
     screen

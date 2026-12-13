@@ -2997,6 +2997,10 @@ where
                 } else if let Some(seed) = self.seed.take() {
                     if seed.sid == *sid && seed.rk == *rk { page.restore(&seed.spot, H::metadata(cx)); }
                 }
+                // The Shield layout dresses the same page (`detail::shield`).
+                if crate::registry::layout::shield() {
+                    return Box::new(crate::detail::shield::ShieldDetail::new(page));
+                }
                 Box::new(page)
             }
             AppArg::Content(ContentArg::Person { sid, key, guid, name, thumb }) => {

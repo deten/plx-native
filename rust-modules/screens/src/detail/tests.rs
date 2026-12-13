@@ -92,7 +92,7 @@ impl crate::registry::MetadataLike for TestHost {
     }
 }
 
-fn cx<'a>(measure: &'a dyn plx_machine::machine::Measure, elem: Option<u32>) -> Cx<'a, TestHost> {
+pub(super) fn cx<'a>(measure: &'a dyn plx_machine::machine::Measure, elem: Option<u32>) -> Cx<'a, TestHost> {
     Cx {
         views: crate::registry::caption_fixture(),
         tick: Default::default(),
@@ -148,7 +148,7 @@ fn adjacent_cold_controlled_detail_never_initializes_native_preview_latch() {
     clear();
 }
 
-fn bare(_guard: &plx_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailScreen {
+pub(super) fn bare(_guard: &plx_base::testlock::Serial, sid: ServerId, rk: &str) -> DetailScreen {
     bare_held(sid, rk)
 }
 
@@ -219,12 +219,13 @@ pub(super) fn bare_held(sid: ServerId, rk: &str) -> DetailScreen {
         layout_pinned: std::cell::Cell::new(false),
         spot_facts: SpotFacts::default(),
         hold_hint: plx_ui::hold_hint::HoldHint::new(),
+        shield: false,
     };
     screen.sync_keys(test_store().view());
     screen
 }
 
-fn season(index: i64) -> plx_data::metadata::Season {
+pub(super) fn season(index: i64) -> plx_data::metadata::Season {
     plx_data::metadata::Season {
         rk: format!("season-{index}"),
         index,
@@ -234,7 +235,7 @@ fn season(index: i64) -> plx_data::metadata::Season {
     }
 }
 
-fn episode(rk: &str, index: i64) -> plx_data::metadata::Episode {
+pub(super) fn episode(rk: &str, index: i64) -> plx_data::metadata::Episode {
     plx_data::metadata::Episode {
         rk: rk.into(),
         index,
@@ -257,7 +258,7 @@ fn detail(sid: ServerId, rk: &str) -> Detail {
     }
 }
 
-fn install(d: Detail) -> plx_base::testlock::Serial {
+pub(super) fn install(d: Detail) -> plx_base::testlock::Serial {
     let guard = plx_base::testlock::serial();
     plx_data::metadata::set_current_for_test(test_store().state_mut(), Some(d));
     guard
@@ -291,7 +292,7 @@ fn the_detail_damages_the_page_when_the_under_posters_setting_moved_under_a_cove
     clear();
 }
 
-fn clear() {
+pub(super) fn clear() {
     plx_data::metadata::set_current_for_test(test_store().state_mut(), None);
     // The *Also available* store outlives a page, so a test that seeded it hands the next one an
     // empty one — the addressed store cannot MIS-answer, but it can answer for an item a later

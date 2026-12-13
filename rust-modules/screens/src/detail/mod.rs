@@ -17,6 +17,7 @@ pub use hero::{face as hero_face, HeroCtl};
 mod related;
 mod season;
 mod section;
+pub(crate) mod shield;
 mod trailer;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -386,6 +387,10 @@ pub struct DetailScreen {
     /// per surface). Paint-only: not hashed,
     /// not in [`SHAPE`].
     hold_hint: plx_ui::hold_hint::HoldHint,
+    /// The page wears the Shield layout's dress ([`shield`]): set only by the Shield wrapper that
+    /// mounts it, latched per event. Its geometry only (the hero row, the column, where the sections
+    /// stand); never hashed, so a Standard page and its fixtures do not see it.
+    shield: bool,
 }
 
 /// Snapshot of every metadata-dependent read [`DetailScreen::spot`] needs, taken while a real
@@ -629,6 +634,7 @@ impl DetailScreen {
             layout_pinned: Cell::new(false),
             spot_facts: SpotFacts::default(),
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
+            shield: false,
         }
     }
 
@@ -970,9 +976,12 @@ impl DetailScreen {
         let meta = H::metadata(f.cx);
         let measure = f.cx.measure;
         let Some(d) = self.detail(meta) else { return };
+        // The sections stand right of the Standard margin in the Shield dress; the hero row is placed
+        // where it is drawn.
+        let pane = f.painter.translate(self.section_dx(), 0.0);
         match focus.and_then(|k| self.locate(k.elem, meta)) {
             Some(Located::Season(i)) => season::draw(
-                f.painter
+                pane
                     .translate(0.0, self.section_top(1, d, measure) - self.scroll.pos),
                 &self.season_metrics,
                 self.tabs,
@@ -982,7 +991,7 @@ impl DetailScreen {
                 self.season_pop.scale(0, f.press),
             ),
             Some(Located::Episode(i, row)) => episodes::draw_focused(
-                f.painter,
+                pane,
                 d,
                 i,
                 row,
@@ -1000,28 +1009,28 @@ impl DetailScreen {
             Some(Located::Hero(ctl)) => {
                 let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
                 if hero_vis > 0.01 {
-                    let chain = self.hero_chain(measure, meta);
+                    let y = self.btn_y(measure, meta);
                     let p = f.painter.translate(0.0, -self.scroll.pos).alpha(hero_vis).alpha(self.preview_chrome);
-                    self.draw_buttons(p, f.cx, chain.btn_y, f.nav_page_alpha, ButtonPass::Lift(ctl.elem()));
+                    self.draw_buttons(p, f.cx, y, f.nav_page_alpha, ButtonPass::Lift(ctl.elem()));
                 }
             }
             Some(Located::Related(_)) => self.related.redraw_focused(
                 f,
-                f.painter,
+                pane,
                 &self.cards(cards::Which::Related, d),
                 self.shelf_frame(3, d, self.section_top(3, d, measure) - self.scroll.pos + related::LABEL_H),
                 focus,
             ),
             Some(Located::Extras(_)) => self.extras.redraw_focused(
                 f,
-                f.painter,
+                pane,
                 &self.cards(cards::Which::Extras, d),
                 self.shelf_frame(6, d, self.section_top(6, d, measure) - self.scroll.pos + extras::LABEL_H),
                 focus,
             ),
             Some(Located::Collection(_)) => self.collection.redraw_focused(
                 f,
-                f.painter,
+                pane,
                 &self.cards(cards::Which::Collection, d),
                 self.shelf_frame(7, d, self.section_top(7, d, measure) - self.scroll.pos + related::LABEL_H),
                 focus,
@@ -1186,7 +1195,7 @@ impl DetailScreen {
         stamp: LayoutStamp,
     ) -> LayoutCache {
         let chain = self.compute_hero_chain(Some(d), measure);
-        let content_top = chain.btn_y + hero::CD + theme::space::XL;
+        let content_top = if self.shield { shield::content_top(Some(d)) } else { chain.btn_y + hero::CD + theme::space::XL };
         let (sections, n) = self.sections(Some(d));
         let live = &sections[..n];
         let mut top = [0.0f32; section::SLOTS];
@@ -1219,6 +1228,8 @@ impl DetailScreen {
     fn content_top(&self, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) -> f32 {
         if let Some(d) = self.detail(meta) {
             self.ensure_layout(d, measure).content_top
+        } else if self.shield {
+            shield::content_top(None)
         } else {
             self.compute_hero_chain(None, measure).btn_y + hero::CD + theme::space::XL
         }
@@ -1583,21 +1594,15 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             return;
         }
         let set = self.hero_set(meta);
-        let widths = hero::hero_widths(
-            cx.measure,
-            set,
-            set.restart,
-            self.disc_unfurl.map(|s| s.pos),
-            self.named_episode(meta),
-        );
         let stops = self.stops(cx);
         let (_, hero_n) = hero::visible_ctls(set, stops);
-        let hero_y = self.hero_chain(measure, meta).btn_y;
+        let hero_y = self.btn_y(measure, meta);
         // The extent spans the row's stops, which are placed by DRAWN index: with no driver the
         // head (Play) is not one, so neither its index nor its place is the extent's.
         let (hero_first, hero_last) = hero::stop_span(set, stops).unwrap_or((0, 0));
-        let hero_first = hero::hero_btn_rect_at(set, hero_first, hero_y, widths);
-        let hero_last = hero::hero_btn_rect_at(set, hero_last, hero_y, widths);
+        let hero_first = self.hero_rect(set, hero_first, hero_y, measure, meta);
+        let hero_last = self.hero_rect(set, hero_last, hero_y, measure, meta);
+        let first_section = out.len() + 1;
         out.push(GroupSpec {
             id: hero::HERO_GROUP,
             kind: GroupKind::Row { wrap: false },
@@ -1754,6 +1759,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
                 _ => {}
             }
         }
+        if self.shield {
+            out.iter_mut().skip(first_section).for_each(|g| g.extent.x += shield::SECTION_DX);
+        }
     }
 
     fn group_of(&self, key: &u32, cx: &Cx<'_, H>) -> Option<GroupId> {
@@ -1835,124 +1843,8 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
-        let meta = H::metadata(cx);
-        let measure = cx.measure;
-        let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta, self.stops(cx)))?;
-        let d = self.detail(meta);
-        let vertical = if at == At::Drawn {
-            self.scroll.pos
-        } else {
-            self.scroll_target
-        };
-        let (rect, rest_rect, index) = match located {
-            Located::Retry => {
-                let rect = failed::retry_rect(measure);
-                (rect, rect, Some(0))
-            }
-            Located::Hero(ctl) => {
-                let set = self.hero_set(meta);
-                let i = hero::index_of(set, ctl)?;
-                let widths = hero::hero_widths(
-                    cx.measure,
-                    set,
-                    set.restart,
-                    self.disc_unfurl.map(|s| s.pos),
-                    self.named_episode(meta),
-                );
-                let base =
-                    hero::hero_btn_rect_at(set, i, self.hero_chain(measure, meta).btn_y - vertical, widths);
-                (
-                    base.scaled(self.ctl_pop.scale(i, cx.press)),
-                    base.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE),
-                    Some(i as u32),
-                )
-            }
-            Located::Season(i) => {
-                let base = self.season_metrics.rect(
-                    i,
-                    self.section_top_at(1, d?, measure, at) - vertical,
-                    self.tab_scroll.pos,
-                )?;
-                (
-                    base.scaled(self.season_pop.scale(0, cx.press)),
-                    base.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE),
-                    Some(i as u32),
-                )
-            }
-            Located::Episode(i, row) => {
-                let d = d?;
-                let top = self.section_top_at(2, d, measure, at) - vertical;
-                let base = match row {
-                    episodes::Row::Still => episodes::still_rect(i, top, self.episode_scroll.pos),
-                    episodes::Row::Text => {
-                        episodes::meta_rect(d.episodes.get(i)?, i, top, self.episode_scroll.pos, measure)
-                    }
-                };
-                let drawn = if row == episodes::Row::Still {
-                    base.scaled(self.episode_cells.scale(i))
-                } else {
-                    // Grows from its top edge, like `episodes::draw_cell`'s block.
-                    lifted(base, TOP_CENTRE, self.episode_lift(i).scale())
-                };
-                let rest = if row == episodes::Row::Still {
-                    base.scaled(plx_ui::theme::EP_CARD_FOCUS_SCALE)
-                } else {
-                    // Like the still's, the rest rect is the fully-lifted size, so focus-geometry
-                    // distances are measured against a stable size, not one mid-animation.
-                    lifted(base, TOP_CENTRE, TEXT_LIFT_SCALE)
-                };
-                (drawn, rest, Some(i as u32))
-            }
-            Located::Related(_) => {
-                let d = d?;
-                let top = self.section_top_at(3, d, measure, at) - vertical;
-                let frame = self.shelf_frame(3, d, top + related::LABEL_H);
-                return self.related.place(cx, &self.cards(cards::Which::Related, d), key, frame, at);
-            }
-            Located::Extras(_) => {
-                let d = d?;
-                let top = self.section_top_at(6, d, measure, at) - vertical;
-                let frame = self.shelf_frame(6, d, top + extras::LABEL_H);
-                return self.extras.place(cx, &self.cards(cards::Which::Extras, d), key, frame, at);
-            }
-            Located::Collection(_) => {
-                let d = d?;
-                let top = self.section_top_at(7, d, measure, at) - vertical;
-                let frame = self.shelf_frame(7, d, top + related::LABEL_H);
-                return self.collection.place(cx, &self.cards(cards::Which::Collection, d), key, frame, at);
-            }
-            Located::CollectionHeading => {
-                let d = d?;
-                let c = d.collection.as_ref()?;
-                let top = self.section_top_at(7, d, measure, at) - vertical;
-                let lift = if at == At::Drawn { self.collection.heading_lift() } else { 0.0 };
-                let focused = cx.focus.current.is_some_and(|k| k.elem == collection::HEADING_ELEM);
-                let rect = collection::heading_rect(c, top, lift, focused, measure);
-                (rect, collection::heading_rect(c, top, 0.0, true, measure), Some(0))
-            }
-            Located::Cast(_) => {
-                let d = d?;
-                let top = self.section_top_at(4, d, measure, at) - vertical;
-                let frame = self.shelf_frame(4, d, top + cast::LABEL_H);
-                return self.cast.place(cx, &self.cards(cards::Which::Cast, d), key, frame, at);
-            }
-            Located::About(i) => {
-                let d = d?;
-                let top = self.section_top_at(5, d, measure, at) - vertical;
-                let base = if i == 0 {
-                    self.about_rows.card_rect(d, top, measure)
-                } else {
-                    self.about_rows.languages_rect(top, measure)
-                };
-                (base, base, Some(i as u32))
-            }
-        };
-        Some(Placed {
-            rect,
-            rest_rect,
-            clip: Rect::FULL,
-            index,
-        })
+        let placed = self.place_flow(key, cx, at)?;
+        Some(if self.shield { shield::shifted(self.locate(*key, H::metadata(cx)), placed) } else { placed })
     }
 
     fn reconcile(&self, want: FocusKey<u32>, cx: &Cx<'_, H>) -> FocusKey<u32> {
@@ -2074,6 +1966,8 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        // A Shield page's sections stand right of where the flow seats them.
+        let from = if self.shield { shield::unshifted(group, from) } else { from };
         let measure = cx.measure;
         let meta = H::metadata(cx);
         let d = self.detail(meta);
@@ -2289,6 +2183,125 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         };
         let key = self.key_of(located)?;
         self.a11y(&key, cx).filter(|a| a.path == *path).map(|_| key)
+    }
+}
+
+impl DetailScreen {
+    /// Where `key` stands in the Standard flow; the Shield dress moves the sections right of it
+    /// ([`shield::shifted`]).
+    fn place_flow<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
+        let meta = H::metadata(cx);
+        let measure = cx.measure;
+        let located = self.locate(*key, meta).filter(|l| self.valid(*l, meta, self.stops(cx)))?;
+
+
+        let d = self.detail(meta);
+        let vertical = if at == At::Drawn {
+            self.scroll.pos
+        } else {
+            self.scroll_target
+        };
+        let (rect, rest_rect, index) = match located {
+            Located::Retry => {
+                let rect = failed::retry_rect(measure);
+                (rect, rect, Some(0))
+            }
+            Located::Hero(ctl) => {
+                let set = self.hero_set(meta);
+                let i = hero::index_of(set, ctl)?;
+                let base = self.hero_rect(set, i, self.btn_y(measure, meta) - vertical, measure, meta);
+                (
+                    base.scaled(self.ctl_pop.scale(i, cx.press)),
+                    base.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE),
+                    Some(i as u32),
+                )
+            }
+            Located::Season(i) => {
+                let base = self.season_metrics.rect(
+                    i,
+                    self.section_top_at(1, d?, measure, at) - vertical,
+                    self.tab_scroll.pos,
+                )?;
+                (
+                    base.scaled(self.season_pop.scale(0, cx.press)),
+                    base.scaled(plx_ui::widgets::CTRL_FOCUS_SCALE),
+                    Some(i as u32),
+                )
+            }
+            Located::Episode(i, row) => {
+                let d = d?;
+                let top = self.section_top_at(2, d, measure, at) - vertical;
+                let base = match row {
+                    episodes::Row::Still => episodes::still_rect(i, top, self.episode_scroll.pos),
+                    episodes::Row::Text => {
+                        episodes::meta_rect(d.episodes.get(i)?, i, top, self.episode_scroll.pos, measure)
+                    }
+                };
+                let drawn = if row == episodes::Row::Still {
+                    base.scaled(self.episode_cells.scale(i))
+                } else {
+                    // Grows from its top edge, like `episodes::draw_cell`'s block.
+                    lifted(base, TOP_CENTRE, self.episode_lift(i).scale())
+                };
+                let rest = if row == episodes::Row::Still {
+                    base.scaled(plx_ui::theme::EP_CARD_FOCUS_SCALE)
+                } else {
+                    // Like the still's, the rest rect is the fully-lifted size, so focus-geometry
+                    // distances are measured against a stable size, not one mid-animation.
+                    lifted(base, TOP_CENTRE, TEXT_LIFT_SCALE)
+                };
+                (drawn, rest, Some(i as u32))
+            }
+            Located::Related(_) => {
+                let d = d?;
+                let top = self.section_top_at(3, d, measure, at) - vertical;
+                let frame = self.shelf_frame(3, d, top + related::LABEL_H);
+                return self.related.place(cx, &self.cards(cards::Which::Related, d), key, frame, at);
+            }
+            Located::Extras(_) => {
+                let d = d?;
+                let top = self.section_top_at(6, d, measure, at) - vertical;
+                let frame = self.shelf_frame(6, d, top + extras::LABEL_H);
+                return self.extras.place(cx, &self.cards(cards::Which::Extras, d), key, frame, at);
+            }
+            Located::Collection(_) => {
+                let d = d?;
+                let top = self.section_top_at(7, d, measure, at) - vertical;
+                let frame = self.shelf_frame(7, d, top + related::LABEL_H);
+                return self.collection.place(cx, &self.cards(cards::Which::Collection, d), key, frame, at);
+            }
+            Located::CollectionHeading => {
+                let d = d?;
+                let c = d.collection.as_ref()?;
+                let top = self.section_top_at(7, d, measure, at) - vertical;
+                let lift = if at == At::Drawn { self.collection.heading_lift() } else { 0.0 };
+                let focused = cx.focus.current.is_some_and(|k| k.elem == collection::HEADING_ELEM);
+                let rect = collection::heading_rect(c, top, lift, focused, measure);
+                (rect, collection::heading_rect(c, top, 0.0, true, measure), Some(0))
+            }
+            Located::Cast(_) => {
+                let d = d?;
+                let top = self.section_top_at(4, d, measure, at) - vertical;
+                let frame = self.shelf_frame(4, d, top + cast::LABEL_H);
+                return self.cast.place(cx, &self.cards(cards::Which::Cast, d), key, frame, at);
+            }
+            Located::About(i) => {
+                let d = d?;
+                let top = self.section_top_at(5, d, measure, at) - vertical;
+                let base = if i == 0 {
+                    self.about_rows.card_rect(d, top, measure)
+                } else {
+                    self.about_rows.languages_rect(top, measure)
+                };
+                (base, base, Some(i as u32))
+            }
+        };
+        Some(Placed {
+            rect,
+            rest_rect,
+            clip: Rect::FULL,
+            index,
+        })
     }
 }
 
@@ -2904,6 +2917,57 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
     fn prepare(&mut self, _budget: &mut Budget, _cx: &Cx<'_, H>) {}
 
     fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        self.draw_page(f, None);
+    }
+
+    fn render(&self) -> RenderStrategy {
+        RenderStrategy::Page
+    }
+
+    fn focus_source(&self) -> FocusSource {
+        FocusSource::Engine
+    }
+
+    fn hit_source(&self) -> HitSource {
+        HitSource::Engine
+    }
+
+    /// The collection shelf's heading door: UP from any member reaches the heading, DOWN from it
+    /// returns to the member the shelf remembered. Inert while the page has no collection shelf —
+    /// a link to a group that was not declared resolves nothing.
+    fn links(&self, out: &mut Vec<plx_ui::screen::Link>) {
+        out.extend(plx_ui::linked_heading::links(
+            collection::HEADING_GROUP,
+            collection::COLLECTION_GROUP,
+        ));
+    }
+
+    fn memory_at(&self, focus: Option<FocusKey<u32>>) -> PageMemory {
+        // `memory_at` is a fixed `Screen<H>` trait signature shared by every screen (called
+        // through `dyn Screen<H>` from `ui/dispatch.rs` and `app/bridge.rs`, neither of which
+        // carries a `MetadataView`), so there is no owner to thread down without widening that
+        // trait across every screen — out of this layer's scope. Read the cached `SpotFacts`
+        // instead (Opus decision D7): it is refreshed everywhere a real view is in hand and
+        // answers for an arbitrary elem exactly, since every metadata read behind `spot()` is
+        // elem-independent.
+        PageMemory::Detail(DetailMemory {
+            spot: self.restore_intent.as_ref().filter(|_| self.return_pending).map(|intent| intent.spot.clone()).unwrap_or_else(|| self.spot(focus, self.spot_facts.clone())),
+            keys: self.keys.clone(), next_elem: self.next_elem,
+        })
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+impl DetailScreen {
+    /// The page's one draw: the Standard hero, or the Shield dress's (`dress`), then the sections.
+    pub(crate) fn draw_page<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&mut self, f: &mut DrawFrame<'_, '_, H>, dress: Option<&mut shield::Dress>) {
         let meta = H::metadata(f.cx);
         self.refresh_spot_facts(meta);
         let measure = f.cx.measure;
@@ -2921,22 +2985,28 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
             return;
         }
         let d = self.detail(meta);
-        self.draw_backdrop(p, d, f.measure, preview, meta);
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
-        if hero_vis > 0.01 {
-            // A hero control a surface lifts (the `…` a menu grew out of, the disc a panel did) is
-            // left OUT of this pass: the opener lift (`redraw_focused`) draws its only copy, at the
-            // morph's alpha, above the scrim and the glass, as it does for an episode still.
-            let lifted = f
-                .lifted
-                .filter(|k| k.entry == self.entry)
-                .filter(|k| matches!(self.locate(k.elem, meta), Some(Located::Hero(_))))
-                .filter(|k| f.leaves_out(self.entry, k.elem))
-                .map(|k| k.elem);
-            self.draw_hero(p.translate(0.0, -self.scroll.pos).alpha(hero_vis), f, d, nav_page_alpha, lifted);
+        if let Some(dress) = dress {
+            self.draw_shield_head(f, dress, d, hero_vis);
+        } else {
+            self.draw_backdrop(p, d, f.measure, preview, meta);
+            if hero_vis > 0.01 {
+                // A hero control a surface lifts (the `…` a menu grew out of, the disc a panel did) is
+                // left OUT of this pass: the opener lift (`redraw_focused`) draws its only copy, at the
+                // morph's alpha, above the scrim and the glass, as it does for an episode still.
+                let lifted = f
+                    .lifted
+                    .filter(|k| k.entry == self.entry)
+                    .filter(|k| matches!(self.locate(k.elem, meta), Some(Located::Hero(_))))
+                    .filter(|k| f.leaves_out(self.entry, k.elem))
+                    .map(|k| k.elem);
+                self.draw_hero(p.translate(0.0, -self.scroll.pos).alpha(hero_vis), f, d, nav_page_alpha, lifted);
+            }
         }
         if let Some(d) = d {
-            self.draw_compact_title(p, d, hero_vis, f.measure);
+            if !self.shield {
+                self.draw_compact_title(p, d, hero_vis, f.measure);
+            }
             let focus = f
                 .focus
                 .current
@@ -2949,7 +3019,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
             // through (`draw_hero`'s `chrome`), so every section below it rides the SAME fade
             // rather than a second predicate — one mechanism, no section (Cast & Crew included)
             // special-cased to hide on its own.
-            let below_hero = p.alpha(self.preview_chrome);
+            let below_hero = p.alpha(self.preview_chrome).translate(self.section_dx(), 0.0);
             for &section in &sections[1..n] {
                 let top = self.section_top(section, d, measure) - self.scroll.pos;
                 if top > plx_ui::consts::SCR_H || top + self.block_h(section, d, measure) < 0.0 {
@@ -3096,50 +3166,6 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
         // **This page draws no panel at all any more.** All three of its own — *Also available*,
         // *Track information* and *About* — are `ModalStack` surfaces since phase 10, so the
         // container draws each after this page, with its scrim, on its own appear spring.
-    }
-
-    fn render(&self) -> RenderStrategy {
-        RenderStrategy::Page
-    }
-
-    fn focus_source(&self) -> FocusSource {
-        FocusSource::Engine
-    }
-
-    fn hit_source(&self) -> HitSource {
-        HitSource::Engine
-    }
-
-    /// The collection shelf's heading door: UP from any member reaches the heading, DOWN from it
-    /// returns to the member the shelf remembered. Inert while the page has no collection shelf —
-    /// a link to a group that was not declared resolves nothing.
-    fn links(&self, out: &mut Vec<plx_ui::screen::Link>) {
-        out.extend(plx_ui::linked_heading::links(
-            collection::HEADING_GROUP,
-            collection::COLLECTION_GROUP,
-        ));
-    }
-
-    fn memory_at(&self, focus: Option<FocusKey<u32>>) -> PageMemory {
-        // `memory_at` is a fixed `Screen<H>` trait signature shared by every screen (called
-        // through `dyn Screen<H>` from `ui/dispatch.rs` and `app/bridge.rs`, neither of which
-        // carries a `MetadataView`), so there is no owner to thread down without widening that
-        // trait across every screen — out of this layer's scope. Read the cached `SpotFacts`
-        // instead (Opus decision D7): it is refreshed everywhere a real view is in hand and
-        // answers for an arbitrary elem exactly, since every metadata read behind `spot()` is
-        // elem-independent.
-        PageMemory::Detail(DetailMemory {
-            spot: self.restore_intent.as_ref().filter(|_| self.return_pending).map(|intent| intent.spot.clone()).unwrap_or_else(|| self.spot(focus, self.spot_facts.clone())),
-            keys: self.keys.clone(), next_elem: self.next_elem,
-        })
-    }
-
-    fn as_any(&self) -> Option<&dyn std::any::Any> {
-        Some(self)
-    }
-
-    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
-        Some(self)
     }
 }
 
@@ -3430,13 +3456,6 @@ impl DetailScreen {
     fn draw_buttons<H: ContentLike + crate::registry::MetadataLike>(&self, p: Painter, cx: &Cx<'_, H>, y: f32, nav_page_alpha: f32, pass: ButtonPass) {
         let meta = H::metadata(cx);
         let set = self.hero_set(meta);
-        let widths = hero::hero_widths(
-            cx.measure,
-            set,
-            set.restart,
-            self.disc_unfurl.map(|s| s.pos),
-            self.named_episode(meta),
-        );
         // Deliberately `hero_ctls`, not `hero::visible_ctls`: the row's FOCUSABLE extent narrows
         // to Play the instant `full_trailer()` flips (that gate lives in `valid`/`focusable` and
         // is unchanged), but what's DRAWN must not narrow in the same frame — the caller already
@@ -3447,8 +3466,10 @@ impl DetailScreen {
         // control that plays is drawn disabled while no driver is composed: the same predicate that
         // takes its focus stop away (`hero::focusable`), so the two cannot disagree.
         let drawn = hero::Stops { full_trailer: false, no_playback: !H::screen_inputs(cx).can_play() };
-        let row = hero::hero_row_rect(set, y, widths);
+        let row = self.hero_row(set, n, y, cx.measure, meta);
         let row = [row.x, row.y - self.scroll.pos, row.w, row.h];
+        // The Shield pill names what it plays ([`shield::pill_label`]); Standard's says Play or Resume.
+        let pill = if self.shield { shield::pill_label(self.detail(meta), set) } else { hero::hero_pill_label(set.restart).to_owned() };
         let picture = plx_media::player::preview::view().picture;
         // A text-recording pass (the transition's prewarm, or a headless sweep) drew no pixels
         // under this row, so a read-back there would sample some other page's ground.
@@ -3475,13 +3496,13 @@ impl DetailScreen {
             if !pass.draws(ctl.elem()) {
                 continue;
             }
-            let rect = hero::hero_btn_rect_at(set, i, y, widths);
+            let rect = self.hero_rect(set, i, y, cx.measure, meta);
             let fill = self.ctl_pop.focus(i);
             let scale = self.ctl_pop.scale(i, cx.press);
             match ctl {
                 hero::HeroCtl::Play => Button::new(
-                    hero::hero_pill_label(set.restart).as_ptr(),
-                    theme::size::BODY,
+                    pill.as_ptr(),
+                    if self.shield { plx_ui::shield_detail::PILL_SIZE } else { theme::size::BODY },
                     rect,
                 )
                 .icon(plx_ui::icons::Icon::Play)
@@ -3521,7 +3542,8 @@ impl DetailScreen {
                         .palette(palette)
                         .ground(ground)
                         .scale(scale);
-                    if let Some((slot, label)) = hero::disc_verb(ctl, self.named_episode(meta)) {
+                    // The Shield row's circles keep their faces: the layout names no control beside it.
+                    if let Some((slot, label)) = hero::disc_verb(ctl, self.named_episode(meta)).filter(|_| !self.shield) {
                         button = button.label(label.as_ptr(), self.disc_unfurl[slot].pos);
                     }
                     if ctl == hero::HeroCtl::Watchlist {
@@ -4039,7 +4061,8 @@ impl DetailScreen {
                 && at > 0 && sections[at - 1] == section::SectionId::Season.raw() => sections[at - 1],
             _ => section,
         };
-        (self.section_top_settled(anchor, d, measure) - plx_ui::detail_layout::TOP_MARGIN).max(0.0)
+        let rest = if self.shield { plx_ui::shield_detail::REVEAL_Y } else { plx_ui::detail_layout::TOP_MARGIN };
+        (self.section_top_settled(anchor, d, measure) - rest).max(0.0)
     }
 
     fn return_waiting(&self, meta: plx_data::metadata::MetadataView<'_>) -> bool {
@@ -5013,14 +5036,7 @@ impl DetailScreen {
                 let set = self.hero_set(meta);
                 // A control moved into the … menu has no disc: the menu's own rect is its anchor.
                 let drawn = hero::index_of(set, ctl).map(|i| {
-                    let widths = hero::hero_widths(
-                        cx.measure,
-                        set,
-                        set.restart,
-                        self.disc_unfurl.map(|s| s.pos),
-                        self.named_episode(meta),
-                    );
-                    let mut rect = hero::hero_btn_rect_at(set, i, self.hero_chain(measure, meta).btn_y, widths);
+                    let mut rect = self.hero_rect(set, i, self.btn_y(measure, meta), measure, meta);
                     rect.y -= self.scroll.pos;
                     // The ANCHOR travels on the argument, bit for bit, so the surface places
                     // itself off the control without the page or a static holding a `Rect` for it.
