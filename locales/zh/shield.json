@@ -12,5 +12,9 @@
   "shield.detail.more_actions": "更多操作",
   "shield.detail.resume_left": "继续播放 • {left}",
   "shield.detail.watch_episode": "观看 {episode}",
-  "shield.detail.resume_episode": "继续播放 {episode}"
+  "shield.detail.resume_episode": "继续播放 {episode}",
+  "shield.search.hint": "搜索电影、剧集、单集、人物和合集",
+  "shield.search.key_space": "空格",
+  "shield.search.key_backspace": "退格",
+  "shield.search.key_clear": "清除"
 }

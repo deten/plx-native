@@ -223,6 +223,16 @@ fn only_a_shield_detail_page_takes_the_chrome_pass_without_the_bar() {
     });
 }
 
+/// **The clock pill stands over the bar pages but Search** (whose results column runs to the right
+/// edge, as the Android TV app's) and not over Detail, which wears no bar.
+#[test]
+fn the_clock_stands_over_the_bar_pages_but_search() {
+    assert!(shield_clock_page(&AppArg::Home));
+    assert!(shield_clock_page(&AppArg::Watchlist));
+    assert!(!shield_clock_page(&AppArg::Search), "Search wears the rail alone");
+    assert!(!shield_clock_page(&detail_arg("1")), "Detail wears no bar");
+}
+
 /// BACK to Home from a top-level page seats the hero in Shield (there is no strip pill to land on)
 /// and the pill it came from in Standard, as before.
 #[test]

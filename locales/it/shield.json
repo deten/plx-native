@@ -12,5 +12,9 @@
   "shield.detail.more_actions": "Altre azioni",
   "shield.detail.resume_left": "Riprendi • {left}",
   "shield.detail.watch_episode": "Guarda {episode}",
-  "shield.detail.resume_episode": "Riprendi {episode}"
+  "shield.detail.resume_episode": "Riprendi {episode}",
+  "shield.search.hint": "Cerca film, serie, episodi, persone e raccolte",
+  "shield.search.key_space": "Spazio",
+  "shield.search.key_backspace": "Cancella",
+  "shield.search.key_clear": "Svuota"
 }

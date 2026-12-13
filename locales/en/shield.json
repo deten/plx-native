@@ -63,5 +63,21 @@
       "episode": "str"
     },
     "description": "The play pill on a Shield layout show page when the next episode is already started: resume it, named by its short season and episode address (for example S1 E2)"
+  },
+  "shield.search.hint": {
+    "value": "Search for movies, shows, episodes, people and collections",
+    "description": "The quiet line at the top of the Shield layout's Search page, over the results column, saying what the search finds. One line about 1100 px wide at 26 px type"
+  },
+  "shield.search.key_space": {
+    "value": "Space",
+    "description": "Accessibility name of the space bar key on the Shield layout's on-screen keyboard (the key types a space; it shows a bracket glyph, not this word)"
+  },
+  "shield.search.key_backspace": {
+    "value": "Backspace",
+    "description": "Accessibility name of the key on the Shield layout's on-screen keyboard that deletes the last typed character (it shows a glyph, not this word)"
+  },
+  "shield.search.key_clear": {
+    "value": "Clear",
+    "description": "Accessibility name of the key on the Shield layout's on-screen keyboard that empties the search query (it shows a glyph, not this word)"
   }
 }

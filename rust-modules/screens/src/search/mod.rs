@@ -9,6 +9,7 @@ mod draft;
 pub mod layout;
 mod render;
 mod memory;
+mod shield;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -70,8 +71,9 @@ struct Row { kind: Kind, group: GroupId, elems: Vec<u32> }
 
 /// The sections of the page, top to bottom. A result row's key carries the page's `rows_gen`: a
 /// row the page wiped and rebuilt is a new section with a new shelf, as a wiped row always was.
+/// `Title` is a result row's heading over its grid, a section of the Shield layout's alone.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Sec { Head, Recents, Clear, Retry, Row(Kind, u32) }
+pub enum Sec { Head, Recents, Clear, Retry, Row(Kind, u32), Title(Kind, u32) }
 
 pub struct SearchScreen {
     entry: EntryId,
@@ -120,18 +122,25 @@ pub struct SearchScreen {
     /// `PageCancel` can name its window: every ask the shelf emits is forwarded, a repeat
     /// included. The shelf paces the repeats and the store takes an identical ask idempotently.
     page_sent: [Option<(usize, bool, usize)>; 5],
+    /// The layout the page is dressed for (`registry::layout::shield()`, followed on every event).
+    /// Not part of the state hash.
+    shield: bool,
+    /// The Shield layout's keyboard, ground and measured paint ([`shield`]). Not part of the state
+    /// hash.
+    dress: shield::Dress,
 }
 
 impl SearchScreen {
     pub fn new(entry: EntryId, instance: InstanceId) -> Self {
+        let dressed = crate::registry::layout::shield();
         Self { entry, instance, draft: Draft::new(0, ""), mounted: false, editing: false,
-            blink_us: 0, hot: Spring::at(1.0), stack: new_stack(entry), rows_gen: 0,
+            blink_us: 0, hot: Spring::at(1.0), stack: if dressed { shield::new_stack(entry) } else { new_stack(entry) }, rows_gen: 0,
             keys: Vec::new(), next_elem: 10, rows: Vec::new(), recents: Vec::new(), query_gen: 0,
             recent_clear_pending: false, publication: None, faulted: false, content_dirty: true,
             fade: plx_ui::xfade::Xfade::new(), ground: plx_ui::widgets::PageGround::new(),
             owner_row: None, owner: String::new(), owner_alpha: Spring::at(0.0), restored: None, render: Default::default(),
             notices: 0, caption_policy: crate::registry::caption_policy_of(plx_plex::plex::session::UnderPosters::DEFAULT),
-            page_sent: [None; 5] }
+            page_sent: [None; 5], shield: dressed, dress: shield::Dress::new() }
     }
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
     fn real_query(&self) -> bool { plx_data::search::terms(self.draft.query()).is_some() }
@@ -280,6 +289,11 @@ impl SearchScreen {
 
     fn activate<H: SearchLike>(&mut self, elem: u32, held: bool, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
         use plx_ui::widgets::{TAB_KEY_CHIP, TAB_KEY_HOME, TAB_KEY_MOVIES, TAB_KEY_SEARCH, TAB_KEY_SHOWS, TAB_KEY_WATCHLIST};
+        // the Shield layout's keyboard types through the edit path the television keyboard takes
+        if let Some(face) = self.dress.board.face_of(elem).filter(|_| self.shield) {
+            self.type_key(face, fx);
+            return Handled::Yes;
+        }
         if elem >= plx_ui::dispatch::STRIP_BASE {
             let request = match elem {
                 TAB_KEY_HOME => SearchReq::Tab(HomeTab::Home),
@@ -368,6 +382,9 @@ impl SearchScreen {
 impl<H: SearchLike> Machine<H> for SearchScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        self.sync_layout();
+        // where the page was headed before this event moved it (the Shield column keeps it)
+        let scroll_from = self.stack.target();
         // The poster rows draw the Under posters policy, which Settings changes while it covers the
         // page: noticed on whichever event comes first, and answered with page damage (a returning
         // page raises none of its own).
@@ -383,12 +400,19 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
             follow |= self.sync(cx, true, fx);
         }
         let card = self.stack_on(ev, cx, fx);
-        if follow { self.with_stack(|stack, page| stack.reveal(page, cx)); self.keep_home_while_editing(); }
+        if follow {
+            self.with_stack(|stack, page| stack.reveal(page, cx));
+            if let Some(key) = cx.focus.current.filter(|key| self.shield && key.entry == self.entry) {
+                self.shield_reveal(cx, key.elem, scroll_from);
+            }
+            self.keep_home_while_editing();
+        }
         match ev {
             ScreenEvent::RestoreMemory(PageMemory::Search(_)) => {}
             ScreenEvent::Mount => {
                 self.fade.mount();
-                self.reseat(FocusTarget::Elem(self.key(FIELD)), fx);
+                // the Shield layout opens on the keyboard's first key, the field over it
+                self.reseat(FocusTarget::Elem(self.key(if self.shield { shield::first_key() } else { FIELD })), fx);
             }
             ScreenEvent::WillLeave(_) | ScreenEvent::Unmount | ScreenEvent::Cover | ScreenEvent::Suspend => self.keyboard(false, false, fx),
             ScreenEvent::Activate(elem) => return self.activate(*elem, false, cx, fx),
@@ -434,6 +458,11 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
                         if let Some(edit) = edit { self.edit(&edit, fx); return Handled::Yes; }
                         if *key == Key::Back { self.keyboard(false, false, fx); return Handled::Yes; }
                         if *key == Key::Ok { self.keyboard(false, true, fx); return Handled::Yes; }
+                        if *key == Key::Down && self.shield {
+                            self.keyboard(false, true, fx);
+                            self.reseat(FocusTarget::Elem(self.key(shield::first_key())), fx);
+                            return Handled::Yes;
+                        }
                         if *key == Key::Down {
                             if let Some(group) = self.first_content() {
                                 self.keyboard(false, true, fx);
@@ -461,6 +490,7 @@ impl<H: SearchLike> Machine<H> for SearchScreen {
             ScreenEvent::Tick(tick) => self.tick(*tick, cx, fx),
             ScreenEvent::FocusMoved { to, .. } => {
                 if to.elem != FIELD { self.keyboard(false, true, fx); }
+                if self.shield { self.shield_reveal(cx, to.elem, scroll_from); }
                 self.keep_home_while_editing();
                 fx.invalidate(Provenance::Input);
             }
@@ -569,6 +599,8 @@ impl SearchScreen {
             Some(FIELD) => ("Field", -1, -1, -1, false),
             Some(CLEAR) => ("Clear", -1, -1, -1, false),
             Some(RETRY) => ("Retry", -1, -1, -1, false),
+            Some(elem) if self.shield && self.dress.board.key_of(elem).is_some() =>
+                ("Keyboard", -1, -1, self.dress.board.key_of(elem).map_or(-1, |i| i as i64), false),
             Some(elem) if self.recents.contains(&elem) => {
                 let index = self.recents.iter().position(|e| *e == elem).unwrap_or(0);
                 ("Recents", -1, -1, index as i64, false)
@@ -624,6 +656,7 @@ impl SearchScreen {
         fx.push(Fx::App(AppFx::StoreWork(plx_data::stores::StoreWork::BrowseDiscovery)));
         fx.push(Fx::App(AppFx::StoreWork(plx_data::stores::StoreWork::Search { dt_us: tick.dt_us })));
         if self.step_blink(tick.dt_us) { fx.invalidate(Provenance::Input); }
+        if self.shield { self.dress.tick(tick.dt()); }
         self.fade.tick(tick.dt(), !self.draft.pending() && H::search(cx).state() != plx_data::search::State::Searching);
         let colours = cx.focus.current.and_then(|key| self.rows.iter().enumerate().find_map(|(row, model)|
             model.elems.iter().position(|elem| *elem == key.elem).and_then(|col|
@@ -691,6 +724,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         let view = H::search(cx);
         let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3);
         let mut h = mix(mix(mix(0xcbf2_9ce4_8422_2325, self.rows_gen as u64), self.recents.len() as u64), self.faulted as u64);
+        if self.shield { h = mix(h, 0x5348_4c44); }
         for (i, row) in self.rows.iter().enumerate() {
             let shown = view.shelves().get(i).map_or(0, |shelf| shelf.items.len()).min(row.elems.len());
             h = mix(mix(h, layout::ordinal(row.kind) as u64), shown as u64);
@@ -698,6 +732,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         h
     }
     fn sections(&self, _cx: &Cx<'_, H>, out: &mut Vec<SectionSpec<Sec>>) {
+        if self.shield { return shield::sections(self, out); }
         // The sections are named for what they ARE (the accessibility ids: `field.0`, `recents.<n>`,
         // `clear.0`, `retry.0`, `movies.card.<i>`), not by position: the recents come and go, and a result row
         // is the page's one row of its kind (`layout::name`), wherever the results place it.
@@ -727,12 +762,14 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     /// The poster rows follow the Under posters setting; the Episode still row and the Person
     /// headshot row are not posters and keep the legacy band.
     fn caption_policy(&self, cx: &Cx<'_, H>, k: Sec) -> Option<plx_ui::caption_policy::CaptionPolicy> {
+        if self.shield { return matches!(k, Sec::Row(..)).then(shield::band_policy); }
         matches!(k, Sec::Row(kind, _) if layout::is_poster(kind)).then(|| crate::registry::captions::policy_for(H::screen_inputs(cx)))
     }
     fn cards<'a>(&'a self, cx: &'a Cx<'_, H>, k: Sec) -> Option<RowCards<'a>> {
         let Sec::Row(kind, _) = k else { return None };
         let row = self.rows.iter().position(|row| row.kind == kind)?;
-        self.row_cards(H::search(cx), row, crate::registry::captions::policy_for(H::screen_inputs(cx)))
+        let policy = if self.shield { shield::card_policy() } else { crate::registry::captions::policy_for(H::screen_inputs(cx)) };
+        self.row_cards(H::search(cx), row, policy)
     }
     /// Only a library item opens an item menu on a hold; a collection hit opens its page.
     fn card_has_menu(&self, cx: &Cx<'_, H>, _k: Sec, elem: &u32) -> bool {
@@ -753,7 +790,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
             Sec::Head => 1,
             Sec::Clear => (!self.recents.is_empty()) as usize,
             Sec::Retry => self.faulted as usize,
-            Sec::Row(..) => 0,
+            Sec::Row(..) | Sec::Title(..) => 0,
         }
     }
     fn plain_elem(&self, k: Sec, n: usize) -> Option<u32> {
@@ -767,6 +804,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         }
     }
     fn focus_rect(&self, cx: &Cx<'_, H>, k: Sec, section: Rect) -> Rect {
+        if self.shield { return shield::element_rect(self, k, None, section); }
         match k {
             Sec::Recents => layout::recent(0, layout::CONTENT_TOP - section.y),
             Sec::Clear => layout::clear_below(section.y, cx.measure),
@@ -775,6 +813,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         }
     }
     fn element_rect(&self, cx: &Cx<'_, H>, k: Sec, n: usize, section: Rect) -> Rect {
+        if self.shield { return shield::element_rect(self, k, (k == Sec::Recents).then_some(n), section); }
         if k == Sec::Recents { layout::recent(n, layout::CONTENT_TOP - section.y) } else { self.focus_rect(cx, k, section) }
     }
     fn plain_group(&self, _cx: &Cx<'_, H>, k: Sec, id: GroupId, extent: Rect) -> GroupSpec {
@@ -791,7 +830,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     /// Entered from the field, a group takes the card focus last left on in it, else its first.
     fn seat_override(&self, cx: &Cx<'_, H>, k: Sec, _from: Placed) -> Option<u32> {
         if !cx.focus.current.is_some_and(|key| key.elem == FIELD) { return None; }
-        let group = match k { Sec::Recents => RECENTS_GROUP, Sec::Clear => CLEAR_GROUP, Sec::Retry => RETRY_GROUP, Sec::Head => FIELD_GROUP, Sec::Row(kind, _) => layout::group(kind) };
+        let group = match k { Sec::Recents => RECENTS_GROUP, Sec::Clear => CLEAR_GROUP, Sec::Retry => RETRY_GROUP, Sec::Head => FIELD_GROUP, Sec::Row(kind, _) | Sec::Title(kind, _) => layout::group(kind) };
         let valid = |elem: &u32| match k {
             Sec::Row(kind, _) => self.rows.iter().any(|row| row.kind == kind && row.elems.contains(elem)),
             _ => (0..StackPage::<H>::plain_len(self, k)).any(|n| StackPage::<H>::plain_elem(self, k, n) == Some(*elem)),
@@ -804,6 +843,10 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     }
     /// Recents, the Clear control and the failure's *Try again* are part of the head's block: the page
     /// rests at its top.
+    /// The Shield layout's recents, chips and headings (the Standard page paints through `render.rs`).
+    fn custom_draw(&self, k: Sec, f: &mut DrawFrame<'_, '_, H>, r: Rect, _scroll: f32) {
+        if self.shield { shield::custom_draw(self, k, f, r); }
+    }
     fn reveal_with(&self, k: Sec) -> Option<Sec> { matches!(k, Sec::Recents | Sec::Clear | Sec::Retry).then_some(Sec::Head) }
     fn reveal_margin(&self, _k: Sec) -> f32 { layout::CONTENT_TOP }
     fn shelf_foot(&self, _cx: &Cx<'_, H>, _k: Sec) -> f32 { plx_ui::consts::UNDER_LABEL_AIR }
@@ -825,9 +868,10 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
 plx_ui::focusable_via_view!(SearchScreen, H: [SearchLike], view);
 
 impl SearchScreen {
-    /// The page's `Focusable` (see `focusable_via_view!` above): the stack's view over the page.
+    /// The page's `Focusable` (see `focusable_via_view!` above): the stack's view over the page,
+    /// under the Shield layout's field and keyboard ([`shield::Layered`], a pass-through in Standard).
     fn view<H: SearchLike>(&self) -> impl plx_ui::screen::Focusable<H> + '_ {
-        self.stack.view(self)
+        shield::Layered { page: self, inner: self.stack.view(self) }
     }
 }
 
@@ -838,6 +882,7 @@ impl<H: SearchLike> Screen<H> for SearchScreen {
         Some(plx_ui::screen::FocusedCard::new(item, placed))
     }
     fn redraw_focused(&self, f: &mut DrawFrame<'_, '_, H>, focus: Option<plx_machine::machine::FocusKey<u32>>) {
+        if self.shield { return self.stack.view(self).redraw_focused(f, focus); }
         SearchScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
@@ -847,11 +892,15 @@ impl<H: SearchLike> Screen<H> for SearchScreen {
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }
     fn prepare(&mut self, _: &mut Budget, cx: &Cx<'_, H>) {
         self.render.prepare(self.draft.query(), self.draft.caret(), &self.owner, cx);
+        if self.shield { self.dress.prepare(self.draft.query(), self.draft.caret(), cx); }
     }
-    fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) { render::draw(self, f); }
+    fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        if self.shield { shield::draw(self, f) } else { render::draw(self, f) }
+    }
     fn render(&self) -> RenderStrategy { RenderStrategy::Page }
     fn memory(&self) -> PageMemory { PageMemory::Search(self.page_memory()) }
     fn links(&self, out: &mut Vec<Link>) {
+        if self.shield { return shield::links(self, out); }
         out.push(Link { from: STRIP, dir: Dir::Down, to: FIELD_GROUP });
         out.push(Link { from: FIELD_GROUP, dir: Dir::Up, to: STRIP });
         if let Some(first) = self.first_content() {

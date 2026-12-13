@@ -1765,3 +1765,228 @@ fn search_damages_the_page_when_the_under_posters_setting_moved_under_a_cover() 
     assert!(uncover_under(FIXTURE_TITLE_ON), "the Title switch moved the caption policy");
     assert!(!uncover_under(FIXTURE_TITLE_ON), "...once");
 }
+
+// ---- the Shield layout (`shield.rs`) -------------------------------------------------------------
+
+/// The Shield layout's page: the field and the keyboard in the left column, the results column at
+/// the right. Every case pins the layout on its own thread.
+mod shield_layout {
+    use super::*;
+    use crate::registry::layout::with_layout;
+    use plx_plex::plex::session::Layout;
+    use plx_ui::a11y::A11yPath;
+    use plx_ui::shield_keyboard as kb;
+
+    fn key_elem(i: usize) -> u32 { shield::KEY_BASE + i as u32 }
+
+    /// The engine seated where a Shield mount seats it: on the keyboard's first key.
+    fn on_keys(screen: &SearchScreen, fixture: &Fixture) -> FocusEngine<u32> {
+        let mut engine = FocusEngine::new();
+        engine.enter(OWNER, screen, FocusTarget::Elem(screen.key(key_elem(0))), None, &fixture.cx(None));
+        engine
+    }
+
+    /// The elements the step reseated focus on.
+    fn reseats(out: &[Stamped<HostFixture>]) -> Vec<u32> {
+        out.iter().filter_map(|e| match &e.fx {
+            Fx::Deliver(_, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh { focus: FocusTarget::Elem(key) }))) => Some(key.elem),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn a_mount_seats_the_first_key_and_the_board_walks_to_the_field() {
+        let _serial = plx_base::testlock::serial();
+        with_layout(Layout::Shield, || {
+            let fixture = Fixture::new();
+            let mut screen = SearchScreen::new(ENTRY, INSTANCE);
+            let (_, out, _) = deliver(&mut screen, &fixture, None, ScreenEvent::Mount);
+            assert_eq!(reseats(&out), vec![key_elem(0)], "the mount seats a");
+            let mut engine = on_keys(&screen, &fixture);
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Right), Some(screen.key(key_elem(1))));
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(key_elem(7))));
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Up), Some(screen.key(key_elem(1))));
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Up), Some(screen.key(FIELD)), "UP off the board: the field");
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(key_elem(1))),
+                "DOWN off the field: back on the key it was left from");
+            step_dir(&mut screen, &fixture, &mut engine, Dir::Left);
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Left), Some(screen.key(key_elem(0))),
+                "LEFT off the board is the side panel's, not a move on the page");
+            assert_eq!(screen.probe(Some(screen.key(key_elem(3)))).0, "Keyboard");
+            let mut groups = Vec::new();
+            Focusable::<HostFixture>::groups(&screen, &fixture.cx(None), &mut groups);
+            assert!(groups.iter().any(|g| g.id == shield::KEYS_GROUP && g.len == kb::KEY_COUNT));
+            assert!(groups.iter().any(|g| g.id == FIELD_GROUP));
+        });
+    }
+
+    /// A key types through the page's own edit path, at the end of the query; OK on the field still
+    /// raises the television keyboard, and DOWN out of it lands back on the keys.
+    #[test]
+    fn the_keys_type_through_the_edit_path_and_the_field_still_raises_the_tv_keyboard() {
+        let _serial = plx_base::testlock::serial();
+        with_layout(Layout::Shield, || {
+            let fixture = Fixture::new();
+            let mut screen = fixture.screen();
+            let focus = Some(screen.key(key_elem(8)));
+            let (handled, out, _) = deliver(&mut screen, &fixture, focus, ScreenEvent::Activate(key_elem(8)));
+            assert_eq!(handled, Handled::Yes);
+            assert_eq!(screen.draft.query(), "i");
+            assert!(out.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Store(StoreId::Search,
+                StoreCmd::Search(SearchCmd::SetQueryScoped { query, .. }))) if query == "i")), "the store hears the query");
+            deliver(&mut screen, &fixture, focus, ScreenEvent::Activate(key_elem(13)));
+            deliver(&mut screen, &fixture, focus, ScreenEvent::Activate(key_elem(36)));
+            assert_eq!(screen.draft.query(), "in ");
+            deliver(&mut screen, &fixture, focus, ScreenEvent::Activate(key_elem(37)));
+            assert_eq!(screen.draft.query(), "in", "backspace");
+            deliver(&mut screen, &fixture, focus, ScreenEvent::Activate(key_elem(38)));
+            assert_eq!(screen.draft.query(), "", "clear");
+            assert!(!screen.editing);
+
+            let field = Some(screen.key(FIELD));
+            let (_, out, _) = deliver(&mut screen, &fixture, field, ScreenEvent::Activate(FIELD));
+            assert!(screen.editing, "OK on the field raises the television keyboard");
+            assert!(out.iter().any(|e| matches!(e.fx, Fx::Deliver(_, Delivery::Keyboard { up: true }))));
+            let (_, out, _) = deliver(&mut screen, &fixture, field, key_event(Key::Down, 0));
+            assert!(!screen.editing);
+            assert_eq!(reseats(&out), vec![key_elem(0)], "DOWN out of it: the keys");
+        });
+    }
+
+    /// The results are a heading and a grid per kind, four across from x 686; RIGHT off the keys
+    /// enters the first, LEFT off a grid's first column comes back to the keys, and the grids chain.
+    #[test]
+    fn the_results_column_is_a_captioned_grid_per_kind() {
+        let _serial = plx_base::testlock::serial();
+        with_layout(Layout::Shield, || {
+            let mut fixture = Fixture::new();
+            fixture.query("many").shelves(vec![shelf(Kind::Movie, "m", 6), shelf(Kind::Person, "p", 3)]);
+            let mut screen = fixture.screen();
+            let cx = fixture.cx(None);
+            let mut sections = Vec::new();
+            StackPage::<HostFixture>::sections(&screen, &cx, &mut sections);
+            let kinds: Vec<String> = sections.iter().map(|s| match s.key {
+                Sec::Head => "head".into(),
+                Sec::Title(kind, _) => format!("title:{}", layout::name(kind)),
+                Sec::Row(kind, _) => format!("grid:{}", layout::name(kind)),
+                _ => "other".into(),
+            }).collect();
+            assert_eq!(kinds, ["head", "title:movies", "grid:movies", "title:people", "grid:people"]);
+            let movies = screen.rows[0].elems.clone();
+            let people = screen.rows[1].elems.clone();
+            let first = <SearchScreen as Focusable<HostFixture>>::place(&screen, &movies[0], &cx, At::SpringTarget).unwrap();
+            assert!((first.rest_rect.x - plx_ui::shield_search::RESULTS_X).abs() < 30.0, "column 0 at x 686: {:?}", first.rest_rect);
+            let fourth = <SearchScreen as Focusable<HostFixture>>::place(&screen, &movies[3], &cx, At::SpringTarget).unwrap();
+            assert!((fourth.rest_rect.cx() - first.rest_rect.cx() - 3.0 * plx_ui::shield_search::RESULTS_PITCH_X).abs() < 1.0);
+
+            let mut engine = on_keys(&screen, &fixture);
+            for _ in 0..5 { step_dir(&mut screen, &fixture, &mut engine, Dir::Right); }
+            assert_eq!(engine.current(OWNER), Some(screen.key(key_elem(5))));
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Right), Some(screen.key(movies[0])), "RIGHT off f: the first result");
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(movies[4])), "four across");
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(people[0])), "the next kind's grid");
+            assert!(screen.stack.target() > 0.0, "the column follows focus down");
+            let back = step_dir(&mut screen, &fixture, &mut engine, Dir::Left).unwrap();
+            assert!(screen.dress.board.key_of(back.elem).is_some(), "LEFT off the first column: the keys");
+            let target = screen.stack.target();
+            assert!(target > 0.0, "the column stays where it was while focus is on the keys");
+        });
+    }
+
+    /// Before a query the column holds the remembered terms and their Clear chip.
+    #[test]
+    fn recents_come_before_a_query() {
+        let _serial = plx_base::testlock::serial();
+        let _session = remembering("shield-search-recents", &["gromit", "wallace"]);
+        with_layout(Layout::Shield, || {
+            let fixture = Fixture::new();
+            let mut screen = fixture.screen();
+            assert_eq!(screen.recents.len(), 2);
+            let mut engine = on_keys(&screen, &fixture);
+            let link = links(&screen).into_iter().find(|l| l.from == shield::KEYS_GROUP && l.dir == Dir::Right);
+            assert_eq!(link.map(|l| l.to), Some(RECENTS_GROUP));
+            for _ in 0..6 { step_dir(&mut screen, &fixture, &mut engine, Dir::Right); }
+            assert_eq!(engine.current(OWNER).map(|k| k.elem), screen.recents.first().copied());
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down).map(|k| k.elem), screen.recents.get(1).copied());
+            assert_eq!(step_dir(&mut screen, &fixture, &mut engine, Dir::Down), Some(screen.key(CLEAR)));
+            let cx = fixture.cx(None);
+            let recent = <SearchScreen as Focusable<HostFixture>>::place(&screen, &screen.recents[0], &cx, At::Drawn).unwrap();
+            assert_eq!(recent.rect, plx_ui::shield_search::recent_rect(0, plx_ui::shield_search::HEAD_H));
+        });
+    }
+
+    /// The keys and the field answer the accessibility projection, round trip.
+    #[test]
+    fn the_keys_answer_the_accessibility_projection() {
+        let _serial = plx_base::testlock::serial();
+        with_layout(Layout::Shield, || {
+            let fixture = Fixture::new();
+            let screen = fixture.screen();
+            let cx = fixture.cx(None);
+            let a = Focusable::<HostFixture>::a11y(&screen, &key_elem(2), &cx).unwrap();
+            assert_eq!(a.path.to_string(), "keyboard.2");
+            assert_eq!(a.label.as_deref(), Some("c"));
+            let path = A11yPath::new().name("keyboard").index(37);
+            assert_eq!(Focusable::<HostFixture>::a11y_find(&screen, &path, &cx), Some(key_elem(37)));
+            let field = A11yPath::new().name("field").index(0);
+            assert_eq!(Focusable::<HostFixture>::a11y_find(&screen, &field, &cx), Some(FIELD));
+            let mut elems = Vec::new();
+            Focusable::<HostFixture>::a11y_elems(&screen, shield::KEYS_GROUP, &cx, &mut elems);
+            assert_eq!(elems.len(), kb::KEY_COUNT);
+        });
+    }
+
+    /// The Standard page is untouched by the dress: its focus answers and state hash carry nothing
+    /// of it, and a key's element is nobody's there.
+    #[test]
+    fn the_standard_page_knows_nothing_of_the_keyboard() {
+        let _serial = plx_base::testlock::serial();
+        let fixture = Fixture::new();
+        let mut screen = fixture.screen();
+        let cx = fixture.cx(None);
+        assert!(Focusable::<HostFixture>::group_of(&screen, &key_elem(0), &cx).is_none());
+        let (handled, _, _) = deliver(&mut screen, &fixture, None, ScreenEvent::Activate(key_elem(0)));
+        assert_eq!(handled, Handled::No);
+        assert_eq!(screen.draft.query(), "");
+        assert!(links(&screen).iter().any(|l| l.from == STRIP), "the strip links stand");
+    }
+
+    /// **Every shipped language fits the Shield column**: the hint on its one line, the headings
+    /// (the recents', the failure's, each kind's) in the column, and the Clear and *Try again* chips
+    /// inside the column's width.
+    #[test]
+    fn the_shield_columns_words_fit_in_every_shipped_language() {
+        use plx_base::fontcov::advances::ShippedMeasure;
+        use plx_machine::machine::Measure;
+        use plx_os::i18n::{language_on_this_thread_for_test, msg, SHIPPED};
+        use plx_ui::shield_search as geo;
+        let m = ShippedMeasure;
+        let column = geo::RESULTS_RIGHT - geo::RESULTS_X;
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            let tag = language.tag();
+            let hint = msg::shield_search_hint();
+            if m.width_str(hint, geo::HINT_SIZE, true) > geo::HINT.w {
+                out.push(format!("{tag}: the hint {hint:?}"));
+            }
+            let mut headings = vec![msg::browse_search_recents().to_owned(), msg::browse_search_failed().to_owned()];
+            headings.extend(plx_data::search::KINDS.iter().map(|kind| kind.title().to_owned()));
+            for heading in headings {
+                if m.width_str(&heading, plx_ui::theme::size::HEADLINE, true) > column {
+                    out.push(format!("{tag}: the heading {heading:?}"));
+                }
+            }
+            for chip in [msg::browse_search_clear(), msg::browse_action_retry()] {
+                let w = m.width_str(chip, plx_ui::shield_browse::CHIP_SIZE, false);
+                if geo::clear_rect(w, 0.0).w > column {
+                    out.push(format!("{tag}: the chip {chip:?}"));
+                }
+            }
+            if m.width_str(msg::shield_nav_search(), geo::FIELD_SIZE, false) > geo::FIELD.w {
+                out.push(format!("{tag}: the field's placeholder {:?}", msg::shield_nav_search()));
+            }
+        }
+        assert!(out.is_empty(), "{out:#?}");
+    }
+}

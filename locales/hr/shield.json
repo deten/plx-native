@@ -12,5 +12,9 @@
   "shield.detail.more_actions": "Više radnji",
   "shield.detail.resume_left": "Nastavi • {left}",
   "shield.detail.watch_episode": "Gledaj {episode}",
-  "shield.detail.resume_episode": "Nastavi {episode}"
+  "shield.detail.resume_episode": "Nastavi {episode}",
+  "shield.search.hint": "Pretražite filmove, serije, epizode, osobe i kolekcije",
+  "shield.search.key_space": "Razmak",
+  "shield.search.key_backspace": "Briši",
+  "shield.search.key_clear": "Očisti"
 }

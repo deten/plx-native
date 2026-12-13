@@ -3776,9 +3776,9 @@ impl Rig<AppHost> for Bridge<'_> {
         if shield_layout() {
             // The Shield layout's chrome: the collapsed rail and the clock, in place of the bar.
             // The pill is the one clock on screen: the bar's clock face is not drawn with it. A
-            // Detail page wears the rail alone, as the Android TV app's does.
+            // Detail page wears the rail alone, as the Android TV app's does, and so does Search.
             plx_ui::shield_nav::draw_rail(p, self.retained.chrome.profile());
-            if let Some((text, width)) = self.retained.shield_clock.reading().filter(|_| bar) {
+            if let Some((text, width)) = self.retained.shield_clock.reading().filter(|_| shield_clock_page(arg)) {
                 plx_ui::shield_nav::draw_clock(p, text, width);
             }
             return;
@@ -5777,6 +5777,13 @@ pub(crate) fn shield_nav_go(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, go: p
 /// an episode), in the Shield layout only. Every Standard page answers `false`.
 pub(crate) fn shield_rail_page(arg: &AppArg) -> bool {
     shield_layout() && matches!(arg, AppArg::Content(plx_screens::registry::ContentArg::Detail { .. }))
+}
+
+/// **A page the Shield layout's clock pill stands over**: a bar-wearing page other than Search,
+/// whose results column runs to the right edge (the Android TV app shows no clock there). Detail
+/// wears no bar, so no clock either.
+pub(crate) fn shield_clock_page(arg: &AppArg) -> bool {
+    Bridge::draws_chrome_for(arg) && !matches!(arg, AppArg::Search)
 }
 
 pub(crate) fn shield_layout() -> bool {

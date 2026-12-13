@@ -12,5 +12,9 @@
   "shield.detail.more_actions": "Më shumë veprime",
   "shield.detail.resume_left": "Vazhdo • {left}",
   "shield.detail.watch_episode": "Shiko {episode}",
-  "shield.detail.resume_episode": "Vazhdo {episode}"
+  "shield.detail.resume_episode": "Vazhdo {episode}",
+  "shield.search.hint": "Kërko filma, seriale, episode, persona dhe koleksione",
+  "shield.search.key_space": "Hapësirë",
+  "shield.search.key_backspace": "Fshi",
+  "shield.search.key_clear": "Pastro"
 }

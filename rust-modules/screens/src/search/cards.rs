@@ -24,6 +24,12 @@ pub struct RowCards<'a> {
     pub(super) epoch: u32,
 }
 
+/// The Shield layout's grid: an episode is its show's poster, captioned with the show and its
+/// address, and carries no still overlay.
+fn shield() -> bool {
+    crate::registry::layout::shield()
+}
+
 impl RowCards<'_> {
     /// The server handle credited under a card of a source that is not the household's own.
     fn handle(&self, item: &Item) -> &str {
@@ -40,10 +46,19 @@ impl<H: SearchLike> CardSource<H> for RowCards<'_> {
         self.elems.iter().position(|elem| elem == e).filter(|&i| i < self.items.len())
     }
     fn art(&self, i: usize) -> Art<'_> {
-        self.items.get(i).map_or(Art::Poster(None), |item| render::tile_art(self.kind, item))
+        match self.items.get(i) {
+            Some(Item::Media(media)) if self.kind == Kind::Episode && shield() => Art::Poster(Some(tile_facts::of(media))),
+            Some(item) => render::tile_art(self.kind, item),
+            None => Art::Poster(None),
+        }
     }
     fn label(&self, i: usize) -> TileLabel {
         let Some(item) = self.items.get(i) else { return TileLabel::default() };
+        if let (Kind::Episode, Item::Media(row), true) = (self.kind, item, shield()) {
+            let show = if row.show_title.is_empty() { row.title.as_str() } else { row.show_title.as_str() };
+            let address = plx_ui::fmt::episode_address(i64::from(row.season_index), i64::from(row.ep_index));
+            return TileLabel::from_lines([Some(show.to_owned()), Some(address)]);
+        }
         let poster = match item {
             Item::Media(media) => Some(media),
             Item::Collection(hit) => Some(&hit.item),
@@ -87,7 +102,7 @@ impl<H: SearchLike> CardSource<H> for RowCards<'_> {
     fn page_epoch(&self) -> u32 { self.epoch }
     fn more_before(&self) -> bool { self.window.before }
     fn overlay(&self, p: Painter, i: usize, tile: &Tile, measure: &dyn Measure) {
-        if let (Kind::Episode, Some(Item::Media(media))) = (self.kind, self.items.get(i)) {
+        if let (Kind::Episode, Some(Item::Media(media)), false) = (self.kind, self.items.get(i), shield()) {
             plx_ui::widgets::still_overlay(p, &tile_facts::of(media), tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure);
         }
     }

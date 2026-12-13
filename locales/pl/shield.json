@@ -12,5 +12,9 @@
   "shield.detail.more_actions": "Więcej akcji",
   "shield.detail.resume_left": "Wznów • {left}",
   "shield.detail.watch_episode": "Oglądaj {episode}",
-  "shield.detail.resume_episode": "Wznów {episode}"
+  "shield.detail.resume_episode": "Wznów {episode}",
+  "shield.search.hint": "Szukaj filmów, seriali, odcinków, osób i kolekcji",
+  "shield.search.key_space": "Spacja",
+  "shield.search.key_backspace": "Cofnij",
+  "shield.search.key_clear": "Wyczyść"
 }
