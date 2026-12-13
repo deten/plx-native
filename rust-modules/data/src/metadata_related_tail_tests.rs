@@ -486,7 +486,7 @@ fn a_reread_of_the_same_item_keeps_the_window_the_row_had_slid_to() {
     let sid = detail().sid;
     let land = |rk: &str, fresh: Detail| {
         let gen = begin_detail_for_test(test_adapter(), sid, rk);
-        land_detail_for_test(test_state(), test_adapter(), sid, rk, gen, Some(fresh))
+        land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, test_state(), test_adapter(), sid, rk, gen, Some(fresh))
     };
     let fresh = |rk: &str| {
         let rows = related_rows(&mc, sid, "page");
@@ -521,7 +521,7 @@ fn a_read_of_another_item_drops_the_window() {
     let rows = related_rows(&mc, sid, "other");
     let next = Detail { sid, rk: "other".into(), related: rows.related, related_tail: rows.tail, ..Default::default() };
     let gen = begin_detail_for_test(test_adapter(), sid, "other");
-    assert!(land_detail_for_test(test_state(), test_adapter(), sid, "other", gen, Some(next)));
+    assert!(land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, test_state(), test_adapter(), sid, "other", gen, Some(next)));
     assert_eq!((detail().related_tail.offset, detail().related.len()), (0, detail().related_tail.head));
 }
 
@@ -576,13 +576,16 @@ fn every_installed_related_landing_reports_a_change_even_when_the_window_is_the_
     let mc = related_response(&[(1, 12, 112, true)], "");
     open(&server, &mc);
     let at = (detail().related_tail.offset, detail().related_tail.end);
+    let epoch_before = detail().related_tail.epoch;
     let same = detail().clone();
     land_related_for_test(test_adapter(), at, &same);
     assert!(pump_related_pages(test_state(), test_adapter()), "the same window, landed, is still a landing");
     assert_eq!((detail().related_tail.offset, detail().related_tail.end), at);
+    assert_eq!(detail().related_tail.epoch, epoch_before.wrapping_add(1), "installed landing bumps tail epoch");
     test_adapter().rel_pages.lock().unwrap().landed.push(RelLanded {
         sid: detail().sid, rk: detail().rk.clone(), from: at, window: None, stamp: 0 });
     assert!(!pump_related_pages(test_state(), test_adapter()), "a failed read changes nothing and is not announced");
+    assert_eq!(detail().related_tail.epoch, epoch_before.wrapping_add(1), "failed landing leaves tail epoch untouched");
 }
 
 /// A page read afresh holds only the head, and its focus was last seen deep in the row: the store

@@ -492,9 +492,20 @@ Discover guid to a server's own ratingKey; `docs/watchlist.md`.)
   `guid` is listed; a guid the server does not hold is silently absent, there is no error row.
   Repeated `guid=a&guid=b` keeps only the last. The separator is a literal `,`; each guid is
   percent-encoded on its own first.
-- **Only the primary `plex://` guid matches.** `plex://movie/<24 hex>` and `plex://show/<24 hex>`.
-  `imdb://`, `tmdb://` and `tvdb://` (which the items carry in `Guid[]` with `includeGuids=1`) answer
-  size 0, so a title with no `plex://` guid cannot be looked up this way.
+- **Only the primary guid matches, by prefix.** `plex://movie/<24 hex>` and `plex://show/<24 hex>` match,
+  and so does a legacy agent's own guid (`com.plexapp.agents.thetvdb://<id>?lang=it`), even cut short:
+  measured 2026-12-04 on PMS 1.43.6, `…thetvdb://<id>` without `?lang=` and the same ID less its last digit
+  both answered the show. A lookup by a legacy prefix therefore ends it in `?` (`…thetvdb://<id>?` matched the
+  one show and the shorter ID nothing), and checks every row by ID. `imdb://`, `tmdb://` and `tvdb://` (which
+  the items carry in `Guid[]` with `includeGuids=1`) answer size 0.
+- **`Guid[]` on lookup rows.** With `includeGuids=1`, `/library/all?type=N&guid=…` rows carry `Guid[]` and
+  `Media[]`, except a legacy agent's, which carry no `Guid[]`, and `/hubs/search` rows carry `Guid[]` in the
+  movie, show and episode hubs (measured 2026-12-04, PMS 1.43.6). A legacy agent's show answers `Guid[]` on
+  `/library/metadata/{rk}?includeGuids=1`; its episodes do not, and their guid names the show
+  (`…thetvdb://<show>/<season>/<episode>?lang=it`).
+- **One episode of one show.** `/library/all?type=4&show.id=<show rk>&season.index=S&episode.index=E` answers
+  that episode alone, with `Guid[]` and `Media[]` under `includeGuids=1` (measured the same day). The Watch
+  Party resolver finds an episode on each copy of its show this way.
 - **An episode's `grandparentGuid` is the show's catalog id.** Measured 2026-10-21 on the local PMS: it
   is `plex://show/<24 hex>` even for an episode whose own `guid` is `local://N`, and it is the global
   agent id, the same on every server using the Plex agent. Continue Watching groups on it
@@ -999,10 +1010,25 @@ GET /library/metadata/{rk}?includeMarkers=1&includeChapters=1
   playhead routinely stops short of — treat it as open-ended rather than exclusive, or an
   end-of-item prompt blinks out over the last frames.
 
+### Reads by key — `skipRefresh` (the spec, and timed on one PMS)
+
+`plex-openapi.json` describes `skipRefresh=1` on `GET /library/metadata/{ids}` as skipping the synchronous
+local media agent and analysis refresh, which the default (false) runs. This client's background reads by
+key (`plex::Client::metadata_many`, which a Home row re-read, a hub or listing page's batch, the
+view-state read-back after Mark Watched or a stopped play and a person's filmography go through,
+`Client::metadata_background`, and the `includePreferences=1` show-preferences read of every episode play)
+send `skipRefresh=1`; the preferences read still returns the same `Preferences` with it (3 shows on one
+PMS). The detail read (`Client::metadata`), which a viewer opened, sends none. Plex Web 4.162.1 sends `skipRefresh=1` on its
+re-reads by key and never takes the refresh. On one household PMS the first batch read without it took 138
+to 948 ms in four of five sets, and no read with it was slow; a field log over a remote link read 4 to 9 s
+per Home row, with a timeline "item processed" notification about once a second while Home scrolled
+(issue #1458).
+
 ### Up Next — the `continuous=1` PlayQueue already carries it (verified live 2026-07-29)
 
 There is no "what plays next" endpoint to call: the `POST /playQueues?continuous=1` the app makes
-for **every** playback (§7) returns the show's remaining episodes after the selected one, each a
+for a playback of an item with no show (§7; an episode whose show is not known, a movie) returns
+the show's remaining episodes after the selected one, each a
 **full** `Metadata` row — `thumb`, `parentIndex`/`index`, `duration`, `viewOffset`, `summary`, and
 `Media[0].videoCodec`/`audioCodec` + `Part[0].key`. That is everything both the Up Next card and a
 subsequent direct-play need, so the feature costs zero extra round-trips.
@@ -1013,6 +1039,37 @@ subsequent direct-play need, so the feature costs zero extra round-trips.
 - The queue does **not** span past the available episodes: the last episode a server holds for a
   show returns `playQueueTotalCount: 1`, i.e. no successor. A movie behaves the same way.
 - The POST needs an `X-Plex-Client-Identifier`; without it PMS answers with an empty body.
+
+### A show-keyed PlayQueue — the episodes BEFORE the playing one (spec- and client-derived, NOT yet observed live)
+
+The episode-only request above answers the selected episode and the ones after it with
+`playQueueSelectedItemOffset: 0`; there is **no row before the selected one**, so a queue created
+that way can never serve Previous (the HUD's Previous is `index > 0` of the queue's rows, and an
+episode played fresh from a Continue Watching tile or a detail page started at index 0). The
+`GET /playQueues/{id}` window parameters (`includeBefore`, `center`) only window a queue that
+already holds the rows, so they cannot add predecessors the queue lacks.
+
+For an episode whose show is known the app therefore asks for the queue of the SHOW with the
+episode as its first item to play:
+
+```
+POST /playQueues?type=video&uri=server://{machine}/com.plexapp.plugins.library/library/metadata/{showRk}
+                 &key=/library/metadata/{episodeRk}&shuffle=0&repeat=0      (no `continuous`)
+```
+
+`docs/plex-openapi.json` documents `key` as "the key of the first item to play" and the show URI as
+a valid `uri` (`onDeck` applies to show/season queues); python-plexapi's `PlayQueue.create(show,
+startItem=episode)` sends exactly `uri` + `key`. The answer is expected to hold the show's episodes
+in order with the keyed one selected (`playQueueSelectedItemID`/`Offset` on it). **That response
+shape has not been observed on a live server** (no PMS was probed for this change), so the app
+trusts it only when the selected row IS the requested episode on this server; a server that
+ignores `key` (and answers the first episode, or the show itself), refuses it, or does not answer
+costs one extra round trip (and an unused show queue left on the server): the app then asks the
+episode-only request above, as it always did. When the offset says
+rows precede the selected one but the answer's window opens on it, the existing window read
+(`GET /playQueues/{id}?center=…`, `queue_window.rs`) is spent once to fetch them. To verify live
+(owner's TV or a mock-free read-only probe): play an episode from the middle of a season and read
+the `playQueueSelectedItemOffset` and the first row of the log's queue line.
 
 ### Shuffle a show or season (UNVERIFIED against a live server)
 
@@ -1178,6 +1235,52 @@ Verified live:
 | `width=420&height=236&url=/library/metadata/1/art/...` | 200, `image/jpeg`, 420×236, 29 KB |
 | `width=300&height=450&url=/library/metadata/1/thumb/...` | 200, `image/jpeg`, 300×450, 36 KB |
 
+### Hub rows carry `Image[]`, with a stamped clearLogo (measured 2026-11-09, PMS 1.43.5.11079, Guest)
+
+`GET /hubs/continueWatching` and `GET /hubs/sections/{id}` (the `movie.inprogress.N` and
+`tv.inprogress.N` hubs) put the same `Image[]` on every row that `GET /library/metadata/{rk}`
+does (see `docs/plex-api.md`, "Artwork"). Each entry is `{type, url, alt}`; `alt` is the title.
+Every url is a server-relative path with the item's **update stamp** as its last segment:
+
+```
+coverPoster       /library/metadata/<rk>/thumb/<ts>
+background        /library/metadata/<rk>/art/<ts>
+clearLogo         /library/metadata/<rk>/clearLogo/<ts>
+backgroundSquare  /library/metadata/<rk>/squareArt/<ts>
+snapshot          /library/metadata/<episode rk>/thumb/<ts>      (episodes only)
+```
+
+The app uses the stamped clearLogo path for both hero logos and baked cards, so a replacement
+uses a new cache key as soon as updated metadata lands. When the server omits the image list,
+the app can still look up a logo via `/library/metadata/{rk}/clearLogo`. **An episode's `Image[]` names its SHOW's
+rating key** for `coverPoster`, `background`, `clearLogo` and `backgroundSquare` (the row's own
+`ratingKey` 732, the show's 605, in the probe), and only `snapshot` is the episode's own: the
+episode's `thumb` still. A movie row has no `snapshot`. Every row of the probe (4 movies and 1
+episode in Continue Watching) had `clearLogo`, `background` and `coverPoster`; none had a
+`coverArt` (that type exists only on the Discover provider, which PMS does not serve). Whether a
+title without a logo omits the entry or carries an empty url was not observed. A parser must
+treat an absent entry as "none".
+
+The row's `guid` is `plex://movie/<24 hex>` for a movie and `plex://episode/<24 hex>` for an
+episode; the episode's `grandparentGuid` is `plex://show/<24 hex>` (the catalog id of its show).
+
+### An absolute Discover image URL through the transcoder (measured 2026-11-09, PMS 1.43.5.11079, Guest)
+
+A Discover `coverArt` is an absolute URL on `https://metadata-static.plex.tv` (or, for a localized
+cover, `https://image.tmdb.org`; `docs/plex-api.md`). The PMS photo transcoder takes it as `url=` like
+a headshot and fetches it server-side:
+
+| request (`minSize=1`, `url=` the urlencoded absolute coverArt) | result |
+|---|---|
+| `width=420&height=236`, source 1920x1080 | 200, `image/jpeg`, **420x236**, 22 KB (source 263 KB) |
+| `width=420&height=236`, source 3840x2160 (three titles) | 200, `image/jpeg`, **420x236**, 12 to 28 KB (source 0.5 to 1.5 MB) |
+| the same without `minSize` | 200, identical bytes (a 16:9 source at a 16:9 box) |
+
+All four were 16:9 sources, so the box was filled exactly; whether a non-16:9 cover overshoots
+(`minSize=1`, above) was not probed. The request carries the PMS token only, never the Discover
+token. A raw GET of the same absolute URL from the dev Mac also answered 200 with no credential,
+at the full source size.
+
 ### Raw (no transcode wrapper) — verified, do NOT use for grids
 
 ```
@@ -1196,7 +1299,7 @@ mirrored in `img.rs`'s decode-budget note.
 
 | UI element | request (all `minSize=1`) | source aspect differs from the box → |
 |---|---|---|
-| Poster card | `width=250&height=375`, `url=thumb` | long side overshoots; cropped at draw (`art_uv`) |
+| Poster card | `width=250&height=375`, `url=thumb` | long side overshoots; cropped at draw (`art_uv`), except on Live TV's On now shelf (`RowStyle::PROGRAMME`), where art more than 8% off 2:3 is contained whole over its own blurred copy (`art_fit::place`), or, for a programme image with transparency, over the flat Recent-plate ground instead of a blur (`art_fit::CopySpec::ground`); Live TV's Channels shelf and Home's Recent channels row are not poster rows, they draw the 250 x 140 channel plate |
 | Landscape still (episode / shelf) | `width=420&height=236`, still → show art → poster | cropped at draw (`art_uv`) |
 | Person headshot, profile avatar | `width=300&height=300`, `url=thumb` | cropped at draw, headshots riding high (`Crop::Headshot`) |
 | Profile chip avatar | `width=128&height=128` | cropped at draw |
@@ -1204,6 +1307,7 @@ mirrored in `img.rs`'s decode-budget note.
 | Home hero backdrop | `width=1280&height=720`, `url=art` | overflowed off-panel (`Rect::cover`) |
 | Detail backdrop | `width=1920&height=1080`, `url=art` | overflowed off-panel (`Rect::cover`) |
 | Hero clearLogo | `width=600&height=240&format=png` | contained in its column (`hero_logo::fit`) |
+| Live TV channel logo (the 250 x 140 plate) | `width=436&height=168&format=png` (twice its slot, for the focus pop, as the logos are) | contained in the plate's 218 x 84 slot, sized by the mark's INK, not the canvas (a resizer pads a logo with clear texels): the request asks for the picture's ink box (`art_fit::Derive::Ink`), found once at decode, and the plate draws that window of the texture, a texel or two wider, and never past 2 px a texel (`hero_logo::fit_ink`); a logo with no visible texel draws the channel's name instead |
 
 ---
 
@@ -1300,6 +1404,7 @@ for the raw captures behind this table.
 | M7 | Enhanced remux plus an explicit `subtitleStreamID=<id>&subtitles=burn` for an embedded subtitle, instead of the `=embedded`/`=sidecar`/`=auto` shapes M4 measured | **Verified live (PMS 1.43.4, host, Guest identity, 2026-09-29)**, against our own transcode query shape plus `normalizeLoudness=1`. Enhanced remux + `subtitles=embedded`: video copy, the text subtitle is absent from the decision entirely, and a PGS one decides `unavailable` — confirming M4's refusal generalizes past SRT. Enhanced + `subtitles=burn` at a re-encode flavour (`videoResolution=3840x2160&maxVideoBitrate=60000`) on HDR10 4K sources, both SRT and PGS: video transcodes to HEVC 10-bit with `colorTrc` kept at `smpte2084` (confirmed by `ffprobe` on the output: `yuv420p10le`/`smpte2084`), the hardware encoder runs it, throughput measured 2.0–2.6× realtime, source resolution is kept (no downscale), and the PGS case's own decision reads `burn`. The SRT case lists no subtitle Stream in the decision at all even though the video is re-encoded — the burn happens, but the decision body gives no wire signal of it for a text track; a visual (on-screen) confirmation that the burned text actually appears is still pending the device run. The SAME sources with the enhancement OFF cost the identical video transcode — the burn itself is the cost, not the DSP params riding along with it. A Dolby Vision Profile 8 source asked to burn: PMS copies the video (`DOVIPresent=1` in the decision, matching the enhanced remux's video copy) and silently drops the subtitle — confirming `DisabledReason::DolbyVisionSubtitle`'s refusal is not just this app being conservative; the server itself cannot do both. Official Plex clients ask for `subtitles=burn` explicitly rather than relying on `=auto`'s refuse-then-decide path M4 found; this app now does the same: an embedded subtitle forces `remux: false` (a real re-encode, `EnhancementRoute::Burn`) carrying both the DSP params and the burn request in the one decision, so the subtitle is never silently dropped (superseding I6's "cannot share a route" for the embedded case). An external sidecar stays on the ordinary enhanced remux and is drawn by the app over it: a remux contract never names a subtitle (see M8), and picking or clearing a sidecar on a live remux rebuilds nothing. |
 | M8 | **UNMEASURED** — a remux (plain or enhanced) whose subtitle the app draws sends `subtitleStreamID=0&subtitles=none` on the transcode leg (`route::plan::transcode_spec`, `TranscodeSpec::client_subtitles`) | The spelling is the MDE handshake's client-rendered mode (`Client::mde_decision`), which PMS has accepted before; it has not been sent on a `/video/:/transcode/universal/decision` or `start.mkv` request. Expected: video copy, subtitle absent from the decision, no re-encode. A TV or host run must confirm PMS does not answer `auto`'s refuse-then-decide path or burn the part's own selected subtitle instead. **A TV run on 2026-10-06** showed PMS serving the Part to a fresh session id (`<live>-subs`) during a live remux, which is what the side reader (`player::subside`, `route::side_reader_target`) reads for an embedded subtitle. **Measured on the same TV (2026-10-06):** a Part `Range` read during a live remux answers 503 when it carries that remux session id and 206 with a fresh or absent session id; so a release from a remux (or burn) back to Direct Play (`route::decision::OriginalRecoveryPlan::direct_session`) probes and opens the Part on a freshly minted session id and stops the old remux once decoded frames confirm, while a release from a live hls encoder keeps that encoder's id (the Part shares its Streaming Resource). Whether `subtitles=none` on the start leg keeps the video a copy is still UNMEASURED: that run sent the dev trigger's remux with no subtitle selected. |
 | M9 | Enhanced remux (`directStream=1&directStreamAudio=1&boostDialog=1&subtitles=none`, `start.mkv`) of a Dolby Vision Profile 8 and a Profile 7 FEL source | **Measured 2026-10-19 (PMS 1.43.4.10903, host, Guest identity; the dev TV for the picture).** Both `/decision` answers copied the video (`decision=copy`), the decision Stream carrying `DOVIPresent=1` and the source's `DOVIProfile`. `ffprobe` of the output found the DOVI configuration record intact (P8: profile 8, compat 1; P7: profile 7, `el_present` 1, `bl_present` 1, compat 6), and the P7 output still carried its UNSPEC62 RPUs and UNSPEC63 enhancement-layer NALs. On the dev TV both played with the panel in Dolby Vision (Glasshouse `picture.dynamicRange`), the P7 one with the app's P7→P8.1 conversion armed on the remuxed stream. So a video copy keeps the declaration the file would have made as a direct play, and `route::plan::copied_video_dv` declares it. With an embedded subtitle selected the server instead re-encoded the video to burn it (`decision=transcode`), and no declaration is made. |
+| M10 | Soft WebVTT subtitle beside a COPIED video: `protocol=hls&directPlay=0&directStream=1&directStreamAudio=0&subtitles=auto` (no caps), `X-Plex-Client-Profile-Extra` adding two targets to the usual direct-play profile: `add-transcode-target(type=videoProfile&context=streaming&protocol=hls&container=mpegts&videoCodec=h264,hevc&audioCodec=aac,ac3)` and `add-transcode-target(type=subtitleProfile&context=all&protocol=hls&container=webvtt&subtitleCodec=webvtt)`; `/decision` then `/start.m3u8` | **Measured 2026-11-26 (PMS 1.43.5.11079, host, Guest identity; read-only, every session stopped).** On a Dolby Vision Profile 8 source (E-AC-3 5.1, an English SRT the Part had selected) the decision is: video `copy` with `DOVIPresent=1` / `DOVIProfile=8` (`location=segments-av`), audio `transcode` to AAC (6 channels), subtitle `transcode` to `webvtt` at `location=segments-subs`. `container=mp4` (fMP4) gives the same decision. The master playlist carries `VIDEO-RANGE=PQ` and an `#EXT-X-MEDIA:TYPE=SUBTITLES` group (`DEFAULT=YES`, `FORCED=NO`) whose playlist lists one `.vtt` per 4 s; a segment holds `WEBVTT`, `X-TIMESTAMP-MAP=LOCAL:00:00.000,MPEGTS:900000`, timed cues and their text. `ffprobe` of the video: the fMP4 init segment carries the DOVI configuration record (profile 8, `bl_present_flag` 1, compatibility id 1, `hvc1`); the TS segment carries only the RPUs (frames show Dolby Vision RPU data), no container-level record. The master has NO `CODECS` / `SUPPLEMENTAL-CODECS` declaring DV. An SDR h264 source gives the same shape (copy, AAC, WebVTT). **Each piece is required:** without the webvtt target `subtitles=auto` burns (video `transcode`); with the h264-only HLS target our flavour sends today the video is re-encoded; `subtitles=embedded` or `sidecar` with both targets copies the video but leaves the subtitle `unavailable` (`location=sidecar-subs`); `subtitles=burn` re-encodes. A Profile 7 source with DTS 5.1 copied (`DOVIProfile=7`) only WITHOUT `videoResolution` / `maxVideoBitrate`; with the 3840x2160 / 60000 caps it transcoded. PGS is never WebVTT: `auto` burns it (video transcoded), `embedded` leaves it `unavailable`. An `srt` subtitle target on an http mkv remux changes nothing (the subtitle stays `unavailable`, as M4 and M7). `/decision` IGNORES `subtitleStreamID` (with and without `subtitles=burn`, with a selected subtitle or none): the subtitle named is the Part's own selected stream, which is set by `PUT /library/parts` (not exercised here: it writes the account's stream selection). **UNMEASURED:** playback on a TV of the subtitle group; Dolby Vision entry on the panel from this stream (TS or fMP4); seek and VTT timestamp offsets after a seek or restart; switching the subtitle; the `X-Plex-Client-Identifier` of a real TV (the probe used its own); the AAC channel count PMS delivers beyond the 6 reported by the decision; throughput beyond the first segments. |
 
 **Known device-only gap on M5 (`audio_enhancement_normalize_reset`, `tests/manifest.json`, 2026-09-29).**
 Admitting the Part before the trial (`admit_original_part`) does not close the 503 in every case (the admission and the trial now read the Part on a fresh session id rather than the remux's, per M8, which this entry predates; whether that closes the case below is unmeasured):
@@ -1381,7 +1486,7 @@ plex.tv can key on, not decoration:
 | **`X-Plex-Device-Screen-Resolution`** | the screen geometry | a client that never reports it is invisible to any server-side sizing decision |
 | **`X-Plex-Language`** | the UI language tag | selects the language of server-returned strings and of metadata where a server has several |
 | **`X-Plex-Features: external-media,indirect-media`** | two capability opt-ins | a client OPTS IN to shapes the server will not otherwise offer it. **What each flag unlocks is not verified in this repo** — it is copied from the official webOS client's request, which is evidence that the string is right and not evidence of what it does. Treat it as: send exactly this, do not reason from it |
-| `X-Plex-Provides` | what this client offers (`player`, …) | how it appears as a cast target |
+| `X-Plex-Provides` | what this client offers (`client,player,pubsub-player` / `client`, …) | how it appears as a cast target |
 | `X-Plex-Token` | the per-server access token | |
 
 **Two things this table is not.** It is not a census of what this app sends, and the count of new
@@ -1400,8 +1505,9 @@ against a PMS, which nobody has run.
 **What THIS app sends is a subset of the table, and the two must not be read as one.**
 `rust-modules/plex/src/plex/client.rs::playback_identity` (constants in `plex/identity.rs`) always emits
 nine fields: `X-Plex-Client-Identifier`, `-Product`, `-Version`, `-Platform`, `-Platform-Version`,
-`-Device`, `-Device-Name`, `-Model` and `-Provides`, plus the token. The central PMS request choke
-point sends **`X-Plex-Language` as a header** on every operation, using the UI language resolved
+`-Device`, `-Device-Name`, `-Model` and `-Provides`, plus the token. Ordinary PMS requests, including metadata and the notification feed, send the
+first seven fields as HTTP headers. This lets a server apply the same per-client rules when it
+returns the version picker's `Media[]` as it does during playback. The central PMS request path also sends **`X-Plex-Language` as a header** on every operation, using the UI language resolved
 at boot from the app preference and TV locale (English fallback). This is THIS app's own
 System-preference resolution (webOS locale → shipped catalog, `i18n::mod.rs`); once resolved, the
 literal tag is what goes on the wire, unchanged by whether PMS happens to have a full translation
@@ -1610,9 +1716,10 @@ Measured against a local server with a Guest token:
 - **No `ETag`** on any related read.
 - **One persisted client identifier.** Every new `X-Plex-Client-Identifier` the server sees raises
   a new-device alert on the account, so the feed sends the same identifier the rest of the app does
-  and never mints one per connection. It sends the identity headers (`Client-Identifier`, `Product`,
-  `Version`, `Platform`, `Platform-Version`, `Device`, `Device-Name`) and no `X-Plex-Provides`: this
-  client is not a controllable player.
+  and never mints one per connection. It sends the `client.pms_headers` identity headers (`Client-Identifier`,
+  `Product`, `Version`, `Platform`, `Platform-Version`, `Device`, `Device-Name`, plus
+  `X-Plex-Language`) and omits `X-Plex-Provides`, which is sent on playback/account/Companion
+  surfaces (`identity::provides()`) rather than ordinary PMS headers.
 
 What the parser accepts, leniently: a `data` JSON whose `NotificationContainer.type` is `playing`
 (or absent) and whose `PlaySessionStateNotification` array lists the sessions, or whose type is
@@ -1684,13 +1791,21 @@ What a hint does for the Watchlist: a session on a matched title that the page h
 any held card. A `timeline` create or delete does not read the item: it owes the Watchlist store ONE re-match
 of that server and kind (a delete of the item a tile is matched to asks again about that guid, a create asks
 again about the kind's titles the server was not seen to hold, `/library/all?type=T&guid=…` at 40 guids to a
-request), deduplicated per pump, at most once per quiet-refetch spacing (5 s) per server and kind, only once
-the Watchlist has loaded and only when `reread_allowed`; it stays queued otherwise. A feed that came back
+request), deduplicated per server and kind, only once the Watchlist has loaded and only when `reread_allowed`
+(it stays queued otherwise). A feed that came back
 after a gap re-asks the server's titles whole. The tile flips when the answer lands (`docs/watchlist.md`,
 *Live-update gaps*). The same create or delete also moves that server's lists: one quiet Home refetch
-and one section-shelf invalidate (spaced like a `stopped`'s), and one `BrowseCmd::ListingsChanged` for its
-library listings, at most once per quiet-refetch spacing per server (a change inside it stays owed and is
-spent when due). PMS sends the same `finished` frame for a refreshed item as for a new one, so the open grid
+and one section-shelf invalidate (coalesced like a `stopped`'s), and one `BrowseCmd::ListingsChanged` for its
+library listings. **None of these four (the re-match, the refetch, the invalidate and the re-list) is made
+when a feed entry arrives.** A scan delivers about one finished entry a second for minutes, and over a remote
+link one row read takes seconds, so re-reading on each entry kept every read the viewer scrolled to stuck in
+a queue (#1458). A server's entries wait for ITS feed to go quiet: the four are made once, when no library
+entry for that server has arrived for 10 s (`LIBRARY_QUIET_FRAMES`) or when 60 s
+(`LIBRARY_LONGEST_WAIT_FRAMES`) have passed since the oldest entry not yet spent, so a feed that never goes
+quiet still refreshes about once a minute; the next entry starts a new wait. A delete the viewer made and the server confirmed (`NotifyOut::confirmed`) is not waited on: it ends its server's wait in the pump that carries it. The wait is counted in pumped frames and holds only library entries: a `stopped` session's
+refetch and invalidate, a feed gap's sweep and the read-backs above are not waited on, and the spacings
+downstream (5 s per quiet refetch, per section shelf and per re-match) still apply.
+PMS sends the same `finished` frame for a refreshed item as for a new one, so the open grid
 is never listed again while it is visible: it is marked stale, as a read-back that moves a row's membership
 marks it, and re-queried keeping the reader's place when a page covers it (at once when no Library page is
 on the navigation stack). The server's other sections forget their pages and fetch afresh on their next
@@ -1754,6 +1869,162 @@ was captured).
 
 ---
 
+## 10. Live TV — DVRs, guide lineup, airings (measured live 2026-10-20, PMS 1.43.3, one ErsatzTV tuner)
+
+Read-only GETs against a server with one DVR backed by an HDHomeRun-protocol tuner (ErsatzTV) and an
+XMLTV guide. The app's reads live in `rust-modules/plex/src/plex/livetv.rs`.
+
+- **`GET /livetv/dvrs`** → `Dvr[]`: `key`, `uuid`, `language`, `country`, `lineup`
+  (`lineup://tv.plex.providers.epg.xmltv/<url-encoded XMLTV URL>#<title>`), **`epgIdentifier`**
+  (`tv.plex.providers.epg.xmltv:{key}`, the path prefix of every guide read below) and `Device[]`:
+  `key`, `uuid` (`device://tv.plex.grabbers.hdhomerun/<id>`), `uri` (the tuner's own host), `status`
+  (`alive` | `dead`), `state` (`enabled`), `lastSeenAt`, `tuners`, `ChannelMapping[]`
+  (`channelKey`, `deviceIdentifier`, `enabled` as the string `"1"`, `lineupIdentifier`).
+- **`status` is a discovery result, not a health check.** PMS sets it when it discovers devices,
+  which it does at start-up and on `POST /media/grabbers/devices/discover`; `lastSeenAt` is that
+  moment. A tuner that was not answering at start-up stays `dead` until a later discovery, however
+  healthy it is in between. `POST /media/grabbers/devices?uri=…` probes the tuner and updates its URI
+  but leaves `status` as it was. Both are admin writes; the app sends neither.
+- **`GET /media/providers`** → `MediaProvider[]`: `identifier`, `protocols` (`library`, `livetv`, …)
+  and `title`. This is the read a NON-ADMIN token can make: a Home user who has been granted Live TV
+  gets `403` from `/livetv/dvrs` and sees only the `tv.plex.providers.epg.xmltv:{dvr}` provider here
+  (reported by the maintainer on webOS 4.5, 2026-11-15), so the app finds Live TV through this and
+  falls back to the DVR list only when the read is absent. The provider identifier is the same string
+  `/livetv/dvrs` reports as `epgIdentifier` and its suffix is the same DVR key, so the tune path is
+  unchanged.
+- **`GET /{epgIdentifier}/lineups/dvr/channels`** → `Channel[]`, only the channels the DVR mapped:
+  `id` = `gridKey` (`C101.242.ersatztv.org`), `vcn` (`"101"`), `title` and `callSign` with the number
+  in front (`"101 Some Channel"`), `thumb` — a URL on the TUNER's host. Fetched through
+  `/photo/:/transcode?url=…` it comes back as an image, so a client that cannot reach the tuner still
+  gets the logo.
+- **`GET /{epgIdentifier}/grid?beginsAt%3C={now}&endsAt%3E={now}`** → `Metadata[]`, one per channel
+  airing at `now`: `type` (`episode` | `movie`), `title` (the XMLTV title; for an episode it is
+  `"Show - S03E23 - Name"`), `grandparentTitle` (the show), `ratingKey`/`key` under the provider
+  (`/tv.plex.providers.epg.xmltv:7/metadata/…`), `onAir`, `Media[]` with `channelVcn`,
+  `channelIdentifier`, `channelTitle`, `channelThumb`, `protocol` `livetv`, `beginsAt` and `endsAt`
+  (Unix seconds), and a `Channel[]` tag. The comparison operator is part of the KEY (`beginsAt%3C=`).
+  Adding `type=1,4` returned the same four rows.
+- **The window form (measured 2026-11-26, read-only, as Guest, on the maintainer's server):**
+  `GET /{epgIdentifier}/grid?beginsAt%3C={until}&endsAt%3E={now}` honours BOTH bounds, so `until` after `now` asks
+  for every airing that has not ended by `now` and begins by `until`. Asked with `until` = `now` it answered one airing for
+  the one channel of the lineup that has guide data (the lineup is 16 channels; the other 15, Pluto channels,
+  have none and appear in no answer); with `until` = `now` + 90 min, still one (the airing
+  ran past that); with `until` = `now` + 6 h, two (the airing on now and the one after it). An answer took 2-4 ms. This is
+  the Guide's read (`livetv::guide_path`): `until` is the store's `Reach` (the 90-minute window
+  that starts at the last half hour at or before `now`, or, once the reader has scrolled the board by half hours, the
+  later window's end plus one more step; Browse's Later today sets it to the end of the local day), which only grows
+  while the page is open and returns to the live window's end when it leaves. The far read is made when `Reach` grows
+  and again every 30 minutes; the scheduled reads in between ask for the live window alone (`until` = 0, widened to the
+  window's end) and the store keeps the far programmes the last far read answered. The Guide's window starts at the half hour at or before `now`, so a programme
+  that has already ended can still be in it: the app sends `endsAt%3E={window start}` (`livetv::window_start`), not `{now}`, and
+  keeps every airing that ends after it (an airing that ends exactly on it leaves no cell and is dropped), so such a programme is a
+  cell, shaded as aired, instead of a blank. The operator is the one measured above; a lower-bound value earlier than `now` is accepted
+  without error by the maintainer's local PMS (0.5, 2, 6 and 24 hours before `now`), but that guide holds no past airings (the earliest is the
+  airing on now), so it is unproven on real data (the mock honours it). A channel with no airing in the answer has no guide data for the window.
+
+### Watching a channel (the official LG client's sequence, read from the server log 2026-10-21)
+
+Plex for LG 5.94.3 on webOS 10.3 tuned one channel, watched it for six minutes and backed out. The
+order below is that client's; nothing here was sent by hand (a hand-sent tune has been seen to leave
+a server looping on its grabber).
+
+1. **`POST /livetv/dvrs/{dvr}/channels/{gridKey}/tune`** — the channel is the guide's `gridKey`
+   (`C101.242.ersatztv.org`), not the `vcn`. The server reserves a tuner, starts a "rolling"
+   subscription (`Live TV - Session {client id}`) and a `copy` transcode of the tuner's stream, and
+   answers only once that streams: **200 after 4.8 s**, 2764 bytes. The body was not captured; what
+   it carries is the session `/livetv/sessions/{uuid}` (the client's next request names it) and the
+   airing's `ratingKey`, under a `MediaSubscription` → `MediaGrabOperation` → item nesting that the
+   app does not rely on (`livetv::session_of` takes the first object whose `key` is a session key).
+2. **`GET /video/:/transcode/universal/decision?path=%2Flivetv%2Fsessions%2F{uuid}`** with
+   `directPlay=1&directStream=1&directStreamAudio=1&protocol=hls&mediaIndex=0&partIndex=0&session=…`
+   → 200. The session is then **direct play**: `/status/sessions` shows `Part.decision=directplay`,
+   `Part.key` = **`/livetv/sessions/{uuid}/{X-Plex-Client-Identifier}/index.m3u8?offset=-1.000000`**,
+   H.264 High 1080p25 + AAC LC stereo 48 kHz in MPEG-TS, `TranscodeSession.videoDecision=copy`.
+3. **The playlist is a MEDIA playlist with no master in front of it**, re-read about once a second
+   (`Content-Type: application/vnd.apple.mpegurl`, `Cache-Control: no-cache`):
+   `#EXT-X-VERSION:4`, `#EXT-X-TARGETDURATION:3`, `#EXT-X-MEDIA-SEQUENCE:0`, one
+   `#EXT-X-PROGRAM-DATE-TIME`, then one-second `#EXTINF:1.000000, nodesc` segments named `00000.ts`,
+   `00001.ts`, … relative to the playlist. No `PLAYLIST-TYPE`, no `ENDLIST`, no discontinuity; the
+   list only grows (segment 0 was still listed after six minutes: `buildLiveM3U8: min 0 max 385`).
+   Segment requests carry no token in the URI.
+4. **`/:/timeline?key=%2Flivetv%2Fsessions%2F{uuid}&ratingKey={airing}&state=…&time=0&duration=0&playbackTime={ms}`**
+   — `buffering`, then `playing` about every 10 s. The server records it with `scrobble: 0`.
+5. **The stop is the timeline's `state=stopped&continuing=0`.** On it the server terminates the
+   streaming session ("Client stopped playback"), the recorder sees no consumer left, kills the
+   transcode, deletes its directory, **frees the tuner** and destroys the rolling subscription — all
+   inside the same 3 ms. The client's `DELETE /media/subscriptions/{id}` afterwards answered 404.
+
+### App routing beyond the measured direct-play sequence (implemented, tuner acceptance unmeasured)
+
+The app retains the tune's HTTP status and distinguishes `Tuned`, `Busy` and `Failed` outcomes.
+**409 and 503 are classified as Busy by inference, not by a measured exhausted-tuner response.**
+Every other HTTP rejection, a transport failure, malformed JSON or a successful answer without a
+session remains a generic failure; the UI must not claim a cause that the response does not prove.
+
+The live decision's selected playlist also carries its own `Media.width`, `Media.height` and
+`Media.audioChannels`, parsed with the same lenient numeric handling as library decisions; missing
+values stay 0 (unknown). These output facts allow routing to check the actual stream against the
+attempt's device capabilities and the feed HLS reader's H.264/AAC codec contract instead of
+assuming the measured channel represents every tuner. Direct play requires both; other codecs
+take the conversion route below, refusing video copy when the reader cannot accept the source
+video codec. A playlist whose codecs no decision named converts too. Only when that conversion is
+refused as well is the session's own playlist read as H.264/AAC, the shape of every measured
+session: PMS 1.43.3 refused both decisions on the owner's TV while that playlist played.
+
+The Direct Play setting is a permission on top of those codec facts. **Disabled** never reads the
+session's own playlist: a channel the set decodes is converted, and a refused conversion reads out (the
+server's reason, else "Direct Play is Disabled" when the original is what would have played)
+instead of falling back to the playlist as recorded. **Forced** never asks for a conversion: a lane
+the decision named and the reader cannot take is refused with the Forced read-out, and a playlist
+with nothing named wrong is read as recorded. The
+as-recorded read is the original route (no encoder id, no fixed-HLS contract), so the channel's
+conversion is still there to try if that playlist then fails to decode. When a decision lists
+several `Media`, the one PMS marks `selected` is the playlist read; with none marked, the first.
+
+**A live playlist that brings nothing new is waited out, not converted.** A recording whose DVR
+input pauses keeps answering with the same playlist and no end marker. Measured by the maintainer on
+webOS 4.5 (PR #993, two Pluto channels): Plex waited 29.8 s and 30.3 s for input and then produced
+segments again on the same encoder. So the reader keeps polling the playlist it opened (no reopen,
+no second tune, no new session), and once the delivered media has played out the player holds its
+clock and shows **Buffering**, a channel read as recorded included; the first new segment that
+covers the measured runway gives play back. The no-progress allowance is three target durations
+and never under 45 s, a **provisional** floor taken from those two gaps, not a protocol bound. While
+the start cushion still holds, a tuner's own playlist gets the same allowance and a conversion's
+gets four times three target durations and never under 60 s (its clock runs from before the
+encoder has listed anything). Past the allowance the read fails as a stall, which is a different
+outcome from a decode failure: it ends in the playback error and does **not** take the channel's
+conversion (which reads that same recording and would meet the same gap), and the conversion stays
+unspent for a later decode failure. A cut that cannot be decoded (no SPS/IDR, a refused demux)
+still converts.
+
+`TranscodeSpec::source` now supports either a library rating key or the tuned
+`/livetv/sessions/{uuid}` key. Live re-encode requests reuse the **same** universal-transcoder
+query, capability profile, decision and fixed-segment HLS delivery (`start.m3u8`, the library's
+`FixedHls` contract) as library playback, with the source path replaced. The player reads that
+output as live because its `path=` source is a `/livetv/sessions/…` key: it starts at the edge on
+every open and publishes no duration. This is an implemented extension of the library contract,
+**not a measured live-tuner remux/transcode flow**. Real PMS/tuner acceptance, output codecs and
+resource cleanup for this route still require device or server evidence; the official client's
+sequence above proves only the direct-play route.
+
+**Zapping: one run of presses is one session.** CH+ and CH- in the live player step a target the banner
+follows at once (D-pad Up and Down no longer zap; they only raise the banner), and the app is asked to tune only 600 ms after the last press (`PlayerReq::Tune`, the player screen's
+`zap` machine), so a run of presses sends steps 1 to 4 above once, for the channel it ended on, and none for the
+channels it passed; a run that ends on the channel already playing (CH+ then CH-, or a full lap of the lineup) sends
+nothing, and the stream is neither stopped nor restarted. The tune retires the playing channel first, with the ritual an exit uses (the `stopped` timeline of
+step 5, which frees the tuner of a one-tuner server before it is asked for another), then starts the new one. Nothing is
+sent while the debounce runs, so the old stream keeps playing under the art and the banner until the tune. How a real
+server answers a retune after a stop is as unmeasured as the rest of this route.
+
+The mock server models this whole sequence for tests without a tuner:
+`tests/mock_pms.py --livetv-fixture` (one DVR, two tuners, sixteen channels including an MPEG-2/AC-3
+and an AC-4 one; a deterministic guide of back-to-back programmes of 15 to 120 minutes that runs six hours past the half
+hour a read falls in, on every channel but 103, which has no guide data, with a gap on 112; the grid honours both bounds;
+`--livetv-busy` for no free tuner), pinned by `tests/test_mock_pms_livetv.py`.
+Its busy (503) and live-transcode answers follow the inferences above; they are not captures.
+
+---
+
 ## Paging, observed
 
 Observed on PMS 1.43.4 with a small library, by read-only GETs. Only the endpoints in the table were
@@ -1779,6 +2050,7 @@ only `size`.
 | Key of `movie.topunwatched` and `movie.by.actor.or.director` (random hubs) | yes | not recorded | The listing came back in the same order on two calls; the windows (0,6) and (6,50) together equal the whole listing; every preview card is in it. The library held only 13 items, so large lists are not covered. |
 | `/playlists/all` (the key of the playlists hub in the Home hub list, `/hubs` and `/hubs/promoted`) | yes | yes | Measured on PMS 1.43: `X-Plex-Container-Start=2&X-Plex-Container-Size=2` answered `size` 2, `totalSize` 5, `offset` 2, items of type `playlist`. The app does not page it and no row shows it: a hub of type `playlist` is not listed (`pms::listable`), so it never reaches a shelf, and `is_pageable_hub_key` does not admit the key. |
 
+| `/livetv/dvrs`, `/{epg}/lineups/dvr/channels`, `/{epg}/grid?beginsAt%3C=…&endsAt%3E=…` (Live TV, §10) | no | no | Measured on PMS 1.43.3 with one DVR: the DVR list and the lineup come whole (one DVR, four mapped channels); the grid bounded to one instant returns one airing per channel, and to the Guide's window (`beginsAt<=window end`, `endsAt>=now`) the airing on now and the ones after it that begin inside it; the app now sends `endsAt>=window start` (up to half an hour before `now`) so the airings that ended inside the window come too (accepted, but unproven on real data: see the window form above). |
 
 ## App data-layer summary
 
@@ -1798,21 +2070,59 @@ array of `{ "id": "…", "uuid": "…" }` records. `uuid` identifies the feature
 A public unauthenticated read with a synthetic client identifier returned a valid list without
 either marker capability. An empty list is a valid denial; a malformed response is unavailable.
 
+**`pass` in this list grants both.** An account with an active Plex Pass, read on a webOS 10 set
+on 2026-11-05, listed 109 features including `pass` and neither `intro-markers` nor
+`credits-markers`, so both settings were hidden from a Pass holder watching on that account. The
+list is read with the viewer's credential, so `pass` there is the Pass plex.tv reports for the
+viewer (their own, or, unmeasured, their Plex Home's), never a shared server owner's. Only the
+Pass holder's own account was measured.
+
 [Plex's intro documentation](https://support.plex.tv/articles/skip-content/) and
 [credits documentation](https://support.plex.tv/articles/credits-detection/) tie skipping to the
 player's viewer or that viewer's eligible Plex Home, rather than an unrelated server owner's Pass.
 Do not infer either grant from PMS `myPlexSubscription`, generic account subscription activity,
-or membership in some server owner's Home.
+or membership in some server owner's Home; `pass` in the viewer-credential `/api/v2/features`
+list above is the one subscription signal accepted.
+
+**A managed Home profile also takes its Home administrator's grants (owner decision, 2026-11-11).**
+A managed profile's own `/api/v2/features` list was expected to lack `pass` (the one managed
+profile measured, a Guest, had no Plex Pass: `docs/watchlist-plan.md`, INPUT 2), which hid both
+settings on a managed profile of a Pass household. **The real managed account's feature list and
+its `/api/v2/user` answer were never observed**; the rule below is the owner's policy, not a
+measurement, and the `marker-grants:` event-log line (`seat=member`, grants or the error's name)
+is how a report will say what plex.tv actually answered.
+`PreferenceRequest::load_marker_access_in_home` reads the seated member as above; when either
+grant is missing (or the member's own read failed other than as stale), and
+`PreferenceRequest::home_admin_marker_request` accepts the seat, it reads the **administrator's**
+`/api/v2/user` and `/api/v2/features` with the stored account token (`Session::account_token`) and
+ORs the administrator's grants in. The seat is accepted only when the stored session's seated
+profile is a roster-listed NON-administrator, the roster names exactly one administrator with an
+identity, and the captured request's account stamp matches the stored account token; the
+administrator's `/api/v2/user` must match that roster identity (a stranger's answer is refused
+and the member's own answer stands). The administrator's grants only add to the member's own,
+never replace them, and a failed read leaves the member's answer as it was. The account token is
+used for these two GETs only: never for a write or a preference save, and
+`session::plex_tv_credential`'s rule for everything else (a managed profile never borrows the
+owner's or the PMS token) is untouched. The request keeps the seat's key, so a landing is fenced to
+the profile it was made for.
 
 `PreferenceRequest::load_marker_access` first verifies `/api/v2/user` with the captured viewer
 credential, requiring at least one known ID/UUID to match and neither to conflict, then reads
 `/api/v2/features` with the same credential. Profile replacement before or after either read
-refuses its result. The runner coalesces requests per seated identity, uses the account cache's
-five-minute success lifetime and 45-second failure cooldown, and publishes fresh, independent
-intro/credits grants as frame inputs. It never logs a response body or credentials.
+refuses its result. The runner coalesces requests per seated identity and uses the account cache's
+five-minute success lifetime and 45-second failure cooldown, but only to SCHEDULE the next read: what
+`AccessState::view` publishes as the independent intro/credits frame inputs is the last SETTLED
+answer for the seat. A stale answer, a re-read in flight and a failed re-read all keep those settled
+grants, so a Settings row or an automatic offer never drops out and returns while the viewer sits on
+it; only a landed successful answer replaces them, and another seat switches to its own state. A
+returning seat with no live answer yet starts from any grants persisted in
+`ProfilePrefs::marker_grants` (`stored_marker_grants`, seeded at seat alignment while
+`needs_refresh` remains true so seating still queries plex.tv); only a seat with neither a live
+answer nor a stored record starts without grants. It never logs a response body or credentials.
 
 An implicit owner (no Home profile selected) keeps its original blank profile key. Marker access
 uses the unique admin roster identity only when the captured credential is the same account token,
 the account stamp matches, and the stored session confirms that implicit owner. The `/api/v2/user`
 response must match that roster identity before the features read. Missing or ambiguous owner proof
-leaves marker access unavailable; selected profiles never borrow an owner identity.
+leaves marker access unavailable; selected profiles never borrow an owner identity for their OWN
+read (the Home administrator's feature list is a separate, additional read, above).

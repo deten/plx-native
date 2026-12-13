@@ -6,6 +6,9 @@
   or runs pull request code and holds nothing but `actions: write`;
 * the nightly's and the release candidate's Sentry debug-file upload is skipped on a pull
   request's dry run and nowhere else (a release, the schedule and a dispatched dry run keep it);
+* every shipped build creates its Sentry release with its commits, under the name the binary
+  reports, without ever failing the build, and each publishing workflow finalizes it and records
+  the deploy only once the package is really out (`SentryReleases`);
 * the tests against the bundled FFmpeg and libass run in a job of their own, beside the replays,
   and still run;
 * the host FFmpeg and libass builds in the simulator jobs are CACHED where the build scripts really
@@ -17,6 +20,8 @@
   repository-metadata-only change (issue forms, a PR template, prose, images) starts no run, while
   every file a gate reads (PRIVACY.md, the credits pair, an `include_str!` target, the workflows)
   still does, and no other workflow carries a catch-all `'**'` filter;
+* the HUD parser fuzzing workflow (`FuzzWorkflow`): path-filtered on a PR, weekly otherwise, read-only, a dated
+  nightly, every action pinned, and every target the tool lists is a bin of the package and a file;
 * the nightly Homebrew Channel repository: the nightly build generates its manifest (and debug never
   does), a real nightly can only be cut from main, the manifest reaches the release, and the site
   stages the repository and the guide.
@@ -83,6 +88,83 @@ class CacheCleanup(unittest.TestCase):
         self.assertIn("--delete", body)
 
 
+class PullfrogIssueTriage(unittest.TestCase):
+    def test_issue_events_and_manual_backfill_use_sponsored_triage(self):
+        caller = code("issue-labels.yml")
+        self.assertIn("types: [opened, reopened, edited]", caller)
+        self.assertRegex(caller, r"dry_run:\n(?:        .*\n)*?        default: true")
+        self.assertIn('"$DRY_RUN" != true && "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH"', caller)
+        self.assertIn('select "$ISSUE" --only-if-unlabeled', caller)
+        self.assertIn("uses: ./.github/workflows/triage-issue.yml", caller)
+        self.assertNotIn("issues: write", caller)
+        self.assertIn("issue_comment:\n    types: [created]", caller)
+        # A reporter's follow-up runs in shadow too, including while the variable is unset (an unset
+        # variable is shadow); only `off` skips it and only public posts (ci/label-issue.py).
+        self.assertRegex(caller, r"\(vars\.PLXNATIVE_ISSUE_SUPPORT != 'off' &&\s+"
+                                 r"!github\.event\.issue\.pull_request")
+        self.assertNotIn("== 'shadow' ||", caller)
+        self.assertNotIn("&& 'public'", caller)
+        self.assertIn("github.event.comment.user.id == github.event.issue.user.id", caller)
+        support_mode = re.search(r"support_mode: >-\n(.*?)\n      comment_id:", caller, re.S).group(1)
+        self.assertEqual(support_mode.count("(vars.PLXNATIVE_ISSUE_SUPPORT || 'shadow')"), 2)
+        self.assertIn("github.event_name == 'issue_comment' && (vars.PLXNATIVE_ISSUE_SUPPORT || 'shadow')", support_mode)
+        self.assertIn("(github.event.action == 'opened' || github.event.action == 'edited')", support_mode)
+        self.assertNotIn("reopened", support_mode)
+        self.assertNotIn("discussion_comment:", caller)
+        self.assertIn("group: issue-triage-${{ inputs.number }}", code("triage-issue.yml"))
+
+    def test_model_token_is_read_only_and_the_apply_job_cannot_run_in_a_dry_run(self):
+        classify = job_body("triage-issue.yml", "classify")
+        self.assertIn("issues: read", classify)
+        self.assertNotIn("issues: write", classify)
+        self.assertEqual(classify.count("uses: ./.github/actions/classify-issue"), 2)
+        self.assertIn("if: steps.initial.outcome == 'failure'", classify)
+        self.assertIn("revision: ${{ steps.prepare.outputs.revision }}", classify)
+        self.assertIn("conversation: ${{ steps.prepare.outputs.conversation }}", classify)
+        self.assertIn('apply "$ISSUE" --dry-run', classify)
+        apply = job_body("triage-issue.yml", "apply")
+        self.assertIn("!inputs.dry_run && needs.classify.outputs.eligible == 'true'", apply)
+        self.assertIn("issues: read", apply)
+        self.assertNotIn("issues: write", apply)
+        self.assertIn("ISSUE_REVISION: ${{ needs.classify.outputs.revision }}", apply)
+        self.assertIn("SUPPORT_CONVERSATION: ${{ needs.classify.outputs.conversation }}", apply)
+        self.assertNotIn("classify-issue", apply)
+        self.assertNotIn("PULLFROG_WRITE_TOKEN", classify)
+        self.assertIn("id-token: write", apply)
+        self.assertRegex(apply, r"uses: pullfrog/pullfrog/get-installation-token@[0-9a-f]{40}\b")
+        self.assertIn("PULLFROG_FORCE_LOCAL_CLI: '1'", apply)
+        self.assertIn("if: inputs.comment_id == 0 || needs.classify.outputs.result != '' || "
+                      "needs.classify.outputs.model == 'false'", apply)
+        self.assertIn("CURRENT_SUPPORT_MODE: ${{ vars.PLXNATIVE_ISSUE_SUPPORT }}", apply)
+        self.assertIn("model: ${{ steps.prepare.outputs.model }}", classify)
+        self.assertRegex(classify, r"if: steps\.prepare\.outputs\.eligible == 'true' && "
+                                   r"steps\.prepare\.outputs\.sensitive != 'true' && steps\.prepare\.outputs\.model == 'true'")
+        self.assertIn("PULLFROG_WRITE_TOKEN: ${{ steps.pullfrog_write.outputs.token }}", apply)
+        action = (ROOT / ".github/actions/classify-issue/action.yml").read_text()
+        self.assertIn("GH_TOKEN: ${{ github.token }}", action)
+        self.assertIn("push: disabled", action)
+        self.assertIn("shell: disabled", action)
+        self.assertNotIn("secrets.", action)
+        self.assertRegex(action, r"uses: pullfrog/pullfrog@[0-9a-f]{40}\b")
+        self.assertIn("PULLFROG_FORCE_LOCAL_CLI: '1'", action)
+
+    def test_console_entry_point_retains_dispatch_without_provider_secrets_and_pushes_only_branches(self):
+        workflow = code("pullfrog.yml")
+        self.assertRegex(workflow, r"(?m)^on:\n  workflow_dispatch:")
+        self.assertIn("prompt: ${{ inputs.prompt }}", workflow)
+        # A run may push the feature branch it fixed, and nothing else: Pullfrog's `restricted`
+        # blocks the default branch, branch deletion and tag pushes. The issue-triage pilot's own
+        # action stays fully read-only; its `push: disabled` is asserted beside this test.
+        self.assertIn("push: restricted", workflow)
+        self.assertNotIn("push: disabled", workflow)
+        self.assertNotIn("push: enabled", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("PULLFROG_FORCE_LOCAL_CLI: '1'", workflow)
+        self.assertNotIn("secrets.", workflow)
+        for ref in re.findall(r"uses: \S+@([^\s]+)", workflow):
+            self.assertRegex(ref, r"^[0-9a-f]{40}$")
+
+
 class SentryUpload(unittest.TestCase):
     def test_only_a_pull_requests_nightly_run_skips_the_upload(self):
         nightly = code("nightly.yml")
@@ -102,6 +184,78 @@ class SentryUpload(unittest.TestCase):
         self.assertIn("ci/check-debug-files.py", step)
         self.assertLess(step.index("ci/check-debug-files.py"), step.index('"$UPLOAD" != true'))
         self.assertLess(step.index('"$UPLOAD" != true'), step.index("debug-files upload"))
+
+
+class SentryReleases(unittest.TestCase):
+    """Commits, finalize and deploy all fail silently when they are skipped: Sentry still groups
+    the crashes, and only the suspect commits, "resolve in next release" and the regression check
+    quietly stop working."""
+
+    PUBLISHERS = {"release.yml": None,
+                  "rc.yml": "needs.prepare.outputs.dry != 'true'",
+                  "nightly.yml": "${{ needs.plan.outputs.dry != 'true' }}"}
+
+    def step(self):
+        build = code("build-package.yml")
+        return build[build.index("Create the Sentry release and attach its commits"):build.index("webosbrew tooling")]
+
+    def test_the_release_is_created_after_the_package_is_graded_and_never_fails_the_build(self):
+        build = code("build-package.yml")
+        self.assertLess(build.index("Upload debug files to Sentry"), build.index("ELF + packaging assertions"))
+        self.assertLess(build.index("ELF + packaging assertions"),
+                        build.index("Create the Sentry release and attach its commits"))
+        step = self.step()
+        self.assertIn("if: inputs.sentry-release && inputs.upload-debug-files && inputs.flavor != 'debug'", step)
+        self.assertIn("continue-on-error: true", step)
+        self.assertRegex(build, r"sentry-release:\n(?:        .*\n)*?        type: boolean\n        default: false\n")
+
+    def test_only_a_run_that_publishes_creates_the_release(self):
+        self.assertEqual(re.findall(r"sentry-release: (\$\{\{.*)", code("release.yml")),
+                         ["${{ !inputs.rebuild_tag }}"])
+        self.assertIn("sentry-release: ${{ needs.prepare.outputs.dry != 'true' }}", code("rc.yml"))
+        self.assertIn("sentry-release: ${{ needs.plan.outputs.dry != 'true' }}", code("nightly.yml"))
+
+    def test_the_name_is_the_reported_version_and_the_binary_must_carry_it(self):
+        step = self.step()
+        self.assertIn("--print-nightly-label pkg/.build-config", step)
+        self.assertIn("--print-rc pkg/.build-config", step)
+        self.assertIn('release="plxnative@${nightly_label:-$version${rc:+-rc.$rc}}"', step)
+        self.assertLess(step.index('grep -qaF "$release" pkg/plxnative'), step.index("releases new"))
+
+    def test_the_commits_come_from_this_repository_at_the_built_commit(self):
+        step = self.step()
+        self.assertIn('releases set-commits "$release" --commit "$GITHUB_REPOSITORY@$range"', step)
+        # The range starts at the last final release below this version, never at a candidate.
+        self.assertIn("rc.last_release(", step)
+        self.assertIn('range="$base_sha..$head"', step)
+        # The outputs are written once the release exists, so the deploy still runs if only the
+        # commit lookup failed.
+        self.assertLess(step.index('releases new "$release"'), step.index('echo "release=$release"'))
+        self.assertLess(step.index('echo "release=$release"'), step.index("releases set-commits"))
+        build = code("build-package.yml")
+        for out in ("release", "org", "project", "environment"):
+            self.assertIn(f"sentry-{out}: ${{{{ steps.sentry.outputs.{out} }}}}", build)
+            self.assertIn(f"value: ${{{{ jobs.build.outputs.sentry-{out} }}}}", build)
+
+    def test_each_publisher_marks_the_release_shipped_after_publishing(self):
+        for name, cond in self.PUBLISHERS.items():
+            publish = job_body(name, "publish")
+            self.assertEqual(publish.count("uses: ./.github/actions/sentry-deploy"), 1, name)
+            deploy = publish[publish.index("Mark the Sentry release as shipped"):]
+            self.assertLess(publish.index("gh release create") if "gh release create" in publish
+                            else publish.index("Verify what the public downloads"),
+                            publish.index("Mark the Sentry release as shipped"), name)
+            self.assertIn("continue-on-error: true", deploy.split("\n      - ")[0], name)
+            self.assertIn("release: ${{ needs.build.outputs.sentry-release }}", deploy, name)
+            if cond:
+                self.assertIn(f"if: {cond}", deploy.split("\n      - ")[0], name)
+
+    def test_the_action_skips_an_empty_release_and_runs_the_pinned_cli(self):
+        action = (ROOT / ".github/actions/sentry-deploy/action.yml").read_text()
+        self.assertIn("if: inputs.release != ''", action)
+        self.assertIn("npm ci --prefix tools", action)
+        self.assertIn('"$cli" releases finalize "$RELEASE"', action)
+        self.assertIn('"$cli" deploys new --release "$RELEASE" -e "$ENVIRONMENT"', action)
 
 
 class BundledLibrarySymbols(unittest.TestCase):
@@ -192,6 +346,42 @@ class NightlyHomebrewRepository(unittest.TestCase):
         self.assertLess(publish.index("gh release create"),
                         publish.index("--pattern com.beb.plxnative.nightly.manifest.json"))
 
+    def test_samsung_is_optional_in_the_shared_nightly(self):
+        publish = job_body("nightly.yml", "publish")
+        self.assertIn("needs: [plan, build, tizen]", publish)
+        self.assertIn("!cancelled() && needs.plan.outputs.skip != 'true' && needs.build.result == 'success'", publish)
+        self.assertIn("needs.tizen.result == 'success'", publish)
+        self.assertIn('"${samsung_assets[@]}"', publish.split("gh release create")[1].split("--target")[0])
+        self.assertIn("dist/tizen-sdl-source.tar", publish)
+        self.assertLess(publish.index("gh release create"), publish.index("cd verify && sha256sum -c nightly-tizen.sha256"))
+        self.assertNotIn("ci/deps.py fetch sdl2", code("build-package.yml"))
+        self.assertIn("args+=(--force-new-nightly)", job_body("nightly.yml", "plan"))
+        for job in ("pages", "prune"):
+            self.assertIn("!cancelled() && needs.publish.result == 'success'", job_body("nightly.yml", job))
+        tizen = job_body("nightly.yml", "tizen")
+        self.assertIn("needs.plan.outputs.dry == 'true' || vars.SAMSUNG_NIGHTLY_PUBLISH == 'true'", tizen)
+        self.assertIn("uses: ./.github/workflows/tizen-package.yml", tizen)
+
+    def test_a_nightly_is_released_in_the_nightly_repository_and_tagged_here(self):
+        # The release and its assets go to `ci/nightly.py release-repo` with the token scoped to it;
+        # the tag is pushed HERE first, at the built commit, because `plan` and the notes' compare
+        # link read it, and it is taken back if the release fails so a re-run is not refused.
+        publish = job_body("nightly.yml", "publish")
+        create = publish[publish.index("Create and verify the nightly prerelease"):]
+        self.assertIn("GH_TOKEN: ${{ secrets.NIGHTLY_RELEASE_TOKEN }}", create)
+        self.assertIn('release_repo=$(python3 ci/nightly.py release-repo)', create)
+        self.assertIn('gh release create "$TAG" --repo "$release_repo"', create)
+        self.assertLess(create.index('git push origin "refs/tags/$TAG"'), create.index("gh release create"))
+        self.assertLess(create.index("trap "), create.index("gh release create"))
+        self.assertIn('git ls-remote --tags origin "refs/tags/$TAG"', create)
+        for download in re.findall(r"gh release download .*", create):
+            self.assertIn('--repo "$release_repo"', download)
+        refuse = publish[publish.index("Refuse to overwrite an immutable nightly"):publish.index("Create and verify")]
+        self.assertIn('gh release view "$TAG" --repo "$release_repo"', refuse)
+        prune = job_body("nightly.yml", "prune")
+        self.assertIn("NIGHTLY_RELEASE_TOKEN: ${{ secrets.NIGHTLY_RELEASE_TOKEN }}", prune)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", prune)
+
     def test_check_package_grades_a_nightly_without_the_build_environment(self):
         # In CI, check-package.py runs as its OWN step, without the PLX_NIGHTLY_DATE the build step
         # had. It must take the date from the build stamp, or flavor.control_for dies at import and
@@ -252,10 +442,10 @@ class HostToolTests(unittest.TestCase):
             self.assertIn(step, macos)
 
 
-def cache_steps(job):
-    """Every `actions/cache` step of a simulators.yml job: {"path": [...], "key": str}."""
+def cache_steps(job, workflow="simulators.yml"):
+    """Every `actions/cache` step of a workflow job: {"path": [...], "key": str}."""
     found = []
-    for step in re.split(r"(?m)^      - ", job_body("simulators.yml", job))[1:]:
+    for step in re.split(r"(?m)^      - ", job_body(workflow, job))[1:]:
         if "uses: actions/cache@" not in step:
             continue
         lines = step.splitlines()
@@ -271,10 +461,10 @@ def cache_steps(job):
     return found
 
 
-def cache_of(job, path):
+def cache_of(job, path, workflow="simulators.yml"):
     """The one cache step of `job` that stores `path`."""
-    hits = [c for c in cache_steps(job) if path in c["path"]]
-    assert len(hits) == 1, f"{job}: {len(hits)} cache steps store {path}"
+    hits = [c for c in cache_steps(job, workflow) if path in c["path"]]
+    assert len(hits) == 1, f"{workflow}:{job}: {len(hits)} cache steps store {path}"
     return hits[0]
 
 
@@ -412,6 +602,59 @@ class HostLibraryCaches(unittest.TestCase):
         self.assertIn("make sim-linux", job_body("simulators.yml", "linux"))
 
 
+class ArmLibraryCaches(unittest.TestCase):
+    """The ARM cross-build jobs share one FFmpeg work-tree cache and one libass static-stack cache.
+
+    `ci.yml` (`cross-build`), `build-package.yml` (`build`, when `caches: true`), and
+    `tizen-package.yml` (`package`, `armv7`) all invoke `ci/build-libass.py` for ARMv7; `ci.yml`
+    and `build-package.yml` also invoke `ci/build-ffmpeg.sh`. Keeping their cache paths and keys
+    identical lets `tizen-package.yml` and any `build-package.yml` caller opting into `caches: true`
+    reuse the warm entries populated by `ci.yml`, and ensures `build-package.yml` does not revert
+    to caching `vendor/ffmpeg-prefix` (which mtime-invalidates on every fresh checkout).
+    """
+
+    FFMPEG_JOBS = (("ci.yml", "cross-build"), ("build-package.yml", "build"))
+    LIBASS_JOBS = (("ci.yml", "cross-build"), ("build-package.yml", "build"), ("tizen-package.yml", "package"))
+    FFMPEG_WORK = "~/.cache/plxnative/ffmpeg"
+    LIBASS_PREFIX = "vendor/libass-prefix"
+    NDK_ACTION = ".github/actions/webos-ndk/action.yml"
+
+    def test_no_arm_cache_stores_an_ffmpeg_prefix_make_would_judge_by_mtime(self):
+        for wf, job in self.FFMPEG_JOBS:
+            for cache in cache_steps(job, wf):
+                for path in cache["path"]:
+                    self.assertNotIn("ffmpeg-prefix", path, f"{wf}:{job}")
+                    self.assertNotIn("ffmpeg-build", path, f"{wf}:{job}")
+
+    def test_arm_ffmpeg_caches_cover_every_input_with_distinct_release_key(self):
+        sh = (ROOT / "ci/build-ffmpeg.sh").read_text()
+        inherited = set(re.findall(r'"\$ROOT/(ci/[\w.-]+)"', re.search(r"INHERITED=.*", sh).group(0)))
+        expected = {"ci/build-ffmpeg.sh", "ci/deps.py", "ci/dependencies.json",
+                    "ci/stage-link-evidence.py", self.NDK_ACTION, *inherited}
+        keys = {}
+        for wf, job in self.FFMPEG_JOBS:
+            key = cache_of(job, self.FFMPEG_WORK, wf)["key"]
+            self.assertEqual(hashed(key), expected, f"{wf}:{job}")
+            self.assertIn("runner.os", key, f"{wf}:{job}")
+            self.assertIn("runner.arch", key, f"{wf}:{job}")
+            keys[wf] = key
+        # ci.yml builds dev FFmpeg (no RELEASE=1) while build-package.yml sets RELEASE=1, which
+        # changes ci/build-ffmpeg.sh's configure flags and $KEY; sharing one key would collide.
+        self.assertNotEqual(keys["ci.yml"], keys["build-package.yml"],
+                            "dev and RELEASE=1 FFmpeg caches must not share one key")
+
+    def test_arm_libass_caches_share_one_key_covering_every_input(self):
+        expected = set(makefile_list("LIBASS_INPUTS")) | {self.NDK_ACTION}
+        keys = set()
+        for wf, job in self.LIBASS_JOBS:
+            key = cache_of(job, self.LIBASS_PREFIX, wf)["key"]
+            self.assertEqual(hashed(key), expected, f"{wf}:{job}")
+            self.assertIn("runner.os", key, f"{wf}:{job}")
+            self.assertIn("runner.arch", key, f"{wf}:{job}")
+            keys.add(key)
+        self.assertEqual(len(keys), 1, "ARM libass jobs must share one cache entry")
+
+
 class DependabotNotices(unittest.TestCase):
     """`dependabot-notices.yml` runs on `pull_request_target` with a write token, which is safe only while
     it executes nothing from the pull request: gated on the bot and a same-repository head, the PR
@@ -547,7 +790,7 @@ class BuildBenchWorkflow(unittest.TestCase):
     def test_it_runs_only_for_this_repository_and_its_default_branch(self):
         for job in ("measure", "gate"):
             body = job_body(self.NAME, job)
-            self.assertIn("github.repository == 'GLinnik21/plx-native'", body, job)
+            self.assertIn("github.repository == 'plyn-tv/plyn'", body, job)
             self.assertIn("github.ref_name == github.event.repository.default_branch", body, job)
 
     def test_the_workflow_grants_nothing_and_only_publish_may_write(self):
@@ -821,6 +1064,66 @@ class RequiredChecksReportOnEveryPr(unittest.TestCase):
         self.assertIn("=success$", host)
 
 
+class ReleaseLines(unittest.TestCase):
+    """Every release is cut from a `release/vX.Y` line (cut-line.yml), never from `main`."""
+
+    def test_release_and_candidate_refuse_to_bump_without_a_release_line(self):
+        prepare = job_body("release.yml", "prepare")
+        self.assertIn("if ! [[ \"$line\" =~ ^release/v[0-9]+\\.[0-9]+$ ]]; then", prepare)
+        self.assertNotIn("inputs.line || 'main'", prepare)
+        self.assertIn('python3 ci/bump-version.py "$spec" --line "$line"', prepare)
+        rc = job_body("rc.yml", "prepare")
+        self.assertIn('python3 ci/bump-version.py "$SPEC" --line "$LINE"', rc)
+        # the first release of a line writes its RELEASE_LINE marker, so the bump commit carries it
+        for body in (prepare, rc):
+            self.assertIn("rust-modules/Cargo.lock RELEASE_LINE", body)
+
+    def test_a_tag_push_or_rebuild_resolves_its_own_line_and_falls_back_to_main(self):
+        guard = job_body("release.yml", "guard")
+        self.assertIn('line="release/v$major.$minor"', guard)
+        self.assertIn('git ls-remote --exit-code --heads', guard)
+        self.assertIn("line=main", guard)
+
+    def test_a_line_release_forwards_its_completed_audit_to_main(self):
+        publish = job_body("release.yml", "publish")
+        step = publish[publish.index("Forward the completed audit to main"):]
+        self.assertIn("needs.guard.outputs.line != 'main'", step)
+        self.assertIn('ci/bot-pr.sh main "release-docs/$TAG"', step)
+        self.assertIn("pull-requests: write", publish)
+
+    def test_cut_line_branches_from_main_and_moves_main_on_through_a_pull_request(self):
+        cut = job_body("cut-line.yml", "cut")
+        self.assertIn("if: github.ref == 'refs/heads/main'", cut)
+        self.assertIn("ssh-key: ${{ secrets.MAIN_PUSH_KEY }}", cut)
+        self.assertLess(cut.index('git push origin "HEAD:refs/heads/$LINE"'),
+                        cut.index('python3 ci/bump-version.py "$VERSION"'))
+        self.assertIn('gh label create "backport $LINE"', cut)
+        self.assertIn('ci/bot-pr.sh main "cut/${LINE#release/}"', cut)
+        # main's own bump never touches RELEASE_LINE: main is not a line
+        self.assertNotIn("--line", cut)
+
+    def test_backport_never_runs_pull_request_code(self):
+        body = code("backport.yml")
+        self.assertIn("pull_request_target:", body)
+        # the checkout is the base branch (the event's default), never the pull request's head
+        self.assertNotIn("head.sha", body)
+        self.assertNotIn("head.ref", body)
+        self.assertIn("github.event.pull_request.merged == true", body)
+        self.assertIn('git cherry-pick -x "$SHA"', body)
+        # untrusted text reaches the script through env only
+        run = body[body.index("run: |"):]
+        self.assertNotIn("${{", run)
+
+    def test_bot_pull_requests_start_ci_themselves(self):
+        script = (ROOT / "ci/bot-pr.sh").read_text(encoding="utf-8")
+        self.assertIn('gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$branch"', script)
+        self.assertIn("workflow_dispatch:", code("ci.yml"))
+        for wf, job in (("cut-line.yml", "cut"), ("backport.yml", "backport")):
+            body = job_body(wf, job)
+            self.assertIn("actions: write", body)
+            self.assertIn("pull-requests: write", body)
+
+
 class SiteVideoRelease(unittest.TestCase):
     """The site's film refreshes after a STABLE release and never blocks one (docs/agent-reference.md, "The site
     demo video"). A hole in any of these stays green: a schedule would render hourly-long jobs for nothing, a
@@ -1025,15 +1328,21 @@ class SiteVideoRelease(unittest.TestCase):
         self.assertIn("continue-on-error: true", hook)
         self.assertIn("needs: [guard, publish]", hook)
         self.assertIn("needs.publish.result == 'success'", hook)
-        self.assertIn("needs.guard.outputs.line == 'main'", hook)
+        # Every release comes from a release line, so "from main" no longer names the newest release:
+        # only the highest vX.Y.Z tag replaces the film, never a patch of an older line.
+        self.assertNotIn("needs.guard.outputs.line == 'main'", hook)
+        self.assertIn('[ "$newest" = "$TAG" ]', hook)
+        self.assertIn("sort -V", hook)
         self.assertIn("release-ref", hook)
         # dispatched ON THE TAG: the run renders its own checkout, and its caches are the tag's, never main's
         self.assertIn('gh workflow run site-video.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f publish=true', hook)
         self.assertNotIn("--ref main", hook)
         self.assertIn("actions: write", hook)
         self.assertNotIn("contents: write", hook)
-        # Only the two post-publication dispatch jobs may hold Actions write permission.
-        self.assertEqual(code("release.yml").count("actions: write"), 2)
+        # Only the two post-publication dispatch jobs, and `publish` (which starts CI on the pull
+        # request forwarding the completed audit to main), may hold Actions write permission.
+        self.assertEqual(code("release.yml").count("actions: write"), 3)
+        self.assertEqual(job_body("release.yml", "publish").count("actions: write"), 1)
         self.assertEqual(job_body("release.yml", "hud-simulator").count("actions: write"), 1)
         self.assertEqual(code("site-video.yml").count("actions: write"), 1)
         # candidates and nightlies never refresh the film
@@ -1119,6 +1428,112 @@ class PerTestResults(unittest.TestCase):
         # artifacts are listed through the same token that lists the jobs: no new permission
         self.assertRegex(metrics, r"(?m)^      actions: read ")
         self.assertNotIn("actions: write", metrics)
+
+
+class FuzzWorkflow(unittest.TestCase):
+    """The `cargo fuzz` package over the HUD parsers (fuzz/, fuzz.yml, tools/fuzz-hud.py).
+
+    The package is outside the rust-modules workspace, so `ci.yml` never compiles it: this workflow is the only
+    thing that does, and a drift between the workflow, the tool's target table and the package's own bins
+    would leave a target nobody builds, or a path nobody fuzzes, with everything else still green.
+    """
+
+    NAME = "fuzz.yml"
+
+    def targets(self):
+        out = subprocess.run([sys.executable, str(ROOT / "tools/fuzz-hud.py"), "list"], capture_output=True,
+                             text=True, check=True).stdout
+        return out.split()
+
+    def test_the_triggers_are_a_filtered_pull_request_a_weekly_schedule_and_a_dispatch_only(self):
+        body = code(self.NAME)
+        on = body[body.index("\non:\n") + 1:body.index("\npermissions:")]
+        self.assertEqual(re.findall(r"(?m)^  ([a-z_]+):", on), ["pull_request", "schedule", "workflow_dispatch"])
+        self.assertEqual(len(re.findall(r"(?m)^    paths:", on)), 1, "a PR runs it only for the files it fuzzes or builds from")
+        self.assertRegex(on, r"(?m)^    - cron: '\d+ \d+ \* \* \d'$")   # weekly, not daily
+        for trigger in ("pull_request_target", "push", "workflow_run", "issue_comment"):
+            self.assertNotIn(trigger, on)
+        for path in ("fuzz/**", "tools/fuzz-hud.py", "rust-modules/appkit/src/hud_format/**",
+                     "rust-modules/data/src/hudpacks/**", "rust-modules/ui/src/rec/strict_json.rs"):
+            self.assertIn(f"'{path}'", on, path)
+
+    def test_it_reads_the_repository_and_nothing_else(self):
+        body = code(self.NAME)
+        self.assertEqual(re.findall(r"(?m)^permissions:\n((?:  .*\n)+)", body + "\n"), ["  contents: read\n"])
+        self.assertEqual(len(re.findall(r"(?m)^\s+(?:[a-z-]+): write\b", body)), 0)
+        self.assertIn("persist-credentials: false", body)
+
+    def test_the_toolchain_is_a_dated_nightly_and_cargo_fuzz_is_an_exact_version(self):
+        body = code(self.NAME)
+        self.assertRegex(body, r"(?m)^  FUZZ_TOOLCHAIN: nightly-\d{4}-\d{2}-\d{2}$")
+        self.assertRegex(body, r"(?m)^  CARGO_FUZZ_VERSION: \d+\.\d+\.\d+$")
+        self.assertIn('cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"', body)
+        # the fuzz tree is 3 GiB with debuginfo and the Actions cache is already evicting: not cached
+        self.assertIn("cache-targets: false", body)
+
+    def test_every_action_is_pinned_to_a_commit(self):
+        for line in code(self.NAME).splitlines():
+            m = re.match(r"\s*(?:- )?uses: (\S+)", line)
+            if m and not m.group(1).startswith("./"):
+                self.assertRegex(m.group(1), r"@[0-9a-f]{40}$", line)
+
+    def test_a_crash_fails_the_run_and_keeps_its_input(self):
+        body = code(self.NAME)
+        self.assertIn("run: make fuzz-hud", body)
+        self.assertRegex(body, r"(?s)if: failure\(\)\n\s+uses: actions/upload-artifact@[0-9a-f]{40}.*?path: fuzz/artifacts/")
+
+    def test_a_dispatch_that_asks_for_too_long_fails_the_step_not_the_job(self):
+        # A timed-out JOB is cancelled, and the corpus save and the crash upload (`!cancelled()`, `failure()`)
+        # are then skipped: the run step must give up first, with the time to save and upload left over.
+        body = code(self.NAME)
+        job = int(re.search(r"(?m)^    timeout-minutes: (\d+)$", body).group(1))
+        step = re.search(r"(?s)- name: Build every target, then run each for a bounded time\n\s+timeout-minutes: (\d+)\n", body)
+        self.assertIsNotNone(step, "the run step needs its own timeout-minutes")
+        self.assertLessEqual(int(step.group(1)) + 10, job)
+
+    def test_rust_cache_reads_the_fuzz_package_not_the_repository_root(self):
+        # The root has no Cargo.toml, so `cargo metadata` there fails and the cache keys on, and prunes to, nothing.
+        body = code(self.NAME)
+        self.assertRegex(body, r"(?m)^          workspaces: fuzz -> \.\./rust-modules/target-fuzz$")
+        self.assertLess(body.index("tools/fuzz-hud.py lock"), body.index("Swatinem/rust-cache@"))
+
+    def test_the_signed_index_seeds_come_from_a_signer_that_matches_rfc_8032(self):
+        # The standard library has no Ed25519, so the tool carries the RFC's reference signer to sign the
+        # registry-index seeds with the TEST ONLY keys; two of the RFC's own vectors pin it.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fuzz_hud", ROOT / "tools/fuzz-hud.py")
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        for seed, message, public, signature in (
+            ("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", b"",
+             "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+             "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"),
+            ("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", b"\x72",
+             "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+             "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"),
+        ):
+            got = tool.ed25519_sign(bytes.fromhex(seed), message)
+            self.assertEqual((got[0].hex(), got[1].hex()), (public, signature))
+        # and what it reads from the data layer is the contract's: two shipped keys, three TEST ONLY seeds
+        self.assertEqual(len(tool.real_key_ids()), 2)
+        self.assertEqual(tool.test_only_seeds(), {"PRIMARY": 7, "STANDBY": 8, "STRANGER": 9})
+
+    def test_a_pull_request_never_reads_or_writes_the_corpus_cache(self):
+        steps = re.split(r"(?m)^      - ", code(self.NAME))
+        for action in ("restore", "save"):
+            step = next(s for s in steps if f"actions/cache/{action}@" in s)
+            self.assertIn("github.event_name != 'pull_request'", step, action)
+
+    def test_every_target_is_a_bin_of_the_package_a_file_and_offered_to_a_dispatch(self):
+        manifest = (ROOT / "fuzz/Cargo.toml").read_text()
+        bins = re.findall(r'(?ms)^\[\[bin\]\]\nname = "(\w+)"\npath = "([^"]+)"', manifest)
+        listed = self.targets()
+        self.assertEqual(sorted(name for name, _ in bins), sorted(listed))
+        for name, path in bins:
+            self.assertEqual(path, f"fuzz_targets/{name}.rs")
+            self.assertTrue((ROOT / "fuzz" / path).is_file(), path)
+            self.assertIn(name, text(self.NAME), f"{name} is not in the dispatch input's list")
+        self.assertEqual(sorted(p.stem for p in (ROOT / "fuzz/fuzz_targets").glob("*.rs")), sorted(listed))
 
 
 if __name__ == "__main__":

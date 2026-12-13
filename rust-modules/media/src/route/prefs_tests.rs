@@ -6,7 +6,7 @@
 //! row (the partition by `SCOPE`): a live setting that stayed `Install` would be restored from
 //! nobody's seat.
 use super::*;
-use plx_plex::plex::session::{self as session, prefs::DESCRIPTORS, stored_effective, UnderPostersDetails};
+use plx_plex::plex::session::{self as session, prefs::DESCRIPTORS, stored_effective, UnderPostersLadder};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn declared_by_plex() -> BTreeMap<&'static str, bool> {
@@ -76,14 +76,15 @@ fn stored_prefs() -> Preferences {
         .with_pref::<QualityPref>(Quality::P1080High)
         .with_pref::<DirectPlayModePref>(DirectPlayMode::Forced)
         .with_pref::<SubtitleSizePref>(SubtitleSize::Large)
-        .with_pref::<SubtitlePositionPref>(SubtitlePosition::High)
+        .with_pref::<SubtitlePositionPref>(SubtitlePosition::HIGH)
         .with_pref::<NextEpisodeModePref>(NextEpisodeMode::AfterCredits)
         .with_pref::<SkipIntervalPref>(SkipInterval::Seconds30)
         .with_pref::<DeckPressPref>(DeckPress::Play)
         .with_pref::<SubtitleTonePref>(SubtitleTone::Silver)
         .with_pref::<HdrOverlayBrightnessPref>(HdrOverlayBrightness::Half)
         .with_pref::<AudioEnhancementsPref>(AudioEnhancements { boost_dialog: true, normalize_loudness: true })
-        .with_pref::<TrailerAutoplayPref>(false);
+        .with_pref::<TrailerAutoplayPref>(false)
+        .with_pref::<RemoteControlPref>(RemoteControl::Off);
     s.prefs
 }
 
@@ -122,19 +123,19 @@ fn restore(record: &session::Session, seat: &Seat, ov: Overrides) {
 
 #[derive(Debug, PartialEq)]
 struct Cells(Quality, DirectPlayMode, SubtitleSize, SubtitlePosition, NextEpisodeMode, SkipInterval, DeckPress,
-    SubtitleTone, AudioEnhancements, HdrOverlayBrightness, bool);
+    SubtitleTone, AudioEnhancements, HdrOverlayBrightness, bool, DetailAutoplay, RemoteControl);
 
 fn cells() -> Cells {
     Cells(quality(), direct_play_mode(), subtitle_size(), subtitle_position(), next_episode_mode(), skip_interval(),
         deck_press(), crate::player::subtitle_tone(), crate::player::audio_enhancements(),
-        hdr_overlay_brightness(), crate::player::preview::TRAILER_AUTOPLAY.get())
+        hdr_overlay_brightness(), crate::player::preview::TRAILER_AUTOPLAY.get(), detail_autoplay(), remote_control())
 }
 
 /// The eleven legacy values of [`stored_prefs`], as the cells hold them once they are restored.
 fn legacy_cells() -> Cells {
-    Cells(Quality::P1080High, DirectPlayMode::Forced, SubtitleSize::Large, SubtitlePosition::High,
+    Cells(Quality::P1080High, DirectPlayMode::Forced, SubtitleSize::Large, SubtitlePosition::HIGH,
         NextEpisodeMode::AfterCredits, SkipInterval::Seconds30, DeckPress::Play, SubtitleTone::Silver,
-        AudioEnhancements { boost_dialog: true, normalize_loudness: true }, HdrOverlayBrightness::Half, false)
+        AudioEnhancements { boost_dialog: true, normalize_loudness: true }, HdrOverlayBrightness::Half, false, DetailAutoplay::Off, RemoteControl::Off)
 }
 
 /// Put the eleven cells back to what they held, and the mirrors to never-seeded, on drop. Declared
@@ -148,7 +149,7 @@ impl Put {
 impl Drop for Put {
     fn drop(&mut self) {
         unseed_profile_prefs_for_test();
-        let Some(Cells(q, dpm, size, position, next, skip, deck, tone, enh, hdr, trailer)) = self.0.take() else { return };
+        let Some(Cells(q, dpm, size, position, next, skip, deck, tone, enh, hdr, trailer, detail_ap, rc)) = self.0.take() else { return };
         restore_quality(q);
         restore_direct_play_mode(dpm);
         restore_subtitle_size(size);
@@ -159,7 +160,9 @@ impl Drop for Put {
         crate::player::restore_subtitle_tone(tone);
         crate::player::restore_audio_enhancements(enh);
         restore_hdr_overlay_brightness(hdr);
+        restore_detail_autoplay(detail_ap);
         crate::player::preview::restore_trailer_autoplay(trailer);
+        restore_remote_control(rc);
     }
 }
 
@@ -167,14 +170,16 @@ fn scramble() {
     restore_quality(Quality::P480);
     restore_direct_play_mode(DirectPlayMode::Disabled);
     restore_subtitle_size(SubtitleSize::ExtraLarge);
-    restore_subtitle_position(SubtitlePosition::Middle);
+    restore_subtitle_position(SubtitlePosition::MIDDLE);
     restore_next_episode_mode(NextEpisodeMode::Off);
     restore_skip_interval(SkipInterval::Seconds60);
     restore_deck_press(DeckPress::Play);
     crate::player::restore_subtitle_tone(SubtitleTone::Grey);
     crate::player::restore_audio_enhancements(AudioEnhancements { boost_dialog: false, normalize_loudness: true });
     restore_hdr_overlay_brightness(HdrOverlayBrightness::Full);
+    restore_detail_autoplay(DetailAutoplay::ThemeMusic);
     crate::player::preview::restore_trailer_autoplay(true);
+    restore_remote_control(RemoteControl::Off);
 }
 
 /// **Unseated restores the legacy keys, and never an own value.** Nobody is seated, so nobody owns
@@ -202,9 +207,9 @@ fn restore_profile_rows_unseated_reads_the_legacy_keys_and_never_an_own_value() 
     restore(&record(Preferences::default(), vec![]), &Seat::Unseated, Overrides::default());
     assert_eq!(
         cells(),
-        Cells(Quality::Original, DirectPlayMode::Auto, SubtitleSize::Medium, SubtitlePosition::Low,
+        Cells(Quality::Original, DirectPlayMode::Auto, SubtitleSize::Medium, SubtitlePosition::LOW,
             NextEpisodeMode::Countdown, SkipInterval::Seconds10, DeckPress::Details, SubtitleTone::White,
-            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, false),
+            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, false, DetailAutoplay::Off, RemoteControl::On),
         "a record that chose nothing restores every default (an absent quality is Original; the derived \
          `Preferences::default()` has trailers off: a PARSED record reads them on, see below)"
     );
@@ -229,10 +234,10 @@ fn restore_profile_rows_seated_reads_the_own_value_and_falls_back_per_setting() 
 
     scramble();
     restore(&rec, &seat("u1"), Overrides::default());
-    let Cells(q, dpm, _, position, next, _, deck, tone, enh, hdr, _) = legacy_cells();
+    let Cells(q, dpm, _, position, next, _, deck, tone, enh, hdr, _, _, rc) = legacy_cells();
     assert_eq!(
         cells(),
-        Cells(q, dpm, SubtitleSize::ExtraLarge, position, next, SkipInterval::Seconds60, deck, tone, enh, hdr, true),
+        Cells(q, dpm, SubtitleSize::ExtraLarge, position, next, SkipInterval::Seconds60, deck, tone, enh, hdr, true, DetailAutoplay::Trailers, rc),
         "u1: its three picks (trailers ON over the TV's off) over the TV's seven"
     );
 
@@ -388,13 +393,15 @@ fn every_live_setting_is_picked_into_the_seated_profiles_record() {
     assert!(confirm::<QualityPref>(Quality::P480));
     assert!(confirm::<DirectPlayModePref>(DirectPlayMode::Disabled));
     assert!(confirm::<SubtitleSizePref>(SubtitleSize::ExtraLarge));
-    assert!(confirm::<SubtitlePositionPref>(SubtitlePosition::Middle));
+    assert!(confirm::<SubtitlePositionPref>(SubtitlePosition::MIDDLE));
     assert!(confirm::<NextEpisodeModePref>(NextEpisodeMode::Off));
     assert!(confirm::<SkipIntervalPref>(SkipInterval::Seconds60));
     assert!(confirm::<DeckPressPref>(DeckPress::Details));
-    assert!(confirm::<SubtitleTonePref>(SubtitleTone::Grey));
+    assert!(confirm::<SubtitleTonePref>(SubtitleTone::Yellow));
     assert!(confirm::<AudioEnhancementsPref>(AudioEnhancements::NONE));
+    assert!(confirm::<DetailAutoplayPref>(DetailAutoplay::ThemeMusic), "over the TV's off: an own value, theme music");
     assert!(confirm::<TrailerAutoplayPref>(true), "over the TV's off: an own value, on");
+    assert!(confirm::<RemoteControlPref>(RemoteControl::Off));
 
     let after = session::load();
     assert_eq!(top_level(&after), before, "the TV's keys are untouched: no pick writes a legacy key");
@@ -404,9 +411,9 @@ fn every_live_setting_is_picked_into_the_seated_profiles_record() {
     assert_eq!(profile_prefs_mirror_for_test(), after.prefs.profile_prefs, "the mirror holds exactly what landed");
     assert_eq!(
         cells(),
-        Cells(Quality::P480, DirectPlayMode::Disabled, SubtitleSize::ExtraLarge, SubtitlePosition::Middle,
-            NextEpisodeMode::Off, SkipInterval::Seconds60, DeckPress::Details, SubtitleTone::Grey,
-            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, true)
+        Cells(Quality::P480, DirectPlayMode::Disabled, SubtitleSize::ExtraLarge, SubtitlePosition::MIDDLE,
+            NextEpisodeMode::Off, SkipInterval::Seconds60, DeckPress::Details, SubtitleTone::Yellow,
+            AudioEnhancements::NONE, HdrOverlayBrightness::ThreeQuarters, true, DetailAutoplay::ThemeMusic, RemoteControl::Off)
     );
 }
 
@@ -541,8 +548,52 @@ fn how_settings_follows_the_rows_declared_policy() {
     assert!(matches!(How::settings::<DeckPressPref>(tx.clone()), How::Confirm(_)));
     assert!(matches!(How::settings::<QualityPref>(tx.clone()), How::Confirm(_)));
     assert!(matches!(How::settings::<SubtitleSizePref>(tx.clone()), How::Optimistic(Some(_))));
-    assert!(matches!(How::settings::<SubtitlePositionPref>(tx), How::Optimistic(Some(_))));
+    assert!(matches!(How::settings::<SubtitlePositionPref>(tx.clone()), How::Optimistic(Some(_))));
+    assert!(matches!(How::settings::<SubtitleTonePref>(tx), How::Optimistic(Some(_))));
 }
+
+/// **The Subtitle colour has a Settings row**, so a `Choice` saves it: the player's Color section
+/// was its only writer until it joined Size and Position under Settings > Audio & subtitles.
+#[test]
+fn the_subtitle_colour_is_a_settings_choice() {
+    assert!(Choice::KEYS.contains(&"subtitle_tone"), "{:?}", Choice::KEYS);
+    assert!(settings_rows().contains("subtitle_tone"));
+}
+
+/// **The Subtitle colour is a per-profile pick.** A profile that never chose reads the install's
+/// older value (white when the install has none either, which is the look every build before the
+/// colour drew); a pick made through the Settings door is the seated profile's own, shows live at
+/// once and is the one the seat restores, while another profile keeps reading its fallback.
+#[test]
+fn the_subtitle_colour_is_a_per_profile_pick_that_defaults_to_the_install_value() {
+    let _g = plx_base::testlock::serial();
+    let session = session::TempSession::new("colour-per-profile");
+    let _restore = Put::back(cells());
+    assert_eq!(session.seated("u1", TOKEN), stamp());
+    let install = Preferences { subtitle_tone: SubtitleTone::Silver, ..Preferences::default() };
+    session::save(&record(install, vec![]));
+    seed_profile_prefs_for_test(&session::peek());
+    let stored = |who: &str| stored_effective::<SubtitleTonePref>(&session::load(), &seat(who));
+    assert_eq!(stored("u1"), SubtitleTone::Silver, "u1 has picked nothing: the install's older value");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    choose::<SubtitleTonePref>(SubtitleTone::Yellow, How::settings::<SubtitleTonePref>(tx));
+    assert_eq!(crate::player::subtitle_tone(), SubtitleTone::Yellow, "live at once");
+    assert!(rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), "and saved");
+    assert_eq!(stored("u1"), SubtitleTone::Yellow);
+    assert_eq!(stored("u2"), SubtitleTone::Silver, "u2 keeps reading the fallback, not u1's pick");
+    assert_eq!(session::load().prefs.subtitle_tone, SubtitleTone::Silver, "and the install's key is untouched");
+
+    let after = session::load();
+    restore(&after, &seat("u2"), Overrides::default());
+    assert_eq!(crate::player::subtitle_tone(), SubtitleTone::Silver, "u2 is seated: the fallback");
+    restore(&after, &seat("u1"), Overrides::default());
+    assert_eq!(crate::player::subtitle_tone(), SubtitleTone::Yellow, "u1 is back: its own pick");
+
+    restore(&record(Preferences::default(), vec![]), &seat("u3"), Overrides::default());
+    assert_eq!(crate::player::subtitle_tone(), SubtitleTone::White, "no profile and no install value: white");
+}
+
 
 /// The keys of the descriptors that have a Settings row, as plex declares them.
 fn settings_rows() -> BTreeSet<&'static str> {
@@ -577,7 +628,7 @@ fn t_settings_catches_a_row_or_choice_dropped() {
     rows.remove("playback_quality"); // the Quality row's SETTINGS fact dropped
     assert!(!agrees(&rows), "a Choice whose setting has no Settings row is caught");
     rows.insert("playback_quality");
-    rows.insert("subtitle_tone"); // a panel-only setting gains a row with no Choice
+    rows.insert("audio_enhancements"); // a panel-only setting gains a row with no Choice
     assert!(!agrees(&rows), "a Settings row with no Choice is caught");
 }
 
@@ -633,7 +684,7 @@ fn under_posters_is_picked_into_the_seated_profiles_record_and_follows_the_seat(
     restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
     assert_eq!(under_posters(), UnderPosters::DEFAULT, "nothing picked: the default");
 
-    let pick = UnderPosters { title: true, details: UnderPostersDetails::AgeRatingScore, sort_value: false };
+    let pick = UnderPosters { title: true, details: UnderPostersLadder::AgeRatingScore.movie_parts(), show_details: UnderPostersLadder::AgeRatingScore.show_parts(), sort_value: false };
     assert!(confirm::<UnderPostersPref>(pick));
     assert_eq!(under_posters(), pick, "the cell holds the pick");
     let after = session::load();
@@ -687,4 +738,210 @@ fn dolby_vision_mode_is_picked_into_the_seated_profiles_record_and_follows_the_s
     session.seated("u1", TOKEN);
     restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
     assert_eq!(dolby_vision_mode(), DolbyVisionMode::Off, "u1 seated again restores Off");
+}
+
+/// Puts the playback engine's cell and the mirrors back on drop; declared AFTER `serial()`.
+struct EngineBack(plx_plex::plex::session::UriEngine);
+impl Drop for EngineBack {
+    fn drop(&mut self) {
+        unseed_profile_prefs_for_test();
+        restore_uri_engine(self.0);
+    }
+}
+
+/// **The opt-in to the URI engine is the seated profile's own pick and nobody else's.** A profile
+/// that chose `On` reads it; a second profile, an unseated process and a record that chose nothing
+/// read the default `Off`, so the production qualifier answers Unknown for them.
+#[test]
+fn the_uri_engine_opt_in_follows_the_seated_profile_only() {
+    use plx_plex::plex::session::UriEngine;
+    let _g = plx_base::testlock::serial();
+    let _session = session::TempSession::new("restore-uri-engine");
+    let _back = EngineBack(uri_engine());
+    let own = vec![picked("u1", &stamp(), serde_json::json!({"uri_engine": "on"}))];
+    let rec = record(Preferences::default(), own);
+
+    restore(&rec, &seat("u1"), Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::On, "the profile that chose it");
+    restore(&rec, &seat("u2"), Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::Off, "another profile on the same account");
+    restore_uri_engine(UriEngine::On);
+    restore(&rec, &Seat::Unseated, Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::Off, "an unseated process reads the install key, which is the default");
+    restore_uri_engine(UriEngine::On);
+    restore(&record(Preferences::default(), vec![]), &seat("u1"), Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::Off, "a record that chose nothing");
+}
+
+/// **A Settings pick of the playback engine is durable first, then live, and the profile's own.**
+/// It is a Confirm row like its neighbours (`How::settings`), lands in the picking
+/// profile's record only, and a profile seated afterwards still reads the default.
+#[test]
+fn a_confirmed_opt_in_is_stored_as_the_picking_profiles_own_and_no_ones_else() {
+    use plx_plex::plex::session::UriEngine;
+    let _g = plx_base::testlock::serial();
+    let session = session::TempSession::new("pick-uri-engine");
+    let _back = EngineBack(uri_engine());
+    let mut legacy = record(Preferences::default(), vec![]);
+    legacy.client_id = "cid-test".into();
+    session.seated("u1", TOKEN);
+    session::save(&legacy);
+    seed_profile_prefs_for_test(&session::peek());
+    restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::Off, "setup: nobody has opted in");
+    assert!(matches!(How::settings::<UriEnginePref>(std::sync::mpsc::channel().0), How::Confirm(_)));
+
+    assert!(confirm::<UriEnginePref>(UriEngine::On), "the write was durable");
+    assert_eq!(uri_engine(), UriEngine::On, "and only then live");
+    let records = session::load().prefs.profile_prefs;
+    assert_eq!(own_of::<UriEnginePref>(&records, "u1"), Some(UriEngine::On));
+    assert_eq!(own_of::<UriEnginePref>(&records, "u2"), None);
+
+    session.seated("u2", TOKEN);
+    restore_profile_rows(&session::peek(), &seat("u2"), Overrides::default());
+    assert_eq!(uri_engine(), UriEngine::Off, "u2 is not opted in by u1's pick");
+}
+
+
+/// The estimated-end-time cell follows the seated profile, falls back to the legacy key,
+/// and defaults ON when neither source has a value.
+#[test]
+fn restore_end_time_preference_is_profile_scoped_and_defaults_on() {
+    let _g = plx_base::testlock::serial();
+    let _session = session::TempSession::new("restore-end-time-preference");
+    struct RestoreEndTime(bool);
+    impl Drop for RestoreEndTime {
+        fn drop(&mut self) {
+            unseed_profile_prefs_for_test();
+            restore_hud_end_time(self.0);
+        }
+    }
+    let _restore = RestoreEndTime(hud_end_time());
+
+    let rec = record(
+        Preferences { hud_end_time: Some(false), ..Default::default() },
+        vec![
+            picked("u1", &stamp(), serde_json::json!({ "hud_end_time": true })),
+            picked("u2", &stamp(), serde_json::json!({ "hud_end_time": false })),
+        ],
+    );
+    restore(&rec, &seat("u1"), Overrides::default());
+    assert!(hud_end_time(), "u1's own ON overrides the legacy OFF");
+    restore(&rec, &seat("u2"), Overrides::default());
+    assert!(!hud_end_time(), "u2's own OFF is independent");
+    restore(&rec, &seat("u3"), Overrides::default());
+    assert!(!hud_end_time(), "a profile without a pick reads the legacy OFF");
+
+    let fresh = record(Preferences::default(), vec![]);
+    restore(&fresh, &seat("u1"), Overrides::default());
+    assert!(hud_end_time(), "a fresh profile defaults to ON");
+}
+
+#[test]
+fn restore_detail_autoplay_follows_seat_and_syncs_preview_enabled() {
+    use crate::player::preview::enabled;
+    let _g = plx_base::testlock::serial();
+    let session = session::TempSession::new("restore-detail-autoplay");
+    let _restore = Put::back(cells());
+    let fresh = record(Preferences::default(), vec![]);
+    restore(&fresh, &seat("u1"), Overrides::default());
+    assert_eq!(detail_autoplay(), DetailAutoplay::Off);
+    assert!(!enabled());
+
+    let parsed_default: Preferences = serde_json::from_str("{}").unwrap();
+    let mut legacy = record(
+        parsed_default,
+        vec![
+            picked("music", &stamp(), serde_json::json!({ "detail_autoplay": "theme_music" })),
+            picked("off_legacy", &stamp(), serde_json::json!({ "trailer_autoplay": false })),
+        ],
+    );
+    legacy.client_id = "cid-test".into();
+    session.seated("u1", TOKEN);
+    session::save(&legacy);
+    seed_profile_prefs_for_test(&session::peek());
+
+    restore(&legacy, &seat("music"), Overrides::default());
+    assert_eq!(detail_autoplay(), DetailAutoplay::ThemeMusic);
+    assert!(!enabled(), "theme music disables trailer autoplay live");
+
+    restore(&legacy, &seat("off_legacy"), Overrides::default());
+    assert_eq!(detail_autoplay(), DetailAutoplay::Off);
+    assert!(!enabled());
+
+    session.seated("u1", TOKEN);
+    restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
+    assert_eq!(detail_autoplay(), DetailAutoplay::Trailers);
+    assert!(enabled());
+    assert!(confirm::<DetailAutoplayPref>(DetailAutoplay::ThemeMusic));
+    assert_eq!(detail_autoplay(), DetailAutoplay::ThemeMusic);
+    assert!(!enabled());
+    let records = session::load().prefs.profile_prefs;
+    assert_eq!(own_of::<DetailAutoplayPref>(&records, "u1"), Some(DetailAutoplay::ThemeMusic));
+}
+
+#[test]
+fn remote_control_follows_the_seated_profile_and_defaults_on() {
+    use plx_plex::plex::identity;
+    use plx_plex::plex::session::RemoteControl;
+    let _g = plx_base::testlock::serial();
+    let _session = session::TempSession::new("restore-remote-control");
+    let _restore = Put::back(cells());
+    assert_eq!(remote_control(), RemoteControl::On, "default is On");
+    assert_eq!(identity::provides(), identity::PROVIDES_PUBSUB);
+
+    let own = vec![picked("u1", &stamp(), serde_json::json!({ "remote_control": "off" }))];
+    let rec = record(Preferences::default(), own);
+
+    restore(&rec, &seat("u1"), Overrides::default());
+    assert_eq!(remote_control(), RemoteControl::Off);
+    assert_eq!(identity::provides(), identity::PROVIDES);
+    restore(&rec, &seat("u2"), Overrides::default());
+    assert_eq!(remote_control(), RemoteControl::On);
+    assert_eq!(identity::provides(), identity::PROVIDES_PUBSUB);
+    restore_remote_control(RemoteControl::Off);
+    assert_eq!(identity::provides(), identity::PROVIDES);
+    restore(&rec, &Seat::Unseated, Overrides::default());
+    assert_eq!(remote_control(), RemoteControl::On, "unseated reads the install key, which defaults On");
+    assert_eq!(identity::provides(), identity::PROVIDES_PUBSUB);
+}
+
+#[test]
+fn remote_control_confirm_is_durable_and_isolated_per_profile() {
+    use plx_plex::plex::identity;
+    use plx_plex::plex::session::RemoteControl;
+    let _g = plx_base::testlock::serial();
+    let session = session::TempSession::new("pick-remote-control");
+    {
+        let _restore = Put::back(cells());
+        let mut legacy = record(Preferences::default(), vec![]);
+        legacy.client_id = "cid-test".into();
+        session.seated("u1", TOKEN);
+        session::save(&legacy);
+        seed_profile_prefs_for_test(&session::peek());
+        restore_profile_rows(&session::peek(), &seat("u1"), Overrides::default());
+        assert_eq!(remote_control(), RemoteControl::On);
+        assert_eq!(identity::provides(), identity::PROVIDES_PUBSUB);
+        assert!(matches!(How::settings::<RemoteControlPref>(std::sync::mpsc::channel().0), How::Confirm(_)));
+
+        assert!(confirm::<RemoteControlPref>(RemoteControl::Off));
+        assert_eq!(remote_control(), RemoteControl::Off);
+        assert_eq!(identity::provides(), identity::PROVIDES);
+        let records = session::load().prefs.profile_prefs;
+        assert_eq!(own_of::<RemoteControlPref>(&records, "u1"), Some(RemoteControl::Off));
+        assert_eq!(own_of::<RemoteControlPref>(&records, "u2"), None);
+
+        session.seated("u2", TOKEN);
+        restore_profile_rows(&session::peek(), &seat("u2"), Overrides::default());
+        assert_eq!(remote_control(), RemoteControl::On, "u2 keeps the default On");
+        assert_eq!(identity::provides(), identity::PROVIDES_PUBSUB);
+
+        assert!(confirm::<RemoteControlPref>(RemoteControl::Off));
+        assert_eq!(identity::provides(), identity::PROVIDES);
+    }
+    assert_eq!(
+        identity::provides(),
+        identity::PROVIDES_PUBSUB,
+        "Put::drop must restore X-Plex-Provides alongside REMOTE_CONTROL"
+    );
 }

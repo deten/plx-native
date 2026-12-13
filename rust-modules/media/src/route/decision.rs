@@ -14,6 +14,7 @@
 //! memory's effects (the recall at a resolve, the parked write-back, the track menu's picks) are the
 //! child module `memory` (`decision_memory.rs`); the fields it works on stay on [`PlaybackSession`].
 
+use plx_playback_contract::subtitle::SIDE_READER_CLOCK_ONLY;
 use plx_plex::plex::ServerId;
 use plx_plex::plex::session::QualityPref;
 use plx_data::pms::PmsMovie;
@@ -23,6 +24,7 @@ use std::sync::Mutex;
 use super::flight::*;
 use super::plan::*;
 use super::prefs::*;
+use super::server_selection::{PutTrail, ServerSelection, StartPut};
 use super::track_memory::{SubMode, TrackContext};
 
 // The track memory's effects: the recall at a resolve, the parked write-back and the track menu's
@@ -30,10 +32,16 @@ use super::track_memory::{SubMode, TrackContext};
 // says what is remembered about it; every public name keeps its `route::` path.
 #[path = "decision_memory.rs"]
 mod memory;
+pub use memory::{remember_version_that_played, version_on_trial_pending};
+pub use memory::{attempt_media, attempt_version, begin_recovery, commit_preplay_pick, failed_pick, hold_pick_for_retry, PreplayItem};
 pub use memory::{
-    commit_audio_pick, commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
+    commit_audio_pick,commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_pick,
     on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
 };
+pub use memory::{confirm_uri_audio_pick, confirm_uri_subtitle_pick,
+    remember_accepted_source_audio, remember_accepted_source_subtitle};
+pub use memory::{choose_version, chosen_version};
+use memory::settle_version;
 #[cfg(any(test, feature = "test-support"))]
 pub use memory::{park_write_back_for_test, write_back_parked};
 pub(super) use memory::ParkedWriteBack;
@@ -60,22 +68,52 @@ struct PlaybackRequest {
     /// Background hero preview. No PlayQueue, no timeline, no scrobble, resume at 0, and the
     /// caller must not push the player route.
     preview: bool,
+    /// A Live TV channel to tune instead of `rk`/`part` ([`request_live`]). A retry of it tunes
+    /// again: the previous session ended with the playback that failed.
+    live: Option<LiveTune>,
     /// The version the viewer picked (Play Version), `None` for the default. Kept on the request,
     /// so a retry or quality change of this playback resolves the same version.
     version: Option<plx_plex::plex::MediaId>,
+    /// The show an EPISODE belongs to (`grandparentRatingKey`), empty for a movie, a clip, or an
+    /// item whose caller did not know it. The play queue is built from it
+    /// ([`ResolveEnv::queue_show_rk`]), so a retry or a quality change of this playback builds the
+    /// same queue.
+    show_rk: String,
+    /// Existing server PlayQueue ID from an external controller (`playMedia` `containerKey`) to
+    /// adopt instead of creating a new queue.
+    adopted_play_queue: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldSelection {
+    part_id: i64,
+    audio_sid: i64,
+    sub_sid: i64,
+}
+
+/// The pick the viewer made on a failure screen ([`PlaybackSession::held_pick`]), with the item whose
+/// failure it was made on. The pick keys a FILE (`selection.part_id`, which may be another file of the
+/// item than the failed attempt's), so the item is what says which failure screen it belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeldPick {
+    /// The `(server, ratingKey)` of the request in force when it was held ([`attempt_item`]); a pick
+    /// is never held without a request, so there is always one.
+    item: (ServerId, String),
+    selection: HeldSelection,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RetryContext {
     resume_ns: i64,
-    /// `(audio_sid, sub_sid)` the session HELD when this retry was built, `Some` only when that
+    candidate_purpose: CandidatePurpose,
+    /// [`HeldSelection`] the session HELD when this retry was built, `Some` only when that
     /// selection was KNOWN ([`PlaybackSession::selection_known`]): a playable plan landed, or the
     /// viewer picked a track. `0` is both "subtitles Off" and "nothing landed yet", so the pair
     /// cannot be told apart from the cleared defaults by value; `None` says that nothing landed
     /// (a quality change or contract bump while loading, a retry of a refused plan) and leaves the
     /// fresh defaults (the account / show / server rules) in charge instead of forcing the
     /// subtitle Off. Applied by [`apply_retry`].
-    selection: Option<(i64, i64)>,
+    selection: Option<HeldSelection>,
     sub_offset_ms: i64,
     direct_play_mode: DirectPlayMode,
     /// Issue #266: resolve this retry WITHOUT the audio enhancement. Set only by a start-failure
@@ -122,6 +160,50 @@ pub enum StartRefusal {
 }
 
 pub struct PlaybackSession {
+    /// Main-thread observation for the exact physical attempt currently shown by this session.
+    attempt_view: crate::player::attempt_view::AttemptView<RouteStartAttempt>,
+    /// The player's own readout beside it: the members only the player writes and the feed's
+    /// last raw facts, changed through [`PlaybackSession::step_readout`] and nothing else.
+    readout: crate::player::readout::PlayerReadout,
+    /// A recoverable URI failure held through exact native release. It is a readout projection,
+    /// not a second release queue; only the matching current attempt may show Resolving.
+    uri_recovery_pending: Option<RouteStartAttempt>,
+    /// Finite source recipes for this logical request. A plan can refresh qualification but
+    /// cannot reset spent opens or the cross-backend handoff budget.
+    backend_policy: Option<super::backend_policy::BackendPolicy>,
+    /// The exact Feed recipe the latest resolved plan prepared, if it produced a source.
+    planned_feed_offer: Option<super::backend_policy::OfferId>,
+    planned_feed_purpose: CandidatePurpose,
+    /// A seek or foreground reload can reopen the already admitted recipe without buying a
+    /// new recovery rung. A changed recipe still has to pass the finite policy.
+    admitted_feed_offer: Option<super::backend_policy::OfferId>,
+    /// Viewer speed intent for this item. Feed owns the physical PCM/timebase actuator; a URI
+    /// qualification cannot silently reinterpret a non-1× request as native 1× playback.
+    requested_rate_permille: i32,
+    /// Local measurement origin of the next physical open, chosen at the request boundary.
+    attempt_origin: crate::player::attempt_metrics::Origin,
+    /// Canonical accepted request revision. Automatic retries retain this through a new resolve.
+    metric_request: Option<crate::player::backend::LogicalRequestId>,
+    /// Pure addressed facts awaiting the app runner's single monotonic clock and backend owner.
+    pending_metric_lifecycle: Vec<crate::player::backend::RequestLifecycle>,
+    /// **The pre-play pick the landed plan will spend once its engine confirms the start**
+    /// ([`PickSpend`]). Held for the PLAN, not for one route transaction: a cold resume's rebuild flight
+    /// or a recovery starts the same landed plan under a transaction of its own. Set by [`apply_plan`]
+    /// for a playable, non-preview plan of the viewer's own and nothing else; moved to
+    /// [`Self::confirmed_pick_spends`] by [`settle_route_start`]'s ordinary `Started` edge, the only
+    /// confirmation (the reducer refuses a superseded attempt's result before it gets that far). A failed
+    /// start leaves it, so a retry that starts spends it; the next landing replaces it
+    /// ([`apply_plan`]) and a full stop ([`retire_stopped_playback`]) drops it unspent. A new REQUEST
+    /// does not: one cancelled before it lands (`cancel_playback_request`) restores the old plan, whose
+    /// start still spends it.
+    pick_spend_on_start: Option<PickSpend>,
+    /// Starts the engine confirmed and the loop has not yet drained ([`Self::take_confirmed_pick_spends`],
+    /// then [`spend_confirmed_picks`]): one typed effect per confirmed start, the session's hand-off to
+    /// the metadata owner it has no handle on.
+    confirmed_pick_spends: Vec<PickSpend>,
+    /// Viewer pause goal captured for an explicit same-item reconfiguration. The physical Feed
+    /// hold is executor state and cannot describe a URI attempt's viewer intent.
+    reconfigure_pause_goal: Option<bool>,
     /// Frozen for one logical playback, including its retries and track changes.
     direct_play_mode: DirectPlayMode,
     /// This playback was refused by the cached device sandbox preflight. No Engine exists.
@@ -144,6 +226,15 @@ pub struct PlaybackSession {
     /// them; this keeps the cause. `player::state` derives `Error` from it, like the refusals
     /// above. Cleared with them, and by the next playback request.
     engine_failure: Option<crate::player::RuntimeFailure>,
+    /// **The failure the read-out and the report both name**, captured ONCE when the attempt entered
+    /// Error ([`crate::player::observe_failure`], the one place that builds it, through
+    /// [`record_failure`]): the cause, the settings in force and the offers the attempt's request and
+    /// composition made. Everything that shows or reports a failure reads THIS value
+    /// ([`failure`]); none derives one. It is not an input of [`crate::player::state`], which is
+    /// still derived from the fields above; it is what those fields said when the state became Error.
+    /// Cleared with them: by the next request, by a plan landing and by a stop ([`clear_play_verdict`]),
+    /// and by [`clear_failure`] when the state is no longer Error.
+    failure: Option<crate::player::PlaybackFailure>,
     /// The viewer left this item for the next one from its credits (Up Next, or Skip on a `final`
     /// credits marker). A stop BELOW the server's own watched threshold (PMS's is about 90 %,
     /// `docs/pms-api.md` §6; [`plx_data::viewstate::past_watched_threshold`]) then marks it watched
@@ -151,7 +242,7 @@ pub struct PlaybackSession {
     /// and a scrobble on top would be a second view. Read and cleared by [`scrobble_stop`].
     pub finished: bool,
     /// Read-only publication of Player.repair for the HUD. Never authorizes a resource effect.
-    pub repair_status: plx_platform::tv::sandbox::State,
+    pub repair_status: plx_os::tv::native_video::State,
     /// The request which produced this attempt, retained for terminal Retry / Choose quality.
     /// Written synchronously by [`request_play`] rather than by [`apply_plan`], because the
     /// server can refuse before a playable plan exists.
@@ -165,6 +256,10 @@ pub struct PlaybackSession {
     /// The server-side transcode session id, EMPTY on a direct play — that emptiness is the
     /// "is this a transcode?" test ([`is_transcoding`]) and the key the stop is sent with.
     tsession: String,
+    /// The Live TV session this playback watches, `None` for every library item. The timeline
+    /// reports under it and its `stopped` ([`scrobble_stop`]) is what frees the server's tuner.
+    cur_live: Option<plx_plex::plex::livetv::LiveSession>,
+    live_info: Option<std::sync::Arc<LiveInfo>>,
     /// The server's PRE-FLIGHT refusal for the last resolve, or None.
     ///
     /// `Some(sentence)` means `/decision` answered "neither direct play nor conversion is
@@ -177,6 +272,7 @@ pub struct PlaybackSession {
     /// [`apply_plan`] installs it and [`request_play`] retires it, so it always describes the item
     /// the player is showing.
     play_verdict: Option<PlayVerdict>,
+    pms_decline: Option<super::uri_preflight::PmsDecline>,
     /// The resolve itself could not produce a plan (no client, worker panic, or worker spawn
     /// refusal).  Unlike `play_verdict`, this is OUR failure rather than a PMS sentence; it makes
     /// an empty plan terminal and retryable instead of falling back to an idle black frame.
@@ -218,7 +314,7 @@ pub struct PlaybackSession {
     /// next play's start edge derives its value from the record.
     ///
     /// `None` only before the first attempt (the const [`IDLE`](Self::IDLE) cannot hold an `Arc`):
-    /// [`attempt_caps`](Self::attempt_caps) then answers [`plx_platform::devcaps::Caps::assumed`], the
+    /// [`attempt_caps`](Self::attempt_caps) then answers [`plx_os::devcaps::Caps::assumed`], the
     /// answer `devcaps::caps()` itself gives before the probe. Nothing plans from a session that has
     /// not begun an attempt, so that answer is a placeholder, not a policy.
     recovery: Option<crate::player::recovery::OpenRecovery>,
@@ -232,9 +328,20 @@ pub struct PlaybackSession {
     /// that decision is made from the same numbers `build_stream` used rather than from a guess.
     cur_src: (i64, i64, i64),
     /// Whole Part transport bitrate, including audio. Auto's progressive watchdog compares the
-    /// live socket against this rather than `cur_src.0` (video only), because the wire has to carry
+    /// live socket against this rather than `cur_src.0` (the video stream's rate where PMS gave one,
+    /// else the whole file's), because the wire has to carry
     /// both lanes. `0` means PMS did not provide one and disables the watchdog fail-safely.
     cur_transport_kbps: i64,
+    /// **The link this playback's Part was MEASURED over** (kbps), read by
+    /// [`side_reader_admitted`] so the duplicate subtitle read is priced against what the link
+    /// actually carries rather than a fixed Part ceiling. `None` = nobody measured it (a route that
+    /// never asked, a probe that failed, no port installed); the admission then keeps its
+    /// conservative [`SIDE_UNMEASURED_MAX_PART_KBPS`] answer. Installed by `apply_plan` from `Plan`.
+    cur_side_link_kbps: Option<i64>,
+    /// The typed effect that measures a Part's throughput (`route::link_probe`), installed by the
+    /// composition at boot. `None` in a session no composition wired — the resolve then measures
+    /// nothing and the admission falls back, exactly as it did before the measurement existed.
+    side_link_port: Option<super::link_probe::SideLinkPort>,
     /// **Can this television decode the SOURCE video stream as it stands** — `video_direct_plays`
     /// evaluated by [`build_stream`], carried rather than re-derived.
     ///
@@ -333,6 +440,30 @@ pub struct PlaybackSession {
     /// old accessor kept as a projection: `.map_or(0, |a| a.sid)`, so every existing caller that
     /// only ever wanted the wire id keeps compiling unchanged.
     cur_audio: Option<CarriedAudio>,
+    /// The viewer's selected source Part, streams and audio constraint, captured before a
+    /// physical backend chooses a different effective stream. Both backends use this one intent;
+    /// `cur_audio` remains the stream the current Feed route actually carries.
+    source_selection: Option<SourceSelection>,
+    /// What PMS holds as the playing Part's selected audio and subtitle streams (see
+    /// [`ServerSelection`]): the fetched item's own `selected` streams, then every selection PUT the
+    /// server answered. What a refused rebuild's restore writes back. Unlike
+    /// [`Self::source_selection`] a pick's commit never writes it: only a PUT does.
+    pub(super) server_selection: Option<ServerSelection>,
+    /// **The start's own selection PUT, until the attempt it belongs to has shown a picture**: what the
+    /// landing's plan wrote to the Part before its own `/decision`, and what the server held before it
+    /// ([`FlightSelection`](super::server_selection::FlightSelection), from `Plan::selection_sent` /
+    /// `Plan::selection_fetched`), as one two-phase value ([`StartPut`]). An attempt that fails first writes
+    /// the earlier selection back and keeps the pick for the retry that plays it unconverted
+    /// ([`super::settle_start_selection`]); the first picture drops it. Written by the landing, the settlement
+    /// and the stop of a visit (or a fresh request). `None` for a plan that wrote nothing, and for a playback
+    /// that is over.
+    pub(super) provisional_selection: Option<StartPut>,
+    /// The playback backends composed for this session: `BackendSet::FEED` until the composition installs
+    /// the set its drivers form (`install_backends`). Policy asks it which physical backend can be offered,
+    /// never which drivers were compiled in.
+    backends: plx_playback_contract::BackendSet,
+    /// Captured IO composition for source qualification; it owns no route or native session.
+    uri_preflight_port: Option<super::uri_preflight::ResolvePort>,
     /// current subtitle selection (0 = none) — the picked Plex stream id, regardless of how it
     /// renders: burned into any TRANSCODE (our client profile advertises no soft-sub support, so
     /// Plex's decision is burn), or client-rendered from the demuxer on direct play
@@ -345,14 +476,34 @@ pub struct PlaybackSession {
     /// [`commit_subtitle_selection`]); cleared with the selection by [`clear_track_selection`].
     /// [`RetryContext::selection`] is `Some` exactly when this held at capture time.
     selection_known: bool,
-    /// The `(audio_sid, sub_sid)` a RETRY carried into the request now loading, kept while no
+    /// The [`HeldSelection`] a RETRY carried into the request now loading, kept while no
     /// playable plan has landed: the request clears the live selection ([`Self::selection_known`]
     /// goes false), so a second retry built before this one lands (a contract bump in flight, or
     /// *Switch to Auto and play* after a refusal) would otherwise find nothing to carry and lose
     /// the viewer's choice, an explicit subtitles Off included. Set by [`begin_track_selection`],
     /// kept across a refused landing, dropped by a playable one ([`apply_plan`]).
     /// [`current_retry_context`] reads it only while the selection is unknown.
-    carried_selection: Option<(i64, i64)>,
+    carried_selection: Option<HeldSelection>,
+    /// **The pair the viewer chose on the failure screen** (`memory::hold_pick_for_retry`): the
+    /// pick the next retry carries INSTEAD of the standing selection, which describes the attempt that
+    /// just failed. One owner of 'what Try again plays': [`current_retry_context`] reads it first.
+    /// **Lifetime: ONE player visit.** It survives retry requests and [`cancel_playback_request`]
+    /// (BACK, Home or a background suspend during a retry's resolve leave the failure screen's pick
+    /// standing), and ends at exactly three places: the LANDING that consumes it ([`apply_plan`]
+    /// installs the next playback with none held); the full stop or exit
+    /// ([`retire_stopped_playback`], beside [`Self::pick_spend_on_start`]); and a fresh, non-retry
+    /// request ([`begin_track_selection`] with no retry), so a pick from an earlier visit never
+    /// outranks a newer one made elsewhere.
+    /// **Read only through [`held_pick`]**, which also returns it only while the request in force is
+    /// for the item it was held on.
+    held_pick: Option<HeldPick>,
+    /// **The version the viewer picked on the failure screen, not yet proven to play** (`Recovery::PickVersion`):
+    /// `(server, ratingKey, media)`. It is remembered for the profile ([`choose_version`]) once the attempt
+    /// that asked for it is playing, on either backend ([`remember_version_that_played`], which takes it), never when it is asked for, so a version that fails does not
+    /// become what Play starts next time. Set only by [`retry_current_play`] once its request was accepted. It survives
+    /// retries and the landing (a refused or failed attempt leaves it for the next one of the same request), and ends
+    /// where the request it belongs to does: a fresh, non-retry request and a [`StopKind::Visit`].
+    version_on_trial: Option<(ServerId, String, plx_plex::plex::MediaId)>,
     /// Is [`Self::cur_sub_sid`] an external sidecar (`metadata::Stream::sidecar_renderable`) rather
     /// than an embedded (in-container) track? Meaningless when `cur_sub_sid == 0`. Issue #266 I6:
     /// this is what tells `route::decision::facts`'s [`super::plan::SubtitleEffect::Sidecar`]
@@ -424,6 +575,9 @@ pub struct PlaybackSession {
     /// This playback's PlayQueue ids for the timeline (empty if /playQueues failed).
     pq_id: String,
     pq_item_id: String,
+    pq_version: i64,
+    /// Target queue identity while a queue-item switch (`skipTo`, Next/Prev, Up Next) resolves.
+    pending_queue: Option<super::queue_navigation::PendingQueueIdentity>,
     /// The item's OWN codecs, as the file has them — captured once per playback and never
     /// overwritten by `apply_decision_codecs`, which replaces `stream_*` with the transcode OUTPUT.
     ///
@@ -451,13 +605,22 @@ pub struct PlaybackSession {
     stream_dovi: plx_data::metadata::Dovi,
     /// Capability and presentation frozen when `stream_dovi` entered this physical route. An
     /// audio switch, reload, Original recovery and rollback all copy this beside the raw record.
+    /// Rewritten only by [`withdraw_dv_presentation`] (#1166), which downgrades the presentation to
+    /// what Dolby Vision Off would have planned and keeps the probed capability, and by
+    /// [`declare_rpu_dovi`], which declares the RPUs of a stream whose container has no record.
     stream_dv_decision: plx_data::metadata::DvDecision,
-    /// The FILE's own Dolby Vision record and the declaration it would make as a direct play,
-    /// frozen at the resolve whatever route was taken. `stream_dovi` above is what is being fed;
-    /// a rebuild that copies the video (an audio switch, a seek, Original recovery) hands this on
-    /// again instead of losing it with the first re-encode.
+    /// The FILE's own Dolby Vision record and the declaration it would make as a direct play, set
+    /// at the resolve whatever route was taken. `stream_dovi` above is what is being fed; a rebuild
+    /// that copies the video (an audio switch, a seek, Original recovery) hands this on again
+    /// instead of losing it with the first re-encode, and [`is_no_video_copy`] reads it. Not frozen:
+    /// [`declare_rpu_dovi`] adopts a record found in the RPUs where none was set.
     src_dovi: plx_data::metadata::Dovi,
     src_dv_decision: plx_data::metadata::DvDecision,
+    /// Whether this play may still declare the Dolby Vision the demuxer finds in the RPUs of a stream
+    /// with no configuration record ([`declare_rpu_dovi`]). Set at the resolve and, like `src_dovi`,
+    /// kept outside [`AppliedRouteProjection`], so a rollback (an Original trial that failed) can
+    /// never re-open it.
+    rpu_dv: RpuDv,
     /// **Does the audio elementary stream we are feeding carry Dolby Atmos?** The Load payload's
     /// `contents.immersive` node turns on it ([`crate::player::engine`]).
     ///
@@ -470,6 +633,10 @@ pub struct PlaybackSession {
     /// `false` on every transcode and remux; see where it is set for why that is deliberate rather
     /// than an omission.
     stream_immersive: bool,
+    /// The demuxer's probe (a declared codec the file's own bytes disproved) has authorised at
+    /// most ONE reload with the corrected declaration: [`take_codec_probe_retry`] consumes it. A
+    /// second mismatch on the same playback is a different failure and gets the ordinary read-out.
+    codec_probe_retried: bool,
     /// HUD strings as fixed NUL-terminated C buffers, so title_cptr()/ctxline_cptr() hand
     /// draw_text (extern "C", *const c_char) a pointer that stays valid for the whole frame.
     ///
@@ -484,7 +651,7 @@ pub struct PlaybackSession {
     ///
     /// Shared, not owned: [`publication`](Self::publication) copies the session every frame, and
     /// the Up Next still is a card whose placement history is keyed by the address of this row's
-    /// `thumb` (`plx_ui::widgets::Art::motion_identity`). A deep copy gave the card a new identity
+    /// `thumb` (`plx_ui::widgets::Art::motion_identity_for`). A deep copy gave the card a new identity
     /// every frame, so a still that was not cached yet was declined for ever and the player
     /// screen never came to rest.
     up_next: Option<std::sync::Arc<UpNext>>,
@@ -517,6 +684,844 @@ pub struct PlaybackSession {
     /// machine still owns the engine, this says what the session may write. See
     /// [`preview_request`].
     resolved_as_preview: bool,
+    /// **The HLS worker's last delivery estimate, carried to the next controller** (I8), as the
+    /// player adapter last observed it ([`observe_link_seed`](Self::observe_link_seed), its ONLY
+    /// writer). [`auto_prior`] reads it here; route reads no backend registry for it. A reload keeps
+    /// it (the same item on the same link) and a landing carries it over like [`now_ms`](Self::now_ms);
+    /// the adapter clears it with the playback it measured.
+    carried_link: Option<CarriedLink>,
+    /// **The container's own track names, as the player adapter last delivered them**
+    /// ([`ingest_container_names`](Self::ingest_container_names), its ONLY writer). The demuxer
+    /// publishes them when it opens a part; the track-memory re-match and the Forced-only audio
+    /// follow read them here, never from the demuxer's registry.
+    container_names: ContainerNames,
+}
+
+/// The delivered names and the publication stamp they carry, so the adapter can tell when a newer
+/// publication exists. `Arc`: the session is copied for screens.
+#[derive(Clone)]
+struct ContainerNames {
+    stamp: u32,
+    names: Option<std::sync::Arc<plx_playback_contract::tracks::TrackNames>>,
+}
+
+impl ContainerNames {
+    const NONE: Self = Self { stamp: 0, names: None };
+}
+
+/// A delivery estimate and the frame-tick stamp ([`PlaybackSession::now_ms`] units) it was last
+/// observed at. The age is the difference to the session's own tick, so a pause, a backgrounded app
+/// or a reload gap ages it without any clock read in route.
+#[derive(Clone, Copy, Debug)]
+struct CarriedLink {
+    readout: plx_playback_contract::adaptive::SeedReadout,
+    observed_at_ms: u32,
+}
+
+/// Compatibility name at the URI qualifier boundary; the session keeps one common intent.
+pub use super::plan::SourceSelection as UriSelection;
+
+#[cfg(test)]
+mod source_selection_tests {
+    use super::*;
+
+    #[test]
+    fn a_feed_effective_selection_cannot_retarget_an_original_uri_offer() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        let selected = SourceSelection { server: ServerId::UNSET, part_id: 17,
+            audio_sid: 41, subtitle_sid: 73,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE };
+        session.bind_source_selection(selected);
+        session.cur_sub_sid = 99; // A backend-specific effective route may carry another stream.
+        assert_eq!(session.uri_selection(), selected);
+
+        clear_track_selection(&mut session); // A new logical request retires that source intent.
+        assert_eq!(session.source_selection(), None);
+        assert_ne!(session.uri_selection(), selected);
+    }
+}
+
+#[cfg(test)]
+mod uri_failure_recovery_tests {
+    use super::*;
+    use super::super::backend_policy::{BackendPolicy, OfferId, Qualification};
+    use plx_playback_contract::BackendKind;
+
+    #[test]
+    fn prospect_requires_the_current_uri_attempt_exact_offer_and_runtime_clock() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        session.request = Some(PlaybackRequest { sid: ServerId::UNSET, rk: "42".into(),
+            part: "/library/parts/7".into(), vcodec: "h264".into(), acodec: "aac".into(),
+            title: "Film".into(), ctx: String::new(), preview: false, live: None, version: None,
+            show_rk: String::new(), adopted_play_queue: None });
+        let mut policy = BackendPolicy::for_request(false);
+        policy.qualify(BackendKind::Uri, OfferId::URI_ORIGINAL, Qualification::Qualified);
+        assert!(policy.admitted(BackendKind::Uri, OfferId::URI_ORIGINAL));
+        session.backend_policy = Some(policy);
+        let attempt = RouteStartAttempt::fixture();
+        session.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+        assert!(session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL,
+            UriFailurePhase::Startup, None));
+        assert!(!session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL,
+            UriFailurePhase::Runtime, None), "an unknown runtime playhead cannot become zero");
+        assert!(session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL,
+            UriFailurePhase::Runtime, Some(42_000_000_000)));
+        assert!(!session.can_retry_uri_after_release(attempt, OfferId::URI_PMS_REMUX,
+            UriFailurePhase::Runtime, Some(42_000_000_000)));
+        let successor = RouteStartAttempt { serial: attempt.serial, attempt: attempt.attempt + 1 };
+        assert!(!session.can_retry_uri_after_release(successor, OfferId::URI_ORIGINAL,
+            UriFailurePhase::Runtime, Some(42_000_000_000)));
+        assert!(session.mark_uri_recovery_pending(attempt));
+        assert_eq!(session.uri_recovery_pending(), Some(attempt));
+        session.clear_uri_recovery_pending(successor);
+        assert_eq!(session.uri_recovery_pending(), Some(attempt), "old notices cannot clear it");
+        session.begin_attempt_view(successor, crate::player::attempt_view::Backend::Feed);
+        assert_eq!(session.uri_recovery_pending(), None);
+        assert!(!session.mark_uri_recovery_pending(attempt));
+    }
+}
+
+/// The route decision explicitly distinguishes another recovery candidate from a physical
+/// reopen of its current recipe, even if PMS refreshes the URL during a seek or restore.
+/// `Revisit` is a deliberate quality transition onto a recipe the request already admitted on
+/// this backend (see `BackendPolicy::can_revisit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CandidatePurpose { NewCandidate, ReopenCurrent, RollbackExisting, Revisit }
+
+#[cfg(test)]
+mod backend_offer_session_tests {
+    use super::*;
+    use super::super::backend_policy::{OfferId, Qualification, Selection};
+    use plx_playback_contract::BackendKind;
+
+    #[test]
+    fn a_spent_feed_recipe_cannot_reopen_after_handoff_to_uri() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL, CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        assert!(session.backend_planned_feed_allowed(), "a physical seek may reopen Feed");
+        assert_eq!(session.planned_start_backend(), Some(BackendKind::Feed));
+
+        session.qualify_backend_offer(BackendKind::Uri, OfferId::URI_ORIGINAL,
+            Qualification::Qualified);
+        assert!(matches!(session.backend_offer(), Selection::Open(offer)
+            if offer.backend == BackendKind::Uri));
+        assert_eq!(session.planned_start_backend(), Some(BackendKind::Uri),
+            "qualified URI precedence also governs pre-load viewer transport");
+        assert!(session.backend_offer_admitted(BackendKind::Uri, OfferId::URI_ORIGINAL));
+        assert!(!session.backend_planned_feed_allowed(),
+            "an old Feed admission cannot reverse the one cross-backend handoff");
+        assert!(!session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+    }
+
+    #[test]
+    fn a_new_resolve_cannot_replay_the_same_spent_feed_recipe() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL, CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        assert!(session.backend_planned_feed_allowed());
+
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL, CandidatePurpose::NewCandidate));
+        assert!(!session.backend_planned_feed_allowed(),
+            "a new source decision is not an ordinary physical reload");
+        assert!(!session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+    }
+
+    #[test]
+    fn an_explicit_same_backend_reopen_keeps_its_recipe_after_a_fresh_url() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/first.mkv");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_HLS,
+            CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        set_url(&mut session, "https://example.invalid/reopened.m3u8");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_HLS,
+            CandidatePurpose::ReopenCurrent));
+        assert!(session.backend_planned_feed_allowed(),
+            "a seek or foreground restore may refresh the URL without buying a recovery retry");
+    }
+
+    #[test]
+    fn recovery_landing_spends_a_new_recipe_and_one_rollback_restores_the_prior_one() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_HLS,
+            CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL,
+            CandidatePurpose::NewCandidate));
+        assert!(session.backend_planned_feed_allowed());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+
+        set_url(&mut session, "https://example.invalid/rollback.m3u8");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_HLS,
+            CandidatePurpose::RollbackExisting));
+        assert!(session.backend_planned_feed_allowed());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL,
+            CandidatePurpose::RollbackExisting));
+        assert!(!session.backend_planned_feed_allowed(),
+            "rollback does not replenish a prior recovery recipe");
+    }
+
+    /// The Auto worker's fallback to HLS and its return to the Original file are the ABR
+    /// machine's to budget: a recipe the request already admitted on this backend is revisited,
+    /// however often the route moves, and a recipe it never admitted is a candidate spent once.
+    /// A transition never buys a return handoff to Feed from the other backend.
+    #[test]
+    fn a_quality_transition_revisits_an_admitted_recipe_and_spends_a_new_one_once() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_explicit_feed_source());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+
+        // The first drop to HLS is a new candidate: nothing admitted it before.
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        assert!(session.qualify_transition_feed_offer(OfferId::FEED_PMS_HLS));
+        assert!(session.backend_planned_feed_allowed());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        assert!(session.backend_policy.as_ref().expect("catalog")
+            .can_reopen(BackendKind::Feed, OfferId::FEED_PMS_HLS), "a seek reopens the HLS");
+
+        // Every later move between the two is a revisit and moves the last-admitted recipe.
+        for _ in 0..2 {
+            for (id, url) in [(OfferId::FEED_ORIGINAL, "https://example.invalid/original-again.mkv"),
+                (OfferId::FEED_PMS_HLS, "https://example.invalid/hls-again.m3u8")] {
+                set_url(&mut session, url);
+                assert!(session.qualify_transition_feed_offer(id));
+                assert!(session.backend_planned_feed_allowed(), "{id:?} was admitted before");
+                assert!(session.backend_offer_admitted(BackendKind::Feed, id));
+                assert!(session.backend_policy.as_ref().expect("catalog")
+                    .can_reopen(BackendKind::Feed, id));
+            }
+        }
+
+        // A recipe nothing admitted is a candidate: allowed once, and spent after.
+        set_url(&mut session, "https://example.invalid/encode.mkv");
+        assert!(session.qualify_transition_feed_offer(OfferId::FEED_PMS_ENCODE));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_ENCODE));
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_ENCODE,
+            CandidatePurpose::NewCandidate));
+        assert!(!session.backend_planned_feed_allowed(), "a new resolve still cannot replay it");
+
+        // The other backend's handoff is not undone by a transition.
+        session.qualify_backend_offer(BackendKind::Uri, OfferId::URI_PMS_REMUX,
+            Qualification::Qualified);
+        assert!(session.backend_offer_admitted(BackendKind::Uri, OfferId::URI_PMS_REMUX));
+        assert!(session.qualify_transition_feed_offer(OfferId::FEED_ORIGINAL));
+        assert!(!session.backend_planned_feed_allowed(),
+            "a transition cannot buy a return handoff from URI to Feed");
+    }
+
+    #[test]
+    fn abandoned_original_trial_reopens_the_still_current_hls_without_spending_rollback() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        session.tsession = "hls-session".into();
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls {
+            seconds_per_segment: 2,
+        };
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        session.tsession.clear();
+        session.cur_contract = Default::default();
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert_eq!(session.planned_feed_offer(), Some(OfferId::FEED_ORIGINAL));
+        // The trial failed before its common Start acquired a new physical owner.
+        set_url(&mut session, "https://example.invalid/reopened.m3u8");
+        session.tsession = "hls-session".into();
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls {
+            seconds_per_segment: 2,
+        };
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::RollbackExisting));
+        assert!(session.backend_planned_feed_allowed());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        // The previous HLS recipe remains spent for a new recovery decision.
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_HLS,
+            CandidatePurpose::NewCandidate));
+        assert!(!session.backend_planned_feed_allowed());
+    }
+
+    /// A source a dev trigger names has no plan, no URL on the route yet (a local sample never has
+    /// one) and no selection: it still qualifies, which `ensure_backend_offers` alone would refuse.
+    #[test]
+    fn an_explicit_source_qualifies_the_original_recipe_over_an_empty_route() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::FEED);
+        assert!(!session.backend_planned_feed_allowed(), "nothing qualified yet");
+        assert!(!session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL, CandidatePurpose::NewCandidate),
+            "a plan's door still wants a resolved source");
+        assert!(session.qualify_explicit_feed_source());
+        assert_eq!(session.planned_feed_offer(), Some(OfferId::FEED_ORIGINAL));
+        assert!(session.backend_planned_feed_allowed());
+        assert_eq!(session.planned_feed_fidelity(),
+            Some((plx_playback_contract::Fidelity::Compatible, plx_playback_contract::Fidelity::Compatible)),
+            "Auto's original Feed is the wire-compatible handoff, as the start sent before offers existed");
+    }
+
+    /// Forced direct play converts nothing on a server, so its original handoff is classed exact for the policy.
+    #[test]
+    fn an_explicit_source_under_forced_direct_play_is_exact() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::FEED);
+        session.direct_play_mode = DirectPlayMode::Forced;
+        assert!(session.qualify_explicit_feed_source());
+        assert_eq!(session.planned_feed_fidelity(),
+            Some((plx_playback_contract::Fidelity::Exact, plx_playback_contract::Fidelity::Exact)));
+    }
+
+    /// Each explicit source is a new request: the first play's admission spent the recipe, and a
+    /// replay (or a dev start after a real item) must not inherit that.
+    #[test]
+    fn an_explicit_source_begins_a_fresh_catalog_each_time() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::FEED);
+        assert!(session.qualify_explicit_feed_source());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        assert!(session.backend_planned_feed_allowed(), "a reload of the admitted recipe may reopen");
+        // The same session, a replay: the recipe is spent for that request but not for the next.
+        assert!(session.qualify_explicit_feed_source());
+        assert!(session.backend_planned_feed_allowed());
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+    }
+
+    #[test]
+    fn an_explicit_source_needs_a_composed_feed_driver() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::URI);
+        assert!(!session.qualify_explicit_feed_source());
+        assert!(!session.backend_planned_feed_allowed());
+    }
+
+    #[test]
+    fn native_uri_original_can_precede_feed_app_pcm_and_audio_contract_changes_its_binding() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/original.flac");
+        session.src_acodec = "flac".into();
+        session.stream_acodec = "pcm".into();
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert_eq!(session.planned_feed_offer(), Some(OfferId::FEED_APP_AUDIO));
+        let original = session.uri_selection();
+        assert_eq!(original.audio_contract, plx_plex::plex::AudioEnhancements::NONE);
+        session.qualify_backend_offer(BackendKind::Uri, OfferId::URI_ORIGINAL,
+            Qualification::Qualified);
+        assert!(matches!(session.backend_offer(), Selection::Open(offer)
+            if offer.backend == BackendKind::Uri && offer.id == OfferId::URI_ORIGINAL),
+            "Feed's PCM executor does not veto an independently qualified original URI");
+        session.cur_contract.audio = plx_plex::plex::AudioEnhancements {
+            boost_dialog: true, normalize_loudness: false,
+        };
+        assert_ne!(session.uri_selection(), original,
+            "a changed viewer audio contract invalidates the source-specific URI offer");
+    }
+
+    #[test]
+    fn viewer_reconfigure_carries_source_tracks_when_feed_used_a_different_effective_audio() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET,
+            part_id: 7,
+            audio_sid: 71,
+            subtitle_sid: 81,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.selection_known = true;
+        session.cur_audio = Some(CarriedAudio {
+            sid: 72, ordinal: 1, codec: "pcm".into(), channels: 2,
+            can_normalize_loudness: false, immersive: false, sample_rate: 0, bit_depth: 0,
+        });
+        session.cur_sub_sid = 81;
+        let retry = current_retry_context(&session, 5_000_000_000);
+        assert_eq!(retry.selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 81 }),
+            "the next executor must receive the source-selected track, not Feed's substitution");
+        assert_eq!(retry.resume_ns, 5_000_000_000);
+    }
+
+    #[test]
+    fn uri_original_enhancement_offer_uses_source_facts_without_feed_original_candidate() {
+        let _serial = plx_base::testlock::serial();
+        let (mut session, _) = enhancement_test_session(EnhTestFixture {
+            base_present: false, ..Default::default()
+        });
+        session.begin_attempt_view(RouteStartAttempt::fixture(),
+            crate::player::attempt_view::Backend::Uri);
+        session.cur_source_decodable = true;
+        session.request = Some(PlaybackRequest {
+            sid: session.cur_sid, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        });
+        assert_eq!(menu_enhancement_availability(&session),
+            EnhancementAvailability::Offered(EnhancementRoute::Remux),
+            "URI eligibility comes from the selected source, not Feed's absent fallback candidate");
+    }
+
+    #[test]
+    fn viewer_reconfigure_refuses_unknown_position_pause_and_same_value_without_spending() {
+        let _serial = plx_base::testlock::serial();
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        session.request = Some(PlaybackRequest {
+            sid: ServerId::UNSET, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        });
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let change = ViewerReconfigure::Speed(1500);
+        assert!(!request_viewer_reconfigure(&mut session, &mut meta, change.clone(), None, Some(true)));
+        assert!(!request_viewer_reconfigure(&mut session, &mut meta, change.clone(),
+            Some(42_000_000_000), None));
+        assert!(!request_viewer_reconfigure(&mut session, &mut meta,
+            ViewerReconfigure::Speed(plx_playback_contract::RATE_NORMAL),
+            Some(42_000_000_000), Some(true)));
+        assert_eq!(session.requested_rate_permille(), plx_playback_contract::RATE_NORMAL);
+        assert_eq!(session.reconfigure_pause_goal(), None);
+        assert!(session.backend_policy.is_none(), "a refused edit spends no recipe or episode");
+        session.direct_play_mode = DirectPlayMode::Forced;
+        assert!(!request_viewer_reconfigure(&mut session, &mut meta, change,
+            Some(42_000_000_000), Some(true)), "Force forbids an implicit PCM transform");
+    }
+
+    /// A URI provider that certifies the source's default stream only and no converted output (the Tizen shape).
+    struct DefaultStreamOnly;
+    impl super::super::uri_preflight::OriginalQualifier for DefaultStreamOnly {
+        fn qualify(&self, _: &plx_base::task::OffFrame, _: super::super::uri_preflight::OriginalRequest)
+            -> super::super::uri_preflight::Verdict {
+            super::super::uri_preflight::Verdict::Unknown(super::super::uri_preflight::UriDecline::NotCertified)
+        }
+        fn carries_source_track_change(&self) -> bool { false }
+    }
+
+    /// **A source-track pick the URI driver cannot carry must not replace the playing title with a failure.** With no
+    /// Feed and a provider that certifies no output for the pick, the re-plan (which retires the playing item and
+    /// ends in `NoQualifiedBackend`) is refused up front with a typed reason and spends nothing; a composition with
+    /// a Feed (webOS), or a provider that can certify the output, is not refused.
+    #[test]
+    fn a_source_track_pick_no_composed_backend_can_carry_is_refused_before_the_title_is_replaced() {
+        use super::super::uri_preflight::{CarrierQualifier, ProductEvidence, ResolvePort};
+        let _serial = plx_base::testlock::serial();
+        let picks = [
+            ViewerReconfigure::SourceAudio(72),
+            ViewerReconfigure::SourceSubtitle { sid: 81, mode: SubMode::Track, forced_lang: None },
+            ViewerReconfigure::SourceTracks { audio_sid: 72, subtitle_sid: 81 },
+        ];
+        let caps = plx_playback_contract::Capabilities { progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: true, subtitle_track: false, audio_off: false, subtitle_off: false };
+        let evidence = ProductEvidence {
+            display: plx_playback_contract::uri::DisplayEvidence::ready("test"),
+            callable: caps,
+            certified: caps,
+        };
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::URI);
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(DefaultStreamOnly)));
+        let request = PlaybackRequest {
+            sid: ServerId::UNSET, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        };
+        // The session the bug needs: a playing URI attempt, a held request, a bound source selection and a playing
+        // item that lists the picked streams, so that without the gate every pick below re-plans (retiring the
+        // request) instead of returning false for want of a selection.
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection { server: ServerId::UNSET, part_id: 7, audio_sid: 71,
+            subtitle_sid: 0, audio_contract: plx_plex::plex::AudioEnhancements::NONE });
+        let stream = |id: i64| plx_data::metadata::Stream { id, ..Default::default() };
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        assert!(meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(
+            plx_data::metadata::PlayingItem {
+                audio: vec![stream(71), stream(72)], subs: vec![stream(81)],
+                ..plx_data::metadata::PlayingItem::with_subs(Vec::new())
+            }))));
+        let metric_before = session.metric_request();
+        for pick in &picks {
+            assert_eq!(viewer_reconfigure_refusal(&session, pick), Some(ViewerReconfigureRefusal::NoBackendCarriesTrack),
+                "{pick:?}");
+            assert!(!request_viewer_reconfigure(&mut session, &mut meta, pick.clone(), Some(42_000_000_000), Some(false)),
+                "{pick:?}: refused, not re-planned");
+            assert_eq!(session.request, Some(request.clone()), "{pick:?}: the playing title's request is untouched");
+            assert_eq!(session.metric_request(), metric_before, "{pick:?}: no new request was begun");
+        }
+        assert_eq!(session.reconfigure_pause_goal(), None);
+        assert!(session.backend_policy.is_none(), "a refused pick spends no recipe or episode");
+        // What is not a source-track pick is not this gate's business.
+        assert_eq!(viewer_reconfigure_refusal(&session, &ViewerReconfigure::Speed(1500)), None);
+        // A provider that can certify the replacement, or a Feed, is not refused (webOS keeps its behaviour).
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(CarrierQualifier)));
+        assert_eq!(viewer_reconfigure_refusal(&session, &picks[0]), None);
+        session.install_uri_preflight_port(None);
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        for pick in &picks {
+            assert_eq!(viewer_reconfigure_refusal(&session, pick), None, "{pick:?}");
+        }
+    }
+
+    #[test]
+    fn source_tracks_viewer_reconfigure_accepts_subtitle_off_and_forced_only_to_off() {
+        let mut session = PlaybackSession::IDLE;
+        let _g = test_support::fresh_registry(&mut session);
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        let request = PlaybackRequest {
+            sid: ServerId::UNSET, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        };
+        let stream = |id: i64| plx_data::metadata::Stream { id, ..Default::default() };
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let install_playing = |meta: &mut plx_data::stores::metadata::MetadataStore| {
+            assert!(meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(
+                plx_data::metadata::PlayingItem {
+                    audio: vec![stream(71), stream(72)], subs: vec![stream(81)],
+                    ..plx_data::metadata::PlayingItem::with_subs(Vec::new())
+                }))));
+        };
+
+        // 1. subtitle_sid == 0 transitions to SubMode::Off with updated audio track.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 81,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Track;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 72, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 72, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 2. ForcedOnly with source.subtitle_sid == 0 transitions to SubMode::Off even when audio_sid is unchanged.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::ForcedOnly;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 3. Same (audio_sid, subtitle_sid=0, SubMode::Off) is a no-op.
+        install_playing(&mut meta);
+        session.request = Some(request);
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Off;
+        assert!(!request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+    }
+
+    /// **A Quality rung no composed backend can carry is refused, not applied to a title nothing can convert.** A rung is
+    /// a request for the server to convert. With no Feed and a URI provider that certifies no converted output, the live pick
+    /// on a playing URI original used to persist the rung, move the session's route contract and queue a Retranscode that only
+    /// a Feed engine's pump ever consumes: the title kept playing unchanged, while the next re-resolve of it (a Home round trip,
+    /// a stall retry) planned under the new ceiling and ended in `NoQualifiedBackend`. The refusal spends nothing.
+    #[test]
+    fn a_quality_pick_no_composed_backend_can_carry_is_refused_and_leaves_the_route_alone() {
+        use super::super::uri_preflight::{CarrierQualifier, ProductEvidence, ResolvePort};
+        let mut session = PlaybackSession::IDLE;
+        let _g = test_support::fresh_registry(&mut session);
+        restore_quality(Quality::Original);
+        let caps = plx_playback_contract::Capabilities { progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: true, subtitle_track: false, audio_off: false, subtitle_off: false };
+        let evidence = ProductEvidence {
+            display: plx_playback_contract::uri::DisplayEvidence::ready("test"),
+            callable: caps,
+            certified: caps,
+        };
+        session.install_backends(plx_playback_contract::BackendSet::URI);
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(DefaultStreamOnly)));
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.cur_rk = "42".into();
+        session.cur_src = (20_000, 1920, 1080); // more than a 480p rung admits: the pick would re-transcode
+        let (ceiling, delivery) = (cur_ceiling(&session), cur_delivery(&session));
+        assert!(!session.quality_pick_carriable());
+        assert!(!crate::player::failure_for_test(&session).quality_carriable(),
+            "the failure read-out reads the same question: no Change quality either");
+        assert!(!set_quality(&mut session, Quality::P480), "a refused pick reports refusal");
+        assert_eq!(quality(), Quality::Original, "a refused pick persists nothing");
+        assert_eq!((cur_ceiling(&session), cur_delivery(&session)), (ceiling, delivery), "the route contract is untouched");
+        assert!(!crate::player::pending_transcode_refresh(), "no Retranscode is queued for a pump that does not exist");
+        // A provider that can certify a converted output, or a Feed, carries the pick as before.
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(CarrierQualifier)));
+        assert!(session.quality_pick_carriable());
+        assert!(crate::player::failure_for_test(&session).quality_carriable());
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        session.install_uri_preflight_port(None);
+        assert!(session.quality_pick_carriable());
+        crate::player::reset_route_requests_for_test(&session);
+        restore_quality(Quality::Original);
+    }
+
+    /// **A failed URI original is not re-resolved when no composed backend could play what the re-resolve would offer.** The
+    /// stall on a Tizen title (no Feed, a provider that certifies no converted output) used to count the still-unknown PMS offers as
+    /// "a backend remains", close the player, re-resolve with the original spent and end in `NoQualifiedBackend`: the viewer saw
+    /// "The server cannot play or convert this file" about a title that had been playing, ~30 s after the real stall. Now the
+    /// prospect is false for that composition (the failure is the terminal read-out) and unchanged for a Feed or a converting
+    /// provider.
+    #[test]
+    fn a_failed_uri_original_is_not_retried_when_no_composed_backend_could_carry_the_retry() {
+        use super::super::uri_preflight::{CarrierQualifier, ProductEvidence, ResolvePort};
+        let caps = plx_playback_contract::Capabilities { progressive_uri: true, hls_uri: false, packet_feed: false,
+            pause: true, seek: true, audio_track: true, subtitle_track: false, audio_off: false, subtitle_off: false };
+        let evidence = ProductEvidence {
+            display: plx_playback_contract::uri::DisplayEvidence::ready("test"),
+            callable: caps,
+            certified: caps,
+        };
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::URI);
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(DefaultStreamOnly)));
+        session.request = Some(PlaybackRequest { sid: ServerId::UNSET, rk: "42".into(),
+            part: "/library/parts/7".into(), vcodec: "h264".into(), acodec: "aac".into(),
+            title: "Film".into(), ctx: String::new(), preview: false, live: None, version: None,
+            show_rk: String::new(), adopted_play_queue: None });
+        let mut policy = super::super::backend_policy::BackendPolicy::for_request(false);
+        policy.qualify(BackendKind::Uri, OfferId::URI_ORIGINAL, Qualification::Qualified);
+        assert!(policy.admitted(BackendKind::Uri, OfferId::URI_ORIGINAL));
+        assert!(policy.has_remaining_backend(BackendKind::Uri), "the PMS offers are unknown, which is the overcount");
+        session.backend_policy = Some(policy);
+        let attempt = RouteStartAttempt::fixture();
+        session.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Uri);
+        for phase in [UriFailurePhase::Startup, UriFailurePhase::Runtime] {
+            assert!(!session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL, phase, Some(42_000_000_000)),
+                "{phase:?}: nothing composed could play the converted output the retry would offer");
+        }
+        // A provider that certifies a converted output, or a Feed, keeps the retry (webOS behaviour is unchanged).
+        session.install_uri_preflight_port(ResolvePort::new(evidence, std::sync::Arc::new(CarrierQualifier)));
+        assert!(session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL, UriFailurePhase::Runtime,
+            Some(42_000_000_000)));
+        session.install_uri_preflight_port(None);
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        assert!(session.can_retry_uri_after_release(attempt, OfferId::URI_ORIGINAL, UriFailurePhase::Runtime,
+            Some(42_000_000_000)));
+    }
+
+    #[test]
+    fn qualified_original_feed_precedes_uri_conversion_then_uri_precedes_feed_conversion() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL,
+            CandidatePurpose::NewCandidate));
+        session.qualify_backend_offer(BackendKind::Uri, OfferId::URI_PMS_REMUX,
+            Qualification::Qualified);
+        assert!(matches!(session.backend_offer(), Selection::Open(offer)
+            if offer.backend == BackendKind::Feed && offer.id == OfferId::FEED_ORIGINAL));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_REMUX,
+            CandidatePurpose::NewCandidate));
+        assert!(matches!(session.backend_offer(), Selection::Open(offer)
+            if offer.backend == BackendKind::Uri && offer.id == OfferId::URI_PMS_REMUX));
+        assert!(session.backend_offer_admitted(BackendKind::Uri, OfferId::URI_PMS_REMUX));
+        assert!(!session.backend_planned_feed_allowed(),
+            "conversion cannot buy a return handoff to Feed");
+    }
+
+    #[test]
+    fn admitted_original_trial_remux_keeps_its_recipe_for_normal_reopen() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/remux-a.mkv");
+        session.tsession = "pms-a".into();
+        session.cur_contract.remux = true;
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_REMUX,
+            CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_REMUX));
+        set_url(&mut session, "https://example.invalid/original-b.mkv");
+        session.tsession = "pms-b".into();
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL_TRIAL_REMUX,
+            CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed,
+            OfferId::FEED_ORIGINAL_TRIAL_REMUX));
+        assert_eq!(session.installed_feed_recipe(), OfferId::FEED_ORIGINAL_TRIAL_REMUX);
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+        assert!(session.backend_planned_feed_allowed(),
+            "seek and foreground reopen the admitted trial without replenishing recovery");
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_ORIGINAL_TRIAL_REMUX,
+            CandidatePurpose::NewCandidate));
+        assert!(!session.backend_planned_feed_allowed(),
+            "another automatic trial of the same source is still spent");
+    }
+
+    #[test]
+    fn refused_audio_and_both_facets_have_distinct_finite_conversion_recipes() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/initial.mkv");
+        session.tsession = "initial".into();
+        session.cur_contract.remux = true;
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_REMUX));
+
+        // The worker's requested transformation, captured before PMS can change the URL,
+        // names each refusal recovery. An ordinary remux cannot spend the audio recovery.
+        for (id, url) in [
+            (OfferId::FEED_REFUSAL_AUDIO, "https://example.invalid/audio.mkv"),
+            (OfferId::FEED_REFUSAL_BOTH, "https://example.invalid/both.mkv"),
+        ] {
+            set_url(&mut session, url);
+            assert!(session.qualify_resolved_feed_offer(id, CandidatePurpose::NewCandidate));
+            assert!(session.backend_planned_feed_allowed());
+            assert!(session.backend_offer_admitted(BackendKind::Feed, id));
+            assert_eq!(session.installed_feed_recipe(), id);
+            assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+            assert!(session.backend_planned_feed_allowed());
+        }
+
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_REFUSAL_AUDIO,
+            CandidatePurpose::NewCandidate));
+        assert!(!session.backend_planned_feed_allowed(),
+            "a new URL or later refusal cannot replenish the spent audio conversion");
+    }
+
+    #[test]
+    fn a_cold_resume_landing_is_the_requests_first_candidate_not_a_reopen() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/resume-remux.mkv");
+        session.tsession = "pms-resume".into();
+        session.cur_contract.remux = true;
+        assert_eq!(session.installed_feed_recipe(), OfferId::FEED_PMS_REMUX);
+
+        // The cold resume's apply_plan staged the recipe as the request's first candidate.
+        assert!(session.qualify_resolved_feed_offer(OfferId::FEED_PMS_REMUX,
+            CandidatePurpose::NewCandidate));
+        // Its landing then asks to reopen a recipe this request never started.
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::NewCandidate,
+            "nothing was admitted, so there is nothing to reopen");
+        assert!(session.backend_planned_feed_allowed(),
+            "the start door admits the resumed recipe as the request's first candidate");
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_REMUX));
+
+        // Once admitted, the same request is a real reopen and stays one.
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::ReopenCurrent);
+        assert!(session.backend_planned_feed_allowed());
+    }
+
+    #[test]
+    fn a_landing_over_a_staged_revisit_keeps_its_purpose_and_the_policys_verdict() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        // The request played the Original, then the Auto worker moved it to HLS; both are admitted.
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        session.tsession = "hls-session".into();
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls {
+            seconds_per_segment: 2,
+        };
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        // The worker's return to the Original stages a Revisit, and the app is suspended before
+        // that reload's Start was admitted.
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        session.tsession.clear();
+        session.cur_contract = Default::default();
+        assert!(session.qualify_transition_feed_offer(OfferId::FEED_ORIGINAL));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::Revisit);
+        assert_eq!(session.admitted_feed_offer, Some(OfferId::FEED_PMS_HLS));
+
+        // The foreground restore's landing reinstalls the same route and asks to reopen it.
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::Revisit,
+            "the recipe was staged, never admitted: its staged purpose stays");
+        let policy_allows = session.backend_policy.as_ref().is_some_and(|policy|
+            policy.can_revisit(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        assert!(policy_allows);
+        assert_eq!(session.backend_planned_feed_allowed(), policy_allows);
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+    }
+
+    #[test]
+    fn a_landing_over_a_staged_rollback_keeps_its_purpose_and_the_policys_verdict() {
+        let mut session = PlaybackSession::IDLE;
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        session.tsession = "hls-session".into();
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls {
+            seconds_per_segment: 2,
+        };
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        // An Original trial is admitted, then fails.
+        set_url(&mut session, "https://example.invalid/original.mkv");
+        session.tsession.clear();
+        session.cur_contract = Default::default();
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::NewCandidate));
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_ORIGINAL));
+        // The rollback install stages the previous HLS exactly as `rollback_original_recovery` does (its
+        // admission marker cleared, the policy's one allowance not yet spent), and the app is
+        // suspended before its Start was admitted.
+        set_url(&mut session, "https://example.invalid/hls.m3u8");
+        session.tsession = "hls-session".into();
+        session.cur_contract.delivery = plx_plex::plex::TranscodeDelivery::FixedHls {
+            seconds_per_segment: 2,
+        };
+        session.planned_feed_offer = Some(OfferId::FEED_PMS_HLS);
+        session.planned_feed_purpose = CandidatePurpose::RollbackExisting;
+        session.admitted_feed_offer = None;
+
+        assert!(session.qualify_installed_feed_offer(CandidatePurpose::ReopenCurrent));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::RollbackExisting,
+            "the recipe was staged, never admitted: its staged purpose stays");
+        let policy_allows = session.backend_policy.as_ref().is_some_and(|policy|
+            policy.can_rollback_existing(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        assert!(policy_allows);
+        assert_eq!(session.backend_planned_feed_allowed(), policy_allows);
+        assert!(session.backend_offer_admitted(BackendKind::Feed, OfferId::FEED_PMS_HLS));
+        assert_eq!(session.planned_feed_purpose, CandidatePurpose::ReopenCurrent);
+    }
 }
 
 /// What the server actually did with a requested Plex Pass audio enhancement (issue #266) — as
@@ -543,27 +1548,580 @@ pub(super) enum EnhancementOutcome {
     Refused,
 }
 
+/// Whether the failed URI source had reached a running clock. Runtime recovery requires an
+/// observed content position; startup may retain the request's still unpresented resume target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UriFailurePhase { Startup, Runtime }
+
 impl PlaybackSession {
+    pub fn pms_decline(&self) -> Option<super::uri_preflight::PmsDecline> {
+        self.pms_decline
+    }
+
+    /// Start one physical open's readout at Unknown. URI and buffer-feed starts use the same
+    /// address gate; a retry cannot inherit its predecessor's position or failure evidence.
+    pub fn begin_attempt_view(&mut self, attempt: RouteStartAttempt, backend: crate::player::attempt_view::Backend) {
+        self.attempt_view.begin(attempt, backend);
+        { self.uri_recovery_pending = None; }
+    }
+
+    pub fn mark_uri_recovery_pending(&mut self, attempt: RouteStartAttempt) -> bool {
+        if self.attempt_view.backend() != Some(crate::player::attempt_view::Backend::Uri)
+            || self.attempt_view.attempt() != Some(attempt) { return false; }
+        self.uri_recovery_pending = Some(attempt);
+        true
+    }
+
+    pub fn clear_uri_recovery_pending(&mut self, attempt: RouteStartAttempt) {
+        if self.uri_recovery_pending == Some(attempt) {
+            self.uri_recovery_pending = None;
+        }
+    }
+
+    pub fn uri_recovery_pending(&self) -> Option<RouteStartAttempt> {
+        (self.attempt_view.backend() == Some(crate::player::attempt_view::Backend::Uri)
+            && self.attempt_view.attempt() == self.uri_recovery_pending)
+            .then_some(self.uri_recovery_pending).flatten()
+    }
+
+    /// Whether a URI retry, once the failed original is spent, could end in a play. Every URI offer still remaining at that
+    /// point is a conversion by the server (the PMS remux or transcode), which only a provider that certifies a converted output
+    /// can qualify; on a composition without a Feed whose provider certifies none (Tizen) the remaining offers stay
+    /// unknown for ever and the re-resolve ends in `NoQualifiedBackend`, a refusal of a title that was playing. (The policy lists
+    /// the Feed's offers whether or not a Feed is composed, so the Feed arm of the prospect also asks the composition.) It is
+    /// the same provider flag as [`Self::source_track_change_carriable`], read for the same reason.
+    fn uri_retry_can_convert(&self) -> bool { self.source_track_change_carriable() }
+
+    /// Prospect only. The adapter still owns exact URI Release; this does not start a resolve,
+    /// spend an offer or retire a PMS resource while the native object might be live.
+    pub fn can_retry_uri_after_release(&self, attempt: RouteStartAttempt,
+        offer_id: super::backend_policy::OfferId, phase: UriFailurePhase,
+        known_position_ns: Option<i64>) -> bool {
+        let Some(policy) = self.backend_policy.as_ref() else { return false; };
+        self.attempt_view.backend() == Some(crate::player::attempt_view::Backend::Uri)
+            && self.attempt_view.attempt() == Some(attempt)
+            && self.request.as_ref().is_some_and(|request| !request.preview)
+            && policy.can_reopen(plx_playback_contract::BackendKind::Uri, offer_id)
+            && ((self.backends.feed && policy.has_remaining_backend(plx_playback_contract::BackendKind::Feed))
+                || (policy.has_remaining_backend(plx_playback_contract::BackendKind::Uri)
+                    && self.uri_retry_can_convert()))
+            && match phase {
+                UriFailurePhase::Startup => self.requested_resume_ns >= 0,
+                UriFailurePhase::Runtime => known_position_ns.is_some_and(|ns| ns >= 0),
+            }
+    }
+
+    /// The player's own readout (D2 v2, 3.1).
+    pub fn readout(&self) -> &crate::player::readout::PlayerReadout { &self.readout }
+
+    /// The one writer of the readout: every change to it is an event.
+    pub fn step_readout(&mut self, event: crate::player::readout::ReadoutEvent) {
+        self.readout.step(event);
+    }
+
+    pub fn attempt_view(&self) -> &crate::player::attempt_view::AttemptView<RouteStartAttempt> {
+        &self.attempt_view
+    }
+
+    /// The route's next qualified physical recipe. Unknown URI evidence never vetoes a
+    /// prepared Feed source, and a native ACK cannot qualify a source recipe.
+    pub fn backend_offer(&self) -> super::backend_policy::Selection {
+        self.backend_policy.as_ref().map_or(
+            super::backend_policy::Selection::Unqualified,
+            super::backend_policy::BackendPolicy::choose,
+        )
+    }
+
+    /// The next start's backend at the same catalog precedence as the physical start door.
+    /// A previously admitted Feed recipe can reopen only when no newly qualified URI offer
+    /// currently wins. Callers retire expired URI authorization through the adapter first.
+    pub fn planned_start_backend(&self) -> Option<plx_playback_contract::BackendKind> {
+        if let super::backend_policy::Selection::Open(offer) = self.backend_offer() {
+            if offer.backend == plx_playback_contract::BackendKind::Uri {
+                return Some(offer.backend);
+            }
+        }
+        self.backend_planned_feed_allowed().then_some(plx_playback_contract::BackendKind::Feed)
+    }
+
+    pub fn planned_feed_offer(&self) -> Option<super::backend_policy::OfferId> {
+        self.planned_feed_offer
+    }
+
+    pub fn requested_rate_permille(&self) -> i32 { self.requested_rate_permille }
+
+    pub fn attempt_origin(&self) -> crate::player::attempt_metrics::Origin { self.attempt_origin }
+
+    pub fn metric_request(&self) -> Option<crate::player::backend::LogicalRequestId> {
+        self.metric_request
+    }
+
+    /// The runner consumes each accepted lifecycle fact once before dispatching a Start.
+    pub fn take_metric_lifecycle(&mut self) -> Vec<crate::player::backend::RequestLifecycle> {
+        std::mem::take(&mut self.pending_metric_lifecycle)
+    }
+
+    /// The runner consumes each confirmed start once: [`spend_confirmed_picks`] is the one caller.
+    pub fn take_confirmed_pick_spends(&mut self) -> Vec<PickSpend> {
+        std::mem::take(&mut self.confirmed_pick_spends)
+    }
+
+    /// The engine confirmed a start. The pick the landed plan holds (if any) becomes one effect for the
+    /// loop, once: a second confirmation finds nothing.
+    fn confirm_pick_spend(&mut self) {
+        if let Some(spend) = self.pick_spend_on_start.take() {
+            self.confirmed_pick_spends.push(spend);
+        }
+    }
+
+    /// A common terminal verdict, after recovery is exhausted or the viewer leaves. Physical
+    /// command refusal alone must never call this; its source episode can still recover.
+    pub fn finish_metric_request(&mut self,
+        outcome: crate::player::attempt_metrics::RequestOutcome) {
+        if let Some(request) = self.metric_request.take() {
+            self.pending_metric_lifecycle.push(crate::player::backend::RequestLifecycle::Finish {
+                request, outcome,
+            });
+        }
+    }
+
+    pub fn reconfigure_pause_goal(&self) -> Option<bool> { self.reconfigure_pause_goal }
+
+    pub fn set_reconfigure_pause_goal(&mut self, paused: bool) {
+        self.reconfigure_pause_goal = Some(paused);
+    }
+
+    pub fn clear_reconfigure_pause_goal(&mut self) {
+        self.reconfigure_pause_goal = None;
+    }
+
+    pub fn accept_requested_rate(&mut self, permille: i32) {
+        self.requested_rate_permille = permille;
+    }
+
+    pub fn uri_selection(&self) -> UriSelection {
+        self.source_selection.unwrap_or_else(|| SourceSelection {
+            server: self.cur_sid, part_id: self.cur_part_id,
+            audio_sid: self.cur_audio.as_ref().map_or(0, |audio| audio.sid),
+            subtitle_sid: self.cur_sub_sid,
+            audio_contract: self.cur_contract.audio })
+    }
+
+    /// Install the resolved Part's source-selected streams before backend-specific planning.
+    /// Both physical backends must honor this intent or explicitly refuse it.
+    pub fn bind_source_selection(&mut self, selection: SourceSelection) {
+        self.source_selection = Some(selection);
+    }
+
+    /// Publish the composition's resolver, or its absence: a boot whose URI install was refused (or
+    /// that composed no URI driver) passes `None`, and the planner then answers `UriDecline::NoPort`.
+    /// Takes `Some(port)` or a bare port, so the set of installed drivers and this resolver are
+    /// published by the one call the boot makes (`app::platform::publish_composition`).
+    pub fn install_uri_preflight_port(
+        &mut self,
+        port: impl Into<Option<super::uri_preflight::ResolvePort>>,
+    ) {
+        self.uri_preflight_port = port.into();
+    }
+
+    /// Install the typed effect that measures a Part's throughput ([`super::link_probe`]). The
+    /// composition does this once at boot; a session without one measures nothing, and the side
+    /// reader's admission keeps its conservative unmeasured fallback.
+    pub fn install_side_link_port(
+        &mut self,
+        port: impl Into<Option<super::link_probe::SideLinkPort>>,
+    ) {
+        self.side_link_port = port.into();
+    }
+
+    /// The resolver the composition published, `None` when it published none.
+    pub fn uri_preflight_port(&self) -> Option<&super::uri_preflight::ResolvePort> {
+        self.uri_preflight_port.as_ref()
+    }
+
+    /// The playback backends the composition supplies. Boot installs the set its drivers form
+    /// (`PlayerAdapter::composed_backends`); a session that is never told keeps the Feed-only
+    /// default of [`PlaybackSession::IDLE`].
+    pub fn install_backends(&mut self, backends: plx_playback_contract::BackendSet) {
+        self.backends = backends;
+    }
+
+    pub fn backends(&self) -> plx_playback_contract::BackendSet { self.backends }
+
+    /// Whether some composed backend could carry a viewer's pick of a source track the playing URI attempt cannot
+    /// switch to natively. A Feed always can (it re-plays the source with that selection); without one the URI
+    /// resolver's provider must say it certifies such an output
+    /// ([`OriginalQualifier::carries_source_track_change`](super::uri_preflight::OriginalQualifier::carries_source_track_change)).
+    pub fn source_track_change_carriable(&self) -> bool {
+        self.backends.feed
+            || self.uri_preflight_port.as_ref().is_some_and(super::uri_preflight::ResolvePort::carries_source_track_change)
+    }
+
+    /// Whether some composed backend could carry a Quality rung the viewer picks while a title plays: a rung is a request for
+    /// the server to convert, and only a Feed (which transcodes) or a URI provider that certifies a converted output can
+    /// carry one. It is the same question as [`Self::source_track_change_carriable`], asked of the same provider flag
+    /// ([`OriginalQualifier::carries_source_track_change`](super::uri_preflight::OriginalQualifier::carries_source_track_change)),
+    /// because both are a re-resolve that only a converting backend can end in a play. Without one, the More menu does not
+    /// offer the ladder and [`set_quality`] refuses a rung before it persists or changes anything.
+    pub fn quality_pick_carriable(&self) -> bool {
+        self.source_track_change_carriable()
+    }
+
+    pub fn source_selection(&self) -> Option<SourceSelection> {
+        self.source_selection
+    }
+
+    pub fn planned_feed_fidelity(&self) -> Option<(plx_playback_contract::Fidelity,
+        plx_playback_contract::Fidelity)> {
+        let id = self.planned_feed_offer?;
+        let offer = self.backend_policy.as_ref()?.offer(plx_playback_contract::BackendKind::Feed, id)?;
+        Some((offer.video, offer.audio))
+    }
+
+    /// A resolved source begins the finite catalog once; later capability refreshes and
+    /// recovery landings keep its spent history.
+    pub fn ensure_backend_offers(&mut self) -> bool {
+        if self.url.is_empty() && !self.selection_known { return false; }
+        self.catalog();
+        true
+    }
+
+    /// The request's finite catalog, begun on first use. Whether a source exists to offer is the
+    /// caller's to have established ([`ensure_backend_offers`](Self::ensure_backend_offers) asks
+    /// the route, an explicit source is its own proof).
+    fn catalog(&mut self) -> &mut super::backend_policy::BackendPolicy {
+        let force_original = self.direct_play_mode == DirectPlayMode::Forced;
+        self.backend_policy.get_or_insert_with(||
+            super::backend_policy::BackendPolicy::for_request(force_original))
+    }
+
+    /// Forget the previous request's offers: its catalog and spent history, the recipe planned
+    /// from it and the one admitted. Every request boundary does this (a play request's
+    /// [`begin_attempt`](Self::begin_attempt), an explicit source's
+    /// [`qualify_explicit_feed_source`](Self::qualify_explicit_feed_source)); a reload, a
+    /// recovery landing and a capability refresh never do.
+    fn reset_backend_offers(&mut self) {
+        self.backend_policy = None;
+        self.planned_feed_offer = None;
+        self.planned_feed_purpose = CandidatePurpose::NewCandidate;
+        self.admitted_feed_offer = None;
+    }
+
+    fn publish_feed_offer(&mut self, id: super::backend_policy::OfferId, purpose: CandidatePurpose) {
+        self.catalog().qualify_planned_feed(id);
+        self.planned_feed_offer = Some(id);
+        self.planned_feed_purpose = purpose;
+        if purpose == CandidatePurpose::NewCandidate { self.admitted_feed_offer = None; }
+    }
+
+    /// Publish a Feed recipe only after a route has resolved an exact source for these selected
+    /// streams. Ordinary plans and explicit test sources use this same admission input.
+    pub fn qualify_resolved_feed_offer(&mut self, id: super::backend_policy::OfferId,
+        purpose: CandidatePurpose) -> bool {
+        if !self.backends.feed || !self.ensure_backend_offers() { return false; }
+        self.publish_feed_offer(id, purpose);
+        true
+    }
+
+    /// A source the app was handed directly, with no Plex item and no plan behind it: the
+    /// `plxnative-playurl` and `-url` dev triggers and the local samples, which the player resolves
+    /// itself when the route holds no source. No `apply_plan` ever qualified a recipe for it, and
+    /// the start door refuses a Start without one.
+    ///
+    /// Such a source is its own request, so its catalog begins fresh (a replay after the
+    /// stream's end would otherwise find the first play's recipe spent, and a play after a real
+    /// item would inherit that item's history) and its one recipe is the original handoff: the
+    /// bytes reach the decoder as named, with nothing converted by a server. That is not the
+    /// recipe [`installed_feed_recipe`](Self::installed_feed_recipe) would classify, which reads
+    /// the file's codecs a plan recorded and a synthetic declaration never sets. Call this once,
+    /// when the source is resolved from an empty route, never when a reload reads a source the
+    /// route already holds. False when this composition has no Feed driver.
+    pub fn qualify_explicit_feed_source(&mut self) -> bool {
+        if !self.backends.feed { return false; }
+        self.reset_backend_offers();
+        self.publish_feed_offer(super::backend_policy::OfferId::FEED_ORIGINAL,
+            CandidatePurpose::NewCandidate);
+        true
+    }
+
+    /// A recovery flight installs a resolved route without passing through `apply_plan`.
+    /// Classify that installed source by the same stable recipe identities as a cold plan;
+    /// keep the request's spent catalog and cross-backend history intact.
+    fn installed_feed_recipe(&self) -> super::backend_policy::OfferId {
+        if self.tsession.is_empty() {
+            if stream_pcm_is_lossy(self) || self.stream_acodec != self.src_acodec {
+                super::backend_policy::OfferId::FEED_APP_AUDIO
+            } else {
+                super::backend_policy::OfferId::FEED_ORIGINAL
+            }
+        } else if matches!(self.cur_contract.delivery,
+            plx_plex::plex::TranscodeDelivery::FixedHls { .. }) {
+            super::backend_policy::OfferId::FEED_PMS_HLS
+        } else if matches!(self.planned_feed_offer, Some(
+            super::backend_policy::OfferId::FEED_REFUSAL_AUDIO
+            | super::backend_policy::OfferId::FEED_REFUSAL_VIDEO
+            | super::backend_policy::OfferId::FEED_REFUSAL_BOTH)) {
+            self.planned_feed_offer.expect("checked recovery recipe")
+        } else if self.cur_contract.remux {
+            if self.planned_feed_offer == Some(
+                super::backend_policy::OfferId::FEED_ORIGINAL_TRIAL_REMUX) {
+                super::backend_policy::OfferId::FEED_ORIGINAL_TRIAL_REMUX
+            } else {
+                super::backend_policy::OfferId::FEED_PMS_REMUX
+            }
+        } else {
+            super::backend_policy::OfferId::FEED_PMS_ENCODE
+        }
+    }
+
+    /// Qualify the Feed recipe a deliberate quality transition moves the route onto: the Auto
+    /// worker's fallback to HLS and its return to the Original file. The ABR machine (its probes,
+    /// its dwell, its switch budget) owns how often the route moves, so a recipe the request has
+    /// already admitted on this backend is revisited without charging the catalog's
+    /// failure-recovery budget again; any other recipe is a new candidate and is spent once.
+    fn qualify_transition_feed_offer(&mut self, id: super::backend_policy::OfferId) -> bool {
+        let revisit = self.backend_policy.as_ref().is_some_and(|policy|
+            policy.can_revisit(plx_playback_contract::BackendKind::Feed, id));
+        self.qualify_resolved_feed_offer(id,
+            if revisit { CandidatePurpose::Revisit } else { CandidatePurpose::NewCandidate })
+    }
+
+    pub(crate) fn qualify_installed_feed_offer(&mut self, purpose: CandidatePurpose) -> bool {
+        let id = self.installed_feed_recipe();
+        let still_current = purpose == CandidatePurpose::RollbackExisting
+            && self.backend_policy.as_ref().is_some_and(|policy|
+                policy.can_reopen(plx_playback_contract::BackendKind::Feed, id));
+        let purpose = if still_current {
+            CandidatePurpose::ReopenCurrent
+        } else if purpose == CandidatePurpose::ReopenCurrent
+            && self.admitted_feed_offer != Some(id) && self.planned_feed_offer == Some(id) {
+            // A landing that reopens a recipe the request has not admitted has nothing to reopen:
+            // the recipe is only STAGED, and its staged purpose (the one `apply_plan` or a rollback
+            // install published, which only `backend_offer_admitted` replaces) says how the door
+            // may admit it. A cold resume's apply_plan staged NewCandidate (it is the request's
+            // first candidate); a suspend between an Auto landing or a rollback install and its
+            // Start leaves Revisit or RollbackExisting.
+            self.planned_feed_purpose
+        } else {
+            purpose
+        };
+        if still_current {
+            // A failed Original trial may be abandoned before its Start was admitted. The
+            // previous HLS is still the last physical recipe, even though staging the trial
+            // cleared the pending admission marker. Restore only that exact admitted recipe.
+            self.admitted_feed_offer = Some(id);
+        }
+        self.qualify_resolved_feed_offer(id, purpose)
+    }
+
+    /// A normal seek/foreground reload reuses its admitted source recipe. A changed recovery
+    /// plan must be the next qualified catalog choice before it may acquire another native owner.
+    pub fn backend_planned_feed_allowed(&self) -> bool {
+        let Some(id) = self.planned_feed_offer else { return false };
+        (self.planned_feed_purpose == CandidatePurpose::RollbackExisting
+            && self.backend_policy.as_ref().is_some_and(|policy|
+                policy.can_rollback_existing(plx_playback_contract::BackendKind::Feed, id)))
+            || (self.planned_feed_purpose == CandidatePurpose::ReopenCurrent
+            && self.admitted_feed_offer == Some(id)
+            && self.backend_policy.as_ref().is_some_and(|policy|
+                policy.can_reopen(plx_playback_contract::BackendKind::Feed, id)))
+            || (self.planned_feed_purpose == CandidatePurpose::Revisit
+            && self.backend_policy.as_ref().is_some_and(|policy|
+                policy.can_revisit(plx_playback_contract::BackendKind::Feed, id)))
+            || (self.planned_feed_purpose == CandidatePurpose::NewCandidate
+                && matches!(self.backend_offer(), super::backend_policy::Selection::Open(offer)
+                if offer.backend == plx_playback_contract::BackendKind::Feed && offer.id == id)
+            )
+    }
+
+    /// Admit only the current catalog choice after the common backend owner accepted Start.
+    pub fn backend_offer_admitted(&mut self, backend: plx_playback_contract::BackendKind,
+        id: super::backend_policy::OfferId) -> bool {
+        if backend == plx_playback_contract::BackendKind::Feed {
+            if self.planned_feed_offer != Some(id) { return false; }
+            if self.planned_feed_purpose == CandidatePurpose::RollbackExisting {
+                let admitted = self.backend_policy.as_mut().is_some_and(|policy|
+                    policy.admit_rollback_existing(backend, id));
+                if admitted {
+                    self.admitted_feed_offer = Some(id);
+                    self.planned_feed_purpose = CandidatePurpose::ReopenCurrent;
+                }
+                return admitted;
+            }
+            if self.planned_feed_purpose == CandidatePurpose::Revisit {
+                let admitted = self.backend_policy.as_mut().is_some_and(|policy|
+                    policy.admit_revisit(backend, id));
+                if admitted {
+                    self.admitted_feed_offer = Some(id);
+                    self.planned_feed_purpose = CandidatePurpose::ReopenCurrent;
+                }
+                return admitted;
+            }
+            if self.admitted_feed_offer == Some(id)
+                && self.planned_feed_purpose == CandidatePurpose::ReopenCurrent
+                && self.backend_policy.as_ref().is_some_and(|policy| policy.can_reopen(backend, id)) {
+                return true;
+            }
+        }
+        let admitted = self.backend_policy.as_mut().is_some_and(|policy| policy.admitted(backend, id));
+        if admitted && backend == plx_playback_contract::BackendKind::Feed {
+            self.admitted_feed_offer = Some(id);
+            self.planned_feed_purpose = CandidatePurpose::ReopenCurrent;
+        }
+        admitted
+    }
+
+    /// Source-specific qualification supplied by the IO composition. A server capability
+    /// response or codec table is not evidence for a URI display/transport binding.
+    pub fn qualify_backend_offer(&mut self, backend: plx_playback_contract::BackendKind,
+        id: super::backend_policy::OfferId,
+        evidence: super::backend_policy::Qualification) {
+        if let Some(policy) = self.backend_policy.as_mut() {
+            policy.qualify(backend, id, evidence);
+        }
+    }
+
+    pub fn ingest_attempt_facts(
+        &mut self,
+        attempt: RouteStartAttempt,
+        backend: crate::player::attempt_view::Backend,
+        facts: crate::player::attempt_view::AttemptFacts,
+    ) -> bool {
+        self.attempt_view.ingest(attempt, backend, facts)
+    }
+
+    /// One feed sample for the attempt that is ingesting it: the sparse facts replace the attempt
+    /// view's and the raw ones the readout's, behind ONE address check, so a late worker's sample
+    /// of a previous attempt (or of the other backend) changes neither. The URI backend and the
+    /// terminal stop sample deliver only `AttemptFacts`, through [`Self::ingest_attempt_facts`].
+    pub fn ingest_feed_facts(
+        &mut self,
+        attempt: RouteStartAttempt,
+        facts: plx_playback_contract::feed::FeedFacts,
+    ) -> bool {
+        // The adaptive worker's two members of the sparse facts are the readout's, not the feed's.
+        let mut sparse = facts.attempt;
+        self.readout.fill_abr_facts(&mut sparse);
+        if !self.attempt_view.ingest(attempt, crate::player::attempt_view::Backend::Feed, sparse) {
+            return false;
+        }
+        self.readout.step(crate::player::readout::ReadoutEvent::FactsIngested(facts.raw));
+        true
+    }
+
+    /// The pump presented a frame for `attempt`: take the post-tick `sample`'s raw facts into the
+    /// readout and derive its UI state and end of stream. Refused, changing nothing, for any other
+    /// attempt or backend: the readout holds no attempt, so the address is checked here.
+    /// `nothing_in_flight`: no claim hold is up and no route flight is out (the two inputs of "the
+    /// pump is doing no work for a picture" that are not the readout's).
+    pub fn present(
+        &mut self,
+        attempt: RouteStartAttempt,
+        tick: plx_playback_contract::feed::PresentationTick,
+        sample: plx_playback_contract::feed::FeedFacts,
+        nothing_in_flight: bool,
+    ) -> bool {
+        if !self.attempt_view.addresses(attempt, crate::player::attempt_view::Backend::Feed) {
+            return false;
+        }
+        use crate::player::readout::{Presentation, ReadoutEvent};
+        self.readout.step(ReadoutEvent::FactsIngested(sample.raw));
+        self.readout.step(ReadoutEvent::Presented(Presentation {
+            tick,
+            rebuffering: sample.attempt.rebuffering == Some(true),
+            duration_ns: sample.attempt.duration_ns.unwrap_or(0),
+            nothing_in_flight,
+        }));
+        true
+    }
+
+    /// The adaptive worker's photograph, and its carried link estimate with the milliseconds since
+    /// the worker observed it, for `attempt`: the player adapter takes them from the open's channel.
+    /// Refused, changing nothing, for any other attempt or backend, like [`Self::present`]. The
+    /// estimate is stamped on this session's frame clock, where the route reads it back
+    /// ([`Self::carry_readout_seed`]).
+    pub fn ingest_abr(
+        &mut self,
+        attempt: RouteStartAttempt,
+        readout: plx_playback_contract::adaptive::AbrReadout,
+        seed: Option<plx_playback_contract::adaptive::CarriedSeed>,
+    ) -> bool {
+        if !self.attempt_view.addresses(attempt, crate::player::attempt_view::Backend::Feed) {
+            return false;
+        }
+        use crate::player::readout::ReadoutEvent;
+        let now_ms = self.now_ms;
+        self.readout.step(ReadoutEvent::Abr(readout));
+        self.readout.step(ReadoutEvent::AbrSeed(seed.map(|(seed, unobserved_ms)| {
+            (seed, now_ms.wrapping_sub(u32::try_from(unobserved_ms).unwrap_or(u32::MAX)))
+        })));
+        true
+    }
+
+    /// The adaptive worker's newest Original failure edit for `attempt`, applied once by the player
+    /// adapter when it drains the open's channel. Refused, changing nothing, for any other attempt
+    /// or backend, like [`Self::ingest_abr`].
+    pub fn ingest_original_failure(
+        &mut self,
+        attempt: RouteStartAttempt,
+        edit: plx_playback_contract::adaptive::FailureEdit,
+    ) -> bool {
+        if !self.attempt_view.addresses(attempt, crate::player::attempt_view::Backend::Feed) {
+            return false;
+        }
+        self.readout.step(crate::player::readout::ReadoutEvent::OriginalFailure(edit));
+        true
+    }
+
+    /// Hand the route the link estimate the readout holds ([`Self::observe_link_seed`], again every
+    /// frame, as the route's only input of it).
+    pub fn carry_readout_seed(&mut self) {
+        let seed = self.readout.abr_seed(self.now_ms);
+        self.observe_link_seed(seed);
+    }
+
     /// Nothing playing: what the module holds before the first play, and the value the static is
     /// born as. Every String empty, every id 0 or `UNSET`, both HUD buffers NUL.
     pub const IDLE: PlaybackSession = PlaybackSession {
+        attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
+        readout: crate::player::readout::PlayerReadout::IDLE,
+        uri_recovery_pending: None,
+        backend_policy: None,
+        planned_feed_offer: None,
+        planned_feed_purpose: CandidatePurpose::NewCandidate,
+        admitted_feed_offer: None,
+        requested_rate_permille: plx_playback_contract::RATE_NORMAL,
+        attempt_origin: crate::player::attempt_metrics::Origin::Fresh,
+        metric_request: None,
+        pending_metric_lifecycle: Vec::new(),
+        pick_spend_on_start: None,
+        confirmed_pick_spends: Vec::new(),
+        reconfigure_pause_goal: None,
+        backends: plx_playback_contract::BackendSet::FEED,
+        uri_preflight_port: None,
         direct_play_mode: DirectPlayMode::Auto,
         jail_load_blocked: false,
         native_start_refused: None,
         engine_failure: None,
+        failure: None,
         finished: false,
-        repair_status: plx_platform::tv::sandbox::State::Idle,
+        repair_status: plx_os::tv::native_video::State::Idle,
         request: None,
         requested_resume_ns: 0,
         url: String::new(),
         tsession: String::new(),
+        cur_live: None,
+        live_info: None,
         play_verdict: None,
+        pms_decline: None,
         resolve_failed: false,
         cur_contract: plx_plex::plex::EncodeContract::original(false, plx_plex::plex::AudioEnhancements::NONE),
         recovery: None,
         cur_enhancement: EnhancementOutcome::Off,
         cur_src: (0, 0, 0),
         cur_transport_kbps: 0,
+        cur_side_link_kbps: None,
+        side_link_port: None,
         cur_source_decodable: true,
         cur_auto_original_watched: false,
         auto_original: None,
@@ -577,9 +2135,14 @@ impl PlaybackSession {
         cur_media_index: 0,
         cur_sid: ServerId::UNSET,
         cur_audio: None,
+        source_selection: None,
+        server_selection: None,
+        provisional_selection: None,
         cur_sub_sid: 0,
         selection_known: false,
         carried_selection: None,
+        held_pick: None,
+        version_on_trial: None,
         cur_sub_sidecar: false,
         cur_sub_client_drawable: false,
         cur_sub_ordinal: -1,
@@ -597,6 +2160,8 @@ impl PlaybackSession {
         machine_sid: ServerId::UNSET,
         pq_id: String::new(),
         pq_item_id: String::new(),
+        pq_version: 0,
+        pending_queue: None,
         src_vcodec: String::new(),
         src_acodec: String::new(),
         src_fps: 0.0,
@@ -607,7 +2172,9 @@ impl PlaybackSession {
         stream_dv_decision: plx_data::metadata::DvDecision::NONE,
         src_dovi: plx_data::metadata::Dovi::NONE,
         src_dv_decision: plx_data::metadata::DvDecision::NONE,
+        rpu_dv: RpuDv::Closed,
         stream_immersive: false,
+        codec_probe_retried: false,
         title: [0; 128],
         ctxline: [0; 96],
         up_next: None,
@@ -615,6 +2182,8 @@ impl PlaybackSession {
         now_ms: 0,
         preview: false,
         resolved_as_preview: false,
+        carried_link: None,
+        container_names: ContainerNames::NONE,
     };
 }
 
@@ -636,23 +2205,47 @@ impl PlaybackSession {
     /// it or silently dropping it.
     pub fn publication(&self) -> PlaybackSession {
         let PlaybackSession {
+            attempt_view,
+            readout,
+            uri_recovery_pending,
+            backend_policy: _,
+            planned_feed_offer,
+            planned_feed_purpose: _,
+            admitted_feed_offer: _,
+            requested_rate_permille,
+            attempt_origin,
+            metric_request: _,
+            pending_metric_lifecycle: _,
+            pick_spend_on_start: _,
+            confirmed_pick_spends: _,
+            reconfigure_pause_goal,
+            backends,
+            uri_preflight_port: _,
             direct_play_mode,
             jail_load_blocked,
             native_start_refused,
             engine_failure,
+            // The presentation carries what a screen draws of a failure; the value itself is the
+            // loop's (the report and the capture read it there).
+            failure: _,
             finished,
             repair_status,
             request,
             requested_resume_ns,
             url,
             tsession,
+            cur_live,
+            live_info,
             play_verdict,
+            pms_decline,
             resolve_failed,
             cur_contract,
             recovery,
             cur_enhancement,
             cur_src,
             cur_transport_kbps,
+            cur_side_link_kbps,
+            side_link_port: _,
             cur_source_decodable,
             cur_auto_original_watched,
             auto_original,
@@ -666,9 +2259,15 @@ impl PlaybackSession {
             cur_media_index,
             cur_sid,
             cur_audio,
+            source_selection,
+            server_selection,
+            // The owner's own pending effect, settled once by the main thread: a screen's copy has none.
+            provisional_selection: _,
             cur_sub_sid,
             selection_known,
             carried_selection,
+            held_pick,
+            version_on_trial,
             cur_sub_sidecar,
             cur_sub_client_drawable,
             cur_sub_ordinal,
@@ -687,6 +2286,8 @@ impl PlaybackSession {
             machine_sid,
             pq_id,
             pq_item_id,
+            pq_version,
+            pending_queue,
             src_vcodec,
             src_acodec,
             src_fps,
@@ -697,7 +2298,9 @@ impl PlaybackSession {
             stream_dv_decision,
             src_dovi,
             src_dv_decision,
+            rpu_dv,
             stream_immersive,
+            codec_probe_retried,
             title,
             ctxline,
             up_next,
@@ -705,25 +2308,49 @@ impl PlaybackSession {
             queue: _,
             preview: _,
             resolved_as_preview,
+            carried_link,
+            container_names,
         } = self;
         PlaybackSession {
+            attempt_view: *attempt_view,
+            readout: readout.clone(),
+            uri_recovery_pending: *uri_recovery_pending,
+            backend_policy: None,
+            planned_feed_offer: *planned_feed_offer,
+            planned_feed_purpose: CandidatePurpose::NewCandidate,
+            admitted_feed_offer: None,
+            requested_rate_permille: *requested_rate_permille,
+            attempt_origin: *attempt_origin,
+            metric_request: None,
+            pending_metric_lifecycle: Vec::new(),
+            pick_spend_on_start: None,
+            confirmed_pick_spends: Vec::new(),
+            reconfigure_pause_goal: *reconfigure_pause_goal,
+            backends: *backends,
+            uri_preflight_port: None,
+            side_link_port: None,
             direct_play_mode: *direct_play_mode,
             jail_load_blocked: *jail_load_blocked,
             native_start_refused: *native_start_refused,
             engine_failure: *engine_failure,
+            failure: None,
             finished: *finished,
             repair_status: *repair_status,
             request: request.clone(),
             requested_resume_ns: *requested_resume_ns,
             url: url.clone(),
             tsession: tsession.clone(),
+            cur_live: cur_live.clone(),
+            live_info: live_info.clone(),
             play_verdict: play_verdict.clone(),
+            pms_decline: *pms_decline,
             resolve_failed: *resolve_failed,
             cur_contract: *cur_contract,
             recovery: recovery.clone(),
             cur_enhancement: *cur_enhancement,
             cur_src: *cur_src,
             cur_transport_kbps: *cur_transport_kbps,
+            cur_side_link_kbps: *cur_side_link_kbps,
             cur_source_decodable: *cur_source_decodable,
             cur_auto_original_watched: *cur_auto_original_watched,
             auto_original: auto_original.clone(),
@@ -737,9 +2364,14 @@ impl PlaybackSession {
             cur_media_index: *cur_media_index,
             cur_sid: *cur_sid,
             cur_audio: cur_audio.clone(),
+            source_selection: *source_selection,
+            server_selection: *server_selection,
+            provisional_selection: None,
             cur_sub_sid: *cur_sub_sid,
             selection_known: *selection_known,
             carried_selection: *carried_selection,
+            held_pick: held_pick.clone(),
+            version_on_trial: version_on_trial.clone(),
             cur_sub_sidecar: *cur_sub_sidecar,
             cur_sub_client_drawable: *cur_sub_client_drawable,
             cur_sub_ordinal: *cur_sub_ordinal,
@@ -757,6 +2389,8 @@ impl PlaybackSession {
             machine_sid: *machine_sid,
             pq_id: pq_id.clone(),
             pq_item_id: pq_item_id.clone(),
+            pq_version: *pq_version,
+            pending_queue: pending_queue.clone(),
             src_vcodec: src_vcodec.clone(),
             src_acodec: src_acodec.clone(),
             src_fps: *src_fps,
@@ -767,7 +2401,9 @@ impl PlaybackSession {
             stream_dv_decision: *stream_dv_decision,
             src_dovi: *src_dovi,
             src_dv_decision: *src_dv_decision,
+            rpu_dv: *rpu_dv,
             stream_immersive: *stream_immersive,
+            codec_probe_retried: *codec_probe_retried,
             title: *title,
             ctxline: *ctxline,
             up_next: up_next.clone(),
@@ -776,6 +2412,8 @@ impl PlaybackSession {
             // A screen copy is not the live preview. The loop reads the real session.
             preview: false,
             resolved_as_preview: *resolved_as_preview,
+            carried_link: *carried_link,
+            container_names: container_names.clone(),
         }
     }
 }
@@ -790,15 +2428,16 @@ impl PlaybackSession {
     /// The capability value the current attempt plans and profiles from (the
     /// [`recovery`](Self::recovery) machine's [`attempt`](crate::player::recovery::OpenRecovery::attempt)).
     /// A cheap `Arc` clone, so a worker or a flight can own it.
-    fn attempt_caps(&self) -> std::sync::Arc<plx_platform::devcaps::Caps> {
-        self.recovery.as_ref().map_or_else(plx_platform::devcaps::assumed_shared, |r| r.attempt())
+    fn attempt_caps(&self) -> std::sync::Arc<plx_os::devcaps::Caps> {
+        self.recovery.as_ref().map_or_else(plx_os::devcaps::assumed_shared, |r| r.attempt())
     }
 
     /// Begin an attempt on `caps`: the value the app's play start derived (`devcaps::start_caps`),
     /// handed to [`request_play_with_queue`] (the one caller in production). The request's ladder
     /// starts from it; the previous request's, and whatever it had narrowed, is dropped.
-    pub(super) fn begin_attempt(&mut self, caps: std::sync::Arc<plx_platform::devcaps::Caps>) {
+    pub(super) fn begin_attempt(&mut self, caps: std::sync::Arc<plx_os::devcaps::Caps>) {
         self.recovery = Some(crate::player::recovery::OpenRecovery::new(caps));
+        self.reset_backend_offers();
     }
 
     /// The request's failed-open ladder, for the pump to step. A session that has not begun an
@@ -806,13 +2445,43 @@ impl PlaybackSession {
     /// refusal narrows what it would have planned from.
     pub(crate) fn open_recovery(&mut self) -> &mut crate::player::recovery::OpenRecovery {
         self.recovery
-            .get_or_insert_with(|| crate::player::recovery::OpenRecovery::new(plx_platform::devcaps::assumed_shared()))
+            .get_or_insert_with(|| crate::player::recovery::OpenRecovery::new(plx_os::devcaps::assumed_shared()))
     }
 
     /// **The frame tick, written once per iteration by [`crate::player::machine::Player::set_now`]
     /// and by nothing else** (spec §4.1). See the [`now_ms`](Self::now_ms) field.
     pub fn set_now(&mut self, now_ms: u32) {
         self.now_ms = now_ms;
+    }
+
+    /// **The player adapter's delivery of the HLS worker's carried estimate** (I8): `Some((readout,
+    /// unobserved_ms))` is the last estimate and the wall time since it was observed, `None` that
+    /// there is none (a new playback, or a stop). It is stamped on this session's frame tick so
+    /// [`auto_prior`] can age it later; the adapter calls it every pump tick and when an engine
+    /// tears down, which keeps the value as fresh as the registry it was read from.
+    /// The stamp of the container names this session holds ([`ingest_container_names`](Self::ingest_container_names)).
+    pub fn container_names_stamp(&self) -> u32 {
+        self.container_names.stamp
+    }
+
+    /// **The player adapter's delivery of the demuxer's container track names**, with the publication
+    /// stamp they were read at. Replaces what was held, so a cleared publication clears them too.
+    pub fn ingest_container_names(&mut self, stamp: u32, names: plx_playback_contract::tracks::TrackNames) {
+        self.container_names = ContainerNames { stamp, names: Some(std::sync::Arc::new(names)) };
+    }
+
+    /// The container's track names as last delivered; empty before the demuxer has opened a part.
+    pub(super) fn container_names(&self) -> &plx_playback_contract::tracks::TrackNames {
+        static NO_NAMES: plx_playback_contract::tracks::TrackNames = plx_playback_contract::tracks::TrackNames::new();
+        self.container_names.names.as_deref().unwrap_or(&NO_NAMES)
+    }
+
+    pub fn observe_link_seed(&mut self, seed: Option<plx_playback_contract::adaptive::CarriedSeed>) {
+        let now_ms = self.now_ms;
+        self.carried_link = seed.map(|(readout, unobserved_ms)| CarriedLink {
+            readout,
+            observed_at_ms: now_ms.wrapping_sub(u32::try_from(unobserved_ms).unwrap_or(u32::MAX)),
+        });
     }
 }
 
@@ -856,10 +2525,23 @@ pub fn url(ps: &PlaybackSession) -> String {
 pub fn has_url(ps: &PlaybackSession) -> bool {
     !ps.url.is_empty()
 }
+/// **Is this a parked URI original, which a foreground restore must re-resolve?** A URI original plan installs no
+/// stream URL (`Plan::uri_source_ready`: the source travels in the qualified offer, which the driver consumed and a
+/// Stop(Suspend) closed), so `player::begin_resume` has no route to reopen. It does hold the request, the source
+/// selection and the item, which is everything a re-resolve at the saved position needs ([`retry_current_play`]).
+/// A Feed play always has its URL, so it never reads as owed.
+pub fn uri_restore_owed(ps: &PlaybackSession) -> bool {
+    ps.url.is_empty() && ps.source_selection.is_some() && ps.request.is_some() && !ps.preview
+}
 /// Whole-file transport requirement captured by the playback resolve. Diagnostics uses it for
 /// manual Original, where no adaptive controller exists to publish `dg_abr_kbps`.
 pub fn transport_kbps(ps: &PlaybackSession) -> i64 {
     ps.cur_transport_kbps
+}
+/// The link this playback's Part was measured over (kbps), or `None` where nobody measured it. The
+/// side reader's admission and the diagnostics read it; `None` is not "slow", it is "unmeasured".
+pub fn side_link_kbps(ps: &PlaybackSession) -> Option<i64> {
+    ps.cur_side_link_kbps
 }
 pub fn set_url(ps: &mut PlaybackSession, s: &str) {
     ps.url = s.to_owned()
@@ -867,6 +2549,44 @@ pub fn set_url(ps: &mut PlaybackSession, s: &str) {
 pub fn clear_url(ps: &mut PlaybackSession) {
     ps.url.clear()
 }
+/// Which stop is retiring the playback: the end of the player VISIT, or a REPLACEMENT inside the same
+/// one (a retry, a queue handoff). The teardown path carries it so that the stop itself decides what it
+/// ends, never a caller that clears and then restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopKind {
+    /// Back, Home, exit, an end of the queue: the visit is over, so is everything it held.
+    Visit,
+    /// `stop_for_replacement`: the old server resources end, but the descriptor (`request`) and the
+    /// failure screen's [`PlaybackSession::held_pick`] are what the replacement plays, so this stop
+    /// never clears them.
+    Replacement,
+}
+
+/// A full stop retires the logical playback after capturing its final report. A late timeline
+/// reply can still name that old playback, but can no longer match the foreground session.
+///
+/// **`request` and `held_pick` have ONE writer across a stop**: a [`StopKind::Visit`] clears both (the
+/// player visit is over, so is the failure screen's pick); a [`StopKind::Replacement`] touches neither,
+/// because the retry it serves plays the viewer's pick under the same request. A queue handoff ends the
+/// visit through its own fresh request ([`begin_track_selection`] with no retry).
+pub(crate) fn retire_stopped_playback(ps: &mut PlaybackSession, kind: StopKind) {
+    clear_url(ps);
+    ps.sess.clear();
+    // an abandoned playback never spends: nothing will start under the plan that held the pick
+    ps.pick_spend_on_start = None;
+    if kind == StopKind::Visit {
+        ps.request = None;
+        ps.held_pick = None;
+        // the visit is over: nothing is left to prove, undo or write again of its start's selection PUT (a
+        // replacement keeps it, for the retry it serves)
+        ps.provisional_selection = None;
+        ps.version_on_trial = None;
+    }
+    if ps.engine_failure == Some(crate::player::RuntimeFailure::ServerStopped) {
+        ps.engine_failure = None;
+    }
+}
+
 pub fn transcode_session(ps: &PlaybackSession) -> String {
     ps.tsession.clone()
 }
@@ -1219,12 +2939,33 @@ fn commit_in_place_route_projection(ps: &PlaybackSession, quality_contract: bool
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TimelineProjection {
     sid: ServerId,
+    /// A Live TV playback reports under its session instead of `rating_key`.
+    live: Option<plx_plex::plex::livetv::LiveSession>,
     rating_key: String,
     logical_session: String,
     play_queue_id: String,
     play_queue_item_id: String,
     audio_stream_id: i64,
     subtitle_stream_id: i64,
+}
+
+/// **The session id a playback last sent a periodic report under**, with the item and server it
+/// reported for. PMS keeps a dashboard row for every id that ever reported `playing`, whatever the
+/// encoder stop and `/status/sessions/close` did, so when the reporting identity moves (an ABR
+/// commit, a seek's retranscode, an Original-to-HLS fallback, a rollback's rebase) the id it left
+/// must be told `stopped` ([`retired_report_session`]; issue #1236).
+///
+/// It lives BESIDE [`TimelineProjection`] in [`PlayerControl`], not in it, because the projection
+/// does not outlive the moments that matter: a stop, a failed start, a failed Original trial and a
+/// failed Engine all clear it, and each of them is followed by a reporter or a final `stopped`
+/// that has to name the id the playback had been reporting. The `(sid, rating_key)` key ties it to
+/// one playback: another item's entry is ignored, and the stop worker takes it
+/// ([`ScrobbleWork::run`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReportedTimeline {
+    sid: ServerId,
+    rating_key: String,
+    session: String,
 }
 
 /// One reporter's authority to sample the playback which spawned it.
@@ -1239,15 +2980,87 @@ pub struct TimelineLease {
 #[derive(Clone)]
 struct TimelineSnapshot {
     sid: ServerId,
+    live: Option<plx_plex::plex::livetv::LiveSession>,
     rating_key: String,
     state: plx_plex::plex::TimelineState,
     time_ms: i64,
     duration_ms: i64,
     session: String,
+    playback: String,
     play_queue_id: String,
     play_queue_item_id: String,
     audio_stream_id: i64,
     subtitle_stream_id: i64,
+    /// [`PlayerControl::reported_session_of`] as the sample saw it.
+    reported_session: Option<String>,
+}
+
+impl TimelineSnapshot {
+    /// This sample as one wire report under `session`: the sampled item, PlayQueue and tracks,
+    /// whichever id and state the caller sends them as.
+    fn wire<'a>(
+        &'a self,
+        session: &'a str,
+        state: plx_plex::plex::TimelineState,
+        continuing: bool,
+    ) -> plx_plex::plex::TimelineReport<'a> {
+        plx_plex::plex::TimelineReport {
+            rating_key: &self.rating_key,
+            state,
+            time_ms: self.time_ms,
+            duration_ms: self.duration_ms,
+            session,
+            play_queue_id: &self.play_queue_id,
+            play_queue_item_id: &self.play_queue_item_id,
+            audio_stream_id: self.audio_stream_id,
+            subtitle_stream_id: self.subtitle_stream_id,
+            continuing,
+        }
+    }
+}
+
+/// **The track memory a viewer's pick owes, held until the server has agreed to it.** A pick that rides
+/// a server rebuild (an audio pick that needs a conversion, a subtitle burn) is written to the show's
+/// memory only once the claim that carries it is accepted ([`settle_claim_memos`]): written at commit,
+/// a refused pick stayed remembered and the next start of the show planned from it (#1522). One
+/// memo per half, the newest wins: a rebuild applies the whole projection, so two picks of one half
+/// before it are one pick.
+///
+/// It lives beside [`PlayerControl::pending_user`] exactly as `displaced_pick` does: taken with the
+/// intent at the claim ([`PlayerControl::claimed_user`] keeps it under the claim's serial), written
+/// when the claim lands accepted, dropped when it is refused or cancelled, handed back with the
+/// intent when a teardown drops the flight, merged when picks coalesce, and cleared wherever
+/// `pending_user` is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PickMemos {
+    audio: Option<plx_plex::plex::session::prefs::AudioMemo>,
+    subtitle: Option<plx_plex::plex::session::prefs::SubtitleMemo>,
+}
+
+impl PickMemos {
+    const NONE: Self = Self { audio: None, subtitle: None };
+
+    pub(super) fn audio(memo: Option<plx_plex::plex::session::prefs::AudioMemo>) -> Self {
+        Self { audio: memo, subtitle: None }
+    }
+
+    pub(super) fn subtitle(memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> Self {
+        Self { audio: None, subtitle: memo }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.audio.is_none() && self.subtitle.is_none()
+    }
+
+    /// Fold `newer` over `self`: each half the newer one names replaces the older's.
+    fn merge(&mut self, newer: PickMemos) {
+        if newer.audio.is_some() {
+            self.audio = newer.audio;
+        }
+        if newer.subtitle.is_some() {
+            self.subtitle = newer.subtitle;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1327,11 +3140,14 @@ pub(super) struct PlayerControl {
     /// suspend drops ([`begin_engine_teardown`]) still owes the viewer's pick, so the teardown puts
     /// the intent back in `pending_user` for the foreground restore's Engine to claim. Only read
     /// under a matching `Applying(serial)`; a settled claim's record is dead weight, never consulted.
-    claimed_user: Option<(u64, UserRouteIntent, bool)>,
+    claimed_user: Option<(u64, UserRouteIntent, bool, PickMemos)>,
     /// Issue #266: the pending user intent stands in for a track pick's reload (see
     /// [`reconcile_enhancement`]). Lives and dies with `pending_user`: cleared at every site that
     /// clears it, taken with it at claim, so it can never outlive the pick it describes.
     displaced_pick: bool,
+    /// The track memory the pending user intent's picks owe ([`PickMemos`]). Lives and dies with
+    /// `pending_user`, like `displaced_pick`.
+    pending_memos: PickMemos,
     pending_auto: Option<AutomaticRouteIntent>,
     /// Latest requested playhead which has not yet crossed a real media discontinuity.
     pending_seek_ns: Option<i64>,
@@ -1382,6 +3198,9 @@ pub(super) struct PlayerControl {
     start_deferred: Option<(u64, DeferredOriginalEffects)>,
     pending_original: Option<PendingOriginal>,
     timeline: Option<TimelineProjection>,
+    /// The session id the current playback's periodic reports last went out under; survives
+    /// every `timeline = None`. See [`ReportedTimeline`].
+    reported_timeline: Option<ReportedTimeline>,
     /// **The HLS encoder an automatic Original recovery was refused on** — the reducer's own
     /// record of a [`RouteApplyResult::Rejected`] settlement of an automatic `HlsToOriginal`
     /// action ([`finish_route_action`]), or of an Original trial PMS admitted whose Load then
@@ -1396,9 +3215,24 @@ pub(super) struct PlayerControl {
     /// simply stops matching. No wall-clock dwell: none exists anywhere in Auto's source gate.
     /// Cleared by a new playback request.
     original_refused_on: Option<String>,
+    /// The encoder whose remux transport failure already asked for the server burn. One rebuild
+    /// per encoder: a rejected burn rolls the refusal back, and the flag that killed the stream
+    /// stays up, so without this the next frame would ask again. Cleared by a new playback request.
+    burn_asked_for: Option<String>,
+    /// The encoder a failed range reopen already stopped. The flag stays up for that encoder, and
+    /// each frame must not start another stop worker. Cleared by a new playback request.
+    reopen_stopped: Option<String>,
 }
 
 impl PlayerControl {
+    /// The id item `rating_key` of server `sid` last reported under, if it has.
+    fn reported_session_of(&self, sid: ServerId, rating_key: &str) -> Option<String> {
+        self.reported_timeline
+            .as_ref()
+            .filter(|r| r.sid == sid && r.rating_key == rating_key)
+            .map(|r| r.session.clone())
+    }
+
     /// Forget the flight a worker was running, of whichever kind.
     fn clear_flight(&mut self) {
         self.flight = None;
@@ -1430,6 +3264,7 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     pending_user: None,
     claimed_user: None,
     displaced_pick: false,
+    pending_memos: PickMemos::NONE,
     pending_auto: None,
     pending_seek_ns: None,
     phase: ControlPhase::Stable,
@@ -1445,7 +3280,10 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     start_deferred: None,
     pending_original: None,
     timeline: None,
+    reported_timeline: None,
     original_refused_on: None,
+    burn_asked_for: None,
+    reopen_stopped: None,
 });
 
 fn advance_route(active: &mut ActiveEncoderState) {
@@ -1578,7 +3416,7 @@ fn merge_user_route_intent(
 /// resolve runs, but none of its asynchronous ABR evidence may mutate the route after this point.
 /// A matching landing is the successful exit from `Resolving`; cancellation or spawn failure
 /// restores the captured Idle/Stable/Failed fallback.
-fn begin_playback_request() -> bool {
+fn begin_playback_request() -> Option<u64> {
     // A fresh request always starts a new item/session. Any retranscode-claim landing still in
     // the mailbox belongs to whatever was playing before and must never reach this one — see
     // `discard_retranscode_claim_slot`'s doc for the corruption this prevents.
@@ -1621,20 +3459,23 @@ fn begin_playback_request() -> bool {
         | ControlPhase::StagingUser(_)
         | ControlPhase::Applying(_)
         | ControlPhase::Completing(_)
-        | ControlPhase::OriginalTrial(_) => return false,
+        | ControlPhase::OriginalTrial(_) => return None,
     };
     control.desired_revision = next_generation(control.desired_revision);
     control.desired_quality = quality();
     control.pending_user = None;
     control.displaced_pick = false;
+    control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.original_refused_on = None;
+    control.burn_asked_for = None;
+    control.reopen_stopped = None;
     if let Some(fallback) = fallback {
         control.resolve_fallback = Some(fallback);
     }
     control.phase = ControlPhase::Resolving;
-    true
+    Some(control.desired_revision)
 }
 
 /// Publish the PMS half of a resolve. A refused plan has no Engine and therefore lands in `Idle`;
@@ -1846,6 +3687,57 @@ pub fn cancel_user_route_intent(intent: UserRouteIntent) {
     if control.pending_user == Some(intent) {
         control.pending_user = None;
         control.displaced_pick = false;
+        control.pending_memos = PickMemos::NONE;
+    }
+}
+
+/// Hand the memos of a pick that rides a rebuild to the pending intent ([`PickMemos`]). Called right
+/// after the commit queued the intent, on the same thread, so no claim can take the intent first.
+pub(super) fn queue_pick_memos(memos: PickMemos) {
+    if memos.is_empty() {
+        return;
+    }
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    control.pending_memos.merge(memos);
+}
+
+/// A pick applied at once (natively, or in place) writes its memo at the commit and is the newest word
+/// for its half: an older rebuild's memo for the same half, queued or carried by the claim in flight,
+/// must not overwrite it when that claim lands accepted (the base remembered the newest pick).
+pub(super) fn supersede_pick_memos(audio: bool, subtitle: bool) {
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if audio {
+        control.pending_memos.audio = None;
+    }
+    if subtitle {
+        control.pending_memos.subtitle = None;
+    }
+    if let Some((.., memos)) = control.claimed_user.as_mut() {
+        if audio {
+            memos.audio = None;
+        }
+        if subtitle {
+            memos.subtitle = None;
+        }
+    }
+}
+
+/// Settle the memos the claim `serial` carried: write them when the server agreed (the claim is
+/// accepted, [`finish_route_action`]'s `Prepared`, or an Original trial it started), drop them when it
+/// did not. Nothing for another claim's serial.
+pub(super) fn settle_claim_memos(ps: &PlaybackSession, serial: u64, accepted: bool) {
+    let memos = {
+        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        match control.claimed_user.take() {
+            Some((claimed, _, _, memos)) if claimed == serial => memos,
+            other => {
+                control.claimed_user = other;
+                return;
+            }
+        }
+    };
+    if accepted {
+        memory::write_pick_memos(ps, memos);
     }
 }
 
@@ -1857,8 +3749,10 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
         return None;
     }
     let mut displaced_pick = false;
+    let mut memos = PickMemos::NONE;
     let intent = if let Some(user) = control.pending_user.take() {
         displaced_pick = std::mem::take(&mut control.displaced_pick);
+        memos = std::mem::take(&mut control.pending_memos);
         RouteIntent::User(user)
     } else {
         let automatic = control.pending_auto.take()?;
@@ -1872,7 +3766,7 @@ pub fn claim_route_action() -> Option<ClaimedRouteAction> {
     let ticket = worker_ticket_of(&control);
     control.phase = ControlPhase::Applying(serial);
     control.claimed_user = match intent {
-        RouteIntent::User(user) => Some((serial, user, displaced_pick)),
+        RouteIntent::User(user) => Some((serial, user, displaced_pick, memos)),
         RouteIntent::Automatic(_) => None,
     };
     Some(ClaimedRouteAction {
@@ -1922,6 +3816,9 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
         // user desire would immediately revoke the worker which the automatic action created.
         control.applied_projection = Some(projection);
         control.phase = ControlPhase::Prepared(action.serial);
+        drop(control);
+        // The server agreed: the picks this claim carried are now the show's memory.
+        settle_claim_memos(ps, action.serial, true);
         return true;
     }
     // A refused automatic Original recovery is remembered against the HLS encoder it was asked
@@ -1938,6 +3835,9 @@ pub fn finish_route_action(ps: &mut PlaybackSession, action: &ClaimedRouteAction
     if let Some(applied) = restore {
         install_route_projection(ps, &applied);
     }
+    // Refused or cancelled: the picks this claim carried are not the viewer's choice any more than
+    // the route is, and nothing of them was written.
+    settle_claim_memos(ps, action.serial, false);
     let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     if control.phase == ControlPhase::Applying(action.serial) {
         control.phase = ControlPhase::Stable;
@@ -2127,6 +4027,9 @@ pub fn abort_route_start(ticket: RouteStartTransaction, result: RouteStartResult
 /// a live route. An Original failure remains `OriginalTrialPhase::Failed` with the retained HLS
 /// rollback projection until the explicit rollback edge.
 pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, result: RouteStartResult) -> bool {
+    // The ordinary transaction's `Started` is the ONE edge that confirms a viewer's playback started,
+    // whichever backend settled it (an Original trial's `Started` is a mid-playback handoff, not a start).
+    let mut confirmed_start = false;
     let deferred = {
         let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
         let ordinary = control.phase == ControlPhase::Starting(ticket.serial, ticket.attempt);
@@ -2141,6 +4044,7 @@ pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, r
         control.last_start_result = Some((ticket, result));
         match (ordinary, result) {
             (true, RouteStartResult::Started) => {
+                confirmed_start = true;
                 let effects = control
                     .start_deferred
                     .take()
@@ -2174,6 +4078,9 @@ pub fn settle_route_start(ps: &mut PlaybackSession, ticket: RouteStartAttempt, r
             }
         }
     };
+    if confirmed_start {
+        ps.confirm_pick_spend();
+    }
     if let Some(effects) = deferred {
         apply_deferred_original_effects(ps, effects);
         let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
@@ -2370,7 +4277,7 @@ pub fn fail_current_engine() {
     drop(control);
     if flight_ended {
         // The claim's presentation hold (`player::claim_hold`) has nothing left to give back to.
-        crate::player::claim_hold::clear();
+        crate::player::route_fx::clear_claim_hold();
     }
 }
 
@@ -2399,6 +4306,7 @@ pub fn begin_engine_teardown(for_reload: bool) {
         control.desired_revision = next_generation(control.desired_revision);
         control.pending_user = None;
         control.displaced_pick = false;
+        control.pending_memos = PickMemos::NONE;
         control.pending_seek_ns = None;
         control.phase = ControlPhase::Stopping;
         control.clear_flight();
@@ -2423,13 +4331,17 @@ pub fn begin_engine_teardown(for_reload: bool) {
             ControlPhase::Applying(serial) if control.flight == Some(serial) => {
                 control.clear_flight();
                 dropped_claim_flight = true;
-                if let Some((claimed, intent, displaced)) = control.claimed_user.take() {
+                if let Some((claimed, intent, displaced, memos)) = control.claimed_user.take() {
                     if claimed == serial {
                         control.pending_user = Some(match control.pending_user.take() {
                             Some(newer) => merge_user_route_intent(Some(intent), newer, false),
                             None => intent,
                         });
                         control.displaced_pick |= displaced;
+                        // The claim's memos are the older picks; any newer ones queued meanwhile win.
+                        let mut handed_back = memos;
+                        handed_back.merge(std::mem::take(&mut control.pending_memos));
+                        control.pending_memos = handed_back;
                     }
                 }
                 ControlPhase::Stable
@@ -2464,7 +4376,7 @@ pub fn begin_engine_teardown(for_reload: bool) {
     drop(control);
     if dropped_start_flight || dropped_claim_flight {
         discard_retranscode_claim_slot();
-        crate::player::claim_hold::clear();
+        crate::player::route_fx::clear_claim_hold();
     }
 }
 
@@ -2480,7 +4392,7 @@ pub fn control_phase_label() -> String {
 /// claim's flight holds `Applying`; a seek's holds `Preparing` AND names itself in `flight` (a
 /// `Preparing` an inline caller opened is a preparation one frame completes, not a flight). The
 /// pump's own seek branches (the stuck in-place retry/reload and the plain pending-seek reducer)
-/// must skip while this holds and leave `TX.seek_to_ns` exactly where it is: neither branch checks
+/// must skip while this holds and leave the readout's pending seek exactly where it is: neither branch checks
 /// `ControlPhase`, and either one planning a rebuild or calling `commit_user_seek` against an
 /// action it does not own corrupts or silently rejects that very flight (see the pump's own doc on
 /// the call sites that consult this).
@@ -2647,6 +4559,7 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     control.pending_user = None;
     control.claimed_user = None;
     control.displaced_pick = false;
+    control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.phase = ControlPhase::Stable;
@@ -2657,7 +4570,10 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     control.start_deferred = None;
     control.pending_original = None;
     control.timeline = None;
+    control.reported_timeline = None;
     control.original_refused_on = None;
+    control.burn_asked_for = None;
+    control.reopen_stopped = None;
 }
 
 /// **Candidate encoder names are allocated HERE, process-globally, and that is the whole point.**
@@ -2831,11 +4747,31 @@ fn finish_encoder_cleanup_check(
     }
 }
 
-fn run_encoder_cleanup_check(check: EncoderCleanupCheck) {
+/// The claim `take_unchecked` made on one cleanup record. If the observation unwinds (panics)
+/// before it publishes, dropping this releases the claim without a verdict,
+/// so `checking` cannot stay set for the process and defer every later ABR trial on that server.
+struct EncoderCleanupClaim {
+    check: Option<EncoderCleanupCheck>,
+}
+
+impl Drop for EncoderCleanupClaim {
+    fn drop(&mut self) {
+        if let Some(check) = self.check.take() {
+            // No observation: keep `stop_needed` / `physical_absent` as they were.
+            ENCODER_CLEANUP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(check, None, None, None);
+        }
+    }
+}
+
+/// `(present, stop_accepted, resource_reconciled)` of one completed cleanup observation.
+type EncoderCleanupObservation = (Option<bool>, Option<bool>, Option<bool>);
+
+fn observe_encoder_cleanup(check: &EncoderCleanupCheck) -> EncoderCleanupObservation {
     let Some(client) = plx_plex::plex::client_for(check.sid) else {
-        let stop_accepted = check.stop_needed.then_some(false);
-        finish_encoder_cleanup_check(check, None, stop_accepted, None);
-        return;
+        return (None, check.stop_needed.then_some(false), None);
     };
     let stop_accepted = (check.stop_needed && !check.physical_absent)
         .then(|| client.transcode_stop(&check.session));
@@ -2850,6 +4786,20 @@ fn run_encoder_cleanup_check(check: EncoderCleanupCheck) {
     } else {
         None
     };
+    (present, stop_accepted, resource_reconciled)
+}
+
+fn run_encoder_cleanup_check(check: EncoderCleanupCheck) {
+    run_encoder_cleanup_check_with(check, observe_encoder_cleanup);
+}
+
+fn run_encoder_cleanup_check_with(
+    check: EncoderCleanupCheck,
+    observe: impl FnOnce(&EncoderCleanupCheck) -> EncoderCleanupObservation,
+) {
+    let mut claim = EncoderCleanupClaim { check: Some(check.clone()) };
+    let (present, stop_accepted, resource_reconciled) = observe(&check);
+    claim.check = None;
     finish_encoder_cleanup_check(check, present, stop_accepted, resource_reconciled);
 }
 
@@ -3174,7 +5124,7 @@ pub struct HlsAbrControl {
     seconds_per_segment: u8,
     /// The attempt's capability value ([`PlaybackSession::attempt_caps`]), captured with the rest: every
     /// replacement encoder this worker primes carries the profile built from it.
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     pub initial_rung: crate::abr::Rung,
     /// Response facts carried with the active physical route across seek/reload. They seed the
     /// worker's response state but never alter the request actuator above.
@@ -3216,7 +5166,7 @@ pub struct PrimedHls {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OriginalProbeResult {
-    Measured(crate::curlio::ThroughputSample),
+    Measured(crate::abr::CapacityObservation),
     /// The request reached no usable body. The client-side HLS route remained selected; PMS-side
     /// cursor continuity is not inferred. The outcome is telemetry, not a zero-capacity sample.
     Failed {
@@ -3392,7 +5342,12 @@ impl HlsAbrControl {
                     Phase::SampleSource,
                     source_probe_sample_outcome(sample),
                 );
-                OriginalProbeResult::Measured(sample)
+                OriginalProbeResult::Measured(crate::abr::CapacityObservation {
+                    kbps: u32::try_from(sample.kbps()).unwrap_or(u32::MAX),
+                    bytes: u64::try_from(sample.bytes).unwrap_or(0),
+                    active_us: u64::try_from(sample.elapsed.as_micros()).unwrap_or(u64::MAX),
+                    completed: sample.target_reached,
+                })
             }
             Err(failure) => {
                 let detail = match &failure {
@@ -3680,11 +5635,93 @@ fn note_visible_switch(ps: &mut PlaybackSession, now_ms: u32) {
 /// Only the DELIVERY estimate crosses. The buffer, the risk history and any pending transaction
 /// describe a position that no longer exists and are reset by the new `Controller`'s construction.
 fn auto_prior(ps: &PlaybackSession) -> Option<crate::abr::CapacityEstimate> {
-    let carried = crate::player::SHARED.abr_seed();
+    let carried = ps.carried_link.map(|link| {
+        age_carried_estimate(link.readout, u64::from(ps.now_ms.wrapping_sub(link.observed_at_ms)))
+    });
     carried.or_else(|| {
         let kbps = ps.auto_prior_kbps;
         (kbps > 0).then(|| crate::abr::CapacityEstimate::from_prior(kbps))
     })
+}
+
+fn age_carried_estimate(
+    readout: plx_playback_contract::adaptive::SeedReadout, elapsed_ms: u64,
+) -> crate::abr::CapacityEstimate {
+    let mut estimate = crate::abr::CapacityEstimate {
+        fast_kbps: readout.fast_kbps, slow_kbps: readout.slow_kbps,
+        uncertainty_pm: readout.uncertainty_pm, samples: readout.samples,
+    };
+    estimate.age_ms(elapsed_ms, &crate::abr::AbrPolicy::measured());
+    estimate
+}
+
+#[test]
+fn the_carried_estimate_is_the_sessions_own_and_ages_on_its_frame_tick() {
+    let readout = plx_playback_contract::adaptive::SeedReadout {
+        slow_kbps: 40_000, fast_kbps: 42_000, uncertainty_pm: 100, samples: 19,
+    };
+    let mut ps = PlaybackSession::IDLE;
+    ps.auto_prior_kbps = 3_000;
+    ps.set_now(10_000);
+    assert_eq!(auto_prior(&ps).map(|e| e.samples), Some(1), "nothing carried: the bootstrap seed");
+    ps.observe_link_seed(Some((readout, 0)));
+    let fresh = auto_prior(&ps).expect("the carried estimate wins over the bootstrap seed");
+    assert_eq!((fresh.slow_kbps, fresh.samples), (40_000, 19));
+    let gap = crate::abr::AbrPolicy::measured().stale_half_life_ms * 2;
+    ps.set_now(10_000 + gap);
+    let aged = auto_prior(&ps).expect("still carried");
+    assert!(aged.uncertainty_pm > fresh.uncertainty_pm, "the frame tick between two reads ages it");
+    ps.observe_link_seed(Some((readout, u64::from(gap))));
+    assert!(auto_prior(&ps).expect("reported late").uncertainty_pm >= aged.uncertainty_pm);
+    ps.observe_link_seed(None);
+    assert_eq!(auto_prior(&ps).map(|e| e.samples), Some(1), "cleared: the bootstrap seed again");
+}
+
+/// The link estimate reaches the route as the readout's event and nothing else: it ages on the
+/// session's frame tick, survives the reset a reload runs, and dies only with the playback.
+#[test]
+fn the_carried_estimate_reaches_the_route_through_the_readout_and_only_a_real_stop_clears_it() {
+    use crate::player::attempt_view::Backend;
+    use crate::player::readout::ReadoutEvent;
+    let _serial = plx_base::testlock::serial();
+    let seed = plx_playback_contract::adaptive::SeedReadout {
+        slow_kbps: 40_000, fast_kbps: 42_000, uncertainty_pm: 100, samples: 19,
+    };
+    let (a, stale) = (RouteStartAttempt::fixture(), RouteStartAttempt::fixture_n(2));
+    let mut ps = PlaybackSession::IDLE;
+    ps.auto_prior_kbps = 3_000;
+    ps.set_now(10_000);
+    ps.begin_attempt_view(a, Backend::Feed);
+    ps.carry_readout_seed();
+    assert_eq!(auto_prior(&ps).map(|e| e.samples), Some(1), "nothing observed: the bootstrap seed");
+    assert!(!ps.ingest_abr(stale, plx_playback_contract::adaptive::AbrReadout::IDLE, Some((seed, 0))),
+        "a late worker of another attempt carries nothing");
+    ps.carry_readout_seed();
+    assert_eq!(auto_prior(&ps).map(|e| e.samples), Some(1));
+    assert!(ps.ingest_abr(a, plx_playback_contract::adaptive::AbrReadout::IDLE, Some((seed, 0))));
+    ps.carry_readout_seed();
+    let fresh = auto_prior(&ps).expect("the observed estimate wins over the bootstrap seed");
+    assert_eq!((fresh.slow_kbps, fresh.samples), (40_000, 19));
+    let gap = crate::abr::AbrPolicy::measured().stale_half_life_ms * 2;
+    ps.set_now(10_000 + gap);
+    ps.carry_readout_seed();
+    assert!(auto_prior(&ps).expect("still carried").uncertainty_pm > fresh.uncertainty_pm,
+        "re-observing it every pump does not reset its age");
+    ps.step_readout(ReadoutEvent::SessionReset);
+    ps.carry_readout_seed();
+    assert!(auto_prior(&ps).is_some_and(|e| e.samples == 19), "a reload is the same item on the same link");
+    ps.step_readout(ReadoutEvent::AbrSeed(None));
+    ps.carry_readout_seed();
+    assert_eq!(auto_prior(&ps).map(|e| e.samples), Some(1), "a real stop: the bootstrap seed again");
+}
+
+#[test]
+fn carried_link_estimate_ages_across_unobserved_reload_gap() {
+    let readout = plx_playback_contract::adaptive::SeedReadout {
+        slow_kbps: 40_000, fast_kbps: 42_000, uncertainty_pm: 100, samples: 19,
+    };
+    let elapsed = u64::from(crate::abr::AbrPolicy::measured().stale_half_life_ms) * 2;
+    assert!(age_carried_estimate(readout, elapsed).uncertainty_pm > readout.uncertainty_pm);
 }
 
 /// Does this playback's source carry something a transcode cannot give back? Dolby Vision and
@@ -3704,6 +5741,10 @@ fn auto_original_features(ps: &PlaybackSession) -> crate::abr::SourceFeatures {
 /// Main-thread capture immediately before spawning the HLS demux worker.
 pub fn hls_abr_control(ps: &PlaybackSession) -> Option<(HlsAbrControl, WorkerTicket)> {
     if forced_direct_play(ps) { return None; }
+    // A Live TV channel has no rating key, so each rung candidate's decision asks PMS for
+    // `/library/metadata/` with nothing after it: refused (400), then stopped, every ~1.8 s. Rung
+    // switching on a live conversion is a later iteration; until then it keeps the rung it opened on.
+    if is_live(ps) { return None; }
     let seconds_per_segment = match cur_delivery(ps) {
         plx_plex::plex::TranscodeDelivery::FixedHls {
             seconds_per_segment,
@@ -3847,7 +5888,7 @@ pub fn auto_original_watch(ps: &PlaybackSession) -> Option<AutoOriginalWatch> {
 /// off only where the transition itself is what is being graded, and give that case a
 /// `network_profile` that starves for real. Removing the candidate is load-bearing: otherwise a
 /// loopback source probe can escape to Original before a request-indexed HLS cliff occurs.
-/// [`crate::player::playurl::PlayUrl::auto_start_hls`] has the history — the alternative was declaring a
+/// `plx_playback_contract::playurl::PlayUrl::auto_start_hls` has the history — the alternative was declaring a
 /// source rate no link could carry and relying on a starvation horizon that did not check whether
 /// the reserve was draining.
 pub fn arm_auto_fixture(
@@ -3870,7 +5911,7 @@ pub fn arm_auto_fixture(
         // `tests/serve_fixtures.py` served no 22000 rung, so such a candidate would 404 and read
         // on the television as a rejected encoder — a fixture gap standing in for a policy, and
         // the thing that kept the plan's I9 blocked. The server answers 22000 now, so the caller
-        // declares it (`player::playurl::PlayUrl::source_raster`) and the default is still 1080p.
+        // declares it (`plx_playback_contract::playurl::PlayUrl::source_raster`) and the default is still 1080p.
         s.cur_src = (
             i64::from(source_kbps),
             i64::from(source_raster.0),
@@ -3911,7 +5952,7 @@ pub fn arm_auto_fixture(
         return None;
     }
     // Install exactly the state `fallback_auto_to_hls` leaves behind, at the bootstrap rung, and
-    // hand the caller the playlist to open. See `player::playurl::PlayUrl::auto_start_hls` for why this exists
+    // hand the caller the playlist to open. See `plx_playback_contract::playurl::PlayUrl::auto_start_hls` for why this exists
     // at all: the alternative was declaring a source rate no link could carry and relying on the
     // starvation horizon to fire on a reserve that was visibly FILLING.
     let rung = crate::abr::Rung::P480;
@@ -3974,7 +6015,7 @@ pub fn fallback_auto_to_hls_for(
     offset_secs: i64,
 ) -> Option<String> {
     let plan = plan_auto_hls(ps, expected, measured_kbps, offset_secs)?;
-    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan);
+    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default());
     let installed = install_auto_hls_outcome(ps, plan, outcome)?;
     installed.retire_replaced();
     Some(installed.url())
@@ -4137,6 +6178,79 @@ pub fn dispatch_unopened_auto_hls(ps: &mut PlaybackSession, offset_secs: i64) ->
 /// The line a refused conversion settles with (never logged as another recovery's).
 pub(super) const REFUSAL_CONVERSION_REJECTED: &str = "the server could not convert the refused stream";
 
+/// The line a refused LIVE conversion settles with: the channel's own playlist failed to decode, and
+/// the conversion of the session it is recording failed as well.
+pub(super) const LIVE_CONVERSION_REJECTED: &str = "the server could not convert the live channel";
+
+/// The Feed recipe a live channel's conversion lands on: a fixed-segment PMS HLS route.
+pub(super) const LIVE_CONVERSION_RECIPE: super::backend_policy::OfferId =
+    super::backend_policy::OfferId::FEED_PMS_HLS;
+
+/// **A Live TV channel's own recovery**: the session the tune is recording, read through the live
+/// universal transcoder (`RecoveryEffect::LiveTranscode`).
+///
+/// It differs from [`dispatch_refusal_conversion`] in exactly three ways, and each is a property of
+/// the source rather than a policy:
+///  1. There is nothing to re-plan from a `/decision`: the tune already opened the session, so the
+///     attempt's caps and the session are the whole input ([`prepare_retranscode_inputs`] with
+///     `live` set).
+///  2. The source is that session ([`plx_plex::plex::TranscodeSource::Live`]) at the live edge, not a
+///     Part at an offset.
+///  3. The session is the server's: this encode neither stops it when a decision is refused nor
+///     retires it when the route lands (`transcode_stop` would end the recording the channel plays
+///     from; the live timeline's `stopped` owns it).
+///
+/// The contract asks for the whole conversion (`no_video_copy`) because the whole point of the rung is
+/// that the channel's own bytes could not be decoded: keeping the video copy would hand the same
+/// undecodable bitstream to the pipeline again.
+///
+/// The landing reloads through Feed (the only backend that reads live HLS today), so the flight is
+/// named by the Feed recipe the start door will be asked for: [`LIVE_CONVERSION_RECIPE`], the same
+/// recipe [`PlaybackSession::installed_feed_recipe`] classifies a fixed-segment PMS route as. It was
+/// named `URI_PMS_HLS`, which no Feed start admits, so the converted channel was refused at the door
+/// ("no qualified feed offer for this resolved route", the maintainer's webOS 4.5 run). A request
+/// that has already spent that recipe (it opened on a live transcode) has nothing new to convert to
+/// and reads out without asking PMS for a decision it could not start.
+pub fn dispatch_live_refusal_conversion(ps: &mut PlaybackSession) -> RecoveryDispatch {
+    if !is_live(ps) || !ps.backends.feed {
+        return RecoveryDispatch::Refused;
+    }
+    if ps.backend_policy.as_ref().is_some_and(|policy|
+        !policy.may_qualify(plx_playback_contract::BackendKind::Feed, LIVE_CONVERSION_RECIPE)) {
+        crate::player::log("open recovery: the live conversion's recipe is already spent");
+        return RecoveryDispatch::Refused;
+    }
+    let expected = worker_ticket();
+    if !is_worker_ticket_current(&expected) {
+        return RecoveryDispatch::Refused;
+    }
+    let contract = plx_plex::plex::EncodeContract {
+        delivery: AUTO_HLS_DELIVERY,
+        no_video_copy: true,
+        ..Default::default()
+    };
+    let Some(inputs) = prepare_retranscode_inputs(ps, &expected, 0) else {
+        return RecoveryDispatch::Refused;
+    };
+    let Some(ticket) = begin_recovery_flight_start() else {
+        return RecoveryDispatch::Refused;
+    };
+    begin_recovery_flight(ticket.serial, 0);
+    if spawn_flight(
+        FlightOwner::Recovery(ticket),
+        0,
+        0,
+        Some(inputs),
+        ClaimWork::EncodeRecovery(contract, LIVE_CONVERSION_RECIPE),
+        RetranscodeFallback::RejectWith(LIVE_CONVERSION_REJECTED),
+    ) {
+        RecoveryDispatch::Flying { serial: ticket.serial }
+    } else {
+        let _ = reject_route_start_preparation(ticket);
+        RecoveryDispatch::Refused
+    }
+}
+
 /// What the refusal-conversion flight asks the server to do with the VIDEO.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoLane {
@@ -4171,6 +6285,7 @@ pub enum VideoLane {
 /// [`RecoveryDispatch::Refused`] / [`RecoveryVerdict::Refused`] leave the failure the pump held back
 /// (a forced direct play, which the viewer asked not to convert, is one).
 pub fn dispatch_refusal_conversion(ps: &mut PlaybackSession, offset_secs: i64, video: VideoLane) -> RecoveryDispatch {
+    if is_live(ps) { return RecoveryDispatch::Refused; }
     let expected = worker_ticket();
     if !rebuild_precheck(ps, &expected) {
         return RecoveryDispatch::Refused;
@@ -4195,7 +6310,11 @@ pub fn dispatch_refusal_conversion(ps: &mut PlaybackSession, offset_secs: i64, v
         offset_ns,
         offset_ns,
         Some(inputs),
-        ClaimWork::Encode(contract),
+        ClaimWork::EncodeRecovery(contract, match video {
+            VideoLane::AsPlanned => super::backend_policy::OfferId::FEED_REFUSAL_AUDIO,
+            VideoLane::Encode => super::backend_policy::OfferId::FEED_REFUSAL_VIDEO,
+            VideoLane::Both => super::backend_policy::OfferId::FEED_REFUSAL_BOTH,
+        }),
         RetranscodeFallback::RejectWith(REFUSAL_CONVERSION_REJECTED),
     ) {
         RecoveryDispatch::Flying { serial: ticket.serial }
@@ -4212,7 +6331,7 @@ pub fn dispatch_refusal_conversion(ps: &mut PlaybackSession, offset_secs: i64, v
 #[cfg(any(test, feature = "test-support"))]
 pub fn fallback_unopened_auto_to_hls(ps: &mut PlaybackSession, offset_secs: i64) -> Option<String> {
     let plan = plan_unopened_auto_hls(ps, offset_secs)?;
-    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan);
+    let outcome = run_auto_hls(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default());
     let installed = install_auto_hls_outcome(ps, plan, outcome)?;
     installed.retire_replaced();
     Some(installed.url())
@@ -4243,6 +6362,16 @@ pub(super) struct AutoHlsPlan {
     visible_switch: bool,
     reason: crate::player::report::DeliveryReason,
     route: AutoHlsRoute,
+}
+
+impl AutoHlsPlan {
+    /// The server its selection PUT goes to and what it held (`None` for the fixture tier, which has no PMS).
+    pub(super) fn selection_context(&self) -> Option<(ServerId, Option<ServerSelection>)> {
+        match &self.route {
+            AutoHlsRoute::Fixture { .. } => None,
+            AutoHlsRoute::Encode { inputs, .. } => Some((inputs.sid, inputs.server_before)),
+        }
+    }
 }
 
 enum AutoHlsRoute {
@@ -4327,8 +6456,13 @@ fn plan_auto_hls_for(
 /// The PMS half of the fallback — everything that blocks on the server and nothing that touches a
 /// `PlaybackSession` or the route, so it runs on a worker (`_off` is the proof: the frame thread
 /// cannot mint one). It sends the selection PUT and registers the replacement encoder with
-/// `/decision`; the COMMIT is [`install_auto_hls_outcome`]'s, on the frame thread.
-pub(super) fn run_auto_hls(off: &plx_base::task::OffFrame, plan: &AutoHlsPlan) -> AutoHlsOutcome {
+/// `/decision`; the COMMIT is [`install_auto_hls_outcome`]'s, on the frame thread. The selection PUT
+/// is recorded in `puts`, so the claim's landing can undo it when the fallback is refused.
+pub(super) fn run_auto_hls(
+    off: &plx_base::task::OffFrame,
+    plan: &AutoHlsPlan,
+    puts: &mut PutTrail,
+) -> AutoHlsOutcome {
     match &plan.route {
         AutoHlsRoute::Fixture { base } => AutoHlsOutcome::Fixture {
             encoder: format!("auto-fixture-{}", plan.rung.kbps()),
@@ -4339,7 +6473,7 @@ pub(super) fn run_auto_hls(off: &plx_base::task::OffFrame, plan: &AutoHlsPlan) -
             ),
         },
         AutoHlsRoute::Encode { inputs, contract } => {
-            select_streams_for_encode(off, inputs);
+            puts.note(select_streams_for_encode(off, inputs));
             request_retranscode(off, inputs, *contract).map_or(AutoHlsOutcome::Refused, AutoHlsOutcome::Prepared)
         }
     }
@@ -4451,6 +6585,10 @@ pub(super) fn install_auto_hls_outcome(
         installed.apply_to_projection(&mut projection);
         install_route_projection(ps, &projection);
     }
+    // The route now plays the HLS recipe, not the Original's: a later reload, and a failed
+    // Original trial's rollback, must name the recipe the viewer is actually watching.
+    let recipe = ps.installed_feed_recipe();
+    let _ = ps.qualify_transition_feed_offer(recipe);
     if let LandedAutoHls::Encoded(applied) = &installed.landed {
         log_enhancement_outcome(
             Some((ps.stream_vcodec.as_str(), ps.stream_acodec.as_str())),
@@ -4572,7 +6710,7 @@ pub fn recover_auto_to_original_for(
     cause: RecoveryCause,
 ) -> Option<AutoOriginalReload> {
     let plan = plan_original_recovery(ps, expected, offset_secs, cause)?;
-    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan)?;
+    let net = run_original_recovery(&plx_base::task::OffFrame::for_test(), &plan, &mut PutTrail::default())?;
     install_original_recovery(ps, plan, net)
 }
 
@@ -4596,12 +6734,16 @@ pub(super) struct OriginalRecoveryPlan {
     pub(super) client: Option<&'static plx_plex::plex::Client>,
     /// The attempt's capability value ([`PlaybackSession::attempt_caps`]) the replacement remux's profile
     /// and grading are derived from.
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
-    sid: ServerId,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
+    pub(super) sid: ServerId,
     rk: String,
     media_index: usize,
     part_id: i64,
     subtitle_sid: i64,
+    /// What the server held of this Part when the recovery was planned, the same capture a claim's
+    /// [`RetranscodeClaimInputs::server_before`] holds: a recovery claim with no encode to fly with
+    /// carries no inputs, and its candidate PUT can still end refused.
+    pub(super) server_before: Option<ServerSelection>,
     /// The namespace the replacement encoder's session id is minted under.
     namespace: String,
     /// The session id a DIRECT trial's Part reads (the admission probe and the trial URL) and the
@@ -4721,6 +6863,7 @@ fn plan_original_recovery(
         media_index: cur_media_index(ps),
         part_id: cur_part_id(ps),
             subtitle_sid: cur_sub_sid(ps),
+        server_before: ps.server_selection,
         namespace,
         direct_session,
         src_acodec: ps.src_acodec.clone(),
@@ -4764,10 +6907,12 @@ pub(super) struct PreparedOriginalRemux {
 /// The PMS half of an Original recovery — everything that blocks on the server and nothing that
 /// touches a `PlaybackSession`, so it runs on a worker (`_off` is the proof: the frame thread
 /// cannot mint one). The only route state it writes is the remux's `replace_active_encoder_for`
-/// commit, which is gated on `plan.expected`.
+/// commit, which is gated on `plan.expected`. The selection PUTs it sends are recorded in `puts`, so
+/// the claim's landing can undo them when the recovery is refused.
 pub(super) fn run_original_recovery(
     off: &plx_base::task::OffFrame,
     plan: &OriginalRecoveryPlan,
+    puts: &mut PutTrail,
 ) -> Option<OriginalRecoveryNet> {
     // A direct trial is only worth starting on a Part the server will actually serve this
     // identity. One the server refuses is reached as its codec-copy remux instead — the shape the
@@ -4790,7 +6935,7 @@ pub(super) fn run_original_recovery(
     // stopping the old HLS encoder, then puts both exact identities in PendingOriginal; decoded
     // frames retire HLS, while a failed open restores its client-side route snapshot and retires
     // this unproven remux. Only the next HLS response establishes PMS-side cursor continuity.
-    match prepare_original_remux(off, plan, audio, plan.force_burn_for(audio), false)? {
+    match prepare_original_remux(off, plan, audio, plan.force_burn_for(audio), false, puts)? {
         OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
         // The server will not apply the params and the candidate direct-plays: the plain
         // Original IS that direct play, exactly as the resolve's own fallback returns to it —
@@ -4801,7 +6946,7 @@ pub(super) fn run_original_recovery(
             }
             AdmitOrPlainRemux::PlainRemux => {
                 let none = plx_plex::plex::AudioEnhancements::NONE;
-                match prepare_original_remux(off, plan, none, plan.subtitle_burn, true)? {
+                match prepare_original_remux(off, plan, none, plan.subtitle_burn, true, puts)? {
                     OriginalRemux::Prepared(prepared) => Some(OriginalRecoveryNet::Remux(prepared)),
                     OriginalRemux::RefusedToDirect => None,
                 }
@@ -4845,9 +6990,12 @@ pub(super) fn install_original_recovery(
         return None;
     }
     install_original_remux(ps, &plan.candidate, plan.watched, &prepared);
+    let _ = ps.qualify_resolved_feed_offer(
+        super::backend_policy::OfferId::FEED_ORIGINAL_TRIAL_REMUX,
+        CandidatePurpose::NewCandidate);
     rollback.replacement_encoder = prepared.replacement;
     set_pending_original(ps, rollback, automatic);
-    crate::player::clear_original_failure();
+    crate::player::route_fx::clear_original_failure(ps);
     crate::player::log(match plan.cause {
         RecoveryCause::Automatic => "auto: recovered Original remux; HLS encoder held pending frames",
         RecoveryCause::ManualOriginal => {
@@ -5017,6 +7165,14 @@ fn recover_original_direct(
         s.stream_vcodec = candidate.vcodec.clone();
         // A server-default candidate carries no track facts; the file's own default codec
         // (`src_acodec`, the resolve's source argument) is what that direct play decodes.
+        //
+        // When a track IS picked, the demuxer feeds THAT track's bytes (the ordinal just set
+        // below via `set_audio_track`), so the declaration follows the picked track's codec —
+        // which is why releasing an E-AC3 JOC source to a picked AC3 track declares `ac3`, not
+        // the file's `eac3`. The FileFlows kill is the NO-pick case: PMS's track metadata still
+        // lists the default as `eac3` while the file on disk is the AAC remux, so the default
+        // play fed AAC frames under an `eac3` declaration. `fill_direct_plan` (plan.rs) carries
+        // the file's ground truth for that path; here the picked track's codec is the bytes.
         s.stream_acodec = candidate
             .audio
             .as_ref()
@@ -5024,17 +7180,32 @@ fn recover_original_direct(
         s.stream_fps = candidate.fps;
         s.stream_dovi = candidate.dovi;
         s.stream_dv_decision = candidate.dv_decision;
-        s.stream_immersive = candidate.audio.as_ref().is_some_and(|a| a.immersive);
+        // The immersive node raises the pipeline's Atmos mode for the E-AC3 being fed, so it is
+        // valid only when the FED bytes are E-AC3. When a track is picked, that's the picked
+        // track's codec (the `ac3` release above must NOT carry the node even though the FILE is
+        // an E-AC3 JOC source); with no track picked it's the file's default. A non-E-AC3 feed
+        // never carries the `immersive:ATMOS` node, which would wedge the audio ES the same way.
+        s.stream_immersive = candidate
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.immersive)
+            && candidate
+                .audio
+                .as_ref()
+                .map_or_else(|| s.src_acodec.clone(), |a| a.codec.clone())
+                .eq_ignore_ascii_case("eac3");
     } };
-    crate::player::set_audio_track(
+    crate::player::route_fx::set_audio_track(
+        ps,
         candidate.audio.as_ref().map_or(-1, |a| a.ordinal),
     );
     crate::player::request_subtitle(candidate.subtitle_ordinal.unwrap_or(-1));
     set_pending_original(ps, rollback, automatic);
+    let _ = ps.qualify_transition_feed_offer(super::backend_policy::OfferId::FEED_ORIGINAL);
     // This is a new source attempt. A prior probe's typed failure explains the HLS route we
     // are leaving, not the replacement now being opened; a failure of this open republishes
     // its own exact status from the pump.
-    crate::player::clear_original_failure();
+    crate::player::route_fx::clear_original_failure(ps);
     crate::player::log(match cause {
         RecoveryCause::Automatic => {
             "auto: recovered Original direct play; HLS encoder held pending frames"
@@ -5098,6 +7269,10 @@ struct PendingOriginal {
     /// `commit_in_place_route_projection`), so the restore site puts those two fields back the
     /// way it found them.
     previous: AppliedRouteProjection,
+    /// The exact previously admitted Feed recipe. The Original trial replaces `planned_feed_offer`
+    /// before its Load, so the route projection alone cannot distinguish two progressive remuxes
+    /// when rollback restores the earlier one.
+    previous_feed_offer: Option<super::backend_policy::OfferId>,
     /// A manual Original pick can adopt an automatic trial without issuing a second Load. The
     /// first decoded frame then transfers the applied contract to Manual and invalidates the
     /// Auto worker ticket which was captured when the trial started.
@@ -5110,6 +7285,9 @@ struct PendingOriginal {
     /// proven; a terminal failure drops them rather than leaking them into a later trial.
     deferred_quality: Option<Quality>,
     deferred_audio: Option<CarriedAudio>,
+    /// The track memory the deferred pick owes ([`PickMemos`]); replayed with it, never written
+    /// while the pick is only held.
+    deferred_audio_memo: Option<plx_plex::plex::session::prefs::AudioMemo>,
     /// Issue #266: the enhancement preference changed while this trial owned the route. The
     /// reconcile it asked for runs against whichever route the trial settles on — the candidate
     /// or its rollback — never against the unproven half-state in between.
@@ -5120,6 +7298,7 @@ struct PendingOriginal {
 pub struct DeferredOriginalEffects {
     quality: Option<Quality>,
     audio: Option<CarriedAudio>,
+    audio_memo: Option<plx_plex::plex::session::prefs::AudioMemo>,
     reconcile: bool,
 }
 
@@ -5128,6 +7307,7 @@ impl DeferredOriginalEffects {
         Self {
             quality: pending.deferred_quality.take(),
             audio: pending.deferred_audio.take(),
+            audio_memo: pending.deferred_audio_memo.take(),
             reconcile: std::mem::take(&mut pending.deferred_reconcile),
         }
     }
@@ -5159,10 +7339,12 @@ fn snapshot_route(ps: &PlaybackSession, encoder: String, offset_secs: i64) -> Pe
         replacement_encoder: String::new(),
         offset_secs,
         previous: route_projection(s),
+        previous_feed_offer: s.planned_feed_offer.or(s.admitted_feed_offer),
         adopted_by_user: false,
         charge_visible_switch_on_commit: false,
         deferred_quality: None,
         deferred_audio: None,
+        deferred_audio_memo: None,
         deferred_reconcile: false,
     }
 }
@@ -5326,6 +7508,11 @@ pub fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<OriginalRo
     let kept_side_refused = ps.side_subs_refused;
     let kept_auto_original = ps.auto_original.clone();
     install_route_projection(ps, &pending.previous);
+    ps.planned_feed_offer = pending.previous_feed_offer;
+    ps.planned_feed_purpose = CandidatePurpose::RollbackExisting;
+    // Rollback has yet to obtain its new physical Start. The policy will spend its one
+    // rollback allowance only at admission, never by inheriting the old admitted marker.
+    ps.admitted_feed_offer = None;
     ps.cur_sub_sid = kept_subtitle_sid;
     ps.cur_sub_sidecar = kept_subtitle_sidecar;
     ps.cur_sub_client_drawable = kept_subtitle_drawable;
@@ -5378,8 +7565,8 @@ pub fn rollback_original_recovery(ps: &mut PlaybackSession) -> Option<OriginalRo
 /// somebody's server.
 pub fn drop_original_recovery(ps: &PlaybackSession) {
     if let Some(pending) = take_pending_original() {
-        // The only caller is real teardown, immediately after `scrobble_stop` took the active
-        // identity. During a direct handoff that identity is the trial's own session: a live
+        // The caller owns the active session's retirement. During a direct handoff that
+        // identity is the trial's own session: a live
         // hls encoder's id (== `pending.encoder`, so scrobble owns its one full stop/resource
         // close) or, from a remux or burn, a fresh id recorded as `replacement_encoder`. During a
         // remux handoff it is the new replacement. Either way, when `replacement_encoder` is set,
@@ -5389,6 +7576,18 @@ pub fn drop_original_recovery(ps: &PlaybackSession) {
             retire_replaced_encoder(ps, pending.encoder);
         }
     }
+}
+
+/// A termination can name the prior encoder if ABR switched while the report was in flight.
+/// Keep the current identity for the final timeline, but stop its producer now.
+pub(crate) fn retire_server_stopped_resources(ps: &PlaybackSession, wire_session: &str) {
+    let active = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).active.id.clone();
+    if active != wire_session && ps.auto_fixture_base.is_empty() {
+        if let Some(client) = cur_client(ps) {
+            stop_encoder_session(client, active);
+        }
+    }
+    drop_original_recovery(ps);
 }
 
 fn retire_replaced_encoder(ps: &PlaybackSession, encoder: String) {
@@ -5442,7 +7641,15 @@ pub fn play_refused(ps: &PlaybackSession) -> bool {
 /// Did the resolve refuse this as a PREVIEW that was not a direct play
 /// ([`PlayVerdict::PreviewNeedsDirectPlay`])? Our own refusal, not the server's.
 pub(crate) fn play_refused_as_preview(ps: &PlaybackSession) -> bool {
-    matches!(ps.play_verdict, Some(PlayVerdict::PreviewNeedsDirectPlay))
+    preview_refusal(ps).is_some()
+}
+/// Which condition refused this PREVIEW ([`PlayVerdict::PreviewNeedsDirectPlay`]'s `reason`), or
+/// `None` for any other session. The failure report's `playback.preview_refusal` tag reads it.
+pub(crate) fn preview_refusal(ps: &PlaybackSession) -> Option<plx_telemetry::telemetry::classes::PreviewRefusal> {
+    match ps.play_verdict {
+        Some(PlayVerdict::PreviewNeedsDirectPlay { reason }) => Some(reason),
+        _ => None,
+    }
 }
 /// The app/worker failed to produce a playable plan, as distinct from a PMS `/decision` refusal.
 /// There is no Engine whose pump could publish Error, so `player::state()` derives it beside the
@@ -5455,13 +7662,44 @@ pub fn play_resolution_failed(ps: &PlaybackSession) -> bool {
 pub(crate) fn engine_failure(ps: &PlaybackSession) -> Option<crate::player::RuntimeFailure> {
     ps.engine_failure
 }
+/// **The failure value of this playback**, if one was captured ([`PlaybackSession::failure`]): the ONE thing the
+/// read-out, the report and the request metrics read. `None` until the attempt entered Error, and again once it
+/// left it. MAIN THREAD.
+pub fn failure(ps: &PlaybackSession) -> Option<&crate::player::PlaybackFailure> {
+    ps.failure.as_ref()
+}
+/// The writer of [`failure`]: record the value built for this attempt. Called only by
+/// [`crate::player::observe_failure`], which decides when.
+pub(crate) fn record_failure(ps: &mut PlaybackSession, failure: crate::player::PlaybackFailure) {
+    ps.failure = Some(failure);
+}
+/// The one refinement a standing failure takes: a later, better-informed cause for the SAME attempt (a server's
+/// stop note that arrived after the failure was captured). The settings and the offers stand; only the words and
+/// the kind are replaced.
+pub(crate) fn refine_failure(ps: &mut PlaybackSession, cause: crate::player::ErrorShape) {
+    if let Some(failure) = ps.failure.take() {
+        ps.failure = Some(failure.refined(cause));
+    }
+}
+/// The state is not Error (and no diagnostic forces a read-out): there is no failure to show.
+pub(crate) fn clear_failure(ps: &mut PlaybackSession) {
+    ps.failure = None;
+}
+/// The Direct Play mode this playback was resolved under (frozen for one logical playback).
+pub(crate) fn direct_play_mode_of(ps: &PlaybackSession) -> DirectPlayMode {
+    ps.direct_play_mode
+}
 /// Record that the Engine failed for good and is about to be released: its `cause`, and the
 /// position a retry resumes from (`resume_ns`, kept in the unpresented-resume slot a retry already
 /// reads, since the playhead goes with the Engine).
-pub(crate) fn note_engine_failure(ps: &mut PlaybackSession, cause: crate::player::RuntimeFailure, resume_ns: i64) {
+pub fn note_engine_failure(ps: &mut PlaybackSession, cause: crate::player::RuntimeFailure, resume_ns: i64) {
     { let s = &mut *ps; {
         s.engine_failure = Some(cause);
-        s.requested_resume_ns = s.requested_resume_ns.max(resume_ns.max(0));
+        s.requested_resume_ns = if cause == crate::player::RuntimeFailure::ServerStopped {
+            resume_ns.max(0)
+        } else {
+            s.requested_resume_ns.max(resume_ns.max(0))
+        };
     } }
 }
 /// The refusal's own sentence for the read-out to quote — `None` when the server did not refuse,
@@ -5475,6 +7713,16 @@ pub(crate) fn note_engine_failure(ps: &mut PlaybackSession, cause: crate::player
 pub fn play_verdict(ps: &PlaybackSession) -> Option<std::borrow::Cow<'_, str>> {
     ps.play_verdict.as_ref().map(PlayVerdict::text)
 }
+/// The refusal as the TYPED verdict, for the one reader that must tell the app's own refusals from the
+/// server's (the failure derivation in `player::failure`): [`play_verdict`] is the sentence, and a sentence cannot say whose
+/// decision it was. `None` when nothing was refused. MAIN THREAD, like [`play_verdict`].
+pub(crate) fn play_verdict_typed(ps: &PlaybackSession) -> Option<&PlayVerdict> {
+    ps.play_verdict.as_ref()
+}
+pub(crate) fn tuners_busy(ps: &PlaybackSession) -> bool {
+    matches!(ps.play_verdict, Some(PlayVerdict::TunersBusy))
+}
+
 /// The verdict NUMBERS of a refusal the SERVER made at `/decision` — `None` when nothing was
 /// refused, or when the refusal was the app's own (Direct Play off, Force Direct Play): those carry
 /// no server codes because the server was never asked to decide. Numbers only; the sentence is
@@ -5505,9 +7753,12 @@ pub fn name_refused_forced_audio(ps: &mut PlaybackSession, codec: &str) {
 fn clear_play_verdict(ps: &mut PlaybackSession) {
     { let s = &mut *ps; {
         s.play_verdict = None;
+        { s.uri_recovery_pending = None; }
+        { s.pms_decline = None; }
         s.jail_load_blocked = false;
         s.native_start_refused = None;
         s.engine_failure = None;
+        s.failure = None;
         s.resolve_failed = false;
         s.requested_resume_ns = 0;
     } }
@@ -5563,6 +7814,19 @@ pub fn resolve_as_preview_for_test(ps: &mut PlaybackSession) {
 pub fn mark_preview_for_test(ps: &mut PlaybackSession) {
     ps.preview = true;
 }
+/// Test-only: mark `ps` as a direct-play playback the Auto Original supervisor watches, as
+/// `apply_plan` leaves it when Quality is Auto and the route is Original.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_auto_original_watched_for_test(ps: &mut PlaybackSession) {
+    ps.cur_auto_original_watched = true;
+}
+/// Test-only: mark `ps` as carrying a fixed quality ceiling (1080p), as a fixed quality's progressive
+/// re-encode over `start.mkv` leaves it (the delivery stays progressive, the ceiling is what makes
+/// it a re-encode and not Original).
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_fixed_quality_ceiling_for_test(ps: &mut PlaybackSession) {
+    ps.cur_contract.ceiling = plx_plex::plex::session::PlaybackQuality::P1080.ceiling();
+}
 /// Test-only: install a live transcode route (`encoder` session, optional remux, optional
 /// fixed-HLS delivery) the way a successful [`apply_plan`] leaves it.
 #[cfg(any(test, feature = "test-support"))]
@@ -5590,6 +7854,13 @@ pub fn set_subtitle(ps: &mut PlaybackSession, sid: i64) {
 /// the subtitle stream id currently burned into the transcode (0 = none).
 pub fn cur_sub_sid(ps: &PlaybackSession) -> i64 {
     ps.cur_sub_sid
+}
+/// **The embedded subtitle the app draws, as `(stream id, render ordinal)`**: the selected stream when the session
+/// says the app's own renderer draws it from an embedded track (`metadata::sub_render_ordinal`'s ordinal, never a
+/// sidecar). A URI driver's captions are kept only for this stream, and drawn at this ordinal.
+pub fn embedded_subtitle_drawn_by_app(ps: &PlaybackSession) -> Option<(i64, i32)> {
+    (ps.cur_sub_sid > 0 && ps.cur_sub_client_drawable && !ps.cur_sub_sidecar && ps.cur_sub_ordinal >= 0)
+        .then_some((ps.cur_sub_sid, ps.cur_sub_ordinal))
 }
 /// The subtitle-language preference this play resolved under (show pref, else account pref), as
 /// a BCP-47 code — `metadata::sub_layout::sub_sections`'s "yours" grouping reads this, never a Plex
@@ -5627,6 +7898,13 @@ fn cur_media_index(ps: &PlaybackSession) -> usize {
 pub fn cur_sid(ps: &PlaybackSession) -> ServerId {
     ps.cur_sid
 }
+/// The server the current playback request is aimed at, if any. MAIN THREAD.
+///
+/// Populated as soon as `request_play*` sets `ps.request` (during `PlaybackState::Resolving`),
+/// before `apply_plan` sets [`cur_sid`].
+pub fn request_sid(ps: &PlaybackSession) -> Option<ServerId> {
+    ps.request.as_ref().map(|r| r.sid)
+}
 /// Test-only: install the playing item's server directly, returning the previous value to restore.
 ///
 /// In production [`PlaybackSession::cur_sid`] has exactly one writer — `apply_plan` — and a `Plan` cannot
@@ -5639,6 +7917,41 @@ pub fn cur_sid(ps: &PlaybackSession) -> ServerId {
 #[cfg(any(test, feature = "test-support"))]
 pub fn swap_cur_sid_for_test(ps: &mut PlaybackSession, sid: ServerId) -> ServerId {
     { let s = &mut *ps; std::mem::replace(&mut s.cur_sid, sid) }
+}
+/// Test-only: install the playing item's ratingKey, the queue it came from and its Up Next directly.
+///
+/// In production the three have one writer, `apply_plan` (the queue and Up Next from the plan's `QueueInfo`), so a suite
+/// elsewhere that needs "this episode is playing, with a neighbour on each side" sets it through here, as it sets the
+/// server through [`swap_cur_sid_for_test`]. The player's accessibility ids read the neighbours and the key it
+/// hands them (`HudCommand::plays_rk`).
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_queue_for_test(ps: &mut PlaybackSession, cur_rk: &str, rows: Vec<plx_plex::plex::QueueRow>, up_next: Option<UpNext>) {
+    ps.cur_rk = cur_rk.to_owned();
+    ps.queue = rows;
+    ps.up_next = up_next.map(std::sync::Arc::new);
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_kind_for_test(ps: &mut PlaybackSession, kind: &str) {
+    ps.cur_kind = kind.to_owned();
+}
+/// Test-only: record the request a Try again repeats ([`retry_rk`]) without a plan having landed, as a play that is
+/// asked for and fails before `apply_plan` leaves the session. Does not touch `cur_rk`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_request_for_test(ps: &mut PlaybackSession, rk: &str) {
+    ps.request = Some(PlaybackRequest {
+        sid: ServerId::UNSET,
+        rk: rk.to_owned(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
+    });
 }
 /// The `Client` for the currently-playing item's server, `None` before the first play (or after a
 /// plan that never resolved). The main-thread twin of `client_for(env.sid)` on the resolve worker
@@ -5663,13 +7976,293 @@ pub fn cur_part_id(ps: &PlaybackSession) -> i64 {
 }
 /// The stable app-owned playback generation (and the first encoder's PMS session id).
 pub fn sess(ps: &PlaybackSession) -> String {
-    ps.sess.clone()
+    playback_session_id(ps).to_owned()
+}
+
+pub(crate) fn playback_session_id(ps: &PlaybackSession) -> &str {
+    &ps.sess
 }
 pub fn pq_id(ps: &PlaybackSession) -> String {
     ps.pq_id.clone()
 }
 pub fn pq_item_id(ps: &PlaybackSession) -> String {
     ps.pq_item_id.clone()
+}
+pub fn pq_version(ps: &PlaybackSession) -> i64 {
+    ps.pq_version
+}
+
+/// Apply an off-frame `GET /playQueues/{id}` refresh to the live session without perturbing active
+/// playback. Requires `expected_sid` to match `ps.cur_sid`, `expected_pq_id` to match `ps.pq_id`,
+/// and the currently playing row to appear in `rows`.
+pub fn apply_refreshed_queue(
+    ps: &mut PlaybackSession,
+    expected_sid: ServerId,
+    expected_pq_id: &str,
+    version: i64,
+    rows: Vec<plx_plex::plex::QueueRow>,
+) -> bool {
+    if ps.cur_sid != expected_sid || expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
+        return false;
+    }
+    if ps.pq_version > 0 && (version <= 0 || version < ps.pq_version) {
+        return false;
+    }
+    let item_id = ps.pq_item_id.parse().unwrap_or(0);
+    let idx = if item_id > 0 {
+        rows.iter().position(|r| r.item_id == item_id)
+    } else if !ps.cur_rk.is_empty() {
+        rows.iter()
+            .position(|r| plx_plex::plex::same_item((r.sid, &r.rk), (ps.cur_sid, &ps.cur_rk)))
+    } else {
+        None
+    };
+    let Some(idx) = idx else {
+        return false;
+    };
+    if version > 0 {
+        ps.pq_version = version;
+    }
+    ps.up_next = rows
+        .get(idx + 1)
+        .and_then(up_next_of)
+        .map(std::sync::Arc::new);
+    ps.queue = rows;
+    true
+}
+
+/// Wire-ready playback state for external controllers (Companion `<Timeline>` and Watch Party).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalPlaybackState {
+    Stopped,
+    Buffering,
+    Playing,
+    Paused,
+}
+
+/// Pure, single-pass snapshot of the active playback state derived from `&PlaybackSession`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalPlayerReadout {
+    pub state: ExternalPlaybackState,
+    pub continuing: bool,
+    pub sid: ServerId,
+    pub machine_id: String,
+    pub rk: String,
+    pub key: String,
+    pub time_ms: i64,
+    pub duration_ms: i64,
+    pub first_frame_shown: bool,
+    pub pq_id: String,
+    pub pq_item_id: String,
+    pub pq_version: i64,
+    pub audio_stream_id: i64,
+    pub subtitle_stream_id: i64,
+    pub has_prev: bool,
+    pub has_next: bool,
+    pub live: bool,
+    pub rate_permille: i32,
+}
+
+fn stopped_readout() -> ExternalPlayerReadout {
+    ExternalPlayerReadout {
+        state: ExternalPlaybackState::Stopped,
+        continuing: false,
+        sid: ServerId::UNSET,
+        machine_id: String::new(),
+        rk: String::new(),
+        key: String::new(),
+        time_ms: 0,
+        duration_ms: 0,
+        first_frame_shown: false,
+        pq_id: String::new(),
+        pq_item_id: String::new(),
+        pq_version: 0,
+        audio_stream_id: 0,
+        subtitle_stream_id: 0,
+        has_prev: false,
+        has_next: false,
+        live: false,
+        rate_permille: 1000,
+    }
+}
+
+fn resolved_machine_id(ps: &PlaybackSession, sid: ServerId) -> String {
+    plx_plex::plex::client_for(sid)
+        .map(|c| c.machine_id().to_owned())
+        .filter(|mid| !mid.is_empty())
+        .unwrap_or_else(|| {
+            if sid.is_set() && ps.machine_sid == sid {
+                ps.machine_id.clone()
+            } else {
+                String::new()
+            }
+        })
+}
+
+/// Normalized player readout for Companion & Watch Party adapters; exposes hero previews as Stopped.
+pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
+    if ps.preview
+        || ps.resolved_as_preview
+        || ps.request.as_ref().is_some_and(|r| r.preview)
+    {
+        return stopped_readout();
+    }
+    let raw = crate::player::state(ps);
+    let uri_backend =
+        ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri);
+    let state = match raw {
+        crate::player::PlaybackState::Idle | crate::player::PlaybackState::Error => {
+            ExternalPlaybackState::Stopped
+        }
+        crate::player::PlaybackState::Resolving
+        | crate::player::PlaybackState::Connecting
+        | crate::player::PlaybackState::Buffering
+        | crate::player::PlaybackState::Seeking => ExternalPlaybackState::Buffering,
+        crate::player::PlaybackState::Playing => {
+            if !uri_backend && crate::player::transport::viewer_paused(ps) {
+                ExternalPlaybackState::Paused
+            } else {
+                ExternalPlaybackState::Playing
+            }
+        }
+        crate::player::PlaybackState::Paused => ExternalPlaybackState::Paused,
+    };
+    if state == ExternalPlaybackState::Stopped {
+        return stopped_readout();
+    }
+    if raw == crate::player::PlaybackState::Resolving {
+        if let Some(req) = ps.request.as_ref() {
+            if crate::route::play_pending()
+                || (ps.cur_sid, ps.cur_rk.as_str()) != (req.sid, req.rk.as_str())
+            {
+                let sid = req.sid;
+                let rk = req.rk.clone();
+                let key = if rk.is_empty() {
+                    String::new()
+                } else {
+                    format!("/library/metadata/{rk}")
+                };
+                let same_item = (ps.cur_sid, ps.cur_rk.as_str()) == (req.sid, req.rk.as_str());
+                let adopted_matches_current = req
+                    .adopted_play_queue
+                    .filter(|&id| id > 0)
+                    .is_none_or(|id| ps.pq_id.parse::<i64>().ok() == Some(id));
+                let (pq_id, pq_item_id, pq_version, has_prev, has_next) =
+                    if let Some(pq) = ps.pending_queue.as_ref() {
+                        (
+                            pq.id.clone(),
+                            pq.item_id.clone(),
+                            pq.version,
+                            pq.has_prev,
+                            pq.has_next,
+                        )
+                    } else if same_item && !ps.pq_id.is_empty() && adopted_matches_current {
+                        (
+                            ps.pq_id.clone(),
+                            ps.pq_item_id.clone(),
+                            ps.pq_version,
+                            false,
+                            false,
+                        )
+                    } else if let Some(id) = req.adopted_play_queue.filter(|&id| id > 0) {
+                        (id.to_string(), String::new(), 0, false, false)
+                    } else {
+                        (String::new(), String::new(), 0, false, false)
+                    };
+                return ExternalPlayerReadout {
+                    state,
+                    continuing: true,
+                    sid,
+                    machine_id: resolved_machine_id(ps, sid),
+                    rk,
+                    key,
+                    time_ms: ps.requested_resume_ns.max(0) / 1_000_000,
+                    duration_ms: 0,
+                    first_frame_shown: false,
+                    pq_id,
+                    pq_item_id,
+                    pq_version,
+                    audio_stream_id: 0,
+                    subtitle_stream_id: 0,
+                    has_prev,
+                    has_next,
+                    live: req.live.is_some(),
+                    rate_permille: 1000,
+                };
+            }
+        }
+    }
+    let sid = if ps.cur_sid.is_set() {
+        ps.cur_sid
+    } else {
+        ps.request.as_ref().map_or(ServerId::UNSET, |r| r.sid)
+    };
+    let rk = if !ps.cur_rk.is_empty() {
+        ps.cur_rk.clone()
+    } else {
+        ps.request
+            .as_ref()
+            .map(|r| r.rk.clone())
+            .unwrap_or_default()
+    };
+    let machine_id = resolved_machine_id(ps, sid);
+    let key = if rk.is_empty() {
+        String::new()
+    } else {
+        format!("/library/metadata/{rk}")
+    };
+    let active_seek_ns = if uri_backend {
+        crate::player::seek_display_ns(ps).or_else(|| crate::player::seek_pending(ps))
+    } else {
+        ps.readout().unconfirmed_seek_target()
+    };
+    let observed_pos_ns = if uri_backend {
+        let facts = ps.attempt_view().facts();
+        (ps.requested_resume_ns <= 0
+            || facts.playing_observed == Some(true)
+            || facts.status == Some(crate::player::PlaybackState::Playing))
+        .then(|| crate::player::observed_position_ns(ps))
+        .flatten()
+    } else {
+        crate::player::observed_position_ns(ps)
+    };
+    let time_ms = active_seek_ns
+        .or_else(crate::route::recovery_flight_offset_ns)
+        .or(observed_pos_ns)
+        .unwrap_or(ps.requested_resume_ns)
+        .max(0)
+        / 1_000_000;
+    let duration_ms = crate::player::observed_duration_ns(ps)
+        .unwrap_or(0)
+        .max(0)
+        / 1_000_000;
+    let first_frame_shown = crate::player::seen_frame(ps).unwrap_or(false)
+        || crate::player::reported_frame(ps).unwrap_or(false);
+    let (has_prev, has_next) = super::queue_navigation::queue_neighbors(ps);
+    ExternalPlayerReadout {
+        state,
+        continuing: matches!(
+            raw,
+            crate::player::PlaybackState::Resolving | crate::player::PlaybackState::Connecting
+        ),
+        sid,
+        machine_id,
+        rk,
+        key,
+        time_ms,
+        duration_ms,
+        first_frame_shown,
+        pq_id: ps.pq_id.clone(),
+        pq_item_id: ps.pq_item_id.clone(),
+        pq_version: ps.pq_version,
+        audio_stream_id: ps.cur_audio.as_ref().map_or(0, |a| a.sid),
+        subtitle_stream_id: ps.cur_sub_sid,
+        has_prev,
+        has_next,
+        live: ps.cur_live.is_some() || ps.request.as_ref().is_some_and(|r| r.live.is_some()),
+        rate_permille: crate::player::effective_playback_rate(ps)
+            .unwrap_or_else(|| crate::player::play_rate_permille(ps)),
+    }
 }
 /// The streamed item's Media video/audio codec, so the player picks the H265 Load payload for a
 /// native HEVC direct-play and the matching audio codec.
@@ -5684,18 +8277,64 @@ pub fn stream_acodec(ps: &PlaybackSession) -> String {
 /// switch moves only `stream_acodec`, so a switch between two tracks of one codec and different widths
 /// still reads the first one's facts.
 fn carried_audio_of_stream(ps: &PlaybackSession) -> Option<&CarriedAudio> {
-    let declared = plx_platform::devcaps::audio_codec_id(&ps.stream_acodec);
-    ps.cur_audio.as_ref().filter(|a| plx_platform::devcaps::audio_codec_id(&a.codec) == declared)
+    let declared = plx_os::devcaps::audio_codec_id(&ps.stream_acodec);
+    ps.cur_audio.as_ref().filter(|a| plx_os::devcaps::audio_codec_id(&a.codec) == declared)
 }
-/// The carried audio track's channel count when it is the codec the stream declares, else 0.
-/// An Opus Load needs it (`opusInfo`), and the no-downmix rule reads it
-/// ([`plx_platform::devcaps::app_decode_mixes_down`]: 0 is unknown, which counts as a downmix).
+/// What an Opus Load declares about its audio, and where each fact comes from: the ONE derivation
+/// [`stream_achannels`] and the Load's `opusInfo` log line both read ([`opus_lane`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpusLane {
+    /// The channel count the Load declares (`contents.opusInfo.channels`); 0 is not a layout, and the
+    /// Load is refused.
+    pub width: i64,
+    /// The server converted the audio to the declared codec (a live transcode whose carried track is
+    /// another codec), so the carried width is the SOURCE's and `width` is the one asked for.
+    pub converted: bool,
+    /// The carried track's channel count, whatever its codec (0: no track, or an unstated count).
+    pub source: i64,
+    /// The Opus bound the profile asked the server for ([`plx_os::devcaps::Caps::opus_lane_bound`]).
+    pub bound: u32,
+}
+
+/// The width an Opus Load declares and why ([`OpusLane`]); read only while the stream declares Opus.
+///
+/// * The carried track is Opus (a direct play, or a server remux that kept the codec): its own width.
+/// * A **server conversion** to Opus (`is_transcoding`, and the carried track is another codec): the plan
+///   carries the SOURCE track while the stream declares the `/decision` OUTPUT codec, so the carried
+///   width is not the output's. The Load declares the width the profile asked the server for
+///   ([`plx_os::devcaps::Caps::opus_lane_width`]: the source's, held to the attempt's Opus bound,
+///   stereo when unknown). The PMS output width itself is not measured.
+/// * Anything else with a mismatching track (a native track switch in a direct play or Force Direct Play
+///   moves only the declared codec): 0, never a guessed stereo header over another track's packets
+///   (#917, #918).
+pub fn opus_lane(ps: &PlaybackSession) -> OpusLane {
+    let carried = ps.cur_audio.as_ref();
+    let source = carried.map_or(0, |a| a.channels);
+    let caps = ps.attempt_caps();
+    let bound = caps.opus_lane_bound();
+    let converted = is_transcoding(ps) && carried_audio_of_stream(ps).is_none();
+    let width = if converted {
+        i64::from(caps.opus_lane_width(source))
+    } else {
+        carried_audio_of_stream(ps).map_or(0, |a| a.channels)
+    };
+    OpusLane { width, converted, source, bound }
+}
+/// The channel count the stream's Load declares: the carried audio track's when it is the codec the
+/// stream declares, else 0, except that a server-converted Opus lane declares the width the server was
+/// asked for ([`opus_lane`]). An Opus Load needs it (`opusInfo`), and the no-downmix rule reads it
+/// ([`plx_os::devcaps::app_decode_mixes_down`]: 0 is unknown, which counts as a downmix).
 pub fn stream_achannels(ps: &PlaybackSession) -> i64 {
-    carried_audio_of_stream(ps).map_or(0, |a| a.channels)
+    if plx_os::devcaps::audio_codec_id(&ps.stream_acodec) == "opus" {
+        opus_lane(ps).width
+    } else {
+        carried_audio_of_stream(ps).map_or(0, |a| a.channels)
+    }
 }
 /// What the pipeline was fed, for the failed-open ladder ([`crate::player::recovery::OpenFacts`]):
-/// the stream's audio codec and the carried track's channel count ([`stream_achannels`]: 0 when
-/// that track is not the declared codec). `None` while no audio codec is declared. Beside
+/// the stream's audio codec and the channel count the Load declares for it ([`stream_achannels`]: the
+/// carried track's, 0 when that track is not the declared codec, except that an Opus lane the server
+/// converted declares the width it was asked for, [`opus_lane`]). `None` while no audio codec is declared. Beside
 /// [`stream_achannels`] so the session keeps its fields private.
 pub fn stream_audio(ps: &PlaybackSession) -> Option<crate::player::recovery::StreamAudio> {
     let codec = stream_acodec(ps);
@@ -5712,7 +8351,7 @@ pub fn stream_audio(ps: &PlaybackSession) -> Option<crate::player::recovery::Str
 /// video codec is declared, and for a raster the server never measured (the width or height is 0,
 /// which names no facet). Beside [`stream_audio`] so the session keeps its fields private.
 pub fn stream_video(ps: &PlaybackSession) -> Option<crate::player::recovery::StreamVideo> {
-    let fed_whole = !is_transcoding(ps) || (ps.cur_contract.remux && !ps.cur_contract.no_video_copy);
+    let fed_whole = !is_transcoding(ps) || (ps.cur_contract.remux && !is_no_video_copy(ps));
     let codec = stream_vcodec(ps);
     let (_, width, height) = ps.cur_src;
     (fed_whole && !codec.is_empty()).then(|| crate::player::recovery::StreamVideo {
@@ -5753,6 +8392,162 @@ pub fn stream_dv_decision(ps: &PlaybackSession) -> plx_data::metadata::DvDecisio
     ps.stream_dv_decision
 }
 
+/// Which first picture the Dolby Vision splitter of the set this play runs on takes: the current
+/// ATTEMPT's caps value ([`PlaybackSession::attempt_caps`]), never the process-wide
+/// `devcaps::caps()`, so a test plants the row with [`begin_attempt_for_test`] and the route reads no
+/// global (the player's `feed_open::dv_landing_plan` asks this when it arms the Dolby Vision guard).
+pub fn dv_first_picture(ps: &PlaybackSession) -> plx_os::devcaps::DvFirstPicture {
+    ps.attempt_caps().dv_first_picture
+}
+
+/// What Dolby Vision Off would have planned for the stream `dovi`/`vcodec` describes, keeping the
+/// probed `capability`: `NotDv` for a usable base layer, a refusal for a Profile 5 or an unconverted
+/// dual layer.
+fn dv_off_decision_for(
+    capability: plx_os::devcaps::dv::DvCapability,
+    dovi: plx_data::metadata::Dovi,
+    vcodec: &str,
+) -> plx_data::metadata::DvDecision {
+    frozen_dv_decision(plx_plex::plex::session::DolbyVisionMode::Off, capability, dovi, vcodec)
+}
+
+/// [`dv_off_decision_for`] the installed route's stream.
+fn dv_off_decision(ps: &PlaybackSession) -> plx_data::metadata::DvDecision {
+    dv_off_decision_for(ps.stream_dv_decision.capability, ps.stream_dovi, &ps.stream_vcodec)
+}
+
+/// Whether the installed route's Dolby Vision declaration can be withdrawn: it declares a node, and
+/// what Dolby Vision Off would have planned for the same stream is the base layer (a Profile 5, or an
+/// unconverted dual layer, has none, so there is nothing to fall back to).
+pub fn dv_withdrawable(ps: &PlaybackSession) -> bool {
+    stream_dv_presentation(ps).declared().is_some()
+        && dv_off_decision(ps).presentation == plx_data::metadata::DvPresentation::NotDv
+}
+
+/// Withdraw the installed route's Dolby Vision declaration for the rest of this play: rewrite the
+/// stored presentation to exactly what Dolby Vision Off would have planned, keeping the probed
+/// capability, so every later Load of the route (seek, reload, audio switch, recovery, foreground
+/// restore) is a base-layer play. Returns whether anything changed. `why` is the logged reason.
+///
+/// The file's own declaration (`src_dv_decision`) follows, so a rebuild that copies the video and
+/// re-derives the stream's declaration from it ([`copied_video_dv`]) keeps the node off, and so does
+/// the stored Auto Original candidate (`auto_original`): [`recover_original_direct`] installs its
+/// `dv_decision` verbatim, so a play that fell to HLS and came back to Original (Auto's recovery, a
+/// manual Original re-pick, an enhancement release) would otherwise declare the node again and meet
+/// the same landing. The scope is this play request's installed route and what it can return to, not
+/// the next play. The write goes to `ps` directly, the way `set_stream_acodec` does for the audio
+/// switch: it is a mutation of the installed route, not a transaction.
+pub fn withdraw_dv_presentation(ps: &mut PlaybackSession, why: &str) -> bool {
+    if !dv_withdrawable(ps) {
+        return false;
+    }
+    let off = dv_off_decision(ps);
+    ps.stream_dv_decision = off;
+    ps.rpu_dv = RpuDv::Closed;
+    if ps.src_dv_decision.presentation.declared().is_some() {
+        ps.src_dv_decision = dv_off_decision_for(ps.src_dv_decision.capability, ps.src_dovi, &ps.stream_vcodec);
+    }
+    if let Some(c) = ps.auto_original.as_mut().filter(|c| c.dv_decision.presentation.declared().is_some()) {
+        c.dv_decision = dv_off_decision_for(c.dv_decision.capability, c.dovi, &c.vcodec);
+    }
+    crate::player::log(&format!(
+        "dv: capability={} presentation={} (withdrawn: {why})",
+        off.capability.label(),
+        off.presentation.label(),
+    ));
+    true
+}
+
+/// Whether a play may still declare the Dolby Vision the demuxer finds in the RPUs of a stream
+/// whose file has no configuration record ([`declare_rpu_dovi`]). Set once per play at the resolve
+/// and moved only forward, so the report every Load of the stream repeats is answered at most once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RpuDv {
+    /// Not declared yet, with the Dolby Vision setting frozen at the resolve: a file with no record
+    /// on the Feed engine.
+    Open { mode: plx_plex::plex::session::DolbyVisionMode },
+    /// Declared from the RPUs.
+    Declared,
+    /// Nothing to declare: the file has a record, the route declined (Dolby Vision Off, a set
+    /// without confirmed support), the declaration was withdrawn, or the play is a URI Original.
+    #[default]
+    Closed,
+}
+
+/// Declare the Dolby Vision the demuxer found in the RPUs of a stream the server reported none for
+/// (`FeedRaw::rpu_dovi`: a remux that dropped the configuration record but kept the RPUs), for the
+/// rest of this play, as if the server had reported it: the record and the decision the setting
+/// frozen at the resolve makes of it with the capability the route froze. Returns whether the
+/// installed route now declares a node, which the caller answers with one reload.
+///
+/// Direct play only: a server remux's `start.mkv` begins at its offset, so the reload's seek would
+/// land wrong, and a rebuild re-derives its declaration from the copy ([`copied_video_dv`]). A report
+/// on a transcoding route changes nothing and leaves the play open, so a later return to direct play
+/// declares. A decline (Dolby Vision Off, no confirmed support) closes it.
+///
+/// The file's own declaration and the stored Auto Original candidate follow when they carry no record
+/// either, so a trip to HLS and back to Original keeps the node, as [`withdraw_dv_presentation`]
+/// keeps it off. The adopted record also makes a Profile 5 forbid a video copy from then on
+/// ([`is_no_video_copy`]), as for a Profile 5 with a record. That keeps the request the same shape,
+/// but it does not make a server route right for an inferred Profile 5: the server has no record
+/// either, so its encode is of the base layer, which no route then declares.
+pub fn declare_rpu_dovi(ps: &mut PlaybackSession, rpu: plx_playback_contract::feed::RpuDovi) -> bool {
+    let RpuDv::Open { mode } = ps.rpu_dv else {
+        return false;
+    };
+    if is_transcoding(ps) {
+        return false;
+    }
+    let dovi = plx_data::metadata::Dovi {
+        present: true,
+        profile: rpu.profile.into(),
+        bl_compat: rpu.bl_compat.into(),
+        bl_present: true,
+        rpu_present: true,
+        ..plx_data::metadata::Dovi::NONE
+    };
+    let decision = frozen_dv_decision(mode, ps.stream_dv_decision.capability, dovi, &ps.stream_vcodec);
+    if decision.presentation.declared().is_none() {
+        ps.rpu_dv = RpuDv::Closed;
+        return false;
+    }
+    ps.rpu_dv = RpuDv::Declared;
+    ps.stream_dovi = dovi;
+    ps.stream_dv_decision = decision;
+    // The record replaces silence only: a slot that carries one keeps it.
+    let adopt = |slot: &mut plx_data::metadata::Dovi, decided: &mut plx_data::metadata::DvDecision, vcodec: &str| {
+        if !slot.present {
+            *slot = dovi;
+            *decided = frozen_dv_decision(mode, decided.capability, dovi, vcodec);
+        }
+    };
+    adopt(&mut ps.src_dovi, &mut ps.src_dv_decision, &ps.stream_vcodec);
+    if let Some(c) = ps.auto_original.as_mut() {
+        adopt(&mut c.dovi, &mut c.dv_decision, &c.vcodec);
+    }
+    crate::player::log(&format!(
+        "dv: capability={} presentation={} (P{} bl_compat={} found in the RPUs; the container has no record)",
+        decision.capability.label(),
+        decision.presentation.label(),
+        rpu.profile,
+        rpu.bl_compat,
+    ));
+    true
+}
+
+/// Open the play to a declaration from the RPUs with `mode` frozen, as the resolve does for a file
+/// with no record (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn open_rpu_dovi_for_test(ps: &mut PlaybackSession, mode: plx_plex::plex::session::DolbyVisionMode) {
+    ps.rpu_dv = RpuDv::Open { mode };
+}
+
+/// Whether the play may still declare the Dolby Vision in a stream's RPUs ([`declare_rpu_dovi`]):
+/// a field read, so the pump asks it before anything that takes a lock.
+pub fn rpu_dovi_open(ps: &PlaybackSession) -> bool {
+    matches!(ps.rpu_dv, RpuDv::Open { .. })
+}
+
 /// Is the audio being fed a Dolby Atmos stream? — the Load payload's `contents.immersive` node.
 /// See [`PlaybackSession::stream_immersive`].
 pub fn stream_immersive(ps: &PlaybackSession) -> bool {
@@ -5765,7 +8560,7 @@ pub fn stream_immersive(ps: &PlaybackSession) -> bool {
 /// The PCM a Load must declare for audio the app decodes itself
 /// (`devcaps::PCM_AUDIO_CODECS` — FLAC, ALAC, LPCM — and the lossy entries when the attempt's
 /// capability value decodes the track in the app,
-/// [`Caps::app_decodes_lossy_track`](plx_platform::devcaps::Caps::app_decodes_lossy_track)).
+/// [`Caps::app_decodes_lossy_track`](plx_os::devcaps::Caps::app_decodes_lossy_track)).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PcmFormat {
     /// What the Load declares: always a rate of `devcaps::PCM_SAMPLE_RATES` (the input's table).
@@ -5794,8 +8589,8 @@ impl PcmFormat {
 /// `Some(Err(why))` when it IS, but the facts the Load needs are missing or outside the PCM path:
 /// the caller refuses the Load rather than declare a rate the decoder would contradict.
 pub fn stream_pcm(ps: &PlaybackSession) -> Option<Result<PcmFormat, String>> {
-    let id = plx_platform::devcaps::audio_codec_id(&ps.stream_acodec);
-    if plx_platform::devcaps::PCM_AUDIO_CODECS.split(',').any(|c| c == id) {
+    let id = plx_os::devcaps::audio_codec_id(&ps.stream_acodec);
+    if plx_os::devcaps::PCM_AUDIO_CODECS.split(',').any(|c| c == id) {
         return Some(pcm_format_of(ps.cur_audio.as_ref(), &id));
     }
     // A lossy codec the attempt's value lets the app decode: its output has one shape, whatever
@@ -5824,14 +8619,14 @@ pub(crate) fn pcm_format_of(audio: Option<&CarriedAudio>, codec: &str) -> Result
     let Some(a) = audio else {
         return Err(format!("{codec}: the playing track's facts are unknown"));
     };
-    if plx_platform::devcaps::audio_codec_id(&a.codec) != codec {
+    if plx_os::devcaps::audio_codec_id(&a.codec) != codec {
         return Err(format!("{codec}: the carried track is {:?}", a.codec));
     }
-    let max = i64::from(plx_platform::devcaps::PCM_MAX_CHANNELS);
+    let max = i64::from(plx_os::devcaps::PCM_MAX_CHANNELS);
     if !(1..=max).contains(&a.channels) {
         return Err(format!("{codec}: {} channels (the PCM path carries 1..={max})", a.channels));
     }
-    let Some(sample_rate) = plx_platform::devcaps::pcm_load_rate(a.sample_rate) else {
+    let Some(sample_rate) = plx_os::devcaps::pcm_load_rate(a.sample_rate) else {
         return Err(format!("{codec}: sampling rate {} cannot be made one the PCM input names", a.sample_rate));
     };
     // `pcm_load_rate` accepted it, so the rate is in 1..=i32::MAX
@@ -5921,11 +8716,11 @@ mod pcm_format_tests {
         let mut ps = PlaybackSession::IDLE;
         set_stream_codecs(&mut ps, "h264", "dts");
         assert_eq!(stream_pcm(&ps), None, "no attempt begun: the assumed value, gate off");
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed()));
         assert_eq!(stream_pcm(&ps), None, "gate off");
         assert!(!stream_pcm_is_lossy(&ps));
         assert!(!stream_audio(&ps).unwrap().app_decoded_lossy, "the ladder's fact: native DTS is the pipeline's");
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed().with_app_lossy()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed().with_app_lossy()));
         for spelling in ["dts", "dca", "DTS"] {
             set_stream_codecs(&mut ps, "h264", spelling);
             assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)), "{spelling}");
@@ -5935,7 +8730,7 @@ mod pcm_format_tests {
         set_stream_codecs(&mut ps, "h264", "flac");
         assert!(!stream_pcm_is_lossy(&ps), "a lossless PCM Load is never the lossy one");
         assert_eq!(PcmFormat::STEREO_48K, PcmFormat { sample_rate: 48_000, bits: 16, channels: 2, source_rate: 48_000 });
-        let out = crate::ff_pcm::STEREO_48K;
+        let out = plx_media_codecs::pcm::STEREO_48K;
         assert_eq!(
             (PcmFormat::STEREO_48K.sample_rate, PcmFormat::STEREO_48K.bits, PcmFormat::STEREO_48K.channels),
             (out.rate, out.bits, out.channels),
@@ -5957,7 +8752,7 @@ mod pcm_format_tests {
     /// `appdecodelossy` debug trigger are not Force and keep the surround decode.
     #[test]
     fn dts_declares_stereo_48k_only_where_the_attempt_decodes_it_in_the_app() {
-        use plx_platform::devcaps::{AppLossy, Caps};
+        use plx_os::devcaps::{AppLossy, Caps};
         let measured = Caps { app_lossy: AppLossy::Measured, ..Caps::assumed() };
         let native_row = Caps { audio: "aac,ac3,eac3,dts".into(), audio_channels: [("dts".into(), 6)].into(), ..measured.clone() };
         let dts = |channels: i64| CarriedAudio { codec: "dca".into(), ..flac(channels, 48_000, 0) };
@@ -6009,7 +8804,7 @@ mod pcm_format_tests {
     /// Direct Play refuses as a possible downmix, and a stereo DTS would lose its app decode for nothing.
     #[test]
     fn the_downmix_rule_reads_the_carried_width_in_either_spelling_of_the_codec() {
-        use plx_platform::devcaps::{AppLossy, Caps};
+        use plx_os::devcaps::{AppLossy, Caps};
         let measured = std::sync::Arc::new(Caps { app_lossy: AppLossy::Measured, ..Caps::assumed() });
         for (declared, carried) in [("dts", "dca"), ("dca", "dts"), ("DTS", "dca"), ("dca", "dca")] {
             for (channels, decoded) in [(2, true), (1, true), (6, false)] {
@@ -6026,18 +8821,116 @@ mod pcm_format_tests {
         }
     }
 
+    /// A session whose attempt announces Opus at `bound` channels (`None`: no stated bound), declaring
+    /// `opus`, carrying `carried` (`None`: no track), on a server transcode or not.
+    fn opus_session(bound: Option<u32>, carried: Option<(&str, i64)>, transcoding: bool) -> PlaybackSession {
+        use plx_os::devcaps::Caps;
+        let caps = Caps {
+            audio: "aac,ac3,eac3,opus".into(),
+            audio_channels: bound.map(|b| [("opus".to_string(), b)].into()).unwrap_or_default(),
+            ..Caps::assumed()
+        };
+        let mut ps = PlaybackSession::IDLE;
+        ps.begin_attempt(std::sync::Arc::new(caps));
+        set_stream_codecs(&mut ps, "h264", "opus");
+        if let Some((codec, channels)) = carried {
+            set_carried_audio_for_test(&mut ps, CarriedAudio { codec: codec.into(), ..flac(channels, 48_000, 0) });
+        }
+        if transcoding {
+            install_transcode_for_test(&mut ps, true, false);
+        }
+        ps
+    }
+
+    /// **A server-converted Opus lane declares the width the server was asked for.** The plan carries the
+    /// SOURCE track while the stream declares the `/decision` OUTPUT codec, so the declared codec differs
+    /// from the carried one and the carried width is the source's, which the converted stream need not
+    /// have (#1096: a 0 refused the Load with "no Opus layout for 0 channel(s)"). The profile asks the
+    /// server for at most the attempt's Opus bound; the PMS output width itself is not measured.
+    #[test]
+    fn a_server_converted_opus_lane_declares_the_width_the_server_was_asked_for() {
+        // (carried, bound, width)
+        let rows: [(Option<(&str, i64)>, Option<u32>, i64); 10] = [
+            (Some(("aac", 6)), Some(2), 2),
+            (Some(("aac", 1)), Some(2), 1),
+            (Some(("aac", 2)), Some(2), 2),
+            (Some(("aac", 0)), Some(2), 2),
+            (None, Some(2), 2),
+            (Some(("eac3", 8)), Some(2), 2),
+            (Some(("aac", 6)), Some(6), 6),
+            (Some(("aac", 10)), Some(8), 8),
+            (Some(("aac", 6)), None, 2),
+            (Some(("dca", 6)), Some(2), 2),
+        ];
+        for (carried, bound, width) in rows {
+            let ps = opus_session(bound, carried, true);
+            let what = format!("carried {carried:?}, bound {bound:?}");
+            assert_eq!(stream_achannels(&ps), width, "{what}");
+            assert_eq!(i64::from(stream_audio(&ps).unwrap().channels), width, "{what}: the ladder's fact");
+        }
+        // A copy of an Opus track (the carried codec is the declared one) keeps its own width, converted
+        // session or not.
+        for transcoding in [false, true] {
+            let ps = opus_session(Some(2), Some(("opus", 6)), transcoding);
+            assert_eq!(stream_achannels(&ps), 6, "copy, transcoding={transcoding}");
+        }
+    }
+
+    /// The lane the Load logs is the lane it declares from: one derivation, `stream_achannels` reads its width.
+    #[test]
+    fn the_opus_lane_names_where_the_declared_width_came_from() {
+        let converted = opus_session(Some(2), Some(("aac", 6)), true);
+        assert_eq!(opus_lane(&converted), OpusLane { width: 2, converted: true, source: 6, bound: 2 });
+        let copy = opus_session(Some(2), Some(("opus", 6)), true);
+        assert_eq!(opus_lane(&copy), OpusLane { width: 6, converted: false, source: 6, bound: 2 });
+        let nothing = opus_session(None, None, true);
+        assert_eq!(opus_lane(&nothing), OpusLane { width: 2, converted: true, source: 0, bound: 2 });
+        let switched = opus_session(Some(2), Some(("aac", 6)), false);
+        assert_eq!(opus_lane(&switched), OpusLane { width: 0, converted: false, source: 6, bound: 2 });
+        for ps in [&converted, &copy, &nothing, &switched] {
+            assert_eq!(stream_achannels(ps), opus_lane(ps).width);
+        }
+    }
+
+    /// **The converted-lane width is Opus's alone.** Any other declared codec on a server transcode whose
+    /// carried track is another codec keeps today's 0: the Load of AC-3, DTS or AAC declares no channel
+    /// count, and the ladder's facet for them is unchanged.
+    #[test]
+    fn a_converted_lane_of_another_codec_keeps_its_zero_width() {
+        for (declared, carried) in [("ac3", "dca"), ("aac", "eac3"), ("dts", "aac"), ("eac3", "opus")] {
+            let mut ps = opus_session(Some(2), Some((carried, 6)), true);
+            set_stream_codecs(&mut ps, "h264", declared);
+            assert_eq!(stream_achannels(&ps), 0, "{declared} converted from {carried}");
+            assert_eq!(stream_audio(&ps).unwrap().channels, 0, "{declared} from {carried}: the ladder's fact");
+        }
+    }
+
+    /// **Only a server conversion earns the declared stereo.** A direct play (or Force) whose carried
+    /// track is another codec than the declared one is a native track switch, which moves the declared
+    /// codec alone (`flight::stage_native_audio`): the packets are the new track's, so a stereo header over
+    /// 5.1 packets (#917, #918) must not be declared. The width stays 0, and the Load stays refused.
+    #[test]
+    fn a_mismatched_track_in_direct_play_keeps_a_zero_width() {
+        let ps = opus_session(Some(2), Some(("aac", 6)), false);
+        assert_eq!(stream_achannels(&ps), 0, "direct play");
+        let mut forced = opus_session(Some(2), Some(("aac", 2)), false);
+        forced.direct_play_mode = DirectPlayMode::Forced;
+        assert_eq!(stream_achannels(&forced), 0, "Force Direct Play after a native switch to an Opus track");
+        assert_eq!(stream_audio(&forced).unwrap().channels, 0);
+    }
+
     /// **MP3 and Vorbis in force** (S4-4) declare the same one shape as DTS, only on an attempt
     /// that turned the lossy decode on, and are the ladder's "app decoded" fact then.
     #[test]
     fn mp3_and_vorbis_declare_stereo_48k_only_when_the_attempt_has_the_gate_on() {
         let mut ps = PlaybackSession::IDLE;
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed()));
         for codec in ["mp3", "vorbis"] {
             set_stream_codecs(&mut ps, "h264", codec);
             assert_eq!(stream_pcm(&ps), None, "{codec}: gate off");
             assert!(!stream_pcm_is_lossy(&ps) && !stream_audio(&ps).unwrap().app_decoded_lossy, "{codec}");
         }
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed().with_app_lossy()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed().with_app_lossy()));
         for codec in ["mp3", "vorbis", "MP3"] {
             set_stream_codecs(&mut ps, "h264", codec);
             assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)), "{codec}");
@@ -6053,11 +8946,11 @@ mod pcm_format_tests {
     #[test]
     fn truehd_declares_stereo_48k_only_when_the_attempt_has_the_gate_on() {
         let mut ps = PlaybackSession::IDLE;
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed()));
         set_stream_codecs(&mut ps, "h264", "truehd");
         assert_eq!(stream_pcm(&ps), None, "gate off");
         assert!(!stream_audio(&ps).unwrap().app_decoded_lossy);
-        ps.begin_attempt(std::sync::Arc::new(plx_platform::devcaps::Caps::assumed().with_app_lossy()));
+        ps.begin_attempt(std::sync::Arc::new(plx_os::devcaps::Caps::assumed().with_app_lossy()));
         for spelling in ["truehd", "TrueHD"] {
             set_stream_codecs(&mut ps, "h264", spelling);
             assert_eq!(stream_pcm(&ps), Some(Ok(PcmFormat::STEREO_48K)), "{spelling}");
@@ -6088,6 +8981,24 @@ mod pcm_format_tests {
 /// switch to the chosen track's codec before the direct-play reload.
 pub fn set_stream_acodec(ps: &mut PlaybackSession, codec: &str) {
     { let s = &mut *ps; s.stream_acodec = codec.to_owned() }
+}
+/// Override the video codec used to build the Load payload — set by the demuxer's probe retry to
+/// the codec the file's own bytes carry, before the one-shot corrective reload.
+pub fn set_stream_vcodec(ps: &mut PlaybackSession, codec: &str) {
+    { let s = &mut *ps; s.stream_vcodec = codec.to_owned() }
+}
+/// The demuxer's probe (a declared codec the file's own bytes disproved) authorises EXACTLY one
+/// reload with the corrected declaration. Consume it here: a second mismatch on the same playback
+/// is a different failure and gets the ordinary failure read-out, never a loop.
+pub fn take_codec_probe_retry(ps: &mut PlaybackSession) -> bool {
+    { let s = &mut *ps;
+        if s.codec_probe_retried {
+            false
+        } else {
+            s.codec_probe_retried = true;
+            true
+        }
+    }
 }
 /// Record the streamed item's video+audio codec pair in one write (the Load-payload source of
 /// truth) for route-policy tests that install a synthetic live HLS response.
@@ -6129,7 +9040,7 @@ pub fn sink_max_raster(ps: &PlaybackSession) -> (u16, u16) {
         (s, c) => s.min(c),
     };
     // The source, held to the ceiling a recovery put on this stream's codec when it took a refused
-    // video out of the attempt ([`plx_platform::devcaps::Facet::Video`]): a converted H.264 1080
+    // video out of the attempt ([`plx_os::devcaps::Facet::Video`]): a converted H.264 1080
     // stream must not declare the 4K60 envelope of the file it came from. Only the ceiling entry,
     // not `raster_bound`, so a play with no ceiling declares what it always did.
     let (ceil_w, ceil_h) = ps.attempt_caps().video_ceiling.get(s.stream_vcodec.as_str()).copied().unwrap_or((0, 0));
@@ -6163,7 +9074,7 @@ pub fn set_stream_source_raster(ps: &mut PlaybackSession, w: u16, h: u16) {
 }
 
 /// The whole Load-payload DECLARATION for a stream the app did not SELECT — the pipeline test
-/// tier's `/tmp/plxnative-playurl` ([`crate::player::playurl::PlayUrl`]), whose entire point is that no PMS
+/// tier's `/tmp/plxnative-playurl` (`plx_playback_contract::playurl::PlayUrl`), whose entire point is that no PMS
 /// chose anything and so `apply_plan` never runs.
 ///
 /// ONE write for the same reason [`set_server_output_declaration`] is one write and [`apply_plan`]
@@ -6191,7 +9102,7 @@ pub fn set_stream_declaration(
         fps,
         dovi,
         immersive,
-        frozen_dv_decision(dolby_vision_mode(), plx_platform::devcaps::dv::capability(), dovi, vc),
+        frozen_dv_decision(dolby_vision_mode(), plx_os::devcaps::dv::capability(), dovi, vc),
     )
 }
 
@@ -6233,7 +9144,7 @@ pub fn set_stream_declaration_for_test(
     fps: f64,
     dovi: plx_data::metadata::Dovi,
     immersive: bool,
-    capability: plx_platform::devcaps::dv::DvCapability,
+    capability: plx_os::devcaps::dv::DvCapability,
 ) -> bool {
     let decision = frozen_dv_decision(plx_plex::plex::session::DolbyVisionMode::Auto, capability, dovi, vc);
     install_stream_declaration(ps, vc, ac, fps, dovi, immersive, decision)
@@ -6254,9 +9165,50 @@ pub fn set_stream_declaration_decided_for_test(
     install_stream_declaration(ps, vc, ac, fps, dovi, immersive, decision)
 }
 
+/// Plant the FILE's own Dolby Vision record and the declaration it would make as a direct play
+/// (`src_dovi`, `src_dv_decision`), which a rebuild that copies the video hands on again (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_source_declaration_for_test(
+    ps: &mut PlaybackSession,
+    dovi: plx_data::metadata::Dovi,
+    decision: plx_data::metadata::DvDecision,
+) {
+    ps.src_dovi = dovi;
+    ps.src_dv_decision = decision;
+}
+
+/// The file's own frozen Dolby Vision declaration ([`set_source_declaration_for_test`]'s other half).
+#[cfg(any(test, feature = "test-support"))]
+pub fn source_dv_for_test(ps: &PlaybackSession) -> (plx_data::metadata::Dovi, plx_data::metadata::DvDecision) {
+    (ps.src_dovi, ps.src_dv_decision)
+}
+
+/// Plant a stored Auto Original candidate (a direct play of `dovi`, declared as `decision`) on `ps`,
+/// the way back [`recover_original_direct`] installs (tests).
+#[cfg(any(test, feature = "test-support"))]
+pub fn set_auto_original_dv_for_test(
+    ps: &mut PlaybackSession,
+    dovi: plx_data::metadata::Dovi,
+    decision: plx_data::metadata::DvDecision,
+) {
+    let mut candidate = test_original_candidate(None);
+    candidate.dovi = dovi;
+    candidate.dv_decision = decision;
+    ps.auto_original = Some(candidate);
+}
+
+/// The stored Auto Original candidate's Dolby Vision record and frozen declaration, if one is stored
+/// ([`set_auto_original_dv_for_test`]'s other half).
+#[cfg(any(test, feature = "test-support"))]
+pub fn auto_original_dv_for_test(
+    ps: &PlaybackSession,
+) -> Option<(plx_data::metadata::Dovi, plx_data::metadata::DvDecision)> {
+    ps.auto_original.as_ref().map(|c| (c.dovi, c.dv_decision))
+}
+
 /// Begin an attempt on `caps`, so [`stream_pcm`] and the planner read that value (tests).
 #[cfg(any(test, feature = "test-support"))]
-pub fn begin_attempt_for_test(ps: &mut PlaybackSession, caps: std::sync::Arc<plx_platform::devcaps::Caps>) {
+pub fn begin_attempt_for_test(ps: &mut PlaybackSession, caps: std::sync::Arc<plx_os::devcaps::Caps>) {
     ps.begin_attempt(caps);
 }
 
@@ -6315,10 +9267,12 @@ pub fn cur_enhancement_label(ps: &PlaybackSession) -> Option<&'static str> {
         EnhancementOutcome::Refused => Some("refused"),
     }
 }
-/// Did this playback forbid the server a video stream COPY? Read by the seek and audio-switch
-/// rebuilds so the constraint survives them — see [`PlaybackSession::cur_contract`].
-fn is_no_video_copy(ps: &PlaybackSession) -> bool {
-    ps.cur_contract.no_video_copy
+/// Did this playback forbid the server a video stream COPY? Read by every rebuild so the constraint
+/// survives it — see [`PlaybackSession::cur_contract`]. A source whose base layer is unusable
+/// (`src_dovi`: Dolby Vision Profile 5) forbids it whatever the contract says, since a route change
+/// resets the contract; the Original candidate's record is the file's, so this covers it too.
+pub(super) fn is_no_video_copy(ps: &PlaybackSession) -> bool {
+    ps.cur_contract.no_video_copy || ps.src_dovi.base_layer_unusable()
 }
 /// The quality ceiling THIS playback was resolved under — read by the two query rebuilds
 /// ([`plan_rebase`], [`retranscode`]) so a rung picked mid-film cannot reshape the encode
@@ -6338,6 +9292,14 @@ pub fn is_segmented_hls(ps: &PlaybackSession) -> bool {
         cur_delivery(ps),
         plx_plex::plex::TranscodeDelivery::FixedHls { .. }
     )
+}
+
+/// Whether the active route feeds segmented HLS media (PMS `FixedHls` transcodes or Live TV
+/// sessions). Direct Live TV carries no PMS transcode contract (`is_segmented_hls` is false),
+/// yet it demuxes segmented HLS playlists, needs both A/V lanes primed before `SMP Play`, and uses
+/// the HLS hold route rather than the progressive hold.
+pub fn uses_hls_transport(ps: &PlaybackSession) -> bool {
+    is_segmented_hls(ps) || is_live(ps)
 }
 pub fn source_vcodec(ps: &PlaybackSession) -> String {
     ps.src_vcodec.clone()
@@ -6364,6 +9326,7 @@ pub fn ctxline_cptr(ps: &PlaybackSession) -> *const c_char {
 }
 struct ScrobbleWork {
     client: Option<&'static plx_plex::plex::Client>,
+    _token_hold: Option<plx_plex::plex::TeardownTokenHold>,
     final_report: Option<(String, i64, i64)>,
     report_th: Option<std::thread::JoinHandle<()>>,
     session: String,
@@ -6372,12 +9335,26 @@ struct ScrobbleWork {
     audio_stream_id: i64,
     subtitle_stream_id: i64,
     transcode_session: String,
+    /// The id the play's `/decision` reserved its Streaming Resource under. The playback may have
+    /// moved onto an encoder id derived from it, which a stop never names.
+    logical_session: String,
+    /// The item whose last reported id [`ScrobbleWork::run`] takes ([`ReportedTimeline`]), and the
+    /// server it was reported to. The take is the worker's, after the reporter is joined: a tick
+    /// in flight when the stop began still writes the record, and a take on the main thread
+    /// before that join would miss it.
+    reported_sid: ServerId,
+    reported_rk: String,
     timeline_stop: Option<TimelineStopCompletion>,
     /// Mark the item watched once the `stopped` report is in, if it landed below the server's own
     /// watched threshold (`PlaybackSession::finished`).
     mark_watched: bool,
     /// The record the app learns this stop from; posted just before `timeline_stop` completes.
     stop_mail: Option<PendingStop>,
+    /// The Live TV session to end: its `stopped` frees the server's tuner.
+    live: Option<plx_plex::plex::livetv::LiveSession>,
+    /// Holds the resolve fence from the stop until that `stopped` has returned, so a channel
+    /// change's tune cannot reach a one-tuner server before the tuner it plays on is freed.
+    live_fence: Option<ResolveWorker>,
 }
 
 /// The stops whose `stopped` POST has been attempted or abandoned, waiting for the app to take
@@ -6468,31 +9445,56 @@ impl ScrobbleWork {
         if let Some(t) = self.report_th.take() {
             plx_base::task::join("timeline", t);
         }
+        let final_report = self.final_report.take();
         let mut posted = false;
-        if let Some((rk, t_ms, d_ms)) = self.final_report.take() {
-            let ok = {
-                let _effect = TIMELINE_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-                self.client.is_some_and(|c| {
-                    c.timeline(&plx_plex::plex::TimelineReport {
-                        rating_key: &rk,
-                        state: plx_plex::plex::TimelineState::Stopped,
-                        time_ms: t_ms,
-                        duration_ms: d_ms,
-                        session: &self.session,
-                        play_queue_id: &self.play_queue_id,
-                        play_queue_item_id: &self.play_queue_item_id,
-                        audio_stream_id: self.audio_stream_id,
-                        subtitle_stream_id: self.subtitle_stream_id,
+        {
+            // ONE hold of the effect lane for everything this playback still owes the timeline.
+            // The take of the reported id is ORDERED AFTER every reporter POST of the playback:
+            // this reporter was joined above, and a reporter cut loose by a reload either holds
+            // this lane (its record lands before we get it) or finds the Engine's epoch moved when
+            // it samples (it sends and records nothing). Lock order is the lane, then
+            // `PLAYER_CONTROL`, as in [`report_timeline`]; no POST runs under `PLAYER_CONTROL`.
+            let _effect = TIMELINE_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
+            let reported = take_reported_session(self.reported_sid, &self.reported_rk);
+            if let Some((rk, t_ms, d_ms)) = final_report.as_ref() {
+                let stopped = |session: &str, continuing: bool| {
+                    self.client.is_some_and(|c| {
+                        c.timeline(&plx_plex::plex::TimelineReport {
+                            rating_key: rk,
+                            state: plx_plex::plex::TimelineState::Stopped,
+                            time_ms: *t_ms,
+                            duration_ms: *d_ms,
+                            session,
+                            play_queue_id: &self.play_queue_id,
+                            play_queue_item_id: &self.play_queue_item_id,
+                            audio_stream_id: self.audio_stream_id,
+                            subtitle_stream_id: self.subtitle_stream_id,
+                            continuing,
+                        })
                     })
-                })
-            };
-            plx_base::eventlog::log(&format!(
-                "timeline stopped t={}s/{}s ok={}",
-                t_ms / 1000,
-                d_ms / 1000,
-                ok as i32,
-            ));
-            posted = ok;
+                };
+                if let Some(retired) = retired_report_session(reported.as_deref(), &self.session) {
+                    // The id the last periodic report went out under lost its place after that
+                    // report, so it has had no `stopped` yet. Before the final one, which commits
+                    // the resume point.
+                    let ok = stopped(retired, true);
+                    plx_base::eventlog::log(&format!(
+                        "timeline stopped (retired session) t={}s ok={}",
+                        t_ms / 1000,
+                        ok as i32,
+                    ));
+                }
+                let ok = stopped(&self.session, false);
+                plx_base::eventlog::log(&format!(
+                    "timeline stopped t={}s/{}s ok={}",
+                    t_ms / 1000,
+                    d_ms / 1000,
+                    ok as i32,
+                ));
+                posted = ok;
+            }
+        }
+        if let Some((rk, t_ms, d_ms)) = final_report {
             // Only a stop BELOW the server's own threshold needs the scrobble: past it the report
             // just posted already counted the view, and `/:/scrobble` would count a second one.
             if self.mark_watched && d_ms > 0 && !plx_data::viewstate::past_watched_threshold(t_ms, d_ms) {
@@ -6505,6 +9507,16 @@ impl ScrobbleWork {
                 }
             }
         }
+        if let Some(live) = self.live.take() {
+            let ok = {
+                let _effect = TIMELINE_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
+                self.client.is_some_and(|c| {
+                    c.live_timeline(&live, plx_plex::plex::TimelineState::Stopped, 0, &self.session)
+                })
+            };
+            plx_base::eventlog::log(&format!("livetv: stopped ok={}", ok as i32));
+        }
+        drop(self.live_fence.take());
         // BEFORE the fence completes, so a completed fence implies the record is in the mailbox.
         if let Some(mut mail) = self.stop_mail.take() {
             mail.post(posted);
@@ -6521,12 +9533,19 @@ impl ScrobbleWork {
                 .is_some_and(|c| c.transcode_stop(&self.transcode_session));
             plx_base::eventlog::log(&format!("transcode stopped ok={}", ok as i32));
         }
+        if !self.logical_session.is_empty() && self.logical_session != self.transcode_session {
+            let closed = self.client.and_then(|c| c.transcode_resource_reconciled(&self.logical_session));
+            plx_base::eventlog::log(&format!("logical resource close ok={}", closed.is_some() as i32));
+        }
     }
 }
 
 /// The end-of-playback PMS work, moved OFF the main thread: the `state=stopped` timeline report
-/// (which commits the server-side resume point and watched state) and the server-side transcode
-/// stop. Replaces the inline `report_timeline` + `stop_transcode` pair in `engine::teardown`.
+/// (which commits the server-side resume point and watched state, preceded by a `continuing=1`
+/// one for the id the periodic reporter last used when the encoder moved on after that report;
+/// the worker reads that id once the reporter is joined, so a tick in flight at the stop counts)
+/// and the server-side transcode stop. Replaces the inline `report_timeline` + `stop_transcode`
+/// pair in `engine::teardown`.
 ///
 /// Both ran inline on the SDL
 /// thread — two blocking PMS round trips, each bounded by `CONNECT_TIMEOUT_MS` + `SO_RCVTIMEO`
@@ -6543,6 +9562,20 @@ pub fn scrobble_stop(
     report_th: Option<std::thread::JoinHandle<()>>,
 ) {
     if preview_request(ps) {
+        // A trailer writes no watch state, but its `/decision` reserved a stream slot all the same.
+        // Retired off the main thread, like an abandoned plan's identities, and never behind
+        // `drain_scrobble`: a trailer's retirement must not wait for a film's stop worker.
+        let logical = sess(ps);
+        if !logical.is_empty() {
+            let client = cur_client(ps);
+            retire_plan_resources(AbandonedPlanResources {
+                sid: cur_sid(ps),
+                client,
+                token_hold: client.map(|c| c.hold_token_for_teardown()),
+                identities: vec![logical],
+                live: None,
+            });
+        }
         return;
     }
     let (logical_session, pq, pqi) = (sess(ps), pq_id(ps), pq_item_id(ps));
@@ -6550,20 +9583,41 @@ pub fn scrobble_stop(
     let (aud, sub) = (cur_audio_sid(ps), cur_sub_sid(ps)); // the selection this playback reported under
     let tsession = take_active_encoder();
     let session = if tsession.is_empty() {
-        logical_session
+        logical_session.clone()
     } else {
         tsession.clone()
     };
+    // The id the periodic reporter last reported under is NOT read here: a tick may still be in
+    // flight (`engine::teardown` only signals the reporter and hands its handle on unjoined), and
+    // it records its id when its POSTs return. Only the key is captured; the worker takes the
+    // record after the reporter is joined, inside the effect lane ([`ScrobbleWork::run`]).
+    let (reported_sid, reported_rk) = (cur_sid(ps), cur_rk(ps));
     // The two fields THIS function retires (teardown clears the URL a few lines later, and that is
     // the whole of what a stop resets). A partial write rather than a whole-session reset because
     // the rest is still read after teardown returns — see `reset_session`'s doc for the reader that
     // would break.
+    let live = ps.cur_live.take();
+    // The id the decision reserved its Streaming Resource under, closed only when the playback had
+    // moved onto a DIFFERENT encoder id that this stop takes: an encoder under the same id (a direct
+    // play installs the logical id itself) is closed by its own stop, no encoder taken means an
+    // earlier stop or retirement already owned the close, and a live route's tune is ended by the
+    // timeline's `stopped`.
+    let logical_session =
+        if live.is_some() || tsession.is_empty() || logical_session == tsession { String::new() } else { logical_session };
     { let s = &mut *ps; {
         s.tsession.clear();
         s.cur_contract.remux = false;
     } };
-    if final_report.is_none() && tsession.is_empty() && report_th.is_none() {
-        return; // nothing to post and nobody to wait for
+    if final_report.is_none() && tsession.is_empty() && report_th.is_none() && live.is_none() && logical_session.is_empty() {
+        // Nothing to post and nobody to wait for, so no worker. The record a reporter left must
+        // still go with its playback, and a take is only ordered after the reporter's last POST
+        // while the effect lane is free: a reporter cut loose by a reload may be mid-POST on it.
+        // The lane is tried, never waited on, here on the main thread; a busy one falls through to
+        // a worker, which waits for it off the frame.
+        if let Some(_effect) = try_timeline_effect() {
+            drop(take_reported_session(reported_sid, &reported_rk));
+            return;
+        }
     }
     // The server this playback came FROM, not whichever one is current — the resume point and the
     // transcode session both live there, and by the time a stop runs the user may well have walked
@@ -6593,6 +9647,7 @@ pub fn scrobble_stop(
         (final_report.is_some() || report_th.is_some()).then(|| TIMELINE_STOP_FENCE.announce());
     let work = std::sync::Arc::new(std::sync::Mutex::new(Some(ScrobbleWork {
         client,
+        _token_hold: client.map(|c| c.hold_token_for_teardown()),
         final_report,
         report_th,
         session,
@@ -6600,10 +9655,23 @@ pub fn scrobble_stop(
         play_queue_item_id: pqi,
         audio_stream_id: aud,
         subtitle_stream_id: sub,
-        transcode_session: tsession,
+        transcode_session: if live.is_some() {
+            // A live route's encoder id IS the session the tune recorded (`/livetv/sessions/…`),
+            // which the timeline's `stopped` above already ended. Stopping it again as a transcode
+            // session only asked the server about an id it never registered one for, and logged the
+            // failure of an operation that should never have been sent.
+            String::new()
+        } else {
+            tsession
+        },
+        logical_session,
+        reported_sid,
+        reported_rk,
         timeline_stop,
         mark_watched,
         stop_mail,
+        live_fence: live.as_ref().map(|_| ResolveWorker::enter()),
+        live,
     })));
     let worker = work.clone();
     let join_generation = SCROBBLE_JOIN.reserve();
@@ -6737,6 +9805,16 @@ static SCROBBLE_JOIN: ScrobbleJoin = ScrobbleJoin::new();
 /// it can never validate first, stall, and land after the replacement report.
 static TIMELINE_EFFECT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The effect lane if nothing holds it right now. For the one caller that must not wait on it, the
+/// main thread's stop with no worker to wait for.
+fn try_timeline_effect() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match TIMELINE_EFFECT.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 struct TimelineStopFenceState {
     announced: u64,
     completed: u64,
@@ -6788,6 +9866,16 @@ impl TimelineStopFence {
         while state.completed < required {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// [`Self::wait`] for at most `bound`; whether every stop up to `required` had completed by then.
+    fn wait_for(&self, required: u64, bound: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, bound, |s| s.completed < required)
+            .unwrap_or_else(|e| e.into_inner());
+        state.completed >= required
     }
 
     fn complete(&self, generation: u64) {
@@ -6854,6 +9942,15 @@ pub fn scrobble_settled() -> bool {
 /// (`App::refresh_hubs`). Non-blocking.
 pub fn timeline_stop_landed() -> bool {
     TIMELINE_STOP_FENCE.landed()
+}
+
+/// Wait, for at most `bound`, until every `state=stopped` report announced up to generation
+/// `required` (a value of [`timeline_stops_announced`]) has been attempted or abandoned, and say
+/// whether it had. For a read that must see what that stop reported (the queue window's per-episode
+/// resume points, [`queue_navigation::QueueContinuation::refreshed`]); a bound, because it runs on
+/// the start's critical path and a slow server must not hold the start hostage.
+pub(super) fn wait_for_timeline_stop(required: u64, bound: std::time::Duration) -> bool {
+    TIMELINE_STOP_FENCE.wait_for(required, bound)
 }
 
 /// How many `state=stopped` reports have ever been announced. A caller that remembers the value it
@@ -6938,7 +10035,7 @@ pub(super) struct RebasePlan {
     client: &'static plx_plex::plex::Client,
     /// The attempt's capability value ([`PlaybackSession::attempt_caps`]): the rebuilt transcode query
     /// carries the profile built from the same value the route was planned on.
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     rk: String,
     media_index: usize,
     /// The route generation the rebuild was planned against. The commit is gated on it.
@@ -7371,6 +10468,11 @@ pub fn forced_direct_play(ps: &PlaybackSession) -> bool {
     ps.direct_play_mode == DirectPlayMode::Forced
 }
 
+/// Direct Play is set to **Disabled** for this session: every rung asks the server to convert.
+pub fn direct_play_disabled(ps: &PlaybackSession) -> bool {
+    ps.direct_play_mode == DirectPlayMode::Disabled
+}
+
 pub fn audio_track_direct_plays(ps: &PlaybackSession, codec: &str, channels: i64, sample_rate: i64) -> bool {
     audio_direct_plays_with(&ps.attempt_caps(), ps.direct_play_mode, codec, channels, sample_rate)
 }
@@ -7390,7 +10492,7 @@ pub fn audio_converted_by_server(ps: &PlaybackSession, codec: &str, channels: i6
 
 /// **Does the app decode this track itself, to stereo?** The track menu's "played in stereo" mark: a
 /// lossy track the attempt's capability value decodes in the app
-/// ([`Caps::app_decodes_lossy_track`](plx_platform::devcaps::Caps::app_decodes_lossy_track)) is fed as a
+/// ([`Caps::app_decodes_lossy_track`](plx_os::devcaps::Caps::app_decodes_lossy_track)) is fed as a
 /// stereo mix whatever its layout. A surround track gets that mark only from the recovery's last rung (or
 /// the `appdecodelossy` debug trigger): Force Direct Play never mixes one down. Reads the ATTEMPT, as
 /// [`audio_converted_by_server`] does.
@@ -7437,10 +10539,16 @@ pub fn set_quality_for_retry(q: Quality) {
     let _ = persist_quality_choice(q);
 }
 
-pub fn set_quality(ps: &mut PlaybackSession, q: Quality) {
+pub fn set_quality(ps: &mut PlaybackSession, q: Quality) -> bool {
     if forced_direct_play(ps) {
         let _ = persist_quality_choice(q);
-        return;
+        return true;
+    }
+    if !ps.quality_pick_carriable() {
+        // Before anything is persisted, moved or queued: no composed backend converts, so the playing title keeps playing
+        // as it is and the next re-resolve of it is not planned under a ceiling nothing can carry.
+        crate::player::log(&format!("quality: {} refused: no composed backend can carry a converted output", q.label()));
+        return false;
     }
 
     let q = supported_quality(q);
@@ -7450,7 +10558,7 @@ pub fn set_quality(ps: &mut PlaybackSession, q: Quality) {
     let _edit = (!unchanged).then(|| begin_user_quality_boundary(q));
     let q = persist_quality_choice(q);
     if unchanged {
-        return;
+        return true;
     }
     if original_recovery_pending() {
         // The current Load has not produced a frame yet. Mutating its declaration or publishing
@@ -7475,9 +10583,10 @@ pub fn set_quality(ps: &mut PlaybackSession, q: Quality) {
             }
         }
         crate::player::log("quality: deferred until pending Original handoff is resolved");
-        return;
+        return true;
     }
     apply_quality_choice(ps, q);
+    true
 }
 
 fn apply_quality_choice(ps: &mut PlaybackSession, q: Quality) {
@@ -7635,14 +10744,14 @@ fn apply_quality_choice(ps: &mut PlaybackSession, q: Quality) {
 /// and proves nothing. What it does NOT do is decide anything — [`crate::abr::bootstrap`] owns the
 /// admission rule, so the policy is stated once and is host-testable without a network.
 ///
-/// `None` means there is nothing to reason from (no source bitrate, or the transfer never
-/// returned), which is deliberately distinct from a completed slow probe.
-pub(super) fn measure_remote_original(url: &str, source_kbps: i64) -> Option<crate::abr::CapacityObservation> {
+/// Anything but [`RemoteProbe::Sample`] means there is nothing to reason from (no source bitrate, or
+/// the transfer never returned), which is deliberately distinct from a completed slow probe.
+pub(super) fn measure_remote_original(url: &str, source_kbps: i64) -> RemoteProbe {
     let Some(plan) = remote_probe_plan(source_kbps) else {
         crate::player::log(
             "auto: remote Original unavailable — source bitrate is unknown; using HLS",
         );
-        return None;
+        return RemoteProbe::Unmeasured;
     };
     // `url` already names the playback's own identity. Direct play samples the Part; a remux
     // Original samples start.mkv. A throwaway `source-N` forces an exact miss and makes PMS run a
@@ -7658,7 +10767,7 @@ pub(super) fn measure_remote_original(url: &str, source_kbps: i64) -> Option<cra
             crate::player::log(&format!(
                 "auto: remote Original preflight produced no capacity sample failure={failure:?}; using HLS"
             ));
-            return None;
+            return RemoteProbe::of_failure(failure);
         }
     };
     let measured = sample.kbps();
@@ -7668,12 +10777,50 @@ pub(super) fn measure_remote_original(url: &str, source_kbps: i64) -> Option<cra
         sample.elapsed.as_millis(),
         sample.target_reached as i32,
     ));
-    Some(crate::abr::CapacityObservation {
+    RemoteProbe::Sample(crate::abr::CapacityObservation {
         kbps: u32::try_from(measured).unwrap_or(u32::MAX),
         bytes: u64::try_from(sample.bytes).unwrap_or(0),
         active_us: u64::try_from(sample.elapsed.as_micros()).unwrap_or(u64::MAX),
         completed: sample.target_reached,
     })
+}
+
+/// **What Auto's remote Original preflight came back with**, typed so the planner can tell a slow
+/// link from a request that never got an answer. Both used to be `None`, and only the first says
+/// anything about capacity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RemoteProbe {
+    /// The server answered and bytes were read, however few ([`crate::abr::CapacityObservation::completed`]
+    /// says whether the target was reached). This is the link's own answer.
+    Sample(crate::abr::CapacityObservation),
+    /// The network never produced a response: DNS, TLS, connect, a timeout or the setup deadline
+    /// before the first header (#1425: `Open(Transport(28))` on a trailer reached through two
+    /// cross-origin redirects; which phase timed out is not known). Nothing was measured, so the
+    /// preflight says nothing about the link's rate.
+    NoResponse,
+    /// Nothing to reason from, for any other reason: no source bitrate, a status or range refusal
+    /// from the server, local machinery failing, or a transfer that failed after it had opened.
+    Unmeasured,
+}
+
+impl RemoteProbe {
+    pub(super) fn sample(self) -> Option<crate::abr::CapacityObservation> {
+        match self {
+            Self::Sample(observation) => Some(observation),
+            Self::NoResponse | Self::Unmeasured => None,
+        }
+    }
+
+    /// Only an open that failed in the network counts as [`Self::NoResponse`]. A server's own
+    /// status (503 after a transcode MDE, a range it ignored) is a statement about the request,
+    /// and a body that stalled or broke after the open is a slow or bad link: neither is "no answer".
+    fn of_failure(failure: crate::curlio::ThroughputFailure) -> Self {
+        use crate::curlio::{OpenErr, ThroughputFailure};
+        match failure {
+            ThroughputFailure::Open(OpenErr::Transport(_) | OpenErr::Deadline) => Self::NoResponse,
+            _ => Self::Unmeasured,
+        }
+    }
 }
 
 /// PMS 1.43 503s a Part GET after a transcode MDE. The Original we would actually play is a
@@ -7692,7 +10839,7 @@ pub(super) fn measure_remote_original(url: &str, source_kbps: i64) -> Option<cra
 pub(super) fn measure_remote_remux(
     off: &plx_base::task::OffFrame,
     client: &plx_plex::plex::Client,
-    caps: &plx_platform::devcaps::Caps,
+    caps: &plx_os::devcaps::Caps,
     rk: &str,
     media_index: usize,
     session: &str,
@@ -7741,7 +10888,7 @@ pub(super) fn measure_remote_remux(
         crate::player::log("auto: remote remux preflight refused by /decision; using HLS");
         return RemuxProbe { sample: None, enhancement_refused };
     }
-    let sample = measure_remote_original(&client.transcode_start_url(&spec).to_url(), source_kbps);
+    let sample = measure_remote_original(&client.transcode_start_url(&spec).to_url(), source_kbps).sample();
     if sample.is_none() {
         // Same playback identity the HLS/remux that follows will register. closeResourceSession=1
         // would 503 that next start; physical-stop keeps the Streaming Resource.
@@ -7775,26 +10922,58 @@ pub(super) struct MdeVerdict {
 /// an item on the server the caller resolved from this playback's captured `ServerId`.
 pub(super) fn server_decision(
     c: &plx_plex::plex::Client,
-    caps: &plx_platform::devcaps::Caps,
+    caps: &plx_os::devcaps::Caps,
     rk: &str,
     media_index: usize,
     session: &str,
     audio_stream_id: i64,
     subtitle_stream_id: i64,
 ) -> Option<MdeVerdict> {
-    let mc = match c.mde_decision(rk, media_index, session, audio_stream_id, subtitle_stream_id, caps) {
-        Some(mc) => mc,
-        None => {
-            // failed fetch OR unparseable (XML/truncated) body — no Original Part
-            crate::player::log("decision: no/unparseable response -> no Original");
-            return None;
-        }
-    };
-    mde_verdict(&mc)
+    mde_response(
+        c.mde_decision(rk, media_index, session, audio_stream_id, subtitle_stream_id, caps),
+        false,
+    )
 }
 
-fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
-    if refusal(mc).is_some() { return None; }
+fn mde_response(mc: Option<plx_plex::plex::MediaContainer>, forced: bool) -> Option<MdeVerdict> {
+    let Some(mc) = mc else {
+        // failed fetch OR unparseable (XML/truncated) body — no Original Part
+        crate::player::log(if forced {
+            "decision: forced no/unparseable response -> no Original"
+        } else {
+            "decision: no/unparseable response -> no Original"
+        });
+        return None;
+    };
+    mde_verdict(&mc, forced)
+}
+
+fn mde_verdict(mc: &plx_plex::plex::MediaContainer, forced: bool) -> Option<MdeVerdict> {
+    if forced
+        && mc.general_decision_code == Some(DECISION_UNPLAYABLE)
+        && mc.direct_play_decision_code == Some(DECISION_DIRECT_PLAY_OK)
+        && mc.transcode_decision_code == Some(DECISION_NO_CONVERSION_PROFILE)
+    {
+        crate::player::log(&format!(
+            "decision: forced direct play admitted despite general=2000 (dp=1000 mde={:?} transcode=4005)",
+            mc.mde_decision_code,
+        ));
+        return Some(MdeVerdict {
+            original: true,
+            video_forbids_copy: false,
+        });
+    }
+    if let Some(reason) = refusal(mc) {
+        crate::player::log(&format!(
+            "decision: REFUSED general={:?} dp={:?} mde={:?} transcode={:?} — dp=\"{}\" reason=\"{reason}\"",
+            mc.general_decision_code,
+            mc.direct_play_decision_code,
+            mc.mde_decision_code,
+            mc.transcode_decision_code,
+            mc.direct_play_decision_text.trim(),
+        ));
+        return None;
+    }
     // Part.decision is the Original-vs-not verdict (Media/container carry none). Video copy
     // is the VIDEO stream's own decision — Part=transcode + video=copy is a remux.
     let part = match mc
@@ -7806,8 +10985,12 @@ fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
         Some(p) => p,
         None => {
             crate::player::log(&format!(
-                "decision: no media (general={:?}) -> no Original",
-                mc.general_decision_code
+                "decision: no media (general={:?} dp={:?} \"{}\" / \"{}\" / \"{}\") -> no Original",
+                mc.general_decision_code,
+                mc.direct_play_decision_code,
+                mc.direct_play_decision_text.trim(),
+                mc.general_decision_text.trim(),
+                mc.transcode_decision_text.trim(),
             ));
             return None;
         }
@@ -7833,6 +11016,16 @@ fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
             "REMUX"
         }
     ));
+    if !original
+        && (mc.direct_play_decision_code.is_some()
+            || !mc.direct_play_decision_text.trim().is_empty())
+    {
+        crate::player::log(&format!(
+            "decision: direct play refused dp={:?} \"{}\"",
+            mc.direct_play_decision_code,
+            mc.direct_play_decision_text.trim(),
+        ));
+    }
     Some(MdeVerdict {
         original,
         video_forbids_copy,
@@ -7840,10 +11033,10 @@ fn mde_verdict(mc: &plx_plex::plex::MediaContainer) -> Option<MdeVerdict> {
 }
 
 pub(super) fn forced_server_decision(
-    c: &plx_plex::plex::Client, caps: &plx_platform::devcaps::Caps, rk: &str, media_index: usize, session: &str,
+    c: &plx_plex::plex::Client, caps: &plx_os::devcaps::Caps, rk: &str, media_index: usize, session: &str,
     audio: i64, sub: i64,
 ) -> Option<MdeVerdict> {
-    mde_verdict(&c.mde_decision_forced(rk, media_index, session, audio, sub, caps)?)
+    mde_response(c.mde_decision_forced(rk, media_index, session, audio, sub, caps), true)
 }
 
 /// Select the audio + subtitle streams server-side for the current part before a
@@ -7867,22 +11060,33 @@ pub(super) fn forced_server_decision(
 /// credential stamp, `(instance_gen, grant_epoch)` of `client_for(sid)` at queue time, and a queued
 /// request is dropped, not sent, if the slot's client or grant moved before the worker ran it
 /// ([`QueuedSelection`], W11).
-pub(super) fn put_selection(_off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64, sub: i64) {
-    if part <= 0 {
-        return;
+///
+/// Returns what the server now holds because of it ([`ServerSelection::put`]) when it answered success,
+/// `None` when nothing was sent or it did not: the report a flight's worker posts with its landing
+/// ([`FlightSelection`](super::server_selection::FlightSelection)) and the resolve posts on its plan.
+///
+/// **Every selection PUT goes out on the ONE serial channel.** This one is queued behind whatever the
+/// serial selection worker holds (a refused claim's restore, an in-place pick) and the calling worker
+/// waits for its answer, so a PUT queued earlier is always sent first and PMS ends on the newest one;
+/// sent directly it could overtake a restore queued before it, and the encode would carry the refused
+/// pick the restore was putting back. The `_off` proof is that the wait is on a worker, never the frame.
+pub(super) fn put_selection(
+    _off: &plx_base::task::OffFrame, sid: ServerId, part: i64, aud: i64, sub: i64,
+) -> Option<ServerSelection> {
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    if !enqueue_selection(sid, part, aud, Some(sub), false, Some(answer)) {
+        return None;
     }
-    let c = match plx_plex::plex::client_for(sid) {
-        Some(c) => c,
-        None => return,
-    };
-    send_selection(c, part, aud, Some(sub));
+    // The worker answers every request it takes; a request dropped unsent (a worker that never started,
+    // a panicked one) drops its sender and reads as a PUT that did not happen.
+    answered.recv().unwrap_or(false).then(|| ServerSelection::put(part, aud, Some(sub)))
 }
 
 /// The PUT itself, on a client the CALLER chose: [`put_selection`] resolves it per call, the queue
 /// worker checks the credential it was queued under first and sends on that same `&Client`.
 /// `sub == None` omits `subtitleStreamID` (an audio-only write-back with no subtitle to keep), and
 /// the log line says `-` for it.
-fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i64>) {
+fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i64>) -> bool {
     let st = c.select_streams(&plx_plex::plex::StreamSelection {
         part_id: part,
         audio_stream_id: aud,
@@ -7892,6 +11096,7 @@ fn send_selection(c: &plx_plex::plex::Client, part: i64, aud: i64, sub: Option<i
     crate::player::log(&format!(
         "select streams: part={part} audio={aud} sub={sub} -> HTTP {st}"
     ));
+    (200..300).contains(&st)
 }
 
 /// One queued selection PUT and WHO it was queued for. `(instance_gen, grant_epoch)` is the
@@ -7908,6 +11113,8 @@ struct QueuedSelection {
     instance_gen: u32,
     grant_epoch: u32,
     write_back: bool,
+    /// A caller that waits for the PUT's result ([`put_selection`], the claim and resolve workers).
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
 }
 
 /// `Some` when `queued` may still be sent on `c`: the slot holds the same client incarnation and the
@@ -7917,19 +11124,20 @@ fn credential_unchanged(queued: &QueuedSelection, c: &plx_plex::plex::Client) ->
     c.instance_gen() == queued.instance_gen && c.grant_epoch() == queued.grant_epoch
 }
 
-/// Run one dequeued request: the PUT, unless the credential changed since it was queued.
-fn run_queued_selection(_off: &plx_base::task::OffFrame, req: &QueuedSelection) {
+/// Run one dequeued request: the PUT, unless the credential changed since it was queued. `true` when
+/// the server answered success.
+fn run_queued_selection(_off: &plx_base::task::OffFrame, req: &QueuedSelection) -> bool {
     let Some(c) = plx_plex::plex::client_for(req.sid) else {
-        return;
+        return false;
     };
     if !credential_unchanged(req, c) {
         crate::player::log("select streams: dropped (credential changed since queued)");
         if req.write_back {
             crate::player::log("track-memory: write-back dropped (profile changed)");
         }
-        return;
+        return false;
     }
-    send_selection(c, req.part, req.aud, req.sub);
+    send_selection(c, req.part, req.aud, req.sub)
 }
 
 /// The pending selection PUTs and whether a worker is draining them. One lock covers both, so the
@@ -7967,19 +11175,65 @@ fn selection_queue_idle() -> bool {
 /// dropped, not sent, if either moved before the worker runs it (W11; it logs `select streams:
 /// dropped (credential changed since queued)`), so a request queued behind a slow server never goes
 /// out under the next profile's token.
-pub(super) fn queue_put_selection(sid: ServerId, part: i64, aud: i64, sub: i64) {
-    queue_selection(sid, part, aud, Some(sub), false);
+pub(super) fn queue_put_selection(sid: ServerId, part: i64, aud: i64, sub: i64) -> bool {
+    queue_selection(sid, part, aud, Some(sub), false)
+}
+
+/// [`queue_put_selection`] of the session's own pair, recorded as the server's selection
+/// ([`PlaybackSession::server_selection`]). The serial worker has no result path back to the
+/// session, so a queued PUT counts as sent: the owner writes the value where it queues, in the order
+/// the FIFO will send.
+pub(super) fn queue_session_selection(ps: &mut PlaybackSession) {
+    let (part, aud, sub) = (cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+    if queue_put_selection(cur_sid(ps), part, aud, sub) {
+        note_queued_selection(ps, ServerSelection::put(part, aud, Some(sub)));
+    }
+}
+
+/// [`queue_session_selection`] for a SUBTITLE pick: it names the subtitle only. The session's audio can
+/// be a pick whose rebuild has not been claimed yet (it waits in `pending_user`), and a PUT that
+/// repeated it would write that pending pick to the server with no claim to settle or undo it (the
+/// wire drops `audioStreamID` for 0, so PMS keeps the audio it has).
+pub(super) fn queue_session_subtitle(ps: &mut PlaybackSession) {
+    let (part, sub) = (cur_part_id(ps), cur_sub_sid(ps));
+    if queue_selection(cur_sid(ps), part, 0, Some(sub), false) {
+        note_queued_selection(ps, ServerSelection::put(part, 0, Some(sub)));
+    }
+}
+
+/// Record a selection PUT the serial worker was handed ([`queue_session_selection`] and the
+/// write-back).
+pub(super) fn note_queued_selection(ps: &mut PlaybackSession, put: ServerSelection) {
+    ps.server_selection = Some(ServerSelection::after(ps.server_selection, put));
 }
 
 /// [`queue_put_selection`] with the subtitle optional and the request's provenance. The credential
 /// identity is captured HERE, on the thread that knows who is asking, and checked again when the
 /// worker runs the request (W11).
-fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool) {
+pub(super) fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool) -> bool {
+    enqueue_selection(sid, part, aud, sub, write_back, None)
+}
+
+fn enqueue_selection(
+    sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool,
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
+) -> bool {
+    enqueue_selection_via(run_queued_selection, sid, part, aud, sub, write_back, answer)
+}
+
+/// The type of what sends one dequeued request: [`run_queued_selection`] in production, a stand-in in
+/// the test that panics the send.
+type SelectionRunner = fn(&plx_base::task::OffFrame, &QueuedSelection) -> bool;
+
+fn enqueue_selection_via(
+    run: SelectionRunner, sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_back: bool,
+    answer: Option<std::sync::mpsc::SyncSender<bool>>,
+) -> bool {
     if part <= 0 {
-        return;
+        return false;
     }
     let Some(c) = plx_plex::plex::client_for(sid) else {
-        return;
+        return false;
     };
     let request = QueuedSelection {
         sid,
@@ -7989,6 +11243,7 @@ fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_b
         instance_gen: c.instance_gen(),
         grant_epoch: c.grant_epoch(),
         write_back,
+        answer,
     };
     let spawn = {
         let mut queue = selection_queue();
@@ -7996,29 +11251,54 @@ fn queue_selection(sid: ServerId, part: i64, aud: i64, sub: Option<i64>, write_b
         !std::mem::replace(&mut queue.worker_running, true)
     };
     if spawn {
-        spawn_selection_worker();
+        spawn_selection_worker(run);
+    }
+    true
+}
+
+fn spawn_selection_worker(run: SelectionRunner) {
+    let spawned = plx_base::task::spawn_off_frame("put-selection", move |off| {
+        // A panicking send must not strand the queue: `worker_running` would stay set and every waiter
+        // (and every later `put_selection`, so every later playback start) would wait on a thread that
+        // is gone. `catch_unwind` outside the loop, as the claim worker does; the request that panicked
+        // drops its sender with the unwind, and the waiters still queued are released below.
+        let drained = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drain_selection_queue(off, run)));
+        if drained.is_err() {
+            crate::player::log("select streams: the selection worker panicked; its waiters are released");
+            let mut queue = selection_queue();
+            queue.worker_running = false;
+            // The next push starts a fresh worker for what is left; a waiter must not wait for this one.
+            queue.pending.retain(|req| req.answer.is_none());
+        }
+    });
+    if !spawned {
+        // The OS refused the thread. Drop the running flag so a later `queue_put_selection` gets a
+        // chance to retry, rather than leaving every future selection stranded in the queue behind
+        // a flag nobody will ever clear.
+        let mut queue = selection_queue();
+        queue.worker_running = false;
+        // A worker waiting for its answer must not wait for a thread that never started.
+        queue.pending.retain(|req| req.answer.is_none());
     }
 }
 
-fn spawn_selection_worker() {
-    let spawned = plx_base::task::spawn_off_frame("put-selection", |off| loop {
+/// The serial worker's loop: send what is queued, in order, and retire when nothing is left.
+fn drain_selection_queue(off: &plx_base::task::OffFrame, run: SelectionRunner) {
+    loop {
         let req = {
             let mut queue = selection_queue();
             let Some(req) = queue.pending.pop_front() else {
                 // Nothing left: retire under the same lock the push takes, so a racing
                 // `queue_put_selection` either pushed before this check or spawns a fresh worker.
                 queue.worker_running = false;
-                break;
+                return;
             };
             req
         };
-        run_queued_selection(off, &req);
-    });
-    if !spawned {
-        // The OS refused the thread. Drop the running flag so a later `queue_put_selection` gets a
-        // chance to retry, rather than leaving every future selection stranded in the queue behind
-        // a flag nobody will ever clear.
-        selection_queue().worker_running = false;
+        let sent = run(off, &req);
+        if let Some(answer) = &req.answer {
+            let _ = answer.send(sent);
+        }
     }
 }
 
@@ -8029,6 +11309,7 @@ pub(super) struct QueueInfo {
     pub(super) machine_id: String,
     pub(super) id: String,
     pub(super) item_id: String,
+    pub(super) version: i64,
     pub(super) up_next: Option<UpNext>,
     pub(super) rows: Vec<plx_plex::plex::QueueRow>,
 }
@@ -8073,13 +11354,7 @@ pub fn with_queue<R>(ps: &PlaybackSession, f: impl FnOnce(&[plx_plex::plex::Queu
 ///      for the session's own server rung 1 is empty and this is what saves a round trip.
 ///   3. `GET /identity`, whose answer travels back in `QueueInfo::machine_id` for `apply_plan` to
 ///      cache against this server.
-pub(super) fn resolve_playqueue(
-    c: &plx_plex::plex::Client,
-    rk: &str,
-    session: &str,
-    cached: &str,
-    continuous: bool,
-) -> QueueInfo {
+fn queue_machine_identity(c: &plx_plex::plex::Client, cached: &str) -> (String, String) {
     let known = c.machine_id();
     // `mid` is the FETCHED id and nothing else: apply_plan's "" means "leave the cache alone", and
     // the first two rungs are already-known values with nothing to write back.
@@ -8089,46 +11364,69 @@ pub(super) fn resolve_playqueue(
         String::new()
     };
     let effective = if !known.is_empty() {
-        known
+        known.to_owned()
     } else if !mid.is_empty() {
-        &mid
+        mid.clone()
     } else {
-        cached
+        cached.to_owned()
     };
+    (mid, effective)
+}
+
+fn queue_info_from_result(mid: String, q: plx_plex::plex::PlayQueueResult) -> QueueInfo {
+    let up_next = q.next.as_ref().and_then(up_next_of);
+    crate::player::log(&format!(
+        "playqueue: id={} item={} remaining={} rows={} next={} ver={}",
+        q.id,
+        q.selected_item_id,
+        q.remaining,
+        q.items.len(),
+        up_next
+            .as_ref()
+            .map(|u| format!("S{}E{} {}", u.season, u.index, u.rk))
+            .unwrap_or_else(|| "-".into()),
+        q.version,
+    ));
+    QueueInfo {
+        machine_id: mid,
+        id: if q.id > 0 { q.id.to_string() } else { String::new() },
+        item_id: if q.selected_item_id > 0 {
+            q.selected_item_id.to_string()
+        } else {
+            String::new()
+        },
+        version: q.version,
+        up_next,
+        rows: q.items,
+    }
+}
+
+pub(super) fn adopt_playqueue(
+    c: &plx_plex::plex::Client,
+    play_queue_id: i64,
+    rk: &str,
+    cached: &str,
+) -> Option<QueueInfo> {
+    let q = c.adopt_play_queue(play_queue_id, (!rk.is_empty()).then_some(rk))?;
+    let (mid, _) = queue_machine_identity(c, cached);
+    Some(queue_info_from_result(mid, q))
+}
+
+pub(super) fn resolve_playqueue(
+    c: &plx_plex::plex::Client,
+    rk: &str,
+    show_rk: &str,
+    session: &str,
+    cached: &str,
+    continuous: bool,
+) -> QueueInfo {
+    let (mid, effective) = queue_machine_identity(c, cached);
     if effective.is_empty() {
         crate::player::log("playqueue: no machineIdentifier (skip)");
         return QueueInfo::default();
     }
-    match c.create_play_queue(effective, rk, session, continuous) {
-        Some(q) => {
-            let up_next = q.next.as_ref().and_then(up_next_of);
-            crate::player::log(&format!(
-                "playqueue: id={} item={} remaining={} rows={} next={}",
-                q.id,
-                q.selected_item_id,
-                q.remaining,
-                q.items.len(),
-                up_next
-                    .as_ref()
-                    .map(|u| format!("S{}E{} {}", u.season, u.index, u.rk))
-                    .unwrap_or_else(|| "-".into())
-            ));
-            QueueInfo {
-                machine_id: mid,
-                id: if q.id > 0 {
-                    q.id.to_string()
-                } else {
-                    String::new()
-                },
-                item_id: if q.selected_item_id > 0 {
-                    q.selected_item_id.to_string()
-                } else {
-                    String::new()
-                },
-                up_next,
-                rows: q.items,
-            }
-        }
+    match c.create_play_queue(&effective, rk, show_rk, session, continuous) {
+        Some(q) => queue_info_from_result(mid, q),
         None => {
             crate::player::log("playqueue: POST failed");
             QueueInfo {
@@ -8156,8 +11454,13 @@ impl ResolveEnv {
     /// carries the server it came from (`PmsMovie`/`UpNext`/`Detail` all hold one now), so a play
     /// raised off a merged shelf resolves against the server that shelf's row belongs to rather
     /// than whichever server happens to be current when the worker gets around to asking.
-    fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
+    pub(in crate::route) fn snapshot(ps: &PlaybackSession, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str) -> ResolveEnv {
         let s = ps;
+        let token_hold = if plx_plex::plex::is_ephemeral_server(sid) {
+            plx_plex::plex::client_for(sid).map(|c| c.hold_token_for_teardown())
+        } else {
+            None
+        };
         ResolveEnv {
             sid,
             // the cache only counts when it was learned from the server this play is against
@@ -8177,115 +11480,170 @@ impl ResolveEnv {
             sub_mode: SubMode::Track,
             forced_lang: forced_only_lang(ps).to_string(),
             cached_item: meta.cached_playing(sid, rk),
+            picks: meta.picks_of(sid, rk),
             version: None,
             quality: quality(),
             direct_play_mode: direct_play_mode(),
             dolby_vision_mode: dolby_vision_mode(),
-            dv_capability: plx_platform::devcaps::dv::capability(),
+            uri_engine: uri_engine(),
+            dv_capability: plx_os::devcaps::dv::capability(),
+            edid_dts: plx_os::devcaps::edid::capability(),
             caps: ps.attempt_caps(),
+            backends: ps.backends,
+            uri_preflight_port: ps.uri_preflight_port.clone(),
+            side_link_port: ps.side_link_port.clone(),
+            uri_offers: super::uri_preflight::UriOfferEligibility::ALL,
+            feed_original_eligible: ps.backends.feed,
+            requested_rate_permille: ps.requested_rate_permille,
+            resume_ns: ps.requested_resume_ns,
             src_kbps: resolve_src_kbps(meta.current(), sid, rk),
             omit_queue_continuous: false,
+            queue_show_rk: String::new(),
             queue_continuation: None,
+            adopted_play_queue: None,
             preview: false,
             audio_enhancements: crate::player::audio_enhancements(),
             pass: plx_plex::plex::serverinfo::subscription_of(sid),
             memory: recalled_track_memory(sid),
             // Set in exactly one place, `request_env`: nothing else may default it on.
             fresh_play: false,
+            selection_before_retry: None,
+            live: None,
             #[cfg(any(test, feature = "test-support"))]
             account_subtitles: None,
+            token_hold,
         }
     }
 }
 
 pub fn playback_preview(d: &plx_data::metadata::Detail) -> Option<Preview> {
-    playback_preview_with_capability(d, None)
+    detail_playback_preview(d, &[]).map(|(preview, _)| preview)
 }
 
-fn playback_preview_with_capability(
-    d: &plx_data::metadata::Detail,
-    capability: Option<plx_platform::devcaps::dv::DvCapability>,
-) -> Option<Preview> {
-    // A SHOW's container carries no file of its own, so the page answers for the episode its Play
-    // button would start — the one the hero is already about. Its frame size and audio list are
-    // the show Detail's, which `fetch_item_streams` backfilled from that same episode.
-    let (part, vcodec) = match d.on_deck.as_ref().filter(|_| d.part.is_empty()) {
-        Some(ep) => (ep.part.as_str(), ep.vcodec.as_str()),
-        None => (d.part.as_str(), d.vcodec.as_str()),
-    };
-    // The page answers for the play a press would start, so it plans from the same gated
-    // capability `ResolveEnv::dolby_vision_mode` hands the resolve.
-    let capability = dolby_vision_mode()
-        .gate(capability.unwrap_or_else(plx_platform::devcaps::dv::capability));
-    let presentation = d.dovi.presentation(
-        !plx_data::metadata::dv_withheld(),
-        capability,
-        plx_data::metadata::dv_video_codec(vcodec),
-    );
+/// The route preview and its source facts from the same selection and capability snapshot.
+/// `picks` are the viewer's pre-play picks for the item Play starts (`MetadataView::picks_of`): the
+/// page's own track flags describe the server, not the pick, so the preview applies the pick the way
+/// the plan does ([`plx_data::metadata::PreplayPick::apply`], the audio half as the session audio).
+pub fn detail_playback_preview<'d>(
+    d: &'d plx_data::metadata::Detail, picks: &[plx_data::metadata::PreplayPick],
+) -> Option<(Preview, PlayedVideo<'d>)> {
+    playback_preview_with_capability(d, None, picks)
+}
+
+pub fn detail_played_video(d: &plx_data::metadata::Detail) -> Option<PlayedVideo<'_>> {
+    let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    played_video(d, direct_play_mode(), &caps, dolby_vision_mode(), plx_os::devcaps::dv::capability(), chosen_for(d))
+}
+
+/// **The version this profile selected for the item this page's Play starts**
+/// ([`chosen_version`]), which the facts line, the play-mode clause and the Play they describe all
+/// follow. The one read both [`detail_played_video`] and [`detail_playback_preview`] take, so the
+/// resolution chip and the play-mode clause cannot describe two files.
+pub fn chosen_for(d: &plx_data::metadata::Detail) -> Option<plx_plex::plex::MediaId> {
+    chosen_version(item_sid(d.sid), d.play_rk())
+}
+
+/// **The version a Play of `versions` starts now**, for the check mark on the Select Version list:
+/// the viewer's `chosen` one while its media is still in the list, else what plays unasked (the
+/// automatic substitute for a first file the set cannot decode, [`version_play_starts`]), else the
+/// server's first file. The same answer [`played_video`] describes for the facts line.
+pub fn taken_version(
+    versions: &[plx_data::pms::MediaVersion],
+    chosen: Option<plx_plex::plex::MediaId>,
+) -> Option<plx_plex::plex::MediaId> {
+    if let Some(id) = chosen.filter(|id| versions.iter().any(|v| v.id == *id)) {
+        return Some(id);
+    }
+    let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    version_play_starts(versions, direct_play_mode(), &caps, dolby_vision_mode(), plx_os::devcaps::dv::capability())
+        .or_else(|| versions.first())
+        .map(|v| v.id)
+}
+
+fn playback_preview_with_capability<'d>(
+    d: &'d plx_data::metadata::Detail,
+    capability: Option<plx_os::devcaps::dv::DvCapability>,
+    picks: &[plx_data::metadata::PreplayPick],
+) -> Option<(Preview, PlayedVideo<'d>)> {
     let mode = direct_play_mode();
     // The facts row is a read-out of what the device would do NOW, with no attempt behind it, so it
     // is a start edge of its own: the value a play started this moment would begin on (the boot
     // snapshot less the install's stored refusals), read once here and passed down to every gate it
     // asks. With no stored row in force it is the boot `Arc` itself: one `peek()`, no clone.
-    let caps = plx_platform::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    let caps = plx_os::devcaps::start_caps(&plx_plex::plex::session::peek().applied_refusals());
+    let dv_mode = dolby_vision_mode();
+    let dv_probed = capability.unwrap_or_else(plx_os::devcaps::dv::capability);
+    let file = played_video(d, mode, &caps, dv_mode, dv_probed, chosen_for(d))?;
+    let (part, audio, subs) = match file.version {
+        Some(v) => {
+            let streams = d.version_parts.iter().find(|p| p.id == v.id)?;
+            (streams.part.as_str(), &streams.audio, &streams.subs)
+        }
+        None => (file.primary_part, &d.audio, &d.subs),
+    };
+    // The viewer's pick over the page's flags, through the plan's own path.
+    let picked = plx_data::metadata::PreplayPick::applied(picks, part_id_of(part), audio, subs);
+    let (audio, subs, session_audio) = (&*picked.audio, &*picked.subs, picked.session_audio);
+    let presentation = file.dv.presentation;
     if mode == DirectPlayMode::Forced {
-        return (!part.is_empty() && part_is_streamable(part)
-            && video_feed_supported(vcodec, presentation, &caps)
-            && d.audio.iter().any(|a| audio_direct_plays_with(&caps, mode, &a.codec, a.channels, a.sampling_rate)))
-            .then_some(Preview::DirectPlay);
+        return (part_is_streamable(part)
+            && video_feed_supported(file.vcodec, presentation, &caps)
+            && audio.iter().any(|a| audio_direct_plays_with(&caps, mode, &a.codec, a.channels, a.sampling_rate)))
+            .then_some((Preview::DirectPlay, file));
     }
     let p = playback_preview_with_audio(
         &caps,
         part,
-        vcodec,
-        d.width,
-        d.height,
+        file.vcodec,
+        file.width,
+        file.height,
         presentation,
-        &d.audio,
+        audio,
         AudioPreviewInputs {
-            default_acodec: &d.acodec,
-            sub_selected: pick_dp_subtitle(&d.subs).is_some(),
+            default_acodec: file.acodec,
+            sub_selected: pick_dp_subtitle(subs).is_some(),
             quality: quality(),
             dv_declared: false, // filled from `presentation` by the preview itself
             local_link: plx_plex::plex::client_for(d.sid)
                 .is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local)),
-            part_kbps: d.bitrate,
+            part_kbps: file.kbps,
+            session_audio,
         },
     )?;
     // The user's quality ceiling is the LAST gate `build_stream` applies, so it is the last one
     // here too — and it can only ever downgrade, never promote. Without this the facts row would
     // promise "Direct Play" for a source the rung is about to send to an encoder, which is the
-    // exact mismatch this preview's doc says it exists to avoid. `d.bitrate`/`width`/`height` are
-    // `Media[0]`'s, i.e. the same numbers `ResolveEnv` hands the resolve.
+    // exact mismatch this preview's doc says it exists to avoid. `file.ceiling_kbps`/`width`/`height`
+    // are those of the version Play starts, i.e. the same numbers `ResolveEnv` hands the resolve.
     let location = plx_plex::plex::client_for(d.sid).and_then(|client| client.link());
     // A detail page has not downloaded the file yet, so it reports what can preserve the source,
     // not a fictitious failed bandwidth result. Remote Auto is measured at Play. Relay remains a
     // conversion because its independent link policy refuses both original-rate flavors.
     let policy = direct_play_policy(mode, flavors_allowed(
         plx_plex::plex::link_policy(location),
-        quality_policy(quality(), true, d.bitrate, d.width, d.height),
+        quality_policy(quality(), true, file.ceiling_kbps, file.width, file.height),
     ));
-    Some(match p {
+    let preview = match p {
         Preview::DirectPlay if !policy.direct_play && policy.remux && mode == DirectPlayMode::Disabled => Preview::Remux,
         Preview::DirectPlay if !policy.direct_play => Preview::Converts,
         Preview::Remux | Preview::OriginalAudioConverted if !policy.remux => Preview::Converts,
         _ => p,
-    })
+    };
+    Some((preview, file))
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn playback_preview_with_capability_for_test(
     d: &plx_data::metadata::Detail,
-    capability: plx_platform::devcaps::dv::DvCapability,
+    capability: plx_os::devcaps::dv::DvCapability,
 ) -> Option<Preview> {
-    playback_preview_with_capability(d, Some(capability))
+    playback_preview_with_capability(d, Some(capability), &[]).map(|(preview, _)| preview)
 }
 
 static PLAY_GEN: AtomicU32 = AtomicU32::new(0);
 static PLAY_BUSY: AtomicBool = AtomicBool::new(false);
 
-/// Resolve workers (the detached `resolve` thread of [`request_play_inner`]) that have not
-/// finished yet, retirement of an abandoned plan included.
+/// Resolve workers and live-session retirement workers that have not finished yet.
 ///
 /// [`cancel_play`] only withdraws the landing: the worker still runs its `build_stream` to the end
 /// and then sends the `stop?closeResourceSession=1` for a plan nobody will play, to the server
@@ -8305,6 +11663,19 @@ impl ResolveWorker {
     fn enter() -> Self {
         RESOLVE_WORKERS.fetch_add(1, Ordering::SeqCst);
         ResolveWorker
+    }
+
+    /// Only the current live resolve waits: superseded waiters leave rather than blocking one
+    /// another. Retirement holds the same count until its stopped request has returned.
+    fn wait_for_previous(&self, gen: u32, limit: std::time::Duration) -> bool {
+        let end = std::time::Instant::now() + limit;
+        while RESOLVE_WORKERS.load(Ordering::SeqCst) > 1 {
+            if PLAY_GEN.load(Ordering::SeqCst) != gen || std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        PLAY_GEN.load(Ordering::SeqCst) == gen
     }
 }
 
@@ -8333,6 +11704,7 @@ struct PlayLanding {
     trace_generation: u32,
     /// Desired route contract captured before ResolveEnv was projected on the main thread.
     contract_revision: u64,
+    candidate_purpose: CandidatePurpose,
     plan: Plan,
     rk: String,
 }
@@ -8342,9 +11714,22 @@ static PLAY_SLOT: Mutex<Option<PlayLanding>> = Mutex::new(None);
 static PLAY_RESUME: Mutex<Option<(u32, i64)>> = Mutex::new(None);
 
 fn retire_plan_resources(resources: AbandonedPlanResources) {
-    let Some(client) = plx_plex::plex::client_for(resources.sid) else {
+    let current = plx_plex::plex::client_for(resources.sid);
+    let Some(client) = current.or(resources.client) else {
         return;
     };
+    let _token_hold = match current {
+        Some(live_client) => {
+            let hold = live_client.hold_token_for_teardown();
+            drop(resources.token_hold);
+            hold
+        }
+        None => resources
+            .token_hold
+            .unwrap_or_else(|| client.hold_token_for_teardown()),
+    };
+    // Transfer live retirement into the resolve fence before the abandoning worker can exit.
+    let worker = resources.live.as_ref().map(|_| ResolveWorker::enter());
     // Thread creation failure is rarer than cancellation and must not turn into a permanent
     // server allocation, so a refused worker stops them inline. The normal path keeps this
     // network work off the main thread.
@@ -8352,6 +11737,13 @@ fn retire_plan_resources(resources: AbandonedPlanResources) {
         "abandon-stop",
         const { &plx_base::task::BlockingLabel::new("abandoned plan stop (worker thread refused)") },
         move || {
+            let _token_hold = _token_hold;
+            let _worker = worker;
+            // The recording first: it holds a tuner, which nothing else here would give back.
+            if let Some((live, session)) = &resources.live {
+                let ok = client.live_timeline(live, plx_plex::plex::TimelineState::Stopped, 0, session);
+                plx_base::eventlog::log(&format!("livetv: abandoned session stopped ok={}", ok as i32));
+            }
             for identity in resources.identities {
                 let _ = client.transcode_stop(&identity);
             }
@@ -8386,9 +11778,33 @@ pub fn play_pending() -> bool {
     PLAY_BUSY.load(Ordering::SeqCst)
 }
 
+/// Current resolve generation counter; bumped on every new resolve and [`cancel_play`].
+pub fn resolve_gen() -> u32 {
+    PLAY_GEN.load(Ordering::SeqCst)
+}
+
+/// True only while a resolve is still in flight before any playback URL or physical attempt has
+/// begun. Cancelling an unstarted resolve in this window will not disturb a playing or buffering
+/// title.
+pub fn is_resolving_unstarted(ps: &PlaybackSession) -> bool {
+    play_pending() && !has_url(ps) && ps.attempt_view().attempt().is_none()
+}
+
 /// This session is a hero preview. The route backstop must not steal it onto the player.
 pub fn is_preview(ps: &PlaybackSession) -> bool {
     ps.preview
+}
+
+/// **Is this a progressive stream at Quality=Original?** The Feed holds such a stream's clock and
+/// shows Buffering when its link stops keeping up (`plx_playback_contract::feed::HoldRoute`).
+/// Progressive delivery with no quality ceiling: direct play and remux, where Original and forced
+/// direct play carry no ceiling. Three cases are NOT it: segmented HLS (including Live TV, which
+/// reads HLS playlists) has its own hold, a fixed quality's progressive re-encode carries a
+/// ceiling, and a playback Quality=Auto's Original supervisor watches (`cur_auto_original_watched`)
+/// keeps Auto's own Original -> HLS exit (`auto_original_watch`) as the answer to a starved link.
+/// A trailer preview is the caller's to exclude.
+pub fn is_progressive_original(ps: &PlaybackSession) -> bool {
+    !uses_hls_transport(ps) && cur_ceiling(ps).is_none() && !ps.cur_auto_original_watched
 }
 
 pub fn clear_preview(ps: &mut PlaybackSession) {
@@ -8447,7 +11863,7 @@ pub fn surface_sid() -> ServerId {
 pub fn request_play(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     sid: ServerId,
     rk: &str,
     part: &str,
@@ -8456,7 +11872,15 @@ pub fn request_play(
     title: &str,
     ctx: &str,
     version: Option<plx_plex::plex::MediaId>,
+    show_rk: &str,
 ) -> bool {
+    // The one place a viewer's version is read and written (the `version_choices` memory): a play
+    // that names a version remembers it, one that names none takes the remembered one. (A preview
+    // and a trailer start through their own requests and never reach this.)
+    let version = {
+        let known = meta.view().current().filter(|d| item_sid(d.sid) == sid).and_then(|d| d.versions_known(rk));
+        settle_version(sid, rk, version, known)
+    };
     request_play_inner(
         ps,
         meta,
@@ -8470,7 +11894,10 @@ pub fn request_play(
             title: title.to_owned(),
             ctx: ctx.to_owned(),
             preview: false,
+            live: None,
             version,
+            show_rk: show_rk.to_owned(),
+            adopted_play_queue: None,
         },
         None,
         None,
@@ -8485,7 +11912,7 @@ pub fn request_play(
 pub fn request_play_queue_item(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     row: &plx_plex::plex::QueueRow,
     ctx: &str,
 ) -> bool {
@@ -8501,7 +11928,7 @@ pub fn request_play_queue_item(
 pub fn request_play_new_queue(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     queue: super::queue_navigation::QueueContinuation,
     ctx: &str,
 ) -> bool {
@@ -8513,7 +11940,7 @@ pub fn request_play_new_queue(
 fn request_queue_row(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     row: &plx_plex::plex::QueueRow,
     ctx: &str,
     queue: Option<super::queue_navigation::QueueContinuation>,
@@ -8525,8 +11952,50 @@ fn request_queue_row(
     };
     request_play_with_queue(ps, meta, caps, PlaybackRequest {
         sid: row.sid, rk: row.rk.clone(), part: row.part.clone(), vcodec: row.vcodec.clone(),
-        acodec: row.acodec.clone(), title: title.clone(), ctx: ctx.into(), preview: false, version: None,
-    }, None, None, false, crate::player::report::AttemptOrigin::Fresh, queue)
+        acodec: row.acodec.clone(), title: title.clone(), ctx: ctx.into(), preview: false, live: None, version: None,
+        show_rk: row.show_rk.clone(), adopted_play_queue: None,
+    }, None, None, false, crate::player::report::AttemptOrigin::Fresh, queue, false, None)
+}
+
+/// Start playback adopting an existing server-side PlayQueue (`containerKey=/playQueues/{id}`
+/// from Companion `playMedia`), falling back to `POST /playQueues` if the queue read fails.
+pub fn request_play_adopted_queue(
+    ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
+    sid: ServerId,
+    rk: &str,
+    part: &str,
+    vcodec: &str,
+    acodec: &str,
+    title: &str,
+    ctx: &str,
+    show_rk: &str,
+    play_queue_id: i64,
+) -> bool {
+    request_play_inner(
+        ps,
+        meta,
+        caps,
+        PlaybackRequest {
+            sid,
+            rk: rk.to_owned(),
+            part: part.to_owned(),
+            vcodec: vcodec.to_owned(),
+            acodec: acodec.to_owned(),
+            title: title.to_owned(),
+            ctx: ctx.to_owned(),
+            preview: false,
+            live: None,
+            version: None,
+            show_rk: show_rk.to_owned(),
+            adopted_play_queue: (play_queue_id > 0).then_some(play_queue_id),
+        },
+        None,
+        None,
+        false,
+        crate::player::report::AttemptOrigin::Fresh,
+    )
 }
 
 /// Same resolve door as [`request_play`], flagged as a preview. Does not push a route. Resume is
@@ -8534,7 +12003,7 @@ fn request_queue_row(
 pub fn request_preview(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     sid: ServerId,
     rk: &str,
     part: &str,
@@ -8555,7 +12024,10 @@ pub fn request_preview(
             title: title.to_owned(),
             ctx: plx_data::metadata::TRAILER_CONTEXT.to_owned(),
             preview: true,
+            live: None,
             version: None,
+            show_rk: String::new(),
+            adopted_play_queue: None,
         },
         None,
         None,
@@ -8564,6 +12036,103 @@ pub fn request_preview(
         // it names the cause truthfully for whoever reads the request.
         crate::player::report::AttemptOrigin::Preview,
     )
+}
+
+/// Same resolve door as [`request_play`], for a Live TV channel of server `sid`: the worker tunes
+/// `channel` on DVR `dvr` (several seconds, under the player's Resolving state), then plays its
+/// session directly or through the universal transcoder. `title` is the channel's name. MAIN THREAD, NON-BLOCKING, like `request_play`.
+pub fn request_live(
+    ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
+    sid: ServerId,
+    dvr: &str,
+    channel: &str,
+    title: &str,
+) -> bool {
+    if !ps.backends().feed { return false; }
+    request_play_inner(
+        ps,
+        meta,
+        caps,
+        PlaybackRequest {
+            sid,
+            rk: String::new(),
+            part: String::new(),
+            vcodec: String::new(),
+            acodec: String::new(),
+            title: title.to_owned(),
+            ctx: String::new(),
+            preview: false,
+            live: Some(LiveTune { dvr: dvr.to_owned(), channel: channel.to_owned() }),
+            version: None,
+            show_rk: String::new(),
+            adopted_play_queue: None,
+        },
+        None,
+        None,
+        true,
+        crate::player::report::AttemptOrigin::Fresh,
+    )
+}
+
+/// Make `ps` a playback of a Live TV channel, for a pump rig that installs no tune.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_live_for_test(ps: &mut PlaybackSession) {
+    ps.cur_live = Some(plx_plex::plex::livetv::LiveSession {
+        key: "/livetv/sessions/9b9fe727-0000-46db-b94c-ef512e3e61d2".into(), rating_key: String::new() });
+}
+
+/// Make `ps` a playback of `channel`, tuned and with its guide facts published (what the app's
+/// `publish_live_banner` leaves), for a case that reads [`live_info`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn mark_live_channel_for_test(ps: &mut PlaybackSession, channel: plx_data::livetv::Channel) {
+    mark_live_for_test(ps);
+    ps.request = Some(PlaybackRequest {
+        sid: channel.sid, rk: String::new(), part: String::new(), vcodec: String::new(), acodec: String::new(),
+        title: channel.name.clone(), ctx: String::new(), preview: false,
+        live: Some(LiveTune { dvr: channel.dvr.clone(), channel: channel.channel.clone() }),
+        version: None, show_rk: String::new(), adopted_play_queue: None,
+    });
+    set_live_info(ps, Some(LiveInfo { channel }));
+}
+
+/// This playback watches a Live TV channel: there is no timeline to seek in and nothing to resume.
+pub fn is_live(ps: &PlaybackSession) -> bool {
+    ps.cur_live.is_some() || ps.request.as_ref().is_some_and(|r| r.live.is_some())
+}
+
+/// The requested channel and its server, including while its tune is still resolving.
+pub fn live_request(ps: &PlaybackSession) -> Option<(ServerId, &LiveTune)> {
+    let request = ps.request.as_ref()?;
+    Some((request.sid, request.live.as_ref()?))
+}
+
+/// Guide facts the app publishes for the channel this player is tuned to. Raw facts only: the
+/// airing's clock times and "22m left" are worded at draw from `channel.airings.begins_at()` /
+/// `ends_at()` (the programme on now, read from the channel's one guide row) and the HUD model's
+/// wall time (`plx_ui::fmt::airing_line`), never cached here.
+pub struct LiveInfo {
+    pub channel: plx_data::livetv::Channel,
+}
+
+pub fn live_info(ps: &PlaybackSession) -> Option<&LiveInfo> {
+    let (sid, tune) = live_request(ps)?;
+    ps.live_info.as_deref().filter(|info| info.channel.sid == sid
+        && info.channel.dvr == tune.dvr && info.channel.channel == tune.channel)
+}
+
+pub fn set_live_info(ps: &mut PlaybackSession, info: Option<LiveInfo>) {
+    ps.live_info = info.map(std::sync::Arc::new);
+}
+
+/// Publish the lineup's current programme through the ordinary HUD pair and retry descriptor.
+pub fn set_live_context(ps: &mut PlaybackSession, context: &str) {
+    let Some(request) = ps.request.as_mut().filter(|r| r.live.is_some()) else { return };
+    if request.ctx == context { return; }
+    request.ctx = context.to_owned();
+    // SAFETY: the buffer length comes from the same fixed array as its pointer.
+    unsafe { set_c(ps.ctxline.as_mut_ptr(), ps.ctxline.len(), context); }
 }
 
 /// The resolve environment a play REQUEST hands its worker: the snapshot taken AFTER the request
@@ -8580,7 +12149,10 @@ fn request_env(
 ) -> ResolveEnv {
     let mut env = ResolveEnv::snapshot(ps, meta, request.sid, &request.rk);
     env.omit_queue_continuous = plx_data::metadata::context_omits_queue_continuous(&request.ctx);
+    env.queue_show_rk = request.show_rk.clone();
+    env.adopted_play_queue = request.adopted_play_queue;
     env.set_preview(request.preview);
+    env.live = request.live.clone();
     env.fresh_play = retry.is_none() && !request.preview;
     env.version = request.version;
     if env.version.is_some() {
@@ -8591,7 +12163,23 @@ fn request_env(
     if let Some(retry) = retry {
         apply_retry(&mut env, retry);
     }
+    leave_a_cached_default_the_set_cannot_decode(&mut env, meta, request.sid, &request.rk);
     env
+}
+
+fn leave_a_cached_default_the_set_cannot_decode(
+    env: &mut ResolveEnv, meta: plx_data::metadata::MetadataView<'_>, sid: ServerId, rk: &str,
+) {
+    if env.version.is_some() || env.cached_item.is_none() {
+        return;
+    }
+    let replaced = meta
+        .current()
+        .filter(|d| plx_plex::plex::same_item((d.sid, &d.rk), (sid, rk)))
+        .is_some_and(|d| automatic_version(&d.versions, env).is_some());
+    if replaced {
+        env.cached_item = None;
+    }
 }
 
 /// Common async request transaction. A retry waits for the real stop's PMS work on THIS worker
@@ -8600,27 +12188,159 @@ fn request_env(
 fn request_play_inner(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     request: PlaybackRequest,
     retry: Option<RetryContext>,
     trace_generation: Option<u32>,
     drain_previous: bool,
     origin: crate::player::report::AttemptOrigin,
 ) -> bool {
-    request_play_with_queue(ps, meta, caps, request, retry, trace_generation, drain_previous, origin, None)
+    request_play_with_queue(ps, meta, caps, request, retry, trace_generation, drain_previous, origin, None, false, None)
+}
+
+/// An explicit viewer edit that needs a new physical executor. Its desired value is installed
+/// only after the common request door accepts the resolve, so Busy leaves the current play intact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ViewerReconfigure {
+    Speed(i32),
+    Audio(plx_plex::plex::AudioEnhancements),
+    /// The viewer selected a source stream that this URI output cannot switch to natively.
+    SourceAudio(i64),
+    /// Off and Forced only are source intent, not a fabricated URI native index.
+    SourceSubtitle { sid: i64, mode: SubMode, forced_lang: Option<String> },
+    /// Two independently queued native choices were refused in one poll. Resolve the pair once
+    /// rather than letting the first replacement erase the viewer's other selected source track.
+    SourceTracks { audio_sid: i64, subtitle_sid: i64 },
+}
+
+/// Why a viewer's edit was refused before any re-plan started (nothing was retired, nothing spent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewerReconfigureRefusal {
+    /// The pick is a source track the playing URI attempt cannot switch to natively, and no composed backend could
+    /// carry the replacement: no Feed, and the URI resolver certifies no output for it
+    /// ([`PlaybackSession::source_track_change_carriable`]). Re-planning would retire the playing title and end in
+    /// `NoQualifiedBackend`, so the title keeps playing as it is.
+    NoBackendCarriesTrack,
+}
+
+impl ViewerReconfigure {
+    fn is_source_track_change(&self) -> bool {
+        matches!(self, Self::SourceAudio(_) | Self::SourceSubtitle { .. } | Self::SourceTracks { .. })
+    }
+}
+
+/// The refusal `change` would meet before it re-plans, or `None` when the re-plan may proceed. It reads only the
+/// session's composition, so it is the same answer on every platform with the same backends: a composition with a
+/// Feed (webOS) is never refused here.
+pub fn viewer_reconfigure_refusal(ps: &PlaybackSession, change: &ViewerReconfigure) -> Option<ViewerReconfigureRefusal> {
+    (change.is_source_track_change() && !ps.source_track_change_carriable())
+        .then_some(ViewerReconfigureRefusal::NoBackendCarriesTrack)
+}
+
+/// Re-resolve the same source and selected tracks at a proven viewer position. This is one new
+/// finite policy episode, whereas automatic failures continue within their existing episode.
+/// The old executor remains owned until the normal resolved-start/release queue replaces it.
+pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    change: ViewerReconfigure, position_ns: Option<i64>, paused: Option<bool>) -> bool {
+    if let Some(refusal) = viewer_reconfigure_refusal(ps, &change) {
+        // Before anything is retired or spent: the playing title keeps playing.
+        crate::player::log(&format!("viewer reconfigure refused ({refusal:?}): no composed backend can carry {change:?}"));
+        return false;
+    }
+    let (Some(request), Some(position_ns), Some(paused)) =
+        (ps.request.clone(), position_ns, paused) else { return false };
+    if position_ns < 0 || ps.preview { return false; }
+    let mut retry = current_retry_context(ps, position_ns);
+    match &change {
+        ViewerReconfigure::Speed(rate) => {
+            if !crate::player::PLAY_RATES.contains(rate)
+                || *rate == ps.requested_rate_permille
+                || (ps.direct_play_mode == DirectPlayMode::Forced
+                    && *rate != plx_playback_contract::RATE_NORMAL) { return false; }
+        }
+        ViewerReconfigure::Audio(audio) => {
+            if *audio == crate::player::audio_enhancements()
+                || (ps.direct_play_mode == DirectPlayMode::Forced && audio.any()) { return false; }
+        }
+        ViewerReconfigure::SourceAudio(sid) => {
+            let Some(source) = ps.source_selection else { return false };
+            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
+                || *sid <= 0 || *sid == source.audio_sid
+                || !meta.view().playing().is_some_and(|item|
+                    item.audio.iter().any(|track| track.id == *sid)) { return false; }
+            retry.selection = Some(HeldSelection {
+                part_id: source.part_id, audio_sid: *sid, sub_sid: source.subtitle_sid });
+        }
+        ViewerReconfigure::SourceSubtitle { sid, mode, forced_lang } => {
+            let Some(source) = ps.source_selection else { return false };
+            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
+                || *sid < 0 || (*sid == source.subtitle_sid && *mode == ps.sub_mode) {
+                return false;
+            }
+            if *sid > 0 && !meta.view().playing().is_some_and(|item|
+                item.subs.iter().any(|track| track.id == *sid)) { return false; }
+            if (*mode == SubMode::Off && *sid != 0)
+                || (*mode == SubMode::Track && *sid == 0)
+                || (*mode == SubMode::ForcedOnly) != forced_lang.is_some() { return false; }
+            retry.selection = Some(HeldSelection {
+                part_id: source.part_id, audio_sid: source.audio_sid, sub_sid: *sid });
+            retry.sub_mode = *mode;
+        }
+        ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {
+            let Some(source) = ps.source_selection else { return false };
+            let target_sub_mode = if *subtitle_sid == 0 { SubMode::Off } else { SubMode::Track };
+            if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
+                || *audio_sid <= 0 || *subtitle_sid < 0
+                || (*audio_sid == source.audio_sid
+                    && *subtitle_sid == source.subtitle_sid
+                    && target_sub_mode == ps.sub_mode)
+                || !meta.view().playing().is_some_and(|item|
+                    item.audio.iter().any(|track| track.id == *audio_sid)
+                    && (*subtitle_sid == 0 || item.subs.iter().any(|track| track.id == *subtitle_sid))) {
+                return false;
+            }
+            retry.selection = Some(HeldSelection {
+                part_id: source.part_id, audio_sid: *audio_sid, sub_sid: *subtitle_sid });
+            retry.sub_mode = target_sub_mode;
+        }
+    }
+    retry.candidate_purpose = CandidatePurpose::NewCandidate;
+    let caps = ps.attempt_caps();
+    request_play_with_queue(ps, meta, caps, request, Some(retry), None, false,
+        crate::player::report::AttemptOrigin::ViewerReconfigure, None, false,
+        Some((change, paused)))
+}
+
+fn local_attempt_origin(origin: crate::player::report::AttemptOrigin)
+    -> crate::player::attempt_metrics::Origin {
+    use crate::player::attempt_metrics::Origin as Local;
+    use crate::player::report::AttemptOrigin as Report;
+    match origin {
+        Report::Fresh => Local::Fresh,
+        Report::UserRetry => Local::UserRetry,
+        Report::QualityChange => Local::QualityChange,
+        Report::ViewerReconfigure => Local::ViewerReconfigure,
+        Report::AutoHandoff => Local::AutomaticHandoff,
+        Report::Recovery => Local::Recovery,
+        Report::Resume => Local::ForegroundResume,
+        Report::Preview => Local::Preview,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn request_play_with_queue(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     request: PlaybackRequest,
     retry: Option<RetryContext>,
     trace_generation: Option<u32>,
     drain_previous: bool,
     origin: crate::player::report::AttemptOrigin,
     queue: Option<super::queue_navigation::QueueContinuation>,
+    same_episode_feed_retry: bool,
+    viewer_reconfigure: Option<(ViewerReconfigure, bool)>,
 ) -> bool {
     ps.finished = false; // a flag the previous stop never took must not mark THIS item
     let sid = request.sid;
@@ -8628,14 +12348,45 @@ fn request_play_with_queue(
     let part = &request.part;
     let title = &request.title;
     let ctx = &request.ctx;
-    if part.is_empty() && rk.is_empty() {
+    if part.is_empty() && rk.is_empty() && request.live.is_none() {
         return false;
     }
-    if !begin_playback_request() {
+    let Some(accepted_revision) = begin_playback_request() else {
         crate::player::log(
             "playback request: route transition still owns the player; refusing overlapping resolve",
         );
         return false;
+    };
+    let continuing = same_episode_feed_retry
+        || (retry.is_some() && matches!(origin,
+            crate::player::report::AttemptOrigin::AutoHandoff
+            | crate::player::report::AttemptOrigin::Recovery
+            | crate::player::report::AttemptOrigin::Resume));
+    let metric_request = if continuing {
+        ps.metric_request.unwrap_or_else(||
+            crate::player::backend::LogicalRequestId::new(accepted_revision))
+    } else {
+        crate::player::backend::LogicalRequestId::new(accepted_revision)
+    };
+    if ps.metric_request != Some(metric_request) {
+        ps.pending_metric_lifecycle.push(crate::player::backend::RequestLifecycle::Begin {
+            request: metric_request, origin: local_attempt_origin(origin),
+        });
+    }
+    ps.metric_request = Some(metric_request);
+    if let Some((change, paused)) = viewer_reconfigure {
+        ps.set_reconfigure_pause_goal(paused);
+        match change {
+            ViewerReconfigure::Speed(rate) => ps.requested_rate_permille = rate,
+            ViewerReconfigure::Audio(audio) => crate::player::set_audio_enhancements(audio),
+            ViewerReconfigure::SourceAudio(_) => {}
+            ViewerReconfigure::SourceTracks { .. } => {}
+            ViewerReconfigure::SourceSubtitle { mode: SubMode::ForcedOnly,
+                forced_lang: Some(lang), .. } => {
+                ps.track_ctx.get_or_insert_with(TrackContext::default).forced_lang = lang;
+            }
+            ViewerReconfigure::SourceSubtitle { .. } => {}
+        }
     }
     // **The playback funnel's denominator, minted HERE and not where the plan lands.** Every way
     // into playback comes through this one function, including the ones that go on to be refused at
@@ -8660,7 +12411,8 @@ fn request_play_with_queue(
         // ONCE ([`request_play`]'s `caps`), and the session carries it from here on. The resolve
         // below, every seek and track pick during the film, and the transcode profile all plan from
         // this one value ([`PlaybackSession::attempt_caps`]); route reads no process-wide answer to plan.
-        s.begin_attempt(caps);
+        if !same_episode_feed_retry { s.begin_attempt(caps); }
+        s.attempt_origin = local_attempt_origin(origin);
         s.request = Some(request.clone());
         s.requested_resume_ns = if request.preview {
             0
@@ -8683,14 +12435,20 @@ fn request_play_with_queue(
         // same reason and because a fresh `Vec` also hands their strings back to the allocator.
         s.up_next = None;
         s.queue = Vec::new();
+        s.pending_queue = queue
+            .as_ref()
+            .map(super::queue_navigation::QueueContinuation::pending_identity);
         // …and the PREVIOUS item's refusal, for the same reason and one more: `player::state()`
         // derives `Error` from it, so a verdict left standing would put the failure read-out over
         // the item now being resolved. `play_pending()` outranks it for this frame either way, but
         // a resolve that never lands (a refused spawn) would leave nothing else to clear it.
         s.play_verdict = None;
+        { s.pms_decline = None; }
+        { s.uri_recovery_pending = None; }
         s.jail_load_blocked = false;
         s.native_start_refused = None;
         s.engine_failure = None;
+        s.failure = None;
         s.resolve_failed = false;
         // A film request retires the previous trailer's mark: `resolved_as_preview` is otherwise
         // replaced only by a LANDING, so a film whose resolve never lands (a refused worker spawn)
@@ -8706,14 +12464,41 @@ fn request_play_with_queue(
     // the PREVIOUS leaf's until this resolve lands. See `metadata::retire_playing_item`.
     if !request.preview {
         meta.run(plx_data::stores::metadata::MetadataCmd::RetirePlayingItem);
-        reset_track_selection(request.sid, &request.rk, retry);
+        if retry.is_none() {
+            // A retry is the same item and keeps its speed; a new one starts at 1x, the viewer's
+            // intent and the readout's offered rate both.
+            ps.requested_rate_permille = plx_playback_contract::RATE_NORMAL;
+            crate::player::route_fx::reset_play_rate(ps);
+        }
+        reset_track_selection(ps, request.sid, &request.rk, retry);
     }
     // Capture the reducer revision BEFORE projecting the environment. Both happen on the main
     // thread, so a later quality/track edit necessarily advances this revision after the snapshot
     // and makes the landing stale instead of installing an old plan beneath a new checkmark.
-    let contract_revision = desired_contract_revision();
+    let contract_revision = accepted_revision;
     // captured HERE, on the main thread, and moved into the worker — see ResolveEnv
     let mut env = request_env(ps, meta.view(), &request, retry);
+    let candidate_purpose = retry.map_or(CandidatePurpose::NewCandidate,
+        |context| context.candidate_purpose);
+    if let Some(policy) = ps.backend_policy.as_ref() {
+        use super::backend_policy::OfferId;
+        use plx_playback_contract::BackendKind::Uri;
+        env.uri_offers = super::uri_preflight::UriOfferEligibility {
+            original: policy.may_qualify(Uri, OfferId::URI_ORIGINAL),
+            remux: policy.may_qualify(Uri, OfferId::URI_PMS_REMUX),
+            encode: policy.may_qualify(Uri, OfferId::URI_PMS_ENCODE),
+            hls: policy.may_qualify(Uri, OfferId::URI_PMS_HLS),
+        };
+        env.feed_original_eligible = env.backends.feed
+            && (policy.may_qualify(plx_playback_contract::BackendKind::Feed,
+                    OfferId::FEED_ORIGINAL)
+                || (candidate_purpose == CandidatePurpose::ReopenCurrent
+                    && policy.can_reopen(plx_playback_contract::BackendKind::Feed,
+                        OfferId::FEED_ORIGINAL))
+                || (candidate_purpose == CandidatePurpose::RollbackExisting
+                    && policy.can_rollback_existing(plx_playback_contract::BackendKind::Feed,
+                        OfferId::FEED_ORIGINAL)));
+    }
     env.queue_continuation = queue;
     let gen = PLAY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     if let Some(resume_ns) = retry.map(|r| r.resume_ns).filter(|ns| *ns > 0) {
@@ -8724,6 +12509,12 @@ fn request_play_with_queue(
     let worker = ResolveWorker::enter();
     let spawned = plx_base::task::spawn_off_frame("resolve", move |off| {
         let _worker = worker;
+        let live_ready = env.live.is_none()
+            || _worker.wait_for_previous(gen, std::time::Duration::from_secs(30));
+        if !live_ready {
+            if PLAY_GEN.load(Ordering::SeqCst) != gen { return; }
+            crate::player::log("livetv: previous resolve or retirement timed out; refusing to tune");
+        }
         if drain_previous {
             // The old attempt's `state=stopped` and transcode `/stop` were intentionally moved off
             // the SDL thread.  A user Retry must nevertheless preserve their ordering relative to
@@ -8733,12 +12524,18 @@ fn request_play_with_queue(
         // catch_unwind OUTSIDE the mailbox write, like `metadata::finish_season_job`: a panicking
         // resolve must still land (as !ok) or PLAY_BUSY latches and the screen wedges on a spinner
         // forever.
-        let plan = std::panic::catch_unwind(|| build_stream(off, &rk, &part, &vc, &ac, &env))
+        let plan = std::panic::catch_unwind(|| {
+            if !live_ready || (env.live.is_some() && PLAY_GEN.load(Ordering::SeqCst) != gen) {
+                return Plan { direct_play_mode: env.direct_play_mode, ..Default::default() };
+            }
+            build_stream(off, &rk, &part, &vc, &ac, &env)
+        })
             .unwrap_or_else(|_| Plan { direct_play_mode: env.direct_play_mode, ..Default::default() });
         let landing = PlayLanding {
             gen,
             trace_generation,
             contract_revision,
+            candidate_purpose,
             plan,
             rk,
         };
@@ -8776,9 +12573,12 @@ fn request_play_with_queue(
 }
 
 /// What a play REQUEST clears of the outgoing item's live track selection (the landing installs
-/// the incoming item's own).
+/// the incoming item's own). Not [`PlaybackSession::held_pick`]: a request cancelled before it lands
+/// restores the failed attempt, whose screen still shows the viewer's pick; its lifetime is
+/// [`begin_track_selection`]'s (a fresh request), the landing's and the full stop's.
 fn clear_track_selection(s: &mut PlaybackSession) {
     s.cur_audio = None;
+    s.source_selection = None;
     s.cur_sub_sid = 0;
     s.selection_known = false;
     s.cur_sub_sidecar = false;
@@ -8789,9 +12589,17 @@ fn clear_track_selection(s: &mut PlaybackSession) {
 
 /// What a play request does to the live track selection: clear it, and keep the pair a RETRY
 /// carried ([`PlaybackSession::carried_selection`]) so a retry built before this one lands still
-/// finds it. A new item (`None`) carries nothing.
+/// finds it. A new item (`None`) carries nothing, and ends the failure screen's held pick
+/// ([`PlaybackSession::held_pick`]): a fresh request is a new player visit, a retry is the same one.
 fn begin_track_selection(s: &mut PlaybackSession, retry: Option<RetryContext>) {
+    if retry.is_none() {
+        s.held_pick = None;
+        s.version_on_trial = None;
+        s.provisional_selection = None;
+    }
+    let source_selection = retry.and(s.source_selection);
     clear_track_selection(s);
+    s.source_selection = source_selection;
     s.carried_selection = retry.and_then(|r| r.selection);
     // The mode rides the retry the same way the pair does: kept while no playable plan has landed,
     // so a second retry built before this one lands still finds Forced only.
@@ -8800,20 +12608,19 @@ fn begin_track_selection(s: &mut PlaybackSession, retry: Option<RetryContext>) {
 
 /// Clear the outgoing item's live track selection for a play request. A retry is the SAME item
 /// resolved again with the subtitle it had when that was known (`RetryContext::selection`, applied
-/// to the resolve env by [`apply_retry`]), so the timing offset tuned against that subtitle is
-/// carried with it. A genuinely NEW request (no retry) instead resumes whatever this profile last tuned for THIS item, if anything
+/// to the resolve env by [`apply_retry`] while the resolve stays on that Part), so the timing
+/// offset tuned against that subtitle is carried with it.
+/// A genuinely NEW request (no retry) instead resumes whatever this profile last tuned for THIS item, if anything
 /// ([`recall`] of the subtitle-offset memory, keyed by machine id + ratingKey, never by track — a track
 /// CHANGE within one playback already zeros it, `commit_subtitle_selection`'s own doc). Either way
 /// the landing re-clamps it once the subtitle is re-selected (`player::reclamp_subtitle_offset`),
 /// since the reset has just deselected the sidecar whose range allows an advance.
-fn reset_track_selection(sid: ServerId, rk: &str, retry: Option<RetryContext>) {
-    crate::player::reset_audio_track();
+fn reset_track_selection(ps: &mut PlaybackSession, sid: ServerId, rk: &str, retry: Option<RetryContext>) {
+    crate::player::route_fx::reset_audio_track(ps);
     crate::player::reset_subtitle();
     match retry {
         Some(retry) => crate::player::restore_subtitle_offset(retry.sub_offset_ms),
         None => {
-            // A retry is the same item and keeps its speed; a new one starts at 1x.
-            crate::player::reset_play_rate();
             if let Some(offset_ms) = remembered_subtitle_offset(sid, rk) {
                 crate::player::restore_subtitle_offset(offset_ms);
             }
@@ -8830,6 +12637,15 @@ pub fn can_retry_current_play(ps: &PlaybackSession) -> bool {
     ps.request.is_some()
 }
 
+/// The ratingKey [`retry_current_play`] resolves again: the key of the request this session last made, which a Try
+/// again, a Play automatically and a quality pick on the failure read-out all repeat. It is NOT [`cur_rk`]: the
+/// request is recorded when the play is asked for and `cur_rk` only when its plan lands (`apply_plan`), so a play
+/// that failed before its plan landed has the request's key here and none (or the previous item's) there. `None`
+/// when no request was made (URL and dev-trigger playback), which has nothing to retry.
+pub fn retry_rk(ps: &PlaybackSession) -> Option<String> {
+    ps.request.as_ref().map(|request| request.rk.clone()).filter(|rk| !rk.is_empty())
+}
+
 /// Resume target not yet proven by a presented frame.  A refused retry keeps this so the next
 /// quality choice can try again at the same point.
 pub fn unpresented_resume_ns(ps: &PlaybackSession) -> i64 {
@@ -8844,19 +12660,183 @@ pub fn confirm_resume_presented(ps: &mut PlaybackSession) {
     }
 }
 
+/// The track pair the CURRENT attempt stands on, as a retry would carry it (`None` before any is known).
+fn standing_selection(ps: &PlaybackSession) -> Option<HeldSelection> {
+    ps.source_selection.map(|selection| HeldSelection {
+        part_id: selection.part_id, audio_sid: selection.audio_sid, sub_sid: selection.subtitle_sid,
+    }).or_else(|| {
+        if ps.selection_known {
+            Some(HeldSelection { part_id: cur_part_id(ps), audio_sid: cur_audio_sid(ps), sub_sid: cur_sub_sid(ps) })
+        }
+        else { ps.carried_selection }
+    })
+}
+
+/// The item the attempt in force is about: the `(server, ratingKey)` of the session's request.
+fn attempt_item(ps: &PlaybackSession) -> Option<(ServerId, String)> {
+    ps.request.as_ref().map(|r| (r.sid, r.rk.clone()))
+}
+
+/// **The ONE reader of [`PlaybackSession::held_pick`]**: the viewer's failure-screen pick, only while the
+/// attempt in force is for the item it was made on. Another item's request that never landed (and
+/// failed) shows its own failure, never the previous item's pick. The pick's file may differ from the
+/// failed attempt's (another version of the item), so the rule keys the ITEM, not the part.
+fn held_pick(ps: &PlaybackSession) -> Option<HeldSelection> {
+    let item = attempt_item(ps)?;
+    ps.held_pick.as_ref().filter(|h| h.item == item).map(|h| h.selection)
+}
+
 fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
     RetryContext {
         resume_ns: resume_ns.max(0),
-        selection: if ps.selection_known {
-            Some((cur_audio_sid(ps), cur_sub_sid(ps)))
-        } else {
-            ps.carried_selection
-        },
+        candidate_purpose: CandidatePurpose::ReopenCurrent,
+        selection: held_pick(ps).or_else(|| standing_selection(ps)),
         sub_offset_ms: crate::player::subtitle_offset_ms(),
         direct_play_mode: ps.direct_play_mode,
         suppress_enhancement: false,
         sub_mode: ps.sub_mode,
     }
+}
+
+/// A qualified URI source expired or was refused before native Start. Re-resolve the next
+/// eligible recipe in the same source episode without replenishing the finite catalog or
+/// recovery budget. The captured eligibility excludes only spent or refused URI recipes.
+pub fn retry_declined_uri_source(ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    ticket: RouteStartTransaction, offer_id: super::backend_policy::OfferId) -> bool {
+    if !abort_route_start(ticket, RouteStartResult::StartFailed) {
+        return false;
+    }
+    // A qualified Part owns the logical Streaming Resource; a qualified PMS output owns its
+    // encoder. Retire the exact current resource before resolving a replacement. The
+    // worker-ticket fence prevents a stale URI offer from clearing a successor's resource.
+    let active = worker_ticket();
+    let owned = if ps.tsession.is_empty() { ps.sess.as_str() } else { ps.tsession.as_str() };
+    if owned.is_empty() || active.encoder() != owned
+        || replace_active_encoder_for(&active, "").is_none() { return false; }
+    let mut identities = vec![owned.to_owned()];
+    if !ps.sess.is_empty() && ps.sess != owned { identities.push(ps.sess.clone()); }
+    let client = cur_client(ps);
+    retire_plan_resources(AbandonedPlanResources {
+        sid: cur_sid(ps),
+        client,
+        token_hold: client.map(|c| c.hold_token_for_teardown()),
+        identities,
+        live: ps.cur_live.clone().map(|live| (live, ps.sess.clone())),
+    });
+    ps.tsession.clear();
+    ps.qualify_backend_offer(plx_playback_contract::BackendKind::Uri,
+        offer_id,
+        super::backend_policy::Qualification::Refused);
+    if !ps.backend_policy.as_ref().is_some_and(|policy|
+        policy.has_remaining_backend(plx_playback_contract::BackendKind::Feed)
+            || policy.has_remaining_backend(plx_playback_contract::BackendKind::Uri)) {
+        return false;
+    }
+    let Some(request) = ps.request.clone() else { return false };
+    let mut retry = current_retry_context(ps, ps.requested_resume_ns);
+    retry.candidate_purpose = CandidatePurpose::NewCandidate;
+    let caps = ps.attempt_caps();
+    request_play_with_queue(ps, meta, caps, request, Some(retry),
+        Some(playback_trace_generation()), false,
+        crate::player::report::AttemptOrigin::Recovery, None, true, None)
+}
+
+/// **A foreground restore of a parked URI original**: re-resolve the SAME item at the saved position. The park
+/// (`Stop(Suspend)`) closed the native session and left the attempt's start transaction `Prepared` and its logical
+/// Streaming Resource open; a new resolve cannot start under a standing transaction, and the old resource is not the
+/// new source's. So the transaction is ended as a failed start (as a declined source's is), the resource is retired,
+/// (with the parked attempt's own `stopped` timeline, at its own position, sent first when `parked_final_report` carries one) and the request goes through the common door as a NEW attempt of the same item (`begin_attempt`: the opened recipe
+/// is not spent for a title that is being reopened after a park, as a Retry press's is not). The answer says whether the re-resolve
+/// started (`started`; when the door refuses, the restore answers `RebuildRejected` and the session stays parked) and whether the
+/// parked attempt's report was handed to the stop worker (`reported`): the caller marks the attempt finalized on it, because the
+/// stop goes out BEFORE the door is asked (the second resolve waits behind it) and a refused door must not leave the attempt owing it again.
+pub fn restore_uri_original(ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore, resume_ns: i64,
+    parked_final_report: Option<(String, i64, i64)>) -> UriRestoreStart {
+    let mut answer = UriRestoreStart { started: false, reported: false };
+    if !uri_restore_owed(ps) { return answer; }
+    let Some(request) = ps.request.clone() else { return answer };
+    if let Some(ticket) = pending_route_start() {
+        if !abort_route_start(ticket, RouteStartResult::StartFailed) { return answer; }
+    }
+    let active = worker_ticket();
+    let owned = if ps.tsession.is_empty() { ps.sess.clone() } else { ps.tsession.clone() };
+    if parked_final_report.is_some() {
+        // The parked attempt ends here, and the server hears it at its own position: the ordered stop worker posts A's `stopped`
+        // timeline and then stops its transcode, and its fence holds the replacement's reporter behind the first (the resolve drains the worker, below). The park
+        // reported nothing, as a Feed's suspend does, and without this the retired-session mechanism of the next report
+        // (`report_timeline`) would post A's stop late, at the REPLACEMENT's position. Nothing else owns the encoder of a parked
+        // session, so the worker takes it whether or not the ticket still names it.
+        scrobble_stop(ps, parked_final_report, None);
+        answer.reported = true;
+    } else if !owned.is_empty() && active.encoder() == owned && replace_active_encoder_for(&active, "").is_some() {
+        let mut identities = vec![owned.clone()];
+        if !ps.sess.is_empty() && ps.sess != owned { identities.push(ps.sess.clone()); }
+        let client = cur_client(ps);
+        retire_plan_resources(AbandonedPlanResources {
+            sid: cur_sid(ps),
+            client,
+            token_hold: client.map(|c| c.hold_token_for_teardown()),
+            identities,
+            live: None,
+        });
+        ps.tsession.clear();
+    }
+    let mut retry = current_retry_context(ps, resume_ns.max(0));
+    retry.candidate_purpose = CandidatePurpose::NewCandidate;
+    let caps = ps.attempt_caps();
+    // The resolve is a worker of its own, independent of the stop's, and the fence holds only the replacement's reporter: without
+    // `drain_previous` B's `/playQueues` could reach the server before A's `stopped` (a user Retry's wait, for the same reason).
+    answer.started = request_play_with_queue(ps, meta, caps, request, Some(retry),
+        Some(playback_trace_generation()), answer.reported,
+        crate::player::report::AttemptOrigin::Resume, None, false, None);
+    answer
+}
+
+/// What [`restore_uri_original`] did (see there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UriRestoreStart {
+    /// The re-resolve of the item began.
+    pub started: bool,
+    /// The parked attempt's `stopped` report was handed to the ordered stop worker.
+    pub reported: bool,
+}
+
+/// Re-resolve one failed URI attempt through an unspent recipe after its native registration
+/// was released and its report worker retired. The adapter supplies the exact admitted recipe,
+/// viewer goal and clock evidence it captured before Closing; this route validates the address
+/// again before taking the old PMS resource. No runtime failure may restart at an invented zero.
+pub fn retry_failed_uri_after_release(ps: &mut PlaybackSession,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
+    attempt: RouteStartAttempt, offer_id: super::backend_policy::OfferId,
+    phase: UriFailurePhase, known_position_ns: Option<i64>, viewer_paused: bool) -> bool {
+    if !ps.can_retry_uri_after_release(attempt, offer_id, phase, known_position_ns) {
+        return false;
+    }
+    let resume_ns = match phase {
+        UriFailurePhase::Startup => ps.requested_resume_ns.max(0),
+        UriFailurePhase::Runtime => known_position_ns.expect("prospect checked runtime position"),
+    };
+    let Some(request) = ps.request.clone() else { return false; };
+    // The callback's route and this current resource must still be the same owner. A later
+    // attempt may reuse the source URL or logical session but cannot borrow its worker ticket.
+    let active = worker_ticket();
+    let owned = if ps.tsession.is_empty() { ps.sess.as_str() } else { ps.tsession.as_str() };
+    if owned.is_empty() || active.encoder() != owned { return false; }
+    // The reporter was retired before the adapter published this notice. Reuse the existing
+    // ordered stop worker: it owns the single active encoder and the next resolve worker waits
+    // for its stop completion before asking PMS for another resource.
+    scrobble_stop(ps, None, None);
+    ps.qualify_backend_offer(plx_playback_contract::BackendKind::Uri, offer_id,
+        super::backend_policy::Qualification::Refused);
+    ps.set_reconfigure_pause_goal(viewer_paused);
+    let mut retry = current_retry_context(ps, resume_ns);
+    retry.candidate_purpose = CandidatePurpose::NewCandidate;
+    let caps = ps.attempt_caps();
+    request_play_with_queue(ps, meta, caps, request, Some(retry),
+        Some(playback_trace_generation()), true,
+        crate::player::report::AttemptOrigin::Recovery, None, true, None)
 }
 
 /// The context a START-FAILURE rescue resolves under: [`current_retry_context`], plus the
@@ -8866,6 +12846,7 @@ fn current_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
 fn rescue_retry_context(ps: &PlaybackSession, resume_ns: i64) -> RetryContext {
     RetryContext {
         suppress_enhancement: ps.cur_contract.audio.any(),
+        candidate_purpose: CandidatePurpose::NewCandidate,
         ..current_retry_context(ps, resume_ns)
     }
 }
@@ -8879,10 +12860,18 @@ fn apply_retry(env: &mut ResolveEnv, retry: RetryContext) {
     // that reset so a rescue does not silently turn subtitles/audio back to server default.
     // Only a KNOWN selection is carried: with nothing landed the captured pair is the cleared `0`
     // sentinel, and applying it would force subtitles Off over the account's own rule.
-    if let Some((audio_sid, sub_sid)) = retry.selection {
-        env.audio_sid = audio_sid;
-        env.sub_sid = sub_sid;
-        env.subtitle_override = Some(sub_sid);
+    if let Some(held) = retry.selection {
+        env.selection_before_retry = Some(SelectionBeforeRetry {
+            retry_part_id: held.part_id,
+            audio_sid: env.audio_sid,
+            sub_sid: env.sub_sid,
+            subtitle_override: env.subtitle_override,
+            sub_mode: env.sub_mode,
+            memory: env.memory.clone(),
+        });
+        env.audio_sid = held.audio_sid;
+        env.sub_sid = held.sub_sid;
+        env.subtitle_override = Some(held.sub_sid);
         env.sub_mode = retry.sub_mode;
         // That selection is the viewer's own pick of THIS playback and outranks anything the
         // profile remembered for the show.
@@ -8897,21 +12886,29 @@ fn apply_retry_enhancement(env: &mut ResolveEnv, retry: RetryContext) {
     }
 }
 
-/// `direct_play` replaces the failed attempt's Direct Play mode for this resolve (the failure
-/// read-out's *Switch to Auto and play*); `None` keeps it. `origin` is why the viewer asked: a
-/// Retry press is `user_retry`, a quality pick on the failure screen is `quality_change`. The new
-/// attempt is the NEXT open of the same session, so its ordinal continues the failed one's.
+/// `overrides` is what the viewer's recovery changes about this retry ([`begin_recovery`] answers it): its
+/// `direct_play` replaces the failed attempt's Direct Play mode for this resolve (the failure read-out's *Play
+/// automatically*; `None` keeps it), and its `origin` is why the viewer asked: a Retry press is `user_retry`, a quality
+/// pick on the failure screen is `quality_change`. The new attempt is the NEXT open of the same session, so its
+/// ordinal continues the failed one's.
 pub fn retry_current_play(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
     resume_ns: i64,
-    direct_play: Option<DirectPlayMode>,
-    origin: crate::player::report::AttemptOrigin,
+    overrides: crate::player::RetryOverrides,
 ) -> bool {
-    let Some(request) = ps.request.clone() else {
+    let crate::player::RetryOverrides { direct_play, version, origin } = overrides;
+    let Some(mut request) = ps.request.clone() else {
         crate::player::log("playback retry: no Plex request descriptor");
         return false;
     };
+    // *Select Version*: the same item on another file. The pick replaces the request's version here and nowhere else
+    // (`settle_version`, which remembers on ask, is the Detail page's: a version that fails must not be remembered).
+    if let Some(media) = version {
+        request.version = Some(media);
+    }
+    // A channel has no position to return to: a retry tunes again and starts at the live edge.
+    let resume_ns = if request.live.is_some() { 0 } else { resume_ns };
     crate::player::log(&format!(
         "playback retry: resolving item again at quality {:?}",
         quality(),
@@ -8919,7 +12916,15 @@ pub fn retry_current_play(
     let retry = retry_context_with(ps, resume_ns, direct_play);
     // A retry repeats the attempt: it plans from the value that attempt began on.
     let caps = ps.attempt_caps();
-    request_play_inner(ps, meta, caps, request, Some(retry), None, true, origin)
+    let (sid, rk) = (request.sid, request.rk.clone());
+    let started = request_play_inner(ps, meta, caps, request, Some(retry), None, true, origin);
+    // Only an accepted request replaced the one in force; the pick is remembered by the first frame that plays it.
+    if started {
+        if let Some(media) = version {
+            ps.version_on_trial = Some((sid, rk, media));
+        }
+    }
+    started
 }
 
 /// [`rescue_retry_context`] with the failed attempt's Direct Play mode optionally replaced — the
@@ -8943,7 +12948,7 @@ fn retry_context_with(ps: &PlaybackSession, resume_ns: i64, direct_play: Option<
 pub fn request_play_movie(
     ps: &mut PlaybackSession,
     meta: &mut plx_data::stores::metadata::MetadataStore,
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
     m: &PmsMovie,
     ctx: &str,
     version: Option<plx_plex::plex::MediaId>,
@@ -8973,7 +12978,14 @@ pub fn request_play_movie(
         &m.title,
         ctx,
         version,
+        episode_show_rk(m),
     )
+}
+
+/// The show a played row belongs to, for the queue built from it: only an EPISODE has one
+/// (`PmsMovie::show_rk` also names a season's parent show, and a movie has none).
+fn episode_show_rk(m: &PmsMovie) -> &str {
+    if m.kind == plx_data::pms::KIND_EPISODE { &m.show_rk } else { "" }
 }
 
 /// The server an item's ids belong to: its own when it has one, else the browsed surface.
@@ -9018,21 +13030,28 @@ pub fn install_up_next_still_warm(warm: fn(ServerId, &str)) {
     let _ = UP_NEXT_STILL_WARM.set(warm);
 }
 
-/// MAIN THREAD, once a frame. Returns the generation-owned resume point when a playable fresh plan
-/// was installed. `Some(0)` means start from the beginning; `None` means no playable landing. A
-/// stale landing (and its resume) is dropped.
-pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) -> Option<i64> {
+/// One addressed resolved start. The URI URL is an owned IO effect, never session state.
+pub struct ResolvedStart {
+    pub resume_ns: i64,
+    pub route_start: Option<RouteStartTransaction>,
+    pub uri_offer: Option<super::uri_offer::QualifiedUriOffer>,
+}
+
+/// MAIN THREAD, once a frame. A stale landing and its source authorization are dropped together.
+pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) -> Option<ResolvedStart> {
     let taken = PLAY_SLOT.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(PlayLanding {
         gen,
         trace_generation,
         contract_revision,
+        candidate_purpose,
         plan,
         rk,
     }) = taken
     else {
         return None;
     };
+    let mut plan = plan;
     if gen != PLAY_GEN.load(Ordering::SeqCst) {
         let mut resume = PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner());
         if resume.as_ref().is_some_and(|(owner, _)| *owner == gen) {
@@ -9072,11 +13091,37 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
         return None;
     }
     PLAY_BUSY.store(false, Ordering::SeqCst);
-    let ok = !plan.url.is_empty();
+    let uri_known = plan.uri_original.take();
+    let uri_pms_known = plan.uri_pms.take();
+    let prepared_uri_offer_id = if uri_known.is_some() {
+        Some(super::backend_policy::OfferId::URI_ORIGINAL)
+    } else {
+        uri_pms_known.as_ref().map(|known| match known.recipe {
+            super::uri_preflight::PmsRecipe::Remux => super::backend_policy::OfferId::URI_PMS_REMUX,
+            super::uri_preflight::PmsRecipe::Encode => super::backend_policy::OfferId::URI_PMS_ENCODE,
+            super::uri_preflight::PmsRecipe::Hls => super::backend_policy::OfferId::URI_PMS_HLS,
+        })
+    };
+    let pms_offer_prepared = uri_pms_known.is_some();
+    let uri_selection = plan.source_selection;
+    let uri_duration_ms = plan.playing.as_ref().and_then(|item| item.duration_ms);
+    let uri_source_ready = plan.uri_source_ready;
+    let ok = plan.uri_source_ready || !plan.url.is_empty();
     // A refusing `/decision` is a real landing (its verdict must still be installed for the error
     // read-out; `apply_plan` leaves the selection UNKNOWN for it), but it has no Engine and therefore no ACTIVE_ENCODER/scrobble owner. The cold
     // source probe or the decision itself may already have registered the logical resource.
     let refused_resources = (!ok).then(|| abandoned_plan_resources(&plan)).flatten();
+    if refused_resources.as_ref().is_some_and(|resources| resources.live.is_some()) {
+        // Cleanup owns the failed tune and its encoder. Installing either would let player
+        // teardown stop the same resource again. The request still identifies the channel.
+        plan.live = None;
+        plan.tsession.clear();
+    } else if !ps.backends.feed && !ok
+        && matches!(plan.verdict, Some(PlayVerdict::NoQualifiedBackend)) {
+        // The resource identities above have moved to the abandonment worker. A refusing
+        // session must not also install the encoder as an active stop owner.
+        plan.tsession.clear();
+    }
     let resume_ns = {
         let mut resume = PLAY_RESUME.lock().unwrap_or_else(|e| e.into_inner());
         take_resume_for(&mut resume, gen)
@@ -9088,7 +13133,65 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
     if !is_preview(ps) {
         ACTIVE_TRACE_GENERATION.store(trace_generation, Ordering::SeqCst);
     }
-    let _start = apply_plan(ps, meta, plan, &rk);
+    let route_start = apply_plan(ps, meta, plan, &rk, candidate_purpose);
+    let uri_offer = match (uri_known, uri_pms_known, uri_selection, uri_duration_ms, route_start) {
+        (Some(known), _, Some(selection), Some(duration_ms), Some(ticket))
+            if known.expires_at > std::time::Instant::now() => {
+            let position = u64::try_from(resume_ns / 1_000_000).ok()
+                .filter(|ms| *ms > 0).map(plx_playback_contract::ContentTime::from_millis);
+            super::uri_offer::QualifiedUriOffer::new(
+                super::backend_policy::OfferId::URI_ORIGINAL,
+                super::uri_offer::UriSourceRecipe::OriginalPart,
+                ticket, selection, known.source, known.requirements,
+                plx_playback_contract::InitialPlayback {
+                    position, paused: ps.reconfigure_pause_goal().unwrap_or(false) },
+                duration_ms, known.expires_at,
+            ).ok()
+        }
+        (None, Some(known), Some(selection), Some(duration_ms), Some(ticket))
+            if known.expires_at > std::time::Instant::now()
+                && known.selection == selection
+                && known.resource_session == ps.tsession => {
+            let position = u64::try_from(resume_ns / 1_000_000).ok()
+                .filter(|ms| *ms > 0).map(plx_playback_contract::ContentTime::from_millis);
+            let recipe = match known.recipe {
+                super::uri_preflight::PmsRecipe::Remux =>
+                    super::uri_offer::UriSourceRecipe::PmsRemux {
+                        applied_audio: known.applied_audio },
+                super::uri_preflight::PmsRecipe::Encode =>
+                    super::uri_offer::UriSourceRecipe::PmsEncode {
+                        applied_audio: known.applied_audio },
+                super::uri_preflight::PmsRecipe::Hls =>
+                    super::uri_offer::UriSourceRecipe::PmsHls {
+                        applied_audio: known.applied_audio },
+            };
+            let id = match known.recipe {
+                super::uri_preflight::PmsRecipe::Remux => super::backend_policy::OfferId::URI_PMS_REMUX,
+                super::uri_preflight::PmsRecipe::Encode => super::backend_policy::OfferId::URI_PMS_ENCODE,
+                super::uri_preflight::PmsRecipe::Hls => super::backend_policy::OfferId::URI_PMS_HLS,
+            };
+            super::uri_offer::QualifiedUriOffer::new(
+                id, recipe, ticket, selection, known.source, known.requirements,
+                plx_playback_contract::InitialPlayback {
+                    position, paused: ps.reconfigure_pause_goal().unwrap_or(false) },
+                duration_ms, known.expires_at,
+            ).ok()
+        }
+        _ => None,
+    };
+    if (uri_source_ready || (pms_offer_prepared && !ps.backends.feed))
+        && uri_offer.is_none() {
+        let retried = route_start.zip(prepared_uri_offer_id)
+            .is_some_and(|(ticket, id)| retry_declined_uri_source(ps, meta, ticket, id));
+        if !retried && !ps.backends.feed {
+            ps.play_verdict = Some(PlayVerdict::NoQualifiedBackend);
+            if pms_offer_prepared {
+                ps.pms_decline = Some(super::uri_preflight::PmsDecline::StaleOrMismatched);
+            }
+            crate::player::log(&super::plan::no_backend_text(None, ps.pms_decline));
+        }
+        return None;
+    }
     if let Some(resources) = refused_resources {
         retire_plan_resources(resources);
     }
@@ -9111,7 +13214,27 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
             warm(item_sid(cur_sid(ps)), &u.thumb);
         }
     }
-    ok.then_some(resume_ns)
+    ok.then_some(ResolvedStart { resume_ns, route_start,
+        uri_offer })
+}
+
+/// One start the engine confirmed, for the pre-play pick held for that file: what
+/// `MetadataCmd::SpendPick` is sent with. Built by [`apply_plan`] for a playable, non-preview plan,
+/// released by [`settle_route_start`]'s `Started` edge, drained by [`spend_confirmed_picks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickSpend {
+    pub sid: plx_plex::plex::ServerId,
+    pub rk: String,
+    pub part_id: i64,
+}
+
+/// The loop's half of the hand-off: send each confirmed start's `SpendPick` to the metadata owner,
+/// the session having no handle on it. The ONE place a pick is spent (`metadata::pick_step`
+/// `PickEvent::Started` stays its only writer).
+pub fn spend_confirmed_picks(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore) {
+    for PickSpend { sid, rk, part_id } in ps.take_confirmed_pick_spends() {
+        meta.run(plx_data::stores::metadata::MetadataCmd::SpendPick { sid, rk, part_id });
+    }
 }
 
 /// MAIN THREAD ONLY: the one place a resolved [`Session`] is installed, + the player's audio-track
@@ -9123,7 +13246,25 @@ pub fn pump_play(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata
 /// to set and are carried across it explicitly — the HUD strings, the `/identity` cache when this
 /// plan learned no id, and the codec quartet when the plan resolved no video codec — and each says
 /// below why it stays.
-fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, plan: Plan, rk: &str) -> Option<RouteStartTransaction> {
+fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore,
+    plan: Plan, rk: &str, candidate_purpose: CandidatePurpose) -> Option<RouteStartTransaction> {
+    // These IDs name the route transformation class for this request's selected streams.
+    // A later recovery plan can qualify another fixed recipe; a seek/reload keeps its spent
+    // history. URI remains Unknown until the IO composition qualifies the exact source.
+    let planned_feed_offer = if plan.url.is_empty() || !ps.backends.feed { None }
+        else if plan.tsession.is_empty() {
+            Some(if plan.acodec != plan.src_acodec {
+                super::backend_policy::OfferId::FEED_APP_AUDIO
+            } else {
+                super::backend_policy::OfferId::FEED_ORIGINAL
+            })
+        } else if matches!(plan.contract.delivery, plx_plex::plex::TranscodeDelivery::FixedHls { .. }) {
+            Some(super::backend_policy::OfferId::FEED_PMS_HLS)
+        } else if plan.contract.remux {
+            Some(super::backend_policy::OfferId::FEED_PMS_REMUX)
+        } else {
+            Some(super::backend_policy::OfferId::FEED_PMS_ENCODE)
+        };
     // ACTIVE_ENCODER is the final server-resource owner, even when there is no encoder. A raw
     // Part URL opens/adopts its Streaming Resource under the logical playback id; retaining that
     // id lets scrobble_stop exact-close it while PlaybackSession::tsession stays empty and Direct remains
@@ -9131,15 +13272,16 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // its cleanup to pump_play's abandoned-resource owner instead.
     let active_encoder = if !plan.tsession.is_empty() {
         plan.tsession.clone()
-    } else if !plan.url.is_empty() {
+    } else if plan.uri_source_ready || !plan.url.is_empty() {
         plan.sess.clone()
     } else {
         String::new()
     };
-    let resolve_failed = plan.url.is_empty() && plan.verdict.is_none();
+    let source_ready = plan.uri_source_ready || !plan.url.is_empty();
+    let resolve_failed = !source_ready && plan.verdict.is_none();
     // A REFUSED plan installs too (its verdict feeds the error read-out) but selected nothing, so
     // only a playable one makes the selection below known.
-    let selection_known = !plan.url.is_empty();
+    let selection_known = source_ready;
     // The playing item moves into the store below; the session keeps the two facts the track
     // memory is keyed and gated on.
     let (cur_show_rk, cur_kind) = plan
@@ -9150,6 +13292,30 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // The remembered choice this landing applied and the server may not have (W6). Computed here
     // because the playing item moves into the store just below, and only for a playable landing.
     let write_back = parked_write_back(&plan);
+    // What the server holds of this Part: the fetched item's selected streams, then the PUTs the plan
+    // sent (its resolve worker returned them on the plan, the only way back to this owner).
+    let server_selection = plan
+        .selection_fetched
+        .map(|fetched| plan.selection_sent.map_or(fetched, |put| ServerSelection::after(Some(fetched), put)))
+        .or(plan.selection_sent);
+    // …and the plan's own PUT is provisional until the attempt shows a picture: an attempt that fails first
+    // writes what the server held back ([`settle_start_selection`]).
+    let provisional_selection = StartPut::landed(ps.provisional_selection, plan.sid, plan.selection_fetched, plan.selection_sent);
+    // **The start of a playback is what spends the viewer's pick, and only a playable plan of the viewer's
+    // own starts one**: a REFUSED plan installs its item too (its verdict feeds the read-out) but nothing
+    // played, so BACK and Play must still find the pick; a hero preview is not the viewer's playback. A
+    // playable plan spends the pick held for its file whether or not the plan was planned under it: a
+    // retry that carries the failure screen's pair (`ResolveEnv::picks_in_force`) is a start all the same,
+    // and the pick must not outlive it to be applied to a later Resume. `source_ready` is the same
+    // predicate that says the plan has a source to start.
+    //
+    // **The spend is on the engine's confirmation, not on this landing**: the plan only NAMES the pair here
+    // (`pick_spend_on_start`, below, once the landing has its route transaction), and
+    // [`settle_route_start`]'s `Started` edge releases it as one effect the loop drains
+    // ([`spend_confirmed_picks`]). An engine that then fails to start spent nothing.
+    let preview = ps.request.as_ref().is_some_and(|r| r.preview);
+    let pick_to_spend = plan.playing.as_ref().filter(|_| source_ready && !preview)
+        .map(|item| PickSpend { sid: item.sid, rk: item.rk.clone(), part_id: plan.part_id });
     meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(
         plan.playing,
     ));
@@ -9164,6 +13330,24 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         // refusing plan needs it most, and has no URL from which it could be reconstructed.
         let request = std::mem::take(&mut s.request);
         let requested_resume_ns = s.requested_resume_ns;
+        let same_selection = match (s.source_selection, plan.source_selection) {
+            (Some(current), Some(next)) => current == next,
+            // A same-episode retry can fail before fetching its Part. It has no new source
+            // selection to compare; begin_track_selection retained the prior one only for a
+            // retry, so this refusal must not replenish spent backend candidates.
+            (Some(_), None) => true,
+            _ => s.cur_sid == plan.sid && s.cur_part_id == plan.part_id
+                && s.cur_audio.as_ref().map(|audio| audio.sid)
+                    == plan.audio.as_ref().map(|audio| audio.sid)
+                && s.cur_sub_sid == plan.sub_sid,
+        };
+        let backend_policy = if same_selection { s.backend_policy.take() } else { None }
+            .unwrap_or_else(|| super::backend_policy::BackendPolicy::for_request(
+                plan.direct_play_mode == DirectPlayMode::Forced));
+        let admitted_feed_offer = if same_selection
+            && candidate_purpose == CandidatePurpose::ReopenCurrent {
+            s.admitted_feed_offer
+        } else { None };
         // "" = this plan fetched no id — either one was already known, or it never got as far as
         // asking — so leave the cache alone (`Plan::machine_id` says the same). What IS cached is
         // cached AGAINST its server: the next playback only reuses it when it is playing from the
@@ -9199,22 +13383,54 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         // …and the subtitle mode with it: a refused landing keeps the retry's.
         let sub_mode = if selection_known { plan.sub_mode } else { s.sub_mode };
         let now_ms = s.now_ms;
-        let preview = request.as_ref().is_some_and(|r| r.preview);
+        let carried_link = s.carried_link;
+        let requested_rate_permille = s.requested_rate_permille;
+        let attempt_origin = s.attempt_origin;
+        let metric_request = s.metric_request;
+        let pending_metric_lifecycle = std::mem::take(&mut s.pending_metric_lifecycle);
+        // A start already confirmed but not yet drained is a fact about the PREVIOUS playback and still
+        // spends; what the previous landing merely held is superseded by this one (`None` below).
+        let confirmed_pick_spends = std::mem::take(&mut s.confirmed_pick_spends);
+        let reconfigure_pause_goal = s.reconfigure_pause_goal;
         *s = PlaybackSession {
+            attempt_view: crate::player::attempt_view::AttemptView::EMPTY,
+            // A new plan is not a new item or a torn-down engine: the readout's members live
+            // exactly as long as the mailbox statics they replace, which nothing here resets.
+            readout: s.readout.clone(),
+            backend_policy: Some(backend_policy),
+            planned_feed_offer,
+            planned_feed_purpose: candidate_purpose,
+            admitted_feed_offer,
+            requested_rate_permille,
+            attempt_origin,
+            metric_request,
+            pending_metric_lifecycle,
+            pick_spend_on_start: None,
+            confirmed_pick_spends,
+            reconfigure_pause_goal,
+            backends: s.backends,
+            uri_preflight_port: s.uri_preflight_port.clone(),
+            side_link_port: s.side_link_port.clone(),
             direct_play_mode: plan.direct_play_mode,
             jail_load_blocked: false,
             native_start_refused: None,
             engine_failure: None,
+            // A landing starts a playback: the failure of the one before it is not this one's.
+            failure: None,
             finished: false,
-            repair_status: plx_platform::tv::sandbox::State::Idle,
+            repair_status: plx_os::tv::native_video::State::Idle,
             request,
             requested_resume_ns,
             url: plan.url,
             tsession: plan.tsession,
+            cur_live: plan.live,
+            live_info: s.live_info.take(),
             // Installed on EVERY landing, not only a refusing one: a plan that resolved is itself
             // the statement that the last refusal is over, and assigning unconditionally is what
             // makes that true without a second clear anyone can forget.
             play_verdict: plan.verdict,
+            uri_recovery_pending: None,
+            pms_decline: plan.pms_decline,
             resolve_failed,
             // The APPLIED enhancement (I9): `contract.audio` is what the server's decision accepted
             // (a refused ask was rebuilt with `NONE`), and `enhancement` grades it.
@@ -9225,6 +13441,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             cur_enhancement: plan.enhancement,
             cur_src: plan.src_measure,
             cur_transport_kbps: plan.transport_kbps,
+            cur_side_link_kbps: plan.side_link_kbps,
             cur_source_decodable: plan.source_decodable,
             cur_auto_original_watched: plan.auto_original_watched,
             auto_original: plan.auto_original,
@@ -9246,11 +13463,19 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             // The carried track, as `build_stream` froze it from the fetched stream. `None` = the
             // plan names the server default, or its track list was never fetched.
             cur_audio: plan.audio,
+            // The pre-plan source intent is retained across physical route reconstruction.
+            // A resolved Plan with its own source selection installs that exact value here.
+            source_selection: plan.source_selection.or(s.source_selection),
+            server_selection,
+            provisional_selection,
             // the part/show-selected subtitle (0 = none), so the menu checkmark, the timeline report
             // and any later transcode of this item all agree with what the renderer is told below
             cur_sub_sid: plan.sub_sid,
             selection_known,
             carried_selection,
+            held_pick: None,
+            // The landing is not the proof: the attempt playing is (`remember_version_that_played`, from the app's per-frame step).
+            version_on_trial: s.version_on_trial.take(),
             // Negative = an external sidecar the client draws itself (`sub_render_ordinal`'s own
             // convention); `None` (Off) never sets `sub_sid` either, so this reads `false` for it.
             cur_sub_sidecar: plan.sub_render_ordinal.is_some_and(|ord| ord < 0),
@@ -9271,6 +13496,8 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             machine_sid,
             pq_id: plan.pq_id,
             pq_item_id: plan.pq_item_id,
+            pq_version: plan.pq_version,
+            pending_queue: None,
             src_vcodec,
             src_acodec,
             src_fps,
@@ -9281,7 +13508,10 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             stream_dv_decision: plan.dv_decision,
             src_dovi: plan.src_dovi,
             src_dv_decision: plan.src_dv_decision,
+            rpu_dv: plan.rpu_dv,
             stream_immersive: plan.immersive,
+            // A landing is a fresh playback: the one-shot probe-retry budget starts unspent.
+            codec_probe_retried: false,
             title,
             ctxline,
             up_next: plan.up_next.map(std::sync::Arc::new),
@@ -9291,8 +13521,15 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             now_ms,
             preview,
             resolved_as_preview: preview,
+            carried_link,
+            // The container's names belong to the part the demuxer has open; the adapter delivers
+            // them again once a landing's reload publishes them.
+            container_names: ContainerNames::NONE,
         };
     } };
+    if let Some(id) = planned_feed_offer {
+        let _ = ps.qualify_resolved_feed_offer(id, candidate_purpose);
+    }
     if let (plx_plex::plex::TranscodeDelivery::FixedHls { .. }, Some(rung)) = (
         ps.cur_contract.delivery,
         ps
@@ -9311,7 +13548,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // selection list). Also over a plain remux: the server carries no subtitle there, so the app
     // draws the sidecar (`side_subs_allowed`). Every other transcode keeps the server's burn and no
     // client sidecar.
-    if plan.sub_render_ordinal.is_none()
+    if !plan.uri_source_ready && plan.sub_render_ordinal.is_none()
         && (!is_transcoding(ps) || (ps.cur_contract.remux && original_remux_shape(ps)))
     {
         if let Some(id) =
@@ -9323,10 +13560,11 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
         }
     }
     settle_landing_selection(ps);
-    let start = prepare_playback_landing(ps, !ps.url.is_empty());
-    // SHARED.desired_audio_idx is read by the DEMUX THREAD on every reopen — main thread only.
+    let start = prepare_playback_landing(ps, source_ready);
+    ps.pick_spend_on_start = start.and(pick_to_spend);
+    // The session's audio choice reaches the Feed's demuxer copy at the start (`SelectAudio`) — main thread only.
     if let Some(ord) = plan.feed_audio_ordinal {
-        crate::player::set_audio_track(ord);
+        crate::player::route_fx::set_audio_track(ps, ord);
     }
     // `request_play` turned subtitles off; apply the resolved part/show selection
     // AFTER that reset (this lands a frame or more later, on the main thread, before the engine
@@ -9342,13 +13580,9 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
     // (`reset_track_selection`); hold it to the range of the subtitle that actually landed, so an
     // advance never outlives its sidecar.
     crate::player::reclamp_subtitle_offset();
-    // A landing is a DISCRETE change to what is on screen, so it owes the present gate a poke —
-    // `plx_machine::idle::invalidate`'s call-site list is that module's correctness argument. The caller
-    // (`app.rs`'s pump) invalidates only when `pump_play` returns TRUE, and a REFUSING plan returns
-    // false by construction (empty url) while flipping the player from Resolving to Error. That it
-    // still repainted was an accident of the player route bypassing the gate entirely; here it is
-    // the rule instead.
-    plx_machine::idle::invalidate();
+    // pump_play returns Some(ResolvedStart) for accepted AND refusing plans. The main-thread
+    // runner owns the landing damage, even when this start contract is None (the Error page).
+
     start
 }
 
@@ -9379,6 +13613,7 @@ fn prepare_original_remux(
     audio: plx_plex::plex::AudioEnhancements,
     force_burn: bool,
     known_refused: bool,
+    puts: &mut PutTrail,
 ) -> Option<OriginalRemux> {
     let c = plan.client?;
     let rk = plan.rk.as_str();
@@ -9390,7 +13625,7 @@ fn prepare_original_remux(
     let replacement = next_encoder_session(&plan.namespace);
     let subtitle = plan.subtitle_sid;
     let candidate_audio_sid = candidate.audio.as_ref().map_or(0, |a| a.sid);
-    put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle);
+    puts.note(put_selection(off, plan.sid, plan.part_id, candidate_audio_sid, subtitle));
     let spec_for = |audio, force_burn| {
         transcode_spec(
             &plan.caps,
@@ -9515,7 +13750,7 @@ fn retranscode_for(ps: &mut PlaybackSession, expected: &WorkerTicket, offset_sec
     let contract = plain_rebuild_precheck(ps, expected)?;
     let inputs = prepare_retranscode_inputs(ps, expected, offset_secs)?;
     let off = plx_base::task::OffFrame::for_test();
-    select_streams_for_encode(&off, &inputs);
+    let _ = select_streams_for_encode(&off, &inputs);
     match try_retranscode(&off, &inputs, contract) {
         RetranscodeWorkerOutcome::Applied(applied) => {
             install_retranscode_outcome(ps, &applied);
@@ -9656,34 +13891,65 @@ fn original_remux_shape(ps: &PlaybackSession) -> bool {
         && ps.cur_contract.ceiling.is_none()
         && cur_delivery(ps) == plx_plex::plex::TranscodeDelivery::ProgressiveMkv
         && !is_no_video_copy(ps)
-        // A direct-played Dolby Vision Profile 5 never set `no_video_copy` (the declaration made
-        // the direct play right); a copy of it, one container down, carries no declaration.
-        && ps.auto_original.as_ref().is_some_and(|c| !c.dovi.base_layer_unusable())
 }
 
-/// The largest Part (whole-file bitrate, kbps) the app reads a second time beside a remux. The
-/// reader's scan reads the Part's own bytes at about this rate, so a heavy Part would compete with
-/// the remux for the same link; Part sizes above it keep the server's burn.
-const SIDE_MAX_PART_KBPS: i64 = 30_000;
+/// The Part bitrate the reader is admitted at when NOBODY HAS MEASURED the link: a path that cannot
+/// probe (the detail page's preview), a build whose bounded client is absent, or a probe that failed
+/// or was refused. A conservative fallback, never the policy — a part with a MEASURED link is judged
+/// on what that link can carry ([`SIDE_LINK_NEED_PCT`]), up or down.
+const SIDE_UNMEASURED_MAX_PART_KBPS: i64 = 30_000;
+
+/// What the reader's duplicate read needs of the link, as a percentage of the Part's whole-file
+/// bitrate: the film itself (the remux the player is already pulling, ~100 %), the reader's second
+/// read (it parks `WINDOW_NS` ahead of the playhead and so runs at about the film's own rate,
+/// ~100 %), plus a fifth of headroom → 240 %.
+///
+/// This is the number that replaced a fixed 30 Mbit/s Part ceiling: the duplicate used to be priced
+/// off the Part alone, which refused a 40 Mbit/s Part on a gigabit LAN and admitted anything under
+/// 30 Mbit/s on a link that could not carry it twice.
+const SIDE_LINK_NEED_PCT: i64 = 240;
 
 /// **May the app read an EMBEDDED track itself** — from a second, subtitle-only demux of the film's
-/// original Part (`player::subside`) — so the server need not burn it? Only on a LOCAL link (a
+/// original Part (`plx_play_feed::side_reader`) — so the server need not burn it? Only on a LOCAL link (a
 /// relay or remote link would carry two reads of the film), with a real server Part to read (not
-/// a fixture or a pinned URL), and a known, moderate Part bitrate: `0` means nobody measured it
-/// and burns by design. A sidecar needs none of this to be DRAWN (the app fetches it on its own);
-/// this gate decides only whether the reader also runs clock-only to place it on the remux's clock.
+/// a fixture or a pinned URL), and a known Part bitrate: `0` means nobody reported one and burns by
+/// design. A sidecar needs none of this to be DRAWN (the app fetches it on its own); this gate
+/// decides only whether the reader also runs clock-only to place it on the remux's clock.
 fn side_reader_admitted(ps: &PlaybackSession) -> bool {
     side_reader_inputs_admit(
         cur_client(ps).is_some_and(|c| c.link() == Some(plx_plex::plex::probe::Location::Local)),
         ps.auto_original.as_ref().map_or("", |c| c.probe_part.as_str()),
         ps.cur_transport_kbps,
+        ps.cur_side_link_kbps,
     )
 }
 
 /// The facts [`side_reader_admitted`] reads, as plain values, so the cold start (which has no
 /// session yet) asks the same question.
-pub(super) fn side_reader_inputs_admit(local_link: bool, part: &str, part_kbps: i64) -> bool {
-    local_link && part.starts_with('/') && (1..=SIDE_MAX_PART_KBPS).contains(&part_kbps)
+///
+/// `link_kbps` is the link measured beside this Part (`Some`), or `None` where nothing was measured.
+/// A measured rate is held to what the duplicate read needs; without one the conservative
+/// [`SIDE_UNMEASURED_MAX_PART_KBPS`] fallback answers, exactly as before the measurement existed.
+pub(super) fn side_reader_inputs_admit(
+    local_link: bool,
+    part: &str,
+    part_kbps: i64,
+    link_kbps: Option<i64>,
+) -> bool {
+    if !local_link || !part.starts_with('/') || part_kbps <= 0 {
+        return false;
+    }
+    match link_kbps {
+        Some(link) if link > 0 => link >= side_link_need_kbps(part_kbps),
+        _ => part_kbps <= SIDE_UNMEASURED_MAX_PART_KBPS,
+    }
+}
+
+/// The link rate the duplicate read needs for this Part — the film, the reader's second read and
+/// the headroom, as one number. The admission compares against it and the plan's diagnostic line
+/// quotes it, so the sentence a viewer's log shows cannot drift from the rule that decided.
+pub(super) fn side_link_need_kbps(part_kbps: i64) -> i64 {
+    part_kbps.saturating_mul(SIDE_LINK_NEED_PCT) / 100
 }
 
 /// [`side_subs_allowed`] for a prospective pick: a subtitle is chosen, the app can draw it, no
@@ -9738,13 +14004,17 @@ pub(super) struct RetranscodeClaimInputs {
     /// The attempt's capability value ([`PlaybackSession::attempt_caps`]), carried beside the contract the
     /// claim builds: the profile PMS reads is derived from it, so a recovery flight that began a new
     /// attempt (`dispatch_refusal_conversion`) asks for exactly the conversion it narrowed to.
-    caps: std::sync::Arc<plx_platform::devcaps::Caps>,
-    sid: ServerId,
+    caps: std::sync::Arc<plx_os::devcaps::Caps>,
+    pub(super) sid: ServerId,
     rk: String,
     media_index: usize,
     part_id: i64,
     audio_sid: i64,
     subtitle_sid: i64,
+    /// What the server held of this Part when the claim was made ([`PlaybackSession::server_selection`],
+    /// read on the main thread beside the other inputs): the value a refusal of this claim writes
+    /// back over the claim's own selection PUT. Settled at the landing ([`FlightSelection::settle`](super::server_selection::FlightSelection::settle)).
+    pub(super) server_before: Option<ServerSelection>,
     namespace: String,
     offset_secs: i64,
     expected: WorkerTicket,
@@ -9753,11 +14023,18 @@ pub(super) struct RetranscodeClaimInputs {
     src_dovi: plx_data::metadata::Dovi,
     src_dv_decision: plx_data::metadata::DvDecision,
     carried_audio: Option<CarriedAudio>,
+    /// The Live TV session this encode reads, when the route is a channel's own conversion
+    /// ([`dispatch_live_refusal_conversion`]): the source is the session the tune is recording, there
+    /// is no Part to select, and the session is the server's to stop — never this encode's.
+    live: Option<plx_plex::plex::livetv::LiveSession>,
 }
 
 /// What one accepted `/decision` attempt produced: the session the worker started and committed
 /// as the route's encoder, and everything the main thread needs to install, retire or discard it.
 pub(super) struct AppliedRetranscode {
+    /// Stable source/transformation recipe captured when a recovery flight was dispatched.
+    /// Ordinary track/seek rebuilds leave this absent and reuse their installed route recipe.
+    pub(super) recovery_offer: Option<super::backend_policy::OfferId>,
     pub(super) qsess: String,
     url: String,
     vcodec: String,
@@ -9793,15 +14070,16 @@ pub(super) enum RetranscodeWorkerOutcome {
 
 /// The audio codec a codec-preserving remux is GUESSED to deliver when its `/decision` cannot be
 /// read (the answer, when there is one, replaces this). An enhanced remux re-encodes the audio
-/// (I4), and a carried track the profile cannot admit is converted by the server, both to the
+/// (I4), and a carried track the session profile cannot admit (`plex::is_session_audio_track_with`,
+/// which bounds a DTS track by its own layout, #1537) is converted by the server, both to the
 /// profile's first target (`ac3`) — the source codec would describe bytes that never arrive
 /// (silent audio). A plain remux of an admissible track copies it; with no carried track (the
 /// server default) it falls back to the file's own default codec.
 fn remux_output_acodec(
-    caps: &plx_platform::devcaps::Caps, enhanced: bool, carried: Option<&CarriedAudio>, src_acodec: &str,
+    caps: &plx_os::devcaps::Caps, enhanced: bool, carried: Option<&CarriedAudio>, src_acodec: &str,
 ) -> String {
     let carried = carried.filter(|a| !a.codec.is_empty());
-    if enhanced || carried.is_some_and(|a| !plx_plex::plex::is_dp_audio_track_with(caps, &a.codec, a.channels, a.sample_rate)) {
+    if enhanced || carried.is_some_and(|a| !plx_plex::plex::is_session_audio_track_with(caps, &a.codec, a.channels, a.sample_rate)) {
         "ac3".to_owned()
     } else {
         carried.map_or_else(|| src_acodec.to_owned(), |a| a.codec.clone())
@@ -9835,10 +14113,18 @@ fn retranscode_fallback_codecs(
 /// [`try_retranscode`] attempt: every attempt of a claim shares `inputs`, so a fallback attempt
 /// would send the identical PUT again. Skipped for a stale ticket, exactly as the attempt's own
 /// gate refuses to start.
-pub(super) fn select_streams_for_encode(off: &plx_base::task::OffFrame, inputs: &RetranscodeClaimInputs) {
-    if is_worker_ticket_current(&inputs.expected) {
-        put_selection(off, inputs.sid, inputs.part_id, inputs.audio_sid, inputs.subtitle_sid);
+///
+/// Returns what the server now holds because of it (see [`put_selection`]); the flight records it in
+/// its [`PutTrail`], so a refusal of the claim can write the earlier selection back.
+pub(super) fn select_streams_for_encode(
+    off: &plx_base::task::OffFrame, inputs: &RetranscodeClaimInputs,
+) -> Option<ServerSelection> {
+    // A channel has no Part to select streams on: the tune's session is the whole source, and the
+    // server is already recording it.
+    if inputs.live.is_none() && is_worker_ticket_current(&inputs.expected) {
+        return put_selection(off, inputs.sid, inputs.part_id, inputs.audio_sid, inputs.subtitle_sid);
     }
+    None
 }
 
 /// What one accepted `/decision` answered, before the route has named it: the encoder session the
@@ -9874,27 +14160,52 @@ pub(super) fn request_retranscode(
     }
     let plx_plex::plex::EncodeContract { audio, .. } = contract;
     let (fallback_vcodec, fallback_acodec) = retranscode_fallback_codecs(inputs, &contract);
-    let qsess = next_encoder_session(&inputs.namespace);
-    let sp = transcode_spec(
+    // A channel is read from the session the tune recorded: that session is the `path` (the
+    // `TranscodeSource::Live` below), and the encoder is the playback session's bare id, exactly as
+    // the planned live transcode names it (`plan.rs`). PMS writes `session=` into the master's
+    // variant URI (`session/{id}/base/index.m3u8`), so the DVR path there gives `session//livetv/…`,
+    // which the HLS reader rejects (PR #993, webOS 4.5). Its stop belongs to the live timeline, never
+    // to this encode (a `transcode_stop` here would end the recording the route came from).
+    let qsess = match &inputs.live {
+        Some(_) => inputs.namespace.clone(),
+        None => next_encoder_session(&inputs.namespace),
+    };
+    let source_name = qsess.clone();
+    let mut sp = transcode_spec(
         &inputs.caps,
         &inputs.rk,
         inputs.media_index,
+        &source_name,
         &qsess,
-        &qsess,
-        plx_plex::plex::TranscodeOffset::from_seconds(inputs.offset_secs.max(0)),
+        // A channel is read at its live edge: there is no offset to seek in a recording that is
+        // still being written.
+        match inputs.live {
+            Some(_) => plx_plex::plex::TranscodeOffset::Fresh,
+            None => plx_plex::plex::TranscodeOffset::from_seconds(inputs.offset_secs.max(0)),
+        },
         inputs.audio_sid,
         inputs.subtitle_sid,
         contract,
     );
+    if let Some(live) = &inputs.live {
+        sp.source = plx_plex::plex::TranscodeSource::Live(&live.key);
+    }
+    // The encoder session this attempt may have registered, as its owner's to retire — a channel's
+    // session is not.
+    let retire_own_session = |qsess: &str| {
+        if inputs.live.is_none() {
+            let _ = inputs.client.transcode_stop(qsess);
+        }
+    };
     let Some(decision) = inputs.client.transcode_decision(off, &sp) else {
-        let _ = inputs.client.transcode_stop(&qsess);
+        retire_own_session(&qsess);
         return None;
     };
     // A live toggle the server refuses (or silently ignores — audio `copy` despite the params)
     // is a rejected action: the current stream is retained and the menu shows what plays.
     if enhancement_fallback(Some(&decision), audio) == Fallback::Retry {
         note_enhancement_refused("; current stream retained", audio);
-        let _ = inputs.client.transcode_stop(&qsess);
+        retire_own_session(&qsess);
         return None;
     }
     if let Some(reason) = refusal(&decision) {
@@ -9906,7 +14217,7 @@ pub(super) fn request_retranscode(
                 ": server supplied a reason"
             },
         ));
-        let _ = inputs.client.transcode_stop(&qsess);
+        retire_own_session(&qsess);
         return None;
     }
     let output_codecs = decision_codecs(&decision).unwrap_or((fallback_vcodec, fallback_acodec));
@@ -9969,6 +14280,7 @@ pub(super) fn commit_retranscode(
     ));
     let PreparedEncode { qsess, url, vcodec, acodec, dovi, dv_decision, contract, enhancement, lanes } = prepared;
     Ok(AppliedRetranscode {
+        recovery_offer: None,
         qsess,
         url,
         vcodec,
@@ -10014,8 +14326,11 @@ fn prepare_retranscode_inputs(
         return None;
     }
     let client = cur_client(ps)?;
+    let live = ps.cur_live.clone();
     let rk = cur_rk(ps);
-    if rk.is_empty() || !is_worker_ticket_current(expected) {
+    // A channel's route has no rating key: its source is the tuned session, which is what
+    // `live` carries.
+    if (rk.is_empty() && live.is_none()) || !is_worker_ticket_current(expected) {
         return None;
     }
     let logical = sess(ps);
@@ -10031,6 +14346,7 @@ fn prepare_retranscode_inputs(
         part_id: cur_part_id(ps),
         audio_sid: cur_audio_sid(ps),
         subtitle_sid: cur_sub_sid(ps),
+        server_before: ps.server_selection,
         namespace,
         offset_secs,
         expected: expected.clone(),
@@ -10041,6 +14357,7 @@ fn prepare_retranscode_inputs(
         carried_audio: ps.cur_audio.clone(),
         rk,
         media_index: cur_media_index(ps),
+        live,
     })
 }
 
@@ -10315,22 +14632,106 @@ pub fn sidecar_over_remux(ps: &PlaybackSession) -> bool {
 /// draw is silenced by: a transcode burns whatever is selected, except a remux the app draws the
 /// subtitle over ([`SubtitlePresenter::ClientOverRemux`]).
 pub fn subtitles_burned(ps: &PlaybackSession) -> bool {
+    let side_reader_override = ps.cur_sub_sid == 0 && crate::player::route_fx::side_reader_active(ps);
     is_transcoding(ps)
         && subtitle_presenter(ps) != SubtitlePresenter::ClientOverRemux
         // Dev trigger `plxnative-subside` only: the reader draws an embedded track over a plain
         // remux while the route has NO subtitle selected (so the presenter says `None`, not
         // `ClientOverRemux`). A selected subtitle is the presenter's alone to answer, so a refused
         // or failed reader (`ServerBurn`) is never silenced by a reader that is still shutting down.
-        && !(ps.cur_sub_sid == 0 && crate::player::subside::active())
+        && !side_reader_override
 }
 
 /// Make the side reader match the live route: start it for an admitted embedded pick, switch its
 /// track, run it clock-only for a sidecar, or stop it for Off. Never blocks (see
-/// `player::subside::sync`).
-fn sync_side_reader(ps: &PlaybackSession) {
-    crate::player::subside::sync(
-        side_reader_target(ps).and_then(|t| crate::player::subside::spec_for(&t)),
-    );
+/// `player::route_fx::sync_side_reader`, which only states the want; the pump hands it to the feed).
+fn sync_side_reader(ps: &mut PlaybackSession) {
+    crate::player::route_fx::sync_side_reader(ps, side_reader_target(ps));
+}
+
+/// A range reopen of the live server transcode failed. The reopen is another GET of the same
+/// start URL — its `session` is this encoder — and PMS starts a second transcoder for it when
+/// `start.mkv` answers the Range with 200 (#1329). Stop that session, once, so the encoder does
+/// not keep a stream slot (`Client::transcode_stop`, the same stop a play that never started
+/// its transcoder uses).
+pub fn stop_failed_reopen_session(ps: &PlaybackSession) {
+    if !is_transcoding(ps) {
+        return;
+    }
+    let session = ps.tsession.clone();
+    if session.is_empty() {
+        return;
+    }
+    let Some(client) = cur_client(ps) else { return };
+    {
+        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        if control.reopen_stopped.as_deref() == Some(session.as_str()) {
+            return;
+        }
+        control.reopen_stopped = Some(session.clone());
+    }
+    crate::player::log("transcode: range reopen failed; stopping the session it restarted");
+    stop_encoder_session(client, session);
+}
+
+/// Whether a user retranscode is queued or its claim is still in flight. The burn rebuild is
+/// that intent; while it is the answer the transport failure must not also fail the Engine.
+fn retranscode_outstanding() -> bool {
+    let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if control.pending_user == Some(UserRouteIntent::Retranscode) {
+        return true;
+    }
+    control.flight.is_some()
+        && control
+            .claimed_user
+            .as_ref()
+            .is_some_and(|(_, intent, _, _)| *intent == UserRouteIntent::Retranscode)
+}
+
+/// The live route is a server remux and the side reader is up when the stream dies. An embedded
+/// subtitle has no other route over a remux (PMS cannot carry it, and `/library/streams` answers
+/// 501 for embedded ASS), so the failure is [`side_subtitles_failed`]: the refusal sticks for the
+/// item and the stream is rebuilt as the server burn at the current position. Returns whether
+/// that rebuild is the answer, queued or in flight. A second failure — the burn already refused,
+/// or this encoder's one rebuild already asked — returns false and the caller fails the Engine.
+///
+/// An unproven Original trial is not this path: its rollback already answers the dead open, and
+/// a burn queued here would skip that rollback while the claim waits for `Stable`. A burn this
+/// encoder already handed off is still the answer after subtitles go Off and the reader stops.
+pub fn adopt_remux_side_reader_transport_failure(ps: &mut PlaybackSession) -> bool {
+    let session = ps.tsession.clone();
+    // Drop the lock before `retranscode_outstanding`, which takes `PLAYER_CONTROL` itself.
+    let burn_asked = {
+        let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        !session.is_empty() && control.burn_asked_for.as_deref() == Some(session.as_str())
+    };
+    if burn_asked {
+        // Still queued or in flight: keep waiting, even with the reader stopped. Refused: the
+        // failure ladder runs, and this encoder is not asked for a second burn.
+        return retranscode_outstanding();
+    }
+    if original_recovery_pending() {
+        return false;
+    }
+    if !is_remux(ps) || !crate::player::route_fx::side_reader_active(ps) {
+        return false;
+    }
+    if retranscode_outstanding() {
+        return true;
+    }
+    side_subtitles_failed(ps);
+    if retranscode_outstanding() {
+        crate::player::log(
+            "remux: the stream died while the side reader is reading the Part; the server burns the subtitle from here",
+        );
+        if !session.is_empty() {
+            let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+            control.burn_asked_for = Some(session);
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// **The side reader gave up** (every reopen failed, the Part has no such track, or it could not
@@ -10367,7 +14768,7 @@ pub struct SideReaderTarget {
     /// The Part's whole-file bitrate, for the log line.
     pub part_kbps: u32,
     /// The 0-based position of the track to draw among the Part's subtitle streams, or
-    /// [`crate::player::subside::CLOCK_ONLY`] for a sidecar: the reader then reads no subtitle at all
+    /// [`SIDE_READER_CLOCK_ONLY`] for a sidecar: the reader then reads no subtitle at all
     /// (the app fetches that itself) and only measures the remux's clock against the Part's.
     pub ordinal: i32,
 }
@@ -10375,7 +14776,7 @@ pub struct SideReaderTarget {
 impl SideReaderTarget {
     /// Does the reader only measure the clock (a sidecar is drawn), reading no subtitle?
     pub fn clock_only(&self) -> bool {
-        self.ordinal == crate::player::subside::CLOCK_ONLY
+        self.ordinal == SIDE_READER_CLOCK_ONLY
     }
 }
 
@@ -10395,14 +14796,14 @@ pub fn side_reader_target(ps: &PlaybackSession) -> Option<SideReaderTarget> {
         return None;
     }
     let ordinal = if ps.cur_sub_sid == 0 {
-        crate::player::subside::dev_armed_ordinal()?
+        crate::player::route_fx::side_reader_dev_armed_ordinal(ps)?
     } else if !ps.cur_sub_sidecar
         && ps.cur_sub_ordinal >= 0
         && subtitle_presenter(ps) == SubtitlePresenter::ClientOverRemux
     {
         ps.cur_sub_ordinal
     } else if sidecar_over_remux(ps) && side_reader_admitted(ps) {
-        crate::player::subside::CLOCK_ONLY
+        SIDE_READER_CLOCK_ONLY
     } else {
         return None;
     };
@@ -10447,7 +14848,7 @@ fn live_is_original_burn(ps: &PlaybackSession) -> bool {
         && !ps.cur_contract.remux
         && ps.cur_contract.delivery == plx_plex::plex::TranscodeDelivery::ProgressiveMkv
         && ps.cur_contract.ceiling.is_none()
-        && !ps.cur_contract.no_video_copy
+        && !is_no_video_copy(ps)
         && ps.cur_sub_sid != 0
         && !sidecar_drawn_by_client(ps)
 }
@@ -10698,7 +15099,8 @@ pub enum ClaimTail {
 fn run_legacy(ps: &mut PlaybackSession) -> Option<ClaimTail> {
     match legacy_action(ps) {
         LegacyAction::Native { ordinal, codec } => {
-            crate::player::stage_native_audio(ps, ordinal, &codec);
+            if !ps.backends.feed { return None; }
+            crate::player::route_fx::stage_native_audio(ps, ordinal, &codec);
             Some(ClaimTail::NativeAudio)
         }
         // The rebuild needs the very inputs the plan has just failed to capture (this is only
@@ -10838,7 +15240,10 @@ fn plan_claim_flight(
         },
         ClaimPrimary::Legacy => match legacy_action(ps) {
             LegacyAction::Native { ordinal, codec } => {
-                crate::player::stage_native_audio(ps, ordinal, &codec);
+                if !ps.backends.feed {
+                    return RetranscodeClaimDispatch::Sync(ClaimTail::Rejected(LEGACY_REJECTED));
+                }
+                crate::player::route_fx::stage_native_audio(ps, ordinal, &codec);
                 return RetranscodeClaimDispatch::Sync(ClaimTail::NativeAudio);
             }
             LegacyAction::Retranscode => match plain_rebuild_precheck(ps, &expected) {
@@ -11033,9 +15438,13 @@ pub fn execute_recover_original_claim(
 
 /// C38: a `NativeAudioReload`/`AdaptiveReload` claim that took a displaced pick's marker (the
 /// merge table let it replace the Retranscode that carried it). On a direct route the reload
-/// feeds `desired_audio_idx`, which a displaced pick never wrote — store the picked track before
-/// reloading. Every other case already rebuilds from `cur_audio`/`cur_sub_sid`.
-pub fn honour_displaced_pick(ps: &mut PlaybackSession, displaced_pick: bool, arm: &str) {
+/// feeds the demuxer's desired audio index, which a displaced pick never wrote — store the picked
+/// track before reloading. Every other case already rebuilds from `cur_audio`/`cur_sub_sid`.
+///
+/// `desired_audio_idx` is the index the demuxer is currently told to feed (`-1`: the default). It is
+/// the Feed executor's input, so the pump that owns the executor reads it and hands it in; route
+/// reads no backend state.
+pub fn honour_displaced_pick(ps: &mut PlaybackSession, displaced_pick: bool, desired_audio_idx: i32, arm: &str) {
     if !displaced_pick {
         return;
     }
@@ -11043,19 +15452,11 @@ pub fn honour_displaced_pick(ps: &mut PlaybackSession, displaced_pick: bool, arm
     if is_transcoding(ps) {
         return;
     }
-    let desired = crate::player::SHARED
-        .desired_audio_idx
-        .load(std::sync::atomic::Ordering::Relaxed);
     if let Some(a) = ps.cur_audio.clone() {
-        if a.ordinal != desired {
-            crate::player::stage_native_audio(ps, a.ordinal, &a.codec);
+        if a.ordinal != desired_audio_idx {
+            crate::player::route_fx::stage_native_audio(ps, a.ordinal, &a.codec);
         }
     }
-    debug_assert!(
-        ps.cur_audio.as_ref().is_none_or(|a| a.ordinal
-            == crate::player::SHARED.desired_audio_idx.load(std::sync::atomic::Ordering::Relaxed)),
-        "the displaced pick is honoured before a direct reload",
-    );
 }
 
 /// **Menu display truth.** While a user action is queued or in flight the rows show what the
@@ -11081,6 +15482,26 @@ pub fn displayed_audio_enhancements(ps: &PlaybackSession) -> plx_plex::plex::Aud
 /// [`enhancement_family`], not `live_family`, so an already-applied Burn reads as its own route
 /// rather than as an unrelated `Other`-family re-encode.
 pub fn menu_enhancement_availability(ps: &PlaybackSession) -> EnhancementAvailability {
+    if ps.attempt_view().backend() == Some(crate::player::attempt_view::Backend::Uri) {
+        use plx_plex::plex::serverinfo::Subscription;
+        if plx_plex::plex::serverinfo::subscription_of(cur_sid(ps)) != Subscription::Yes {
+            return EnhancementAvailability::Hidden;
+        }
+        if ps.cur_enhancement == EnhancementOutcome::Refused {
+            return EnhancementAvailability::Disabled(DisabledReason::ServerRefused);
+        }
+        if forced_direct_play(ps) {
+            return EnhancementAvailability::Disabled(DisabledReason::ForcedDirectPlay);
+        }
+        if !ps.backends.feed || !enhancement_quality() || !source_decodable(ps)
+            || ps.request.as_ref().is_none_or(|request| request.part.is_empty()) {
+            return EnhancementAvailability::Disabled(if !enhancement_quality() {
+                DisabledReason::NotOriginalQuality
+            } else { DisabledReason::NotCopyable });
+        }
+        return super::plan::enhancement_source_offer(ps.src_dovi, ps.src_dovi.present,
+            ps.cur_audio.as_ref(), subtitle_effect_of(ps));
+    }
     enhancement_availability(&facts(ps), enhancement_family(ps))
 }
 
@@ -11244,16 +15665,18 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
         sample_rate: 0,
         bit_depth: 0,
     });
+    // The candidate's record is the file's, as a resolve plans it.
+    ps.src_dovi = if route.dv_base_unusable {
+        plx_data::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..plx_data::metadata::Dovi::NONE }
+    } else {
+        plx_data::metadata::Dovi::NONE
+    };
     ps.auto_original = route.base_present.then(|| AutoOriginalCandidate {
         direct: route.remux.is_none(),
-        dovi: if route.dv_base_unusable {
-            plx_data::metadata::Dovi { present: true, profile: 5, bl_compat: 0, ..plx_data::metadata::Dovi::NONE }
-        } else {
-            plx_data::metadata::Dovi::NONE
-        },
+        dovi: ps.src_dovi,
         dv_decision: if route.dv_declared {
             plx_data::metadata::DvDecision {
-                capability: plx_platform::devcaps::dv::DvCapability::Supported,
+                capability: plx_os::devcaps::dv::DvCapability::Supported,
                 presentation: plx_data::metadata::DvPresentation::Declare(plx_data::metadata::DolbyHdrInfo {
                     profile_id: 8,
                     track_type: "single",
@@ -11298,26 +15721,55 @@ pub fn enhancement_test_session(route: EnhTestFixture) -> (PlaybackSession, Serv
 /// CONTAINER audio ordinal (the menu converts its row via metadata::audio_ordinal); `audio` itself
 /// is the frozen `CarriedAudio` snapshot (issue #266) the menu built via `CarriedAudio::from_stream`.
 ///
-/// **Returns whether the route accepted the pick**, which is what the track memory is written on: it
-/// is `false` only for the Forced refusal (the pick is not played and the verdict says so). A pick
-/// deferred behind a pending Original handoff, or one the enhancement reconcile re-routes, is
-/// accepted.
+/// **Returns whether the route accepted the pick**: `false` only for the Forced refusal (the pick is
+/// not played and the verdict says so). A pick deferred behind a pending Original handoff, or one
+/// the enhancement reconcile re-routes, is accepted. The track memory is NOT written on this bool but
+/// on [`commit_audio_selection_routed`]'s [`PickRoute`]: only `Applied` writes at once, a rebuild's
+/// memo rides its claim.
 ///
 /// **While the subtitle mode is Forced only the pick also re-points it** (FO): the forced
 /// track in the language of the audio just chosen is committed as a derived selection
 /// ([`follow_audio_with_forced_only`]), which PUTs like any in-playback subtitle change and writes
 /// NO memory: the memo stays Forced only.
 pub fn commit_audio_selection(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
+    commit_audio_selection_routed(ps, audio) != PickRoute::Refused
+}
+
+/// How an accepted track pick reaches the server, which decides when its track memory is written
+/// ([`PickMemos`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PickRoute {
+    /// The route will not play the pick (the Forced refusal): nothing is committed.
+    Refused,
+    /// Committed without asking the server for a conversion (a native stream switch, an in-place
+    /// subtitle): nothing can refuse it, so its memory is written at once.
+    Applied,
+    /// Committed as a server rebuild still to be claimed: the memory waits for the claim's acceptance.
+    Rebuild,
+    /// Held behind a pending Original handoff ([`PendingOriginal::deferred_audio`]): the memory waits
+    /// with it and is written when the replay's own route settles.
+    Deferred,
+}
+
+/// [`commit_audio_selection`], saying which way the accepted pick goes.
+pub(super) fn commit_audio_selection_routed(ps: &mut PlaybackSession, audio: CarriedAudio) -> PickRoute {
+    if !ps.backends.feed { return PickRoute::Refused; }
     let sid = audio.sid;
-    let accepted = commit_audio_route(ps, audio);
+    let route = commit_audio_route(ps, audio);
+    let accepted = route != PickRoute::Refused;
     if accepted {
         follow_audio_with_forced_only(ps, sid);
+        if let Some(source) = ps.source_selection.as_mut() {
+            source.audio_sid = sid;
+            source.subtitle_sid = ps.cur_sub_sid;
+            source.audio_contract = ps.cur_contract.audio;
+        }
     }
-    accepted
+    route
 }
 
 /// The route half of [`commit_audio_selection`]: which way the pick reloads, and what it displaces.
-fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
+fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> PickRoute {
     if forced_direct_play(ps) && !audio_track_direct_plays(ps, &audio.codec, audio.channels, audio.sample_rate) {
         let friendly = plx_data::metadata::friendly_codec(&audio.codec);
         crate::player::log(&format!(
@@ -11326,7 +15778,7 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
         ps.play_verdict = Some(PlayVerdict::Forced(ForcedFailure::AudioNeedsConversion {
             codec: friendly,
         }));
-        return false;
+        return PickRoute::Refused;
     }
     if original_recovery_pending() {
         if let Some(pending) = PLAYER_CONTROL
@@ -11336,9 +15788,11 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
             .as_mut()
         {
             pending.deferred_audio = Some(audio);
+            // The memo of the pick now held is set by the caller that has one ([`hold_deferred_audio_memo`]).
+            pending.deferred_audio_memo = None;
         }
         crate::player::log("audio: deferred until pending Original handoff commits or rolls back");
-        return true;
+        return PickRoute::Deferred;
     }
     // Audio always changes the decoder/server route contract, even when the eventual route stays
     // direct. Fence the old worker before publishing the selected stream or invalidating its
@@ -11385,7 +15839,7 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
         // (`send_parked_write_back`); a fall-through auto-pick still only reports. Reached
         // from `app/playback.rs::commit_track` inside the run-loop's `FrameScope`, so this PUT runs
         // on the serial selection worker instead of blocking the frame thread.
-        queue_put_selection(cur_sid(ps), cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+        queue_session_selection(ps);
     }
     // The new track may change what the enhancement offer says (capability, candidate). If the
     // route must change for that, the reconcile's Retranscode REPLACES this pick's own reload and
@@ -11393,16 +15847,27 @@ fn commit_audio_route(ps: &mut PlaybackSession, audio: CarriedAudio) -> bool {
     if reconcile_enhancement(ps, true) {
         // the reconcile's Retranscode owes this pick its reload
         crate::player::note_audio_pick();
-        return true;
+        return PickRoute::Rebuild;
     }
-    if native {
-        crate::player::request_audio_track(ps, ordinal, &codec);
+    let route = if native {
+        if !ps.backends.feed { return PickRoute::Refused; }
+        crate::player::route_fx::request_audio_track(ps, ordinal, &codec);
+        PickRoute::Applied
     } else {
         crate::player::request_audio_switch(ps, stream_id);
-    }
+        PickRoute::Rebuild
+    };
     // the rebuild now loading is this pick's: the read-out says "Switching audio…"
     crate::player::note_audio_pick();
-    true
+    route
+}
+
+/// Attach the track memory of the audio pick just deferred ([`PickRoute::Deferred`]) to the pending
+/// Original handoff that holds it.
+pub(super) fn hold_deferred_audio_memo(memo: Option<plx_plex::plex::session::prefs::AudioMemo>) {
+    if let Some(pending) = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).pending_original.as_mut() {
+        pending.deferred_audio_memo = memo;
+    }
 }
 
 /// Apply commands which were attached to one exact Original trial, after either the candidate or
@@ -11413,7 +15878,7 @@ pub fn apply_deferred_original_effects(ps: &mut PlaybackSession, mut effects: De
         apply_quality_choice(ps, q);
     }
     if let Some(audio) = effects.audio.take() {
-        commit_audio_selection(ps, audio);
+        memory::commit_audio_pick(ps, audio, effects.audio_memo.take());
     }
     if effects.reconcile {
         reconcile_enhancement(ps, false);
@@ -11433,7 +15898,20 @@ pub fn commit_subtitle_selection(
     stream_id: i64,
     client_renderable: bool,
 ) {
-    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, true);
+    commit_subtitle_selection_routed(ps, sub_idx, stream_id, client_renderable);
+}
+
+/// [`commit_subtitle_selection`], saying whether the pick rides a server rebuild still to be claimed
+/// (a burn: `transcoding && !in_place`) rather than applying at once. A subtitle commit that applies
+/// in place PUTs its selection on the serial queue and asks the server for no conversion, so nothing
+/// can refuse it and its track memory is written at commit ([`PickMemos`]).
+pub(super) fn commit_subtitle_selection_routed(
+    ps: &mut PlaybackSession,
+    sub_idx: i32,
+    stream_id: i64,
+    client_renderable: bool,
+) -> bool {
+    commit_subtitle_selection_inner(ps, sub_idx, stream_id, client_renderable, true)
 }
 
 /// [`commit_subtitle_selection`] with the direct-play selection PUT optional. `put == false` is for
@@ -11448,7 +15926,7 @@ fn commit_subtitle_selection_inner(
     stream_id: i64,
     client_renderable: bool,
     put: bool,
-) {
+) -> bool {
     // An ORDINARY commit settles the mode from the stream it picks (Forced only is put back by the
     // commits derived from it), and a viewer's pick ends any owed container-name re-match: the
     // viewer has decided what is on screen.
@@ -11516,6 +15994,10 @@ fn commit_subtitle_selection_inner(
     }
     crate::player::request_subtitle(sub_idx);
     set_subtitle(ps, stream_id);
+    if let Some(source) = ps.source_selection.as_mut() {
+        source.subtitle_sid = stream_id;
+        source.audio_contract = ps.cur_contract.audio;
+    }
     ps.selection_known = true;
     // `sub_idx` is `metadata::sub_render_ordinal`'s own convention: negative for an external
     // sidecar (and for Off, where `stream_id == 0` disambiguates), non-negative for an embedded
@@ -11534,7 +16016,7 @@ fn commit_subtitle_selection_inner(
         // from `app/playback.rs::commit_track` inside the run-loop's `FrameScope`, so this PUT runs
         // on the serial selection worker instead of blocking the frame thread.
         if put {
-            queue_put_selection(cur_sid(ps), cur_part_id(ps), cur_audio_sid(ps), cur_sub_sid(ps));
+            queue_session_subtitle(ps);
         }
     }
     if in_place {
@@ -11544,12 +16026,14 @@ fn commit_subtitle_selection_inner(
     }
     // A subtitle turns the enhancement's offer off (I6) and Off may turn it back on. On direct
     // play a subtitle never reloads, so there is no pick of its own to displace.
-    if reconcile_enhancement(ps, transcoding && !in_place) {
-        return;
+    let rebuilds = transcoding && !in_place;
+    if reconcile_enhancement(ps, rebuilds) {
+        return rebuilds;
     }
-    if transcoding && !in_place {
+    if rebuilds {
         crate::player::request_transcode_refresh(ps); // retranscode PUTs the selection itself
     }
+    rebuilds
 }
 
 /// Which of the three subtitle states the playback is in ([`SubMode`]).
@@ -11581,7 +16065,10 @@ pub fn set_forced_only_lang_for_test(ps: &mut PlaybackSession, lang: &str) {
 /// Atomically publish the main-thread session fields a newly spawned timeline reporter may read.
 /// Called at the reporter spawn site, before ownership crosses to its worker. The active encoder
 /// remains in `PlayerControl`, so a later in-place ABR commit changes the wire session and this
-/// projection under one lock without touching main-thread-only `Session`.
+/// projection under one lock without touching main-thread-only `Session`. The id the previous
+/// Engine's reporter last reported under ([`ReportedTimeline`]) is not part of the projection and
+/// is not reset here: the new reporter's first report still stops it when the reload (or a
+/// rollback's rebase) retired it.
 pub fn begin_timeline_reporting(ps: &PlaybackSession) -> Option<TimelineLease> {
     // A trailer never writes watch state, whatever became of its preview flag.
     if preview_request(ps) {
@@ -11589,6 +16076,7 @@ pub fn begin_timeline_reporting(ps: &PlaybackSession) -> Option<TimelineLease> {
     }
     let projection = TimelineProjection {
         sid: cur_sid(ps),
+        live: ps.cur_live.clone(),
         rating_key: cur_rk(ps),
         logical_session: sess(ps),
         play_queue_id: pq_id(ps),
@@ -11596,7 +16084,7 @@ pub fn begin_timeline_reporting(ps: &PlaybackSession) -> Option<TimelineLease> {
         audio_stream_id: cur_audio_sid(ps),
         subtitle_stream_id: cur_sub_sid(ps),
     };
-    if projection.rating_key.is_empty() || !projection.sid.is_set() {
+    if (projection.rating_key.is_empty() && projection.live.is_none()) || !projection.sid.is_set() {
         return None;
     }
     let required_stop = TIMELINE_STOP_FENCE.announced();
@@ -11608,43 +16096,100 @@ pub fn begin_timeline_reporting(ps: &PlaybackSession) -> Option<TimelineLease> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimelineReportOutcome {
+    Sent,
+    Suppressed,
+    Retired,
+}
+
 /// Linearize one worker sample against route replacement and engine teardown. No network work is
-/// done while the mutex is held. `None` permanently invalidates this reporter after its Engine is
-/// retired; transient Applying/Resolving phases skip a hybrid report without borrowing Session.
+/// done while the mutex is held. `Err(Retired)` permanently invalidates this reporter after its
+/// Engine is retired; `Err(Suppressed)` skips a transient Applying/Resolving phase without killing
+/// the worker. The sample also carries the id the previous report went out under, so
+/// [`report_timeline_detailed`] can tell whether the reporting identity moved since.
 fn timeline_snapshot(
     lease: &TimelineLease,
     state: plx_plex::plex::TimelineState,
     time_ms: i64,
     duration_ms: i64,
-) -> Option<TimelineSnapshot> {
+) -> Result<TimelineSnapshot, TimelineReportOutcome> {
     let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     if control.engine_epoch != lease.engine_epoch {
-        return None;
+        return Err(TimelineReportOutcome::Retired);
+    }
+    if matches!(
+        control.phase,
+        ControlPhase::Idle | ControlPhase::Stopping | ControlPhase::Failed(_)
+    ) {
+        return Err(TimelineReportOutcome::Retired);
     }
     if !matches!(
         control.phase,
         ControlPhase::Stable | ControlPhase::OriginalTrial(OriginalTrialPhase::AwaitingFrame(_))
     ) {
-        return None;
+        return Err(TimelineReportOutcome::Suppressed);
     }
-    let projection = control.timeline.as_ref()?;
+    let projection = control
+        .timeline
+        .as_ref()
+        .ok_or(TimelineReportOutcome::Retired)?;
     let session = if control.active.id.is_empty() {
         projection.logical_session.clone()
     } else {
         control.active.id.clone()
     };
-    Some(TimelineSnapshot {
+    Ok(TimelineSnapshot {
         sid: projection.sid,
+        live: projection.live.clone(),
         rating_key: projection.rating_key.clone(),
         state,
         time_ms,
         duration_ms,
         session,
+        playback: projection.logical_session.clone(),
         play_queue_id: projection.play_queue_id.clone(),
         play_queue_item_id: projection.play_queue_item_id.clone(),
         audio_stream_id: projection.audio_stream_id,
         subtitle_stream_id: projection.subtitle_stream_id,
+        reported_session: control.reported_session_of(projection.sid, &projection.rating_key),
     })
+}
+
+/// **Which session id must be told `stopped` before a report goes out under `current`.** Every id
+/// a playback reported to `/:/timeline` gets exactly one `stopped` when it stops being the
+/// reporting identity (issue #1236): PMS holds a dashboard row for each id that ever reported
+/// `playing`, for minutes after its last report, however its encoder was stopped. So the answer is
+/// the id the playback last reported under when that is not `current`; nothing for a first report
+/// (`reported` is `None`), for the same id again, or for an id that never reported, which is what
+/// keeps an abandoned candidate encoder (minted, primed, never made active) from ever being named.
+fn retired_report_session<'a>(reported: Option<&'a str>, current: &str) -> Option<&'a str> {
+    reported.filter(|id| !id.is_empty() && *id != current)
+}
+
+/// Record that item `rating_key` of server `sid` has now reported under `session`. Called under
+/// `TIMELINE_EFFECT` right after the POST, so the record follows the order the reports reached
+/// the wire in, whichever Engine's reporter sent them.
+fn note_reported_session(sid: ServerId, rating_key: &str, session: &str) {
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    control.reported_timeline = Some(ReportedTimeline {
+        sid,
+        rating_key: rating_key.to_owned(),
+        session: session.to_owned(),
+    });
+}
+
+/// Take the id item `rating_key` of server `sid` last reported under, to compare with the id the
+/// final `stopped` goes out under. Called with the effect lane held and after the reporter's last
+/// POST ([`ScrobbleWork::run`], or [`scrobble_stop`] when it has no worker). A reporter that
+/// has successfully retired its server-stopped session also consumes the record here.
+fn take_reported_session(sid: ServerId, rating_key: &str) -> Option<String> {
+    let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    control
+        .reported_timeline
+        .take()
+        .filter(|r| r.sid == sid && r.rating_key == rating_key)
+        .map(|r| r.session)
 }
 
 /// POST one periodic timeline update for an exact [`TimelineLease`]. After waiting for the stop
@@ -11652,35 +16197,70 @@ fn timeline_snapshot(
 /// server, item, PlayQueue and selected tracks together from [`PlayerControl`]; a stale Engine lease
 /// sends nothing. Final `Stopped` is emitted separately by [`ScrobbleWork`] from its owned teardown
 /// snapshot.
-pub fn report_timeline(
+///
+/// When the snapshot's session id is not the one the previous report went out under (an ABR
+/// commit, a seek's retranscode, a fallback replaced the encoder in between), the previous id is
+/// first sent a `stopped` with `continuing=1` at this report's position
+/// ([`retired_report_session`]), then this report goes out and its id is recorded
+/// ([`ReportedTimeline`]). On termination the reporter publishes the stop, retires its row,
+/// and exits. All POSTs and their record updates are ordered inside one `TIMELINE_EFFECT` hold.
+pub(crate) fn report_timeline_detailed(
     lease: &TimelineLease,
     state: plx_plex::plex::TimelineState,
     t_ms: i64,
     d_ms: i64,
-) -> bool {
+) -> TimelineReportOutcome {
     // This lease belongs to a replacement Engine only after every stop synchronously announced
     // before its publication has joined the old reporter and attempted old `stopped`. Old leases
     // captured an earlier generation and never wait on the stop worker which is joining them.
     TIMELINE_STOP_FENCE.wait(lease.required_stop);
     let _effect = TIMELINE_EFFECT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(report) = timeline_snapshot(lease, state, t_ms, d_ms) else {
-        return false;
+    let report = match timeline_snapshot(lease, state, t_ms, d_ms) {
+        Ok(report) => report,
+        Err(outcome) => return outcome,
     };
+    if crate::player::server_stop_for(&report.playback) {
+        return TimelineReportOutcome::Retired;
+    }
     let c = match plx_plex::plex::client_for(report.sid) {
         Some(c) => c,
-        None => return true,
+        None => return TimelineReportOutcome::Sent,
     };
-    let ok = c.timeline(&plx_plex::plex::TimelineReport {
-        rating_key: &report.rating_key,
-        state: report.state,
-        time_ms: report.time_ms,
-        duration_ms: report.duration_ms,
-        session: &report.session,
-        play_queue_id: &report.play_queue_id,
-        play_queue_item_id: &report.play_queue_item_id,
-        audio_stream_id: report.audio_stream_id,
-        subtitle_stream_id: report.subtitle_stream_id,
-    });
+    if let Some(live) = &report.live {
+        // Watched time, not a position: a live session has no duration and nothing to resume.
+        if !c.live_timeline(live, report.state, report.time_ms, &report.session) {
+            plx_base::eventlog::log(&format!("livetv: timeline post failed state={}", report.state.as_str()));
+        }
+        return TimelineReportOutcome::Sent;
+    }
+    if let Some(retired) = retired_report_session(report.reported_session.as_deref(), &report.session) {
+        // One attempt, like every report here: a failure is logged below and the next tick does
+        // not repeat it (the id is no longer the one on record), the row simply ages out.
+        let stopped = c.timeline(&report.wire(retired, plx_plex::plex::TimelineState::Stopped, true));
+        if !stopped {
+            plx_base::eventlog::log(&format!(
+                "timeline post failed rk={} state=stopped (retired session) t={}s",
+                report.rating_key,
+                report.time_ms / 1000,
+            ));
+        }
+    }
+    let answer = c.timeline_answer(&report.wire(&report.session, report.state, false));
+    let ok = answer.taken;
+    note_reported_session(report.sid, &report.rating_key, &report.session);
+    if let Some(stop) = answer.stop {
+        // Playback ends as soon as we know. Dashboard cleanup can wait on the network.
+        crate::player::note_server_stop(&report.playback, &report.session, &stop.reason, report.time_ms);
+        plx_base::eventlog::log(&format!(
+            "timeline: the server ended this session rk={} code={}",
+            report.rating_key, stop.code,
+        ));
+        if c.timeline(&report.wire(&report.session, plx_plex::plex::TimelineState::Stopped, true)) {
+            // The effect lane orders this retirement with a reload's reporter and the final stop.
+            drop(take_reported_session(report.sid, &report.rating_key));
+        }
+        return TimelineReportOutcome::Retired;
+    }
     // FAILURES ONLY. The reporter thread logs `timeline <state> t=…s/…s` for every tick whichever
     // way the POST went (`player::threads`), so a report the server never took looks exactly like
     // one it did — for the whole length of a film, ten seconds at a time. The success half is
@@ -11693,7 +16273,19 @@ pub fn report_timeline(
             report.time_ms / 1000,
         ));
     }
-    true
+    TimelineReportOutcome::Sent
+}
+
+pub fn report_timeline(
+    lease: &TimelineLease,
+    state: plx_plex::plex::TimelineState,
+    t_ms: i64,
+    d_ms: i64,
+) -> bool {
+    matches!(
+        report_timeline_detailed(lease, state, t_ms, d_ms),
+        TimelineReportOutcome::Sent
+    )
 }
 
 // ---------------------------------------------------------------------------------------
@@ -11729,20 +16321,52 @@ pub(crate) fn resolve_refused_preview_for_test(ps: &mut PlaybackSession) {
         title: "Trailer".into(),
         ctx: plx_data::metadata::TRAILER_CONTEXT.into(),
         preview: true,
+        live: None,
         version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
     });
     test_support::apply_plan(ps, plan, "trailer");
     crate::route::resolve_as_preview_for_test(ps);
     plx_plex::plex::reset_servers_for_test();
 }
 
-#[cfg(all(test, feature = "hostsim"))]
+#[cfg(test)]
+mod encoder_mark_tests {
+    use super::*;
+
+    /// A new playback request drops the encoder marks the previous item left behind. They live on
+    /// [`PlayerControl`] beside `original_refused_on`, and a later item must not inherit either.
+    #[test]
+    fn a_new_playback_request_forgets_the_encoder_marks() {
+        let _serial = plx_base::testlock::serial();
+        reset_player_control_for_test(&PlaybackSession::IDLE);
+        {
+            let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+            control.burn_asked_for = Some("encoder-a".to_owned());
+            control.reopen_stopped = Some("encoder-b".to_owned());
+            assert_eq!(control.phase, ControlPhase::Stable);
+        }
+        assert!(begin_playback_request().is_some(), "a Stable route admits a new request");
+        let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(control.burn_asked_for.is_none(), "the burn mark does not follow the next item");
+        assert!(control.reopen_stopped.is_none(), "the reopen stop does not follow the next item");
+        drop(control);
+        reset_player_control_for_test(&PlaybackSession::IDLE);
+    }
+}
+
+#[cfg(test)]
 #[path = "decision_flight_rig.rs"]
 pub(crate) mod flight_rig;
 
-#[cfg(all(test, feature = "hostsim"))]
+#[cfg(test)]
 #[path = "decision_trial_flight_tests.rs"]
 mod trial_flight_tests;
+
+#[cfg(test)]
+#[path = "decision_dv_copy_flight_tests.rs"]
+mod dv_copy_flight_tests;
 
 #[cfg(test)]
 #[path = "decision_next_episode_tests.rs"]
@@ -11817,9 +16441,96 @@ mod memory_tests;
 mod queue_beside_tests;
 
 #[cfg(test)]
+#[path = "decision_queue_predecessor_tests.rs"]
+mod queue_predecessor_tests;
+
+#[cfg(test)]
 #[path = "decision_track_memory_tests.rs"]
 mod track_memory_tests;
 
 #[cfg(test)]
+#[path = "decision_version_choice_tests.rs"]
+mod version_choice_tests;
+
+#[cfg(test)]
+#[path = "decision_refused_pick_tests.rs"]
+mod refused_pick_tests;
+
+#[cfg(test)]
+#[path = "decision_refused_start_tests.rs"]
+mod refused_start_tests;
+
+#[cfg(test)]
 #[path = "decision_write_back_tests.rs"]
 mod write_back_tests;
+
+#[cfg(test)]
+mod companion_coderabbit_tests {
+    use super::*;
+
+    #[test]
+    fn apply_refreshed_queue_refuses_when_server_mismatches_even_if_pq_version_and_item_match() {
+        let mut ps = PlaybackSession::IDLE;
+        let sid_a = ServerId::from_raw(1);
+        let sid_b = ServerId::from_raw(2);
+        ps.cur_sid = sid_a;
+        ps.cur_rk = "102".into();
+        ps.pq_id = "88".into();
+        ps.pq_item_id = "7002".into();
+        ps.pq_version = 1;
+        let initial = vec![plx_plex::plex::QueueRow {
+            item_id: 7002,
+            sid: sid_a,
+            rk: "102".into(),
+            kind: "episode".into(),
+            ..Default::default()
+        }];
+        ps.queue = initial.clone();
+
+        let incoming = vec![
+            plx_plex::plex::QueueRow {
+                item_id: 7002,
+                sid: sid_b,
+                rk: "102".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+            plx_plex::plex::QueueRow {
+                item_id: 7003,
+                sid: sid_b,
+                rk: "103".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert!(!apply_refreshed_queue(&mut ps, sid_b, "88", 4, incoming));
+        assert_eq!(ps.pq_version, 1);
+        assert_eq!(ps.queue.len(), 1);
+        assert!(up_next(&ps).is_none());
+    }
+
+    #[test]
+    fn is_resolving_unstarted_false_when_url_or_active_attempt_present() {
+        let _serial = plx_base::testlock::serial();
+        PLAY_BUSY.store(true, Ordering::SeqCst);
+
+        let mut ps = PlaybackSession::IDLE;
+        assert!(is_resolving_unstarted(&ps));
+
+        ps.url = "https://example.invalid/start.m3u8".into();
+        assert!(!is_resolving_unstarted(&ps));
+
+        ps.url.clear();
+        ps.begin_attempt_view(
+            RouteStartAttempt::fixture(),
+            crate::player::attempt_view::Backend::Uri,
+        );
+        assert!(!is_resolving_unstarted(&ps));
+
+        PLAY_BUSY.store(false, Ordering::SeqCst);
+        let before = resolve_gen();
+        cancel_play(&mut ps);
+        assert!(resolve_gen() > before);
+    }
+}

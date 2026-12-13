@@ -34,9 +34,12 @@ use draft::Draft;
 
 const FIELD: u32 = 1;
 const CLEAR: u32 = 2;
+/// The failed search's *Try again* (see [`SearchScreen::faulted`]).
+const RETRY: u32 = 3;
 const FIELD_GROUP: GroupId = GroupId(0x5345_4100);
 const RECENTS_GROUP: GroupId = GroupId(0x5345_4101);
 const CLEAR_GROUP: GroupId = GroupId(0x5345_4102);
+const RETRY_GROUP: GroupId = GroupId(0x5345_4103);
 const STRIP: GroupId = plx_ui::containers::tabs::STRIP;
 /// The alpha at or under which the owner annotation is invisible: the renderer draws no run
 /// below it, and the instance swaps the word it holds only there — so a handle never changes
@@ -68,7 +71,7 @@ struct Row { kind: Kind, group: GroupId, elems: Vec<u32> }
 /// The sections of the page, top to bottom. A result row's key carries the page's `rows_gen`: a
 /// row the page wiped and rebuilt is a new section with a new shelf, as a wiped row always was.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Sec { Head, Recents, Clear, Row(Kind, u32) }
+pub enum Sec { Head, Recents, Clear, Retry, Row(Kind, u32) }
 
 pub struct SearchScreen {
     entry: EntryId,
@@ -90,6 +93,11 @@ pub struct SearchScreen {
     query_gen: u32,
     recent_clear_pending: bool,
     publication: Option<plx_data::search::view::SearchSnapshot>,
+    /// The page says **the search failed** (every source has answered and none could): it draws the
+    /// failure read-out and, under it, the one control that can change that, *Try again*
+    /// ([`Sec::Retry`]). Read from the store's publication in [`Self::sync`], so the layout
+    /// (`sections`, which has no `cx` in `elem_of`) and the draw read one answer.
+    faulted: bool,
     content_dirty: bool,
     fade: plx_ui::xfade::Xfade,
     ground: plx_ui::widgets::PageGround,
@@ -104,6 +112,9 @@ pub struct SearchScreen {
     /// "did a store notice reach the top screen" probes stay readable now that `Route::Search`
     /// mounts this screen unconditionally.
     notices: u32,
+    /// The Under posters policy the poster rows were last drawn with (`step` compares it: Settings
+    /// changes the setting while it covers the page).
+    caption_policy: plx_ui::caption_policy::CaptionPolicy,
     /// The page ask last sent for each row (window start, direction, cards held), by
     /// [`layout::ordinal`]. Not part of the state hash. It only records the last ask so a
     /// `PageCancel` can name its window: every ask the shelf emits is forwarded, a repeat
@@ -116,10 +127,11 @@ impl SearchScreen {
         Self { entry, instance, draft: Draft::new(0, ""), mounted: false, editing: false,
             blink_us: 0, hot: Spring::at(1.0), stack: new_stack(entry), rows_gen: 0,
             keys: Vec::new(), next_elem: 10, rows: Vec::new(), recents: Vec::new(), query_gen: 0,
-            recent_clear_pending: false, publication: None, content_dirty: true,
+            recent_clear_pending: false, publication: None, faulted: false, content_dirty: true,
             fade: plx_ui::xfade::Xfade::new(), ground: plx_ui::widgets::PageGround::new(),
             owner_row: None, owner: String::new(), owner_alpha: Spring::at(0.0), restored: None, render: Default::default(),
-            notices: 0, page_sent: [None; 5] }
+            notices: 0, caption_policy: crate::registry::caption_policy_of(plx_plex::plex::session::UnderPosters::DEFAULT),
+            page_sent: [None; 5] }
     }
     fn key(&self, elem: u32) -> FocusKey<u32> { FocusKey { entry: self.entry, elem } }
     fn real_query(&self) -> bool { plx_data::search::terms(self.draft.query()).is_some() }
@@ -201,6 +213,11 @@ impl SearchScreen {
             self.recent_clear_pending = false;
             self.content_dirty = true;
         }
+        let faulted = !self.draft.pending() && self.real_query() && view.state() == plx_data::search::State::Failed;
+        if faulted != self.faulted {
+            self.faulted = faulted;
+            self.content_dirty = true;
+        }
         if let Some(memory) = &restored {
             self.keys = memory.keys.clone(); self.next_elem = memory.next_elem;
             self.stack.jump_to(memory.scroll);
@@ -269,6 +286,7 @@ impl SearchScreen {
                 TAB_KEY_MOVIES => SearchReq::Tab(HomeTab::Movies),
                 TAB_KEY_SHOWS => SearchReq::Tab(HomeTab::Shows),
                 TAB_KEY_WATCHLIST => SearchReq::Tab(HomeTab::Watchlist),
+                plx_ui::widgets::TAB_KEY_LIVETV => SearchReq::Tab(HomeTab::LiveTv),
                 // The Search mark is the page the user is already on: nothing to request.
                 TAB_KEY_SEARCH => return Handled::Yes,
                 TAB_KEY_CHIP => SearchReq::Account,
@@ -280,6 +298,15 @@ impl SearchScreen {
         }
         if elem == FIELD {
             self.keyboard(!self.editing, true, fx);
+            return Handled::Yes;
+        }
+        if elem == RETRY && self.faulted {
+            // The failure ends the query's attempt, not the query: ask the store to run it again
+            // (`SetQuery` of the same string is a no-op by design). The failure read-out gives way to
+            // the working state, so focus goes back to the field it came from.
+            self.store(SearchCmd::Retry, fx);
+            self.content_dirty = true;
+            self.reseat(FocusTarget::Elem(self.key(FIELD)), fx);
             return Handled::Yes;
         }
         if elem == CLEAR && !self.recents.is_empty() {
@@ -341,6 +368,12 @@ impl SearchScreen {
 impl<H: SearchLike> Machine<H> for SearchScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
+        // The poster rows draw the Under posters policy, which Settings changes while it covers the
+        // page: noticed on whichever event comes first, and answered with page damage (a returning
+        // page raises none of its own).
+        if crate::registry::moved(&mut self.caption_policy, crate::registry::captions::policy_for(H::screen_inputs(cx))) {
+            fx.invalidate(Provenance::Nav);
+        }
         let store_changed = matches!(ev, ScreenEvent::StoreChanged(store, _) if *store == StoreId::Search.ord());
         if store_changed { self.notices += 1; }
         let acknowledged = matches!(ev, ScreenEvent::Mount) || store_changed;
@@ -504,7 +537,7 @@ impl SearchScreen {
         let _clip = f.clip(painter, Rect::new(0.0, floor, SCR_W, SCR_H - floor));
         let cx = f.cx;
         let view = H::search(cx);
-        let Some(src) = self.row_cards(view, row) else { return };
+        let Some(src) = self.row_cards(view, row, crate::registry::captions::policy_for(H::screen_inputs(cx))) else { return };
         let Some((frame, shelf)) = self.row_frame(cx, row) else { return };
         shelf.redraw_focused(f, painter, &src, frame, Some(key));
     }
@@ -532,6 +565,7 @@ impl SearchScreen {
         match elem {
             Some(FIELD) => ("Field", -1, -1, -1, false),
             Some(CLEAR) => ("Clear", -1, -1, -1, false),
+            Some(RETRY) => ("Retry", -1, -1, -1, false),
             Some(elem) if self.recents.contains(&elem) => {
                 let index = self.recents.iter().position(|e| *e == elem).unwrap_or(0);
                 ("Recents", -1, -1, index as i64, false)
@@ -565,7 +599,9 @@ impl SearchScreen {
     pub fn recents_shown(&self) -> usize { self.recents.len() }
 
     fn first_content(&self) -> Option<GroupId> {
-        if !self.recents.is_empty() { Some(RECENTS_GROUP) } else { self.rows.first().map(|row| row.group) }
+        if !self.recents.is_empty() { Some(RECENTS_GROUP) }
+        else if self.faulted { Some(RETRY_GROUP) }
+        else { self.rows.first().map(|row| row.group) }
     }
     /// The stack's key of result row `row`.
     fn section(&self, row: usize) -> Sec { Sec::Row(self.rows[row].kind, self.rows_gen) }
@@ -575,10 +611,10 @@ impl SearchScreen {
         Some((self.stack.shelf_frame(self, cx, k)?, self.stack.shelf(k)?))
     }
     /// Result row `row`'s cards over `view`; `None` when the view has no such shelf.
-    fn row_cards<'a>(&'a self, view: plx_data::search::view::SearchView<'a>, row: usize) -> Option<RowCards<'a>> {
+    fn row_cards<'a>(&'a self, view: plx_data::search::view::SearchView<'a>, row: usize, policy: plx_ui::caption_policy::CaptionPolicy) -> Option<RowCards<'a>> {
         let model = self.rows.get(row)?;
         let shelf = view.shelves().get(row)?;
-        Some(RowCards { kind: model.kind, elems: &model.elems, items: &shelf.items,
+        Some(RowCards { policy, kind: model.kind, elems: &model.elems, items: &shelf.items,
             sources: view.scope().sources(), window: shelf.window, epoch: shelf.epoch })
     }
     fn tick<H: SearchLike>(&mut self, tick: plx_machine::machine::Tick, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
@@ -651,7 +687,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     fn revision(&self, cx: &Cx<'_, H>) -> u64 {
         let view = H::search(cx);
         let mix = |h: u64, v: u64| (h ^ v).wrapping_mul(0x0100_0000_01b3);
-        let mut h = mix(mix(0xcbf2_9ce4_8422_2325, self.rows_gen as u64), self.recents.len() as u64);
+        let mut h = mix(mix(mix(0xcbf2_9ce4_8422_2325, self.rows_gen as u64), self.recents.len() as u64), self.faulted as u64);
         for (i, row) in self.rows.iter().enumerate() {
             let shown = view.shelves().get(i).map_or(0, |shelf| shelf.items.len()).min(row.elems.len());
             h = mix(mix(h, layout::ordinal(row.kind) as u64), shown as u64);
@@ -659,12 +695,18 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         h
     }
     fn sections(&self, _cx: &Cx<'_, H>, out: &mut Vec<SectionSpec<Sec>>) {
-        out.push(SectionSpec::new(Sec::Head, plx_ui::cards::Kind::Custom { height: layout::CONTENT_TOP, focusable: true }, FIELD_GROUP));
+        // The sections are named for what they ARE (the accessibility ids: `field.0`, `recents.<n>`,
+        // `clear.0`, `retry.0`, `movies.card.<i>`), not by position: the recents come and go, and a result row
+        // is the page's one row of its kind (`layout::name`), wherever the results place it.
+        out.push(SectionSpec::new(Sec::Head, plx_ui::cards::Kind::Custom { height: layout::CONTENT_TOP, focusable: true }, FIELD_GROUP).named("field"));
         if !self.recents.is_empty() {
             let shown = self.recents.len().min(layout::RECENT_CAP) as f32;
             out.push(SectionSpec::new(Sec::Recents, plx_ui::cards::Kind::Custom {
-                height: plx_ui::table::HDR_H + shown * plx_ui::table::ROW_H, focusable: true }, RECENTS_GROUP));
-            out.push(SectionSpec::new(Sec::Clear, plx_ui::cards::Kind::Custom { height: 0.0, focusable: true }, CLEAR_GROUP));
+                height: plx_ui::table::HDR_H + shown * plx_ui::table::ROW_H, focusable: true }, RECENTS_GROUP).named("recents"));
+            out.push(SectionSpec::new(Sec::Clear, plx_ui::cards::Kind::Custom { height: 0.0, focusable: true }, CLEAR_GROUP).named("clear"));
+        }
+        if self.faulted {
+            out.push(SectionSpec::new(Sec::Retry, plx_ui::cards::Kind::Custom { height: 0.0, focusable: true }, RETRY_GROUP).named("retry"));
         }
         for row in &self.rows {
             let elem = if matches!(row.kind, Kind::Movie | Kind::Show | Kind::Episode) { ElemKind::Card } else { ElemKind::Bare };
@@ -674,19 +716,20 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
                 plx_ui::cards::Kind::Shelf { style: layout::style(row.kind), heading: layout::HEAD_TO_ROW }, row.group)
                 .seated(Seat::Projected)
                 .edges([EdgeRule::Geometric, EdgeRule::Geometric, EdgeRule::Stop, EdgeRule::Stop])
-                .of_kind(elem));
+                .of_kind(elem)
+                .named(layout::name(row.kind)));
         }
     }
     fn fallback(&self, _cx: &Cx<'_, H>, out: &mut Vec<Sec>) { out.push(Sec::Head); }
     /// The poster rows follow the Under posters setting; the Episode still row and the Person
     /// headshot row are not posters and keep the legacy band.
-    fn caption_policy(&self, k: Sec) -> Option<plx_ui::caption_policy::CaptionPolicy> {
-        matches!(k, Sec::Row(kind, _) if layout::is_poster(kind)).then(crate::registry::captions::policy)
+    fn caption_policy(&self, cx: &Cx<'_, H>, k: Sec) -> Option<plx_ui::caption_policy::CaptionPolicy> {
+        matches!(k, Sec::Row(kind, _) if layout::is_poster(kind)).then(|| crate::registry::captions::policy_for(H::screen_inputs(cx)))
     }
     fn cards<'a>(&'a self, cx: &'a Cx<'_, H>, k: Sec) -> Option<RowCards<'a>> {
         let Sec::Row(kind, _) = k else { return None };
         let row = self.rows.iter().position(|row| row.kind == kind)?;
-        self.row_cards(H::search(cx), row)
+        self.row_cards(H::search(cx), row, crate::registry::captions::policy_for(H::screen_inputs(cx)))
     }
     /// Only a library item opens an item menu on a hold; a collection hit opens its page.
     fn card_has_menu(&self, cx: &Cx<'_, H>, _k: Sec, elem: &u32) -> bool {
@@ -694,10 +737,21 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         matches!(self.selected_item(Some(key), cx), Some(Item::Media(media)) if crate::registry::item_has_menu(media))
     }
     fn elem_of(&self, k: Sec) -> Option<u32> {
-        match k { Sec::Head => Some(FIELD), Sec::Clear if !self.recents.is_empty() => Some(CLEAR), _ => None }
+        match k {
+            Sec::Head => Some(FIELD),
+            Sec::Clear if !self.recents.is_empty() => Some(CLEAR),
+            Sec::Retry if self.faulted => Some(RETRY),
+            _ => None,
+        }
     }
     fn plain_len(&self, k: Sec) -> usize {
-        match k { Sec::Recents => self.recents.len(), Sec::Head => 1, Sec::Clear => (!self.recents.is_empty()) as usize, Sec::Row(..) => 0 }
+        match k {
+            Sec::Recents => self.recents.len(),
+            Sec::Head => 1,
+            Sec::Clear => (!self.recents.is_empty()) as usize,
+            Sec::Retry => self.faulted as usize,
+            Sec::Row(..) => 0,
+        }
     }
     fn plain_elem(&self, k: Sec, n: usize) -> Option<u32> {
         match k { Sec::Recents => self.recents.get(n).copied(), _ => if n == 0 { StackPage::<H>::elem_of(self, k) } else { None } }
@@ -713,6 +767,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         match k {
             Sec::Recents => layout::recent(0, layout::CONTENT_TOP - section.y),
             Sec::Clear => layout::clear_below(section.y, cx.measure),
+            Sec::Retry => render::fault_retry_rect(self.editing, layout::CONTENT_TOP - section.y, cx.measure),
             _ => Rect::new(layout::FIELD.x, layout::FIELD.y + section.y, layout::FIELD.w, layout::FIELD.h),
         }
     }
@@ -722,10 +777,10 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     fn plain_group(&self, _cx: &Cx<'_, H>, k: Sec, id: GroupId, extent: Rect) -> GroupSpec {
         match k {
             Sec::Recents => group(id, GroupKind::Column, self.recents.len(), extent, ElemKind::Bare, Seat::Remembered),
-            Sec::Clear => {
-                let mut clear = group(id, GroupKind::Row { wrap: false }, 1, extent, ElemKind::Control, Seat::First);
-                clear.edge[1] = EdgeRule::Stop;
-                clear
+            Sec::Clear | Sec::Retry => {
+                let mut control = group(id, GroupKind::Row { wrap: false }, 1, extent, ElemKind::Control, Seat::First);
+                control.edge[1] = EdgeRule::Stop;
+                control
             }
             _ => group(id, GroupKind::Row { wrap: false }, 1, extent, ElemKind::Bare, Seat::First),
         }
@@ -733,7 +788,7 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     /// Entered from the field, a group takes the card focus last left on in it, else its first.
     fn seat_override(&self, cx: &Cx<'_, H>, k: Sec, _from: Placed) -> Option<u32> {
         if !cx.focus.current.is_some_and(|key| key.elem == FIELD) { return None; }
-        let group = match k { Sec::Recents => RECENTS_GROUP, Sec::Clear => CLEAR_GROUP, Sec::Head => FIELD_GROUP, Sec::Row(kind, _) => layout::group(kind) };
+        let group = match k { Sec::Recents => RECENTS_GROUP, Sec::Clear => CLEAR_GROUP, Sec::Retry => RETRY_GROUP, Sec::Head => FIELD_GROUP, Sec::Row(kind, _) => layout::group(kind) };
         let valid = |elem: &u32| match k {
             Sec::Row(kind, _) => self.rows.iter().any(|row| row.kind == kind && row.elems.contains(elem)),
             _ => (0..StackPage::<H>::plain_len(self, k)).any(|n| StackPage::<H>::plain_elem(self, k, n) == Some(*elem)),
@@ -744,8 +799,9 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
         };
         Some(cx.focus.remembered(group).filter(valid).or(first).unwrap_or(FIELD))
     }
-    /// Recents and the Clear control are part of the head's block: the page rests at its top.
-    fn reveal_with(&self, k: Sec) -> Option<Sec> { matches!(k, Sec::Recents | Sec::Clear).then_some(Sec::Head) }
+    /// Recents, the Clear control and the failure's *Try again* are part of the head's block: the page
+    /// rests at its top.
+    fn reveal_with(&self, k: Sec) -> Option<Sec> { matches!(k, Sec::Recents | Sec::Clear | Sec::Retry).then_some(Sec::Head) }
     fn reveal_margin(&self, _k: Sec) -> f32 { layout::CONTENT_TOP }
     fn shelf_foot(&self, _cx: &Cx<'_, H>, _k: Sec) -> f32 { plx_ui::consts::UNDER_LABEL_AIR }
     fn wide_extent(&self, _k: Sec) -> bool { false }
@@ -782,6 +838,7 @@ impl<H: SearchLike> Screen<H> for SearchScreen {
         SearchScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str { "search" }
     fn state(&self) -> &dyn LogicalState { self }
     fn crumb(&self, _: &Cx<'_, H>) -> Option<Cow<'_, str>> { None }
@@ -819,7 +876,7 @@ impl LogicalState for SearchScreen {
         c.f32(self.hot.pos).f32(self.hot.vel);
         self.stack.write_scroll(c);
         c.u32(self.next_elem).u32(self.query_gen)
-            .bool(self.recent_clear_pending).bool(self.content_dirty);
+            .bool(self.recent_clear_pending).bool(self.faulted).bool(self.content_dirty);
         self.fade.write(c);
         self.ground.write_motion(c);
         c.option(self.owner_row, |c, row| { c.u64(row as u64); });

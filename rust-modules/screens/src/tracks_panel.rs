@@ -148,7 +148,7 @@ fn footer_scroll_items() -> [Item; 3] {
 /// on `cy` and the label in the footer band at `fy`. Marks, not controls — there is nothing to
 /// focus, so they are drawn at their natural size with no frame (the Library A–Z rail's idiom).
 fn draw_scroll_hint(p: Painter, x: f32, cy: f32, fy: f32, cw: f32) {
-    let hint = plx_platform::i18n::msg::widgets_hint_scroll_c();
+    let hint = plx_os::i18n::msg::widgets_hint_scroll_c();
     let items = footer_scroll_items();
     for (span, icon) in HStack::new(&items, FOOTER_SCROLL_GAP, Align::Leading(x))
         .placed()
@@ -272,7 +272,7 @@ pub fn fmt_size(bytes: i64) -> Option<String> {
     }
     // Below a kilobyte the Info panel spells the count in words rather than as a bare `B`.
     Some(if bytes < 1024 {
-        plx_platform::i18n::msg::widgets_tracks_bytes(bytes)
+        plx_os::i18n::msg::widgets_tracks_bytes(bytes)
     } else {
         plx_ui::fmt::bytes(bytes, (2, 2, 2))
     })
@@ -323,7 +323,7 @@ fn title_case(s: &str) -> String {
 /// `"10-bit · 4:2:0"` — bit depth and chroma as ONE fact, because neither is meaningful without
 /// the other. Either half alone still draws, so a container that reports only one is not silent.
 pub fn fmt_depth_chroma(bit_depth: i64, chroma: &str) -> Option<String> {
-    let d = (bit_depth > 0).then(|| plx_platform::i18n::msg::widgets_tracks_depth(bit_depth));
+    let d = (bit_depth > 0).then(|| plx_os::i18n::msg::widgets_tracks_depth(bit_depth));
     let c = (!chroma.trim().is_empty()).then(|| chroma.trim().to_string());
     match (d, c) {
         (Some(d), Some(c)) => Some(format!("{d} \u{b7} {c}")),
@@ -347,7 +347,7 @@ pub fn fmt_fps(fps: f64) -> Option<String> {
         return None;
     }
     let rate = localized_precision(fps, 3);
-    Some(plx_platform::i18n::msg::widgets_tracks_fps(&rate))
+    Some(plx_os::i18n::msg::widgets_tracks_fps(&rate))
 }
 
 /// `"2.35"` — the display aspect as PMS sends it, trailing zeros trimmed.
@@ -366,7 +366,7 @@ fn localized_precision(value: f64, max_scale: i16) -> String {
         coefficient /= 10;
         scale -= 1;
     }
-    plx_platform::i18n::current().decimal(coefficient, scale)
+    plx_os::i18n::current().decimal(coefficient, scale)
 }
 
 /// A channel layout in the design's spelling: `"5.1(side)"` → `"5.1"`, `"stereo"` → `"Stereo"`.
@@ -380,9 +380,9 @@ pub fn fmt_layout(layout: &str, channels: i64) -> String {
     if base.is_empty() {
         return match channels {
             0 => String::new(),
-            1 => plx_platform::i18n::msg::widgets_tracks_mono().to_string(),
-            2 => plx_platform::i18n::msg::widgets_tracks_stereo().to_string(),
-            n => plx_platform::i18n::msg::widgets_tracks_channels(n),
+            1 => plx_os::i18n::msg::widgets_tracks_mono().to_string(),
+            2 => plx_os::i18n::msg::widgets_tracks_stereo().to_string(),
+            n => plx_os::i18n::msg::widgets_tracks_channels(n),
         };
     }
     // a numeric layout ("5.1", "7.1") is already how it is written; a word one is capitalised
@@ -390,8 +390,8 @@ pub fn fmt_layout(layout: &str, channels: i64) -> String {
         base.to_string()
     } else {
         match base {
-            "mono" => plx_platform::i18n::msg::widgets_tracks_mono().to_string(),
-            "stereo" => plx_platform::i18n::msg::widgets_tracks_stereo().to_string(),
+            "mono" => plx_os::i18n::msg::widgets_tracks_mono().to_string(),
+            "stereo" => plx_os::i18n::msg::widgets_tracks_stereo().to_string(),
             _ => title_case(base),
         }
     }
@@ -438,7 +438,7 @@ pub fn audio_detail(s: &Stream) -> String {
         parts.push(b);
     }
     if s.selected {
-        parts.push(plx_platform::i18n::msg::widgets_tracks_playing().to_string());
+        parts.push(plx_os::i18n::msg::widgets_tracks_playing().to_string());
     }
     parts.join(" \u{b7} ")
 }
@@ -454,7 +454,7 @@ pub fn audio_rows(audio: &[Stream]) -> Vec<TrackRow> {
         .iter()
         .map(|s| TrackRow {
             name: if s.lang.trim().is_empty() {
-                plx_platform::i18n::msg::widgets_tracks_unknown().to_string()
+                plx_os::i18n::msg::widgets_tracks_unknown().to_string()
             } else {
                 s.lang.clone()
             },
@@ -482,7 +482,7 @@ pub fn subtitle_rows(subs: &[Stream]) -> Vec<TrackRow> {
     let mut out: Vec<(String, String, String, usize)> = Vec::new();
     for s in subs {
         let name = if s.lang.trim().is_empty() {
-            plx_platform::i18n::msg::widgets_tracks_unknown().to_string()
+            plx_os::i18n::msg::widgets_tracks_unknown().to_string()
         } else {
             s.lang.clone()
         };
@@ -496,9 +496,9 @@ pub fn subtitle_rows(subs: &[Stream]) -> Vec<TrackRow> {
         // has; the parsed kind only ADDS a flag the title spelled out.
         let (forced, sdh) = track_label::flags(&label, s.forced, s.sdh);
         for (on, tag) in [
-            (forced, plx_platform::i18n::msg::widgets_tracks_forced()),
-            (sdh, plx_platform::i18n::msg::widgets_badge_sdh()),
-            (s.external, plx_platform::i18n::msg::widgets_tracks_external()),
+            (forced, plx_os::i18n::msg::widgets_tracks_forced()),
+            (sdh, plx_os::i18n::msg::widgets_badge_sdh()),
+            (s.external, plx_os::i18n::msg::widgets_tracks_external()),
         ] {
             if on {
                 head = if head.is_empty() {
@@ -525,9 +525,9 @@ pub fn subtitle_rows(subs: &[Stream]) -> Vec<TrackRow> {
         .map(|(_, name, head, n)| {
             let detail = match (head.is_empty(), n) {
                 (true, 1) => String::new(),
-                (true, n) => plx_platform::i18n::msg::widgets_tracks_count(n as i64),
+                (true, n) => plx_os::i18n::msg::widgets_tracks_count(n as i64),
                 (false, 1) => head,
-                (false, n) => plx_platform::i18n::msg::widgets_tracks_count_detail(n as i64, &head),
+                (false, n) => plx_os::i18n::msg::widgets_tracks_count_detail(n as i64, &head),
             };
             TrackRow { name, detail }
         })
@@ -543,16 +543,16 @@ pub fn file_rows(d: &Detail) -> Vec<Pair> {
         }
     };
     push(
-        plx_platform::i18n::msg::widgets_tracks_container(),
+        plx_os::i18n::msg::widgets_tracks_container(),
         (!d.container.is_empty()).then(|| d.container.to_uppercase()),
     );
-    push(plx_platform::i18n::msg::widgets_tracks_size(), fmt_size(d.size));
-    push(plx_platform::i18n::msg::widgets_tracks_total_bitrate(), fmt_bitrate(d.bitrate));
+    push(plx_os::i18n::msg::widgets_tracks_size(), fmt_size(d.size));
+    push(plx_os::i18n::msg::widgets_tracks_total_bitrate(), fmt_bitrate(d.bitrate));
     push(
-        plx_platform::i18n::msg::widgets_tracks_duration(),
+        plx_os::i18n::msg::widgets_tracks_duration(),
         (d.dur_ms > 0).then(|| plx_ui::fmt::clock(d.dur_ms)),
     );
-    push(plx_platform::i18n::msg::widgets_tracks_aspect(), fmt_aspect(d.aspect_ratio));
+    push(plx_os::i18n::msg::widgets_tracks_aspect(), fmt_aspect(d.aspect_ratio));
     v
 }
 
@@ -572,14 +572,14 @@ pub fn video_rows(d: &Detail) -> Vec<Pair> {
         .filter(|s| !s.is_empty())
         .unwrap_or(d.vcodec.as_str());
     let profile = vs.map(|s| s.profile.as_str()).unwrap_or("");
-    push(plx_platform::i18n::msg::widgets_tracks_codec(), fmt_codec_profile(codec, profile));
-    push(plx_platform::i18n::msg::widgets_tracks_resolution(), fmt_frame_size(d.width, d.height));
-    push(plx_platform::i18n::msg::widgets_tracks_frame_rate(), fmt_fps(d.video_fps));
+    push(plx_os::i18n::msg::widgets_tracks_codec(), fmt_codec_profile(codec, profile));
+    push(plx_os::i18n::msg::widgets_tracks_resolution(), fmt_frame_size(d.width, d.height));
+    push(plx_os::i18n::msg::widgets_tracks_frame_rate(), fmt_fps(d.video_fps));
     // the STREAM's bitrate, not the file's — `d.bitrate` is already the FILE column's own row, and
     // repeating it here would state the same number twice under two different labels
-    push(plx_platform::i18n::msg::widgets_tracks_bitrate(), vs.and_then(|s| fmt_bitrate(s.bitrate)));
+    push(plx_os::i18n::msg::widgets_tracks_bitrate(), vs.and_then(|s| fmt_bitrate(s.bitrate)));
     push(
-        plx_platform::i18n::msg::widgets_tracks_bit_depth(),
+        plx_os::i18n::msg::widgets_tracks_bit_depth(),
         vs.and_then(|s| fmt_depth_chroma(s.bit_depth, &s.chroma)),
     );
     v
@@ -600,17 +600,17 @@ pub fn dovi_rows(d: &Detail) -> Vec<Pair> {
             v.push(Pair { label, value });
         }
     };
-    push(plx_platform::i18n::msg::widgets_tracks_profile(), (dv.profile > 0).then(|| dv.profile.to_string()));
-    push(plx_platform::i18n::msg::widgets_tracks_level(), (dv.level > 0).then(|| dv.level.to_string()));
-    push(plx_platform::i18n::msg::widgets_tracks_version(), dv.version_str());
-    push(plx_platform::i18n::msg::widgets_tracks_base_layer(), dv.bl_present.then(|| plx_platform::i18n::msg::widgets_tracks_present().to_string()));
-    push("RPU", dv.rpu_present.then(|| plx_platform::i18n::msg::widgets_tracks_present().to_string()));
+    push(plx_os::i18n::msg::widgets_tracks_profile(), (dv.profile > 0).then(|| dv.profile.to_string()));
+    push(plx_os::i18n::msg::widgets_tracks_level(), (dv.level > 0).then(|| dv.level.to_string()));
+    push(plx_os::i18n::msg::widgets_tracks_version(), dv.version_str());
+    push(plx_os::i18n::msg::widgets_tracks_base_layer(), dv.bl_present.then(|| plx_os::i18n::msg::widgets_tracks_present().to_string()));
+    push("RPU", dv.rpu_present.then(|| plx_os::i18n::msg::widgets_tracks_present().to_string()));
     v
 }
 
 /// A section head as it is drawn: `AUDIO · 8 TRACKS`. Caps, because the head names the group.
 pub fn track_head(word: &str, n: usize) -> String {
-    plx_platform::i18n::msg::widgets_tracks_count_heading(n as i64, word)
+    plx_os::i18n::msg::widgets_tracks_count_heading(n as i64, word)
 }
 
 // ---- the scroll: pages, mask edges and the rail (also PURE) --------------------------------------
@@ -967,15 +967,20 @@ struct Content {
     subs: (usize, Vec<TrackRow>),
 }
 
-fn content_of(d: &Detail) -> Content {
+/// The tracks as they will play: the viewer's pre-play pick over the page's flags (`PreplayPick::applied`,
+/// the one read the facts line takes too), so "playing" is the pick while one is held and the
+/// server's selection otherwise.
+fn content_of(d: &Detail, picks: &[plx_data::metadata::PreplayPick]) -> Content {
+    let picked = plx_data::metadata::PreplayPick::applied(picks, plx_plex::plex::part_id_of(d.streams_part()), &d.audio, &d.subs);
+    let (audio, subs) = (&*picked.audio, &*picked.subs);
     Content {
         cols: [
-            (plx_platform::i18n::msg::widgets_tracks_file_heading(), file_rows(d)),
-            (plx_platform::i18n::msg::widgets_tracks_video_heading(), video_rows(d)),
+            (plx_os::i18n::msg::widgets_tracks_file_heading(), file_rows(d)),
+            (plx_os::i18n::msg::widgets_tracks_video_heading(), video_rows(d)),
             ("DOLBY VISION", dovi_rows(d)),
         ],
-        audio: (d.audio.len(), audio_rows(&d.audio)),
-        subs: (d.subs.len(), subtitle_rows(&d.subs)),
+        audio: (audio.len(), audio_rows(audio)),
+        subs: (subs.len(), subtitle_rows(subs)),
     }
 }
 
@@ -1029,7 +1034,7 @@ fn body_flow(
     // subtitles those are different numbers — that is the whole point of grouping them, and
     // passing `rows.len()` here is how the head came to say "SUBTITLES · 3 TRACKS" over a list
     // describing nine of them.
-    for (word, (total, rows)) in [(plx_platform::i18n::msg::widgets_tracks_audio_heading(), &c.audio), (plx_platform::i18n::msg::widgets_tracks_subtitles_heading(), &c.subs)] {
+    for (word, (total, rows)) in [(plx_os::i18n::msg::widgets_tracks_audio_heading(), &c.audio), (plx_os::i18n::msg::widgets_tracks_subtitles_heading(), &c.subs)] {
         if rows.is_empty() {
             continue;
         }
@@ -1053,6 +1058,7 @@ impl TracksPanelScreen {
     fn paint(
         &mut self,
         d: &Detail,
+        picks: &[plx_data::metadata::PreplayPick],
         appear: f32,
         measure: &dyn plx_machine::machine::Measure,
         field: Option<&plx_ui::underlay::UnderlayField>,
@@ -1065,7 +1071,7 @@ impl TracksPanelScreen {
         let cx = r.x + PAD;
         let cw = PANEL_W - 2.0 * PAD;
         let hd = header(r.y + PAD);
-        let eyebrow = plx_platform::i18n::msg::widgets_tracks_heading_c();
+        let eyebrow = plx_os::i18n::msg::widgets_tracks_heading_c();
         Label::new(eyebrow.as_ptr(), theme::size::CAPTION, theme::TEXT_TERTIARY).h(theme::alert::TEXT_ALIGN)
             .bold()
             .v(VAlign::CapTop)
@@ -1093,7 +1099,7 @@ impl TracksPanelScreen {
 
         // ---- body --------------------------------------------------------------------------------
         let band = body_rect();
-        let model = content_of(d);
+        let model = content_of(d, picks);
         // measure first, off the same walk the draw uses, so the page count and the rail describe the
         // content actually about to be drawn rather than the previous item's
         let content = body_flow(&model, band, 0.0, (false, false), p, true, measure);
@@ -1134,7 +1140,7 @@ impl TracksPanelScreen {
         // `right - width()`. (This was a local `key_cap_hint` that built its cap out of `keyline_chip`
         // — which HUGS its label's cap band, where the design's KeyCap is a fixed 82x36 with a MICRO
         // bold label. The shared cap is the fixed band, so the panels all draw one object.)
-        let back_hint = plx_ui::widgets::KeyHint::translated(plx_platform::i18n::msg::widgets_hint_return("\u{fffc}"), c"BACK");
+        let back_hint = plx_ui::widgets::KeyHint::translated(plx_os::i18n::msg::widgets_hint_return("\u{fffc}"), c"BACK");
         back_hint.draw(p, cx + cw - back_hint.width(measure), cy, measure);
     }
 }
@@ -1264,6 +1270,15 @@ impl<H: crate::registry::AppLike> plx_ui::screen::Focusable<H> for TracksPanelSc
             elem: 0,
         }
     }
+    /// The one element is the sheet's paged body: `body`.
+    fn a11y(&self, key: &u32, _cx: &plx_machine::machine::Cx<'_, H>) -> Option<plx_ui::a11y::A11y<'_>> {
+        (*key == 0).then(|| plx_ui::a11y::A11y::new(plx_ui::a11y::A11yPath::new().name("body"), plx_ui::a11y::Role::Text))
+    }
+    fn a11y_elems(&self, g: plx_machine::machine::GroupId, _cx: &plx_machine::machine::Cx<'_, H>, out: &mut Vec<u32>) {
+        if g == plx_machine::machine::GroupId(0) {
+            out.push(0);
+        }
+    }
 }
 
 impl plx_machine::machine::LogicalState for TracksPanelScreen {
@@ -1318,7 +1333,8 @@ impl<H: crate::registry::AppLike + crate::registry::MetadataLike> plx_ui::screen
         // `main.ui` total. It is the scene `fps:page-panel` grades.
         let measure = f.measure;
         let field = f.underlay;
-        plx_ui::profile::phase("dt.tracks", || self.paint(d, appear, measure, field));
+        let picks = meta.picks_of(d.sid, d.play_rk());
+        plx_ui::profile::phase("dt.tracks", || self.paint(d, &picks, appear, measure, field));
     }
     fn render(&self) -> plx_ui::screen::RenderStrategy {
         plx_ui::screen::RenderStrategy::Page
@@ -1354,8 +1370,23 @@ fn sheet_painter(appear: f32) -> Painter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// **"playing" is what will play**: while the viewer holds a pre-play pick (`PreplayPick`), the panel
+    /// marks that track and not the server's selection, through the one `PreplayPick::applied` read.
+    #[test]
+    fn the_track_marked_playing_follows_the_viewers_pick() {
+        use plx_data::metadata::{PreplayPick, SubPick};
+        let audio = |id: i64, selected: bool| Stream { id, codec: "ac3".into(), channels: 6, selected, ..Default::default() };
+        let d = Detail { part: "/library/parts/1/1/f.mkv".into(), audio: vec![audio(1, true), audio(2, false)], ..Default::default() };
+        let playing = |picks: &[PreplayPick]| -> Vec<bool> {
+            content_of(&d, picks).audio.1.iter().map(|r| r.detail.ends_with("playing")).collect()
+        };
+        assert_eq!(playing(&[]), [true, false], "control: the server's selection");
+        let pick = PreplayPick { part_id: 1, audio_sid: 2, sub: SubPick::Server };
+        assert_eq!(playing(&[pick]), [false, true], "the viewer's pick");
+    }
 
     /// Q6, painted: the footer's chevrons stand by their INK, so the gap the eye reads (ink to ink, and
     /// the last ink to the label) is the token, not the token plus the empty margin of the 22 px box.
@@ -1369,7 +1400,7 @@ mod tests {
                 draw_scroll_hint(Painter::recording(), 100.0, 300.0, 280.0, 600.0);
             });
         });
-        let label = runs.iter().find(|r| r.text == plx_platform::i18n::msg::widgets_hint_scroll_c().to_str().unwrap()).expect("the label is painted");
+        let label = runs.iter().find(|r| r.text == plx_os::i18n::msg::widgets_hint_scroll_c().to_str().unwrap()).expect("the label is painted");
         assert_eq!((label.size, label.ink), (theme::size::CAPTION, theme::TEXT_TERTIARY));
         let ink = |icon: Icon| {
             let (_, r) = icons.iter().find(|(i, _)| *i == icon).unwrap_or_else(|| panic!("{icon:?} is painted"));
@@ -1973,6 +2004,7 @@ mod tests {
             measure: &plx_ui::fixture::FixtureMeasure,
             focus: FocusRead { current: focus, ..Default::default() },
             press: PressRead::default(),
+            modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
             owner: InputOwner::Entry(EntryId(9)),
         }
     }
@@ -1998,6 +2030,25 @@ mod tests {
             <TracksPanelScreen as plx_ui::screen::Screen<HostFixture>>::hit_source(&p),
             plx_ui::screen::HitSource::Engine
         );
+    }
+
+    /// The *Track information* sheet, run through the id conformance (`AppArg::TracksPanel`; the
+    /// coverage table calls this).
+    pub(crate) fn tracks_panel_conforms() -> plx_ui::a11y::Namespaces {
+        vec![plx_ui::a11y::conform::<HostFixture, _>(&panel(EntryId(3)), &fixture_cx(None))]
+    }
+
+    /// The one element has an id, and the id finds it again: `tracks.body` (the namespace is the
+    /// host's; the screen answers `body`).
+    #[test]
+    fn the_one_element_answers_an_id() {
+        let p = panel(EntryId(3));
+        let cx = fixture_cx(None);
+        plx_ui::a11y::conform::<HostFixture, _>(&p, &cx);
+        let body = plx_ui::a11y::A11yPath::parse_relative("body").expect("a well-formed path");
+        assert_eq!(Focusable::<HostFixture>::a11y_find(&p, &body, &cx), Some(0));
+        let elsewhere = plx_ui::a11y::A11yPath::parse_relative("page.1").expect("a well-formed path");
+        assert_eq!(Focusable::<HostFixture>::a11y_find(&p, &elsewhere, &cx), None);
     }
 
     /// **The Focusable contract is exactly one stationary element.** `groups` answers a single

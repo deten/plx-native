@@ -104,10 +104,9 @@ fn a_cached_hosts_snapshot_carries_the_surfaces_scrim() {
     );
 }
 
-/// The other half of the rule the container owns: the SURFACES pass never asks for a scrim, so a
-/// dim cannot be drawn twice, and a page is never asked at all.
+/// Page-backed scrims are drawn only once, in the page pass.
 #[test]
-fn the_page_pass_is_the_only_place_a_scrim_is_asked_for() {
+fn the_page_pass_is_the_only_place_a_page_backed_scrim_is_asked_for() {
     let (mut d, mut rig, _) = booted();
     let id = open_modal(&mut d, &mut rig, Style::Sheet, 16);
     d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
@@ -166,6 +165,253 @@ fn a_bar_opener_is_lifted_once_per_frame_by_the_opener_pass_on_the_live_presenta
         "the surface is handed the live drawn rect of the opener");
 }
 
+/// **A page element's surface is handed the opener's live drawn rect on every frame, as a bar member's is**: a header pill rides
+/// its page, so a page that glides while the menu is up (focus on the pill brings it home; a wheel moves it) moves the control the
+/// glass grows out of and drains back into. `Screen::opener_rect` is the one way a surface learns it (`Menu::track_opener`); an anchor
+/// taken once, when the menu opened, is frozen where the control stood then. Red while the dispatcher told only a bar opener's surface.
+#[test]
+fn a_page_openers_surface_is_handed_the_openers_drawn_rect_every_frame() {
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let id = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    let host = d.nav.top_page().map(|e| e.id).expect("the booted page");
+    let pill = FocusKey { entry: host, elem: 2 };
+    modal_mut(&mut d, id).opener = Some((host, Some(pill)));
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    d.draw(&mut rig, true);
+    assert_eq!(modal_of(&d, id).opener_seen.last().copied(), Some(crate::Rect::new(400.0, 100.0, 180.0, 180.0)),
+        "the surface is handed where the control is drawn");
+    // the page glides: the control is drawn 40 px up, and the next frame says so
+    let page = d.nav.tabs.stack.top_mut().unwrap().inst.as_mut().unwrap().screen.as_any_mut().unwrap();
+    page.downcast_mut::<crate::fixture::FixtureScreen>().expect("fixture screen").set_drawn_dy(-40.0);
+    d.draw(&mut rig, true);
+    assert_eq!(modal_of(&d, id).opener_seen.last().copied(), Some(crate::Rect::new(400.0, 60.0, 180.0, 180.0)),
+        "and follows it as the page moves");
+}
+
+/// **A bar member a surface hangs from is left OUT of the chrome pass, as a page leaves its opener
+/// out of its own** (owner, 2026-11-17: the profile chip is CONSUMED by its morph). The lift pass is
+/// the member's only copy, at the morph's alpha, so a chip the menu has consumed is not drawn by the
+/// bar under the dim, and not into the host snapshot the panel's rim refracts (the chrome pass is
+/// part of the snapshot's page pass; the snapshot is re-taken when the lifted member changes). Red
+/// while the chrome pass drew the chip whatever its menu did: it stayed visible under the dim for
+/// the whole open, and its label was refracted into the panel's top rim.
+#[test]
+fn a_bar_opener_is_left_out_of_the_chrome_pass_while_the_lift_owns_it() {
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let id = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    rig.chrome_lifted.clear();
+    d.draw(&mut rig, true);
+    assert!(!rig.chrome_lifted.is_empty(), "premise: the chrome pass ran");
+    assert!(rig.chrome_lifted.iter().all(|l| l.is_none()), "no surface hangs from a bar member: the chrome draws the bar whole");
+
+    modal_mut(&mut d, id).bar_opener = Some(7);
+    d.nav.modals.surface_mut(id).unwrap().motion = super::modal::PopoverMotion::at(1.0);
+    rig.chrome_lifted.clear();
+    d.draw(&mut rig, true);
+    assert!(!rig.chrome_lifted.is_empty() && rig.chrome_lifted.iter().all(|l| *l == Some(7)),
+        "the chip is the lift's alone while its menu is up, whatever alpha it is lifted at: {:?}", rig.chrome_lifted);
+    // a consumed chip (the morph's opener alpha 0) is lifted at 0, so it is nowhere: the chrome pass
+    // still leaves it out, never draws it back
+    modal_mut(&mut d, id).opener_alpha = 0.0;
+    rig.chrome_lifted.clear();
+    d.draw(&mut rig, true);
+    assert!(rig.chrome_lifted.iter().all(|l| *l == Some(7)), "consumed: still the lift's: {:?}", rig.chrome_lifted);
+
+    // the surface stands down: the bar draws its chip again
+    modal_mut(&mut d, id).bar_opener = None;
+    rig.chrome_lifted.clear();
+    d.draw(&mut rig, true);
+    assert!(rig.chrome_lifted.iter().all(|l| l.is_none()), "no opener: the bar draws it: {:?}", rig.chrome_lifted);
+}
+
+/// A texture name for a host test's latched underlay field (any non-zero stand-in).
+const LIFT_TEX: u32 = 4242;
+
+/// **The profile chip is painted exactly once on every frame of its menu's open and close: by the
+/// lift, from the frame its menu mounts, and never by the bar as well** (owner film, 2026-11-17: the
+/// chip blinked out for one frame on every open, and the host snapshot kept a ghost of it). The
+/// snapshot the panel's rims refract must never hold the chip, so the chrome pass leaves it out
+/// (`Rig::draw_chrome`'s `lifted`) from the first frame the menu owns it, and the lift
+/// (`Rig::lift_bar_member`) paints it on every one of them, deciding what it stands on when it paints
+/// (`widgets::lift_ground`): the stack's latched field once that has latched, the host snapshot
+/// before. Who owns the chip changes on the mount and on the removal and nowhere between, so the
+/// snapshot is re-taken exactly there: a frame that handed the chip over mid-open re-took it twice.
+///
+/// Red on the tree where the lift owned the chip only from the frame its field latched: the first
+/// frames of the open were the bar's, the snapshot those frames took held the bar's chip, and the
+/// hand-over re-took it two frames into the open.
+#[test]
+fn the_chip_is_painted_exactly_once_on_every_frame_of_its_menus_open_and_close() {
+    use crate::popover::host;
+    use crate::widgets::LiftGround;
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let id = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    modal_mut(&mut d, id).bar_opener = Some(7);
+    d.nav.modals.surface_mut(id).unwrap().motion = super::modal::PopoverMotion::at(1.0);
+
+    // (the field has latched at the top of the frame, the morph's opener alpha): the open (the mount
+    // frame and one more before the read lands, then the lift paints through the fade), then the
+    // close
+    let frames: [(bool, f32); 12] = [
+        (false, 1.0), (false, 1.0), (true, 1.0), (true, 0.8), (true, 0.5), (true, 0.2), (true, 0.0),
+        (true, 0.0), (true, 0.3), (true, 0.7), (true, 1.0), (true, 1.0),
+    ];
+    let mut retaken = Vec::new();
+    for (n, (latched, alpha)) in frames.into_iter().enumerate() {
+        if latched { d.nav.modals.underlay.latch_for_test(LIFT_TEX) } else { d.nav.modals.underlay.reset() }
+        modal_mut(&mut d, id).opener_alpha = alpha;
+        let (bars, lifts, retakes) = (rig.chrome_lifted.len(), rig.bar_lifts.len(), host::invalidations());
+        d.draw(&mut rig, true);
+        let drawn_by_bar = rig.chrome_lifted[bars..].iter().filter(|l| l.is_none()).count();
+        let asked_of_lift = rig.bar_lifts.len() - lifts;
+        if host::invalidations() > retakes { retaken.push(n); }
+        assert_eq!(drawn_by_bar, 0, "frame {n} (latched {latched}, alpha {alpha}): the bar never draws a chip its menu owns");
+        // a consumed chip is lifted at 0, which is nowhere: the lift is not asked for it
+        assert_eq!(asked_of_lift, usize::from(alpha > 0.0),
+            "frame {n} (latched {latched}, alpha {alpha}): the lift paints the chip on every frame, the unlatched ones included");
+        // what it stands on is the state of the frame: the field once latched, else (the fixture holds
+        // no snapshot) the flat capsule, never nothing
+        let want = if latched { LiftGround::Field(LIFT_TEX) } else { LiftGround::Flat };
+        assert!(rig.bar_lift_grounds[lifts..].iter().all(|g| *g == want), "frame {n}: {:?}", &rig.bar_lift_grounds[lifts..]);
+    }
+    assert_eq!(retaken, vec![0], "the snapshot is re-taken when the menu mounts and not again while it is open");
+
+    // the surface stands down: the bar draws the chip again, once, and the snapshot is re-taken
+    modal_mut(&mut d, id).bar_opener = None;
+    let (bars, lifts, retakes) = (rig.chrome_lifted.len(), rig.bar_lifts.len(), host::invalidations());
+    d.draw(&mut rig, true);
+    assert_eq!(rig.chrome_lifted[bars..].iter().filter(|l| l.is_none()).count(), 1, "the bar draws its chip again");
+    assert_eq!(rig.bar_lifts.len(), lifts, "and the lift is gone");
+    assert_eq!(host::invalidations() - retakes, 1, "the chip changed hands back");
+}
+
+/// **A glass menu's surface, and so the opener's lift, ends on the frame its droplet is gone** (owner
+/// film, 2026-11-18: the profile chip, handed back by the account menu's close, stood LIGHTER than its
+/// resting look for ~300 ms and then snapped darker in one frame). The morph's close is over when the
+/// slab has drained into the opener (`Morph::closed`: the frame IS the closed frame, the opener at rest,
+/// no glass, no dim), but the surface was retired only when the CONTAINER's appear spring came to rest:
+/// a Sheet (the account menu) about 31 frames after BACK, the droplet's hand-back about 14. For those
+/// ~17 frames the lift still owned the chip and painted it on the stack's latched field (frozen glass,
+/// a lighter body than the tab strip's live glass, which the chrome pass paints once the lift lets go),
+/// so the one-frame step at the end of the lift was the chip changing material.
+///
+/// The surface answers `Screen::handed_back` and the container retires it then, so the lift and the
+/// chrome pass change hands exactly once, on the frame nothing else of the menu is drawn. The real
+/// path: BACK, `NavOp::Dismiss`, `ScreenEvent::Closing`, `Popover::dismiss`, the morph's close springs
+/// stepped by every `Tick`, the bar opener's rect handed in by the lift pass.
+///
+/// Red on the tree where only the spring's rest retired a Closing Sheet: the surface was still in
+/// the stack with its droplet gone, frame after frame.
+#[test]
+fn a_morph_menus_surface_and_lift_end_on_the_frame_its_droplet_is_gone() {
+    // the account menu is a Sheet; the Library's and the Watchlist's menus are Compact (their own
+    // fade retired them at `CLOSING_GONE`, still after the droplet): one rule for every style
+    for style in [Style::Sheet, Style::Compact] {
+        a_morph_surface_ends_with_its_droplet(style);
+    }
+}
+
+fn a_morph_surface_ends_with_its_droplet(style: Style) {
+    use crate::Rect;
+    let _guard = plx_base::testlock::serial();
+    struct PopoverOff;
+    impl Drop for PopoverOff {
+        fn drop(&mut self) { crate::fixture::modal_owns_popover(false); }
+    }
+    crate::fixture::modal_owns_popover(true);
+    let _off = PopoverOff;
+    let (mut d, mut rig, _) = booted();
+    let mut ms = 16;
+    let mut step = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, keys: Vec<_>| {
+        ms += 16;
+        let r = d.frame(rig, tick(ms), keys, vec![], &mut NoTap);
+        d.draw(rig, true);
+        d.prune(&r.unmounted);
+    };
+    // the chip is the page's focus when its menu opens, and BACK gives it back (the lift stands down
+    // for a close only once focus has moved off its opener): the fixture page's seat stands for it
+    let home = d.nav.top_page().unwrap().id;
+    let chip = 0;
+    d.set_focus(Some(FocusKey { entry: home, elem: chip }));
+    d.nav.next_style = style;
+    d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+    step(&mut d, &mut rig, vec![]);
+    let id = d.nav.modals.top().expect("presented").entry.id;
+    modal_mut(&mut d, id).bar_opener = Some(chip);
+    for _ in 0..90 { step(&mut d, &mut rig, vec![]); }
+    let panel = Rect::new(60.0, 120.0, 520.0, 400.0);
+    {
+        let pop = modal_of(&d, id).popover.as_ref().expect("the menu's popover");
+        assert!(pop.appear_settled() && pop.opener().is_some(), "premise: the droplet's panel stands over a measured opener");
+        assert_eq!(rig.chrome_lifted.last(), Some(&Some(chip)), "premise: the lift owns the chip while the menu stands");
+    }
+
+    step(&mut d, &mut rig, vec![key(Key::Back, tick(0))]);
+    assert_eq!(d.nav.modals.top().expect("still closing").phase, Phase::Closing);
+    // the slab is gone: the frame IS the closed one, exactly what a morph that never opened draws
+    // (the opener at rest: no glass, no dim, its face whole)
+    let droplet_gone = |d: &Dispatcher<FixtureHost>| {
+        let pop = modal_of(d, id).popover.as_ref().expect("the menu's popover");
+        let f = pop.morph_frame(pop.opener(), panel, 24.0).expect("a morphing popover");
+        Some(f) == crate::popover::Popover::new().morphing().morph_frame(pop.opener(), panel, 24.0)
+    };
+    let mut asked = 0;
+    let mut left_after = None;
+    for n in 1..=120 {
+        let lifts = rig.bar_lifts.len();
+        step(&mut d, &mut rig, vec![]);
+        asked += rig.bar_lifts.len() - lifts;
+        if d.nav.modals.top().is_none() {
+            left_after = Some(n);
+            break;
+        }
+        assert!(!droplet_gone(&d), "{style:?}, frame {n} after BACK: the droplet is gone and the surface still stands (the lift still owns the chip)");
+    }
+    let n = left_after.expect("the surface left");
+    // BACK to the hand-back is the droplet's own close (~233 ms, 14 frames at 60 Hz), not the container's spring's rest (31)
+    assert!(n < 24, "{style:?}: the surface left {n} frames after BACK");
+    assert!(asked > 0, "premise: the lift painted the chip while the droplet drained into it");
+    assert_eq!(rig.chrome_lifted.last(), Some(&None), "from the first frame after the surface the chrome pass paints the chip: the lift lets it go once");
+    let lifts = rig.bar_lifts.len();
+    step(&mut d, &mut rig, vec![]);
+    assert_eq!(rig.bar_lifts.len(), lifts, "and the lift is not asked again");
+}
+
+#[test]
+fn a_bar_opener_does_not_draw_over_an_opaque_surface_that_is_arriving() {
+    use super::modal::{EntryMotion, PopoverMotion};
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let account = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    modal_mut(&mut d, account).bar_opener = Some(7);
+    d.nav.modals.surface_mut(account).unwrap().motion = PopoverMotion::at(1.0);
+    d.request(MachineId::Nav, NavOp::Dismiss(account));
+    let settings = open_modal(&mut d, &mut rig, Style::Opaque { snapshot: true }, 32);
+    assert_eq!(d.nav.modals.surface_mut(account).unwrap().phase, Phase::Closing);
+
+    // The old surface still owns the lift while the new surface is held at zero opacity.
+    rig.bar_lifts.clear();
+    d.draw(&mut rig, true);
+    assert_eq!(rig.bar_lifts.len(), 1);
+    let mut dip = PopoverMotion::at(0.0);
+    dip.choose(EntryMotion::Dip);
+    dip.to(1.0);
+    let mut present = plx_machine::present::Present::new();
+    let mut handle = plx_machine::machine::PresentHandle::of(&mut present);
+    dip.tick_gated(tick(48), &mut handle, false);
+    assert!(dip.floor() > 0.0 && dip.appear == 0.0, "the dip starts by covering the old surface");
+    d.nav.modals.surface_mut(settings).unwrap().motion = dip;
+
+    d.draw(&mut rig, true);
+    assert_eq!(d.host_policy().1, HostRender::Cached, "the host is still cached during the dip");
+    assert_eq!(rig.bar_lifts.len(), 1, "the dip covers the chip with the rest of the account surface");
+}
+
 /// An `Opaque` surface is the mechanism's one documented boundary: it REPLACES its host once the
 /// ground is drawn, so there is no page pass to draw into and no snapshot for a dim to belong to
 /// — its dim is composed with its own ground, in its own `draw`.
@@ -182,6 +428,24 @@ fn an_opaque_surface_is_never_asked_for_a_page_scrim() {
         "an opaque surface's dim is its own ground's, not the page pass's"
     );
     assert!(d.nav.modals.scrims(1.0).is_empty(), "…so it owes the page nothing");
+}
+
+#[test]
+fn a_menu_scrim_is_composited_between_an_opaque_host_and_the_menu() {
+    let (mut d, mut rig, _) = booted();
+    let host = open_modal(&mut d, &mut rig, Style::Opaque { snapshot: false }, 16);
+    let menu = open_modal(&mut d, &mut rig, Style::Compact, 32);
+    let surface = d.nav.modals.surface_mut(host).unwrap();
+    surface.phase = Phase::Open;
+    surface.ground_ready = true;
+    assert_eq!(d.host_policy().1, HostRender::Replaced);
+
+    d.draw(&mut rig, false);
+
+    let host_draw = modal_of(&d, host).draw_at;
+    let menu = modal_of(&d, menu);
+    assert!(host_draw > 0 && host_draw < menu.scrim_at.get());
+    assert!(menu.scrim_at.get() < menu.draw_at);
 }
 
 /// The alpha the container computes, without the paint: the surface's declared peak times its own
@@ -208,6 +472,49 @@ fn the_scrim_ladder_scales_by_appear_and_the_route_dip() {
     assert!((d.nav.modals.scrims(1.0)[0].1 - 0.5).abs() < 1e-6);
 }
 
+/// **A dim that exists only over a held page is the style's answer, never the plane's** (`Scrim::over_host`,
+/// Live TV's number entry): a surface whose host is cached (a menu over a page) owes the page its dim, and with it
+/// the latched field its glass stands on; one whose host stays live (`PlayerPanel`, the video plane behind) owes
+/// none, whatever the plane's bound bit says, so nothing latches and no dim lands on the picture. A plain dim is
+/// unchanged on either style.
+#[test]
+fn a_host_only_dim_is_owed_over_a_held_page_and_never_over_a_live_host() {
+    let owed = |style: Style, over_host: bool| {
+        let (mut d, mut rig, _) = booted();
+        let id = open_modal(&mut d, &mut rig, style, 16);
+        let m = modal_mut(&mut d, id);
+        m.scrim_alpha = crate::theme::underlay::DIM_COMPACT;
+        m.scrim_over_host = over_host;
+        d.nav.modals.surface_mut(id).unwrap().motion = super::modal::PopoverMotion::at(1.0);
+        let dims = d.nav.modals.scrims(1.0);
+        (dims.len(), dims.first().map(|&(_, a)| a), d.nav.modals.first_dim(1.0).is_some())
+    };
+    let compact = crate::theme::underlay::DIM_COMPACT;
+    assert_eq!(owed(Style::Compact, true), (1, Some(compact), true), "a menu over a page owes its dim");
+    for style in [Style::PlayerPanel { survives_failure: false }, Style::PlayerPanel { survives_failure: true }] {
+        assert_eq!(owed(style, true), (0, None, false), "{style:?}: a live host has no page to dim");
+        assert_eq!(owed(style, false).0, 1, "{style:?}: a plain dim is the surface's own business");
+    }
+}
+
+/// **The frame's lowest dim as a pure value** (`ModalStack::first_dim`, which the host bakes the frost's
+/// body from at the head of the frame): the first of `scrims` at the same alpha, through the stack's
+/// field. Nothing latched, that is the flat scrim ink at that alpha (`underlay::plan`'s contract); a
+/// surface that dims nothing, or an empty stack, has none.
+#[test]
+fn the_lowest_dim_value_is_the_first_scrim_through_the_stacks_field() {
+    let (mut d, mut rig, _) = booted();
+    assert_eq!(d.nav.modals.first_dim(1.0), None, "no surface, no dim");
+    let id = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    assert_eq!(d.nav.modals.first_dim(1.0), None, "a surface that declares no dim owes none");
+    modal_mut(&mut d, id).scrim_alpha = 0.5;
+    d.nav.modals.surface_mut(id).unwrap().motion = super::modal::PopoverMotion::at(0.4);
+    let dim = d.nav.modals.first_dim(1.0).expect("a ramping dim");
+    assert_eq!((dim.tex, dim.tint), (0, crate::theme::scrim_black(d.nav.modals.scrims(1.0)[0].1)), "unlatched: the flat ink");
+    assert!((dim.tint[3] - 0.2).abs() < 1e-6, "at the ramp's alpha, got {}", dim.tint[3]);
+    assert!((d.nav.modals.first_dim(0.5).unwrap().tint[3] - 0.1).abs() < 1e-6, "and the route dip rides it");
+}
+
 // ── The inherited dim: one field per stack, latched from a page no dim has touched ────────────
 
 /// A framebuffer that remembers what was painted on it: one grey level, darkened by every dim
@@ -230,6 +537,12 @@ struct FakeFb {
     in_flight: bool,
     /// Did this frame capture the host (`DimSink::captured`)?
     captured: bool,
+    /// The dim the host's frost body was last baked for (`None`: no frost stands): what
+    /// `popover::host::begin_frame` bakes from `ModalStack::first_dim` at the head of a frame
+    /// ([`FakeFb::head`]).
+    baked: Option<Option<crate::frame::backdrop::Dim>>,
+    /// Frames asked for because a frost body was baked for another dim (`DimSink::dim_settled`).
+    wakes: u32,
 }
 
 impl FakeFb {
@@ -245,7 +558,14 @@ impl FakeFb {
             reduced: 0.0,
             in_flight: false,
             captured: false,
+            baked: None,
+            wakes: 0,
         }
+    }
+    /// The head of a frame: the host bakes the frost's body from the pure prediction of the lowest dim,
+    /// before this frame's sync (`bake_frost`).
+    fn head(&mut self, d: &Dispatcher<FixtureHost>) {
+        self.baked = Some(d.nav.modals.first_dim(1.0));
     }
     /// The previous frame is swapped and the page is drawn again (live, or served from the
     /// snapshot) at the start of the next.
@@ -292,6 +612,11 @@ impl super::modal::DimSink for FakeFb {
     fn dim(&mut self, _field: &crate::underlay::UnderlayField, alpha: f32) {
         self.events.push("dim");
         self.level *= 1.0 - alpha;
+    }
+    fn dim_settled(&mut self, dim: Option<crate::frame::backdrop::Dim>) {
+        if self.baked.is_some_and(|b| b != dim) {
+            self.wakes += 1;
+        }
     }
 }
 
@@ -377,6 +702,85 @@ fn the_page_read_lands_a_frame_after_it_is_queued_and_holds_the_ground_until_the
     dims_frame(&mut d, &rig, &mut fb);
     assert!(d.nav.modals.underlay.field().is_latched());
     assert!(!fb.in_flight, "landed: the ground may be taken and the loop may rest");
+}
+
+/// **A frost body baked for a dim the field then changed is corrected by one more frame, and no more.**
+/// The host bakes the body at the head of a frame from `first_dim` BEFORE the sync, and the read a
+/// settled menu waits on lands inside that sync (`FIELD_READ_LAG_SWAPS`): the glass draws the old body
+/// for that frame (`draw_shadowed`'s stale case, which holds the ground), and the head that bakes the
+/// right one only comes if a frame is presented. Nothing else guarantees one — the appear spring has
+/// rested and the keepalive is two seconds away — so `DimSink::dim_settled` asks for it, once.
+///
+/// Observed RED with `draw_scrims_on` not telling the sink: `wakes` stayed 0 on the landing frame.
+#[test]
+fn a_frost_body_baked_before_the_field_latched_is_redrawn_once_and_then_the_loop_rests() {
+    let (mut d, mut rig, _) = booted();
+    let _stand_in = crate::underlay::stand_in_upload_for_test(7);
+    let a = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    modal_mut(&mut d, a).scrim_alpha = 0.5;
+    d.nav.modals.surface_mut(a).unwrap().motion = super::modal::PopoverMotion::at(1.0);
+    let mut fb = FakeFb::new(0.5);
+
+    // The capture frame queues the read; the head baked the flat ink, which still IS the dim.
+    fb.captured = true;
+    fb.head(&d);
+    dims_frame(&mut d, &rig, &mut fb);
+    assert_eq!(fb.wakes, 0, "nothing latched yet: the prediction holds");
+
+    // The read lands inside this frame's sync, after the head baked from the unlatched field.
+    fb.frame(0.5);
+    fb.captured = false;
+    fb.head(&d);
+    dims_frame(&mut d, &rig, &mut fb);
+    assert!(d.nav.modals.underlay.field().is_latched(), "the read landed");
+    assert_eq!(fb.wakes, 1, "the body was baked for the flat ink and the glass drew the field's: one more frame");
+
+    // That frame's head bakes from the latched field: the prediction holds, and the loop rests.
+    for _ in 0..3 {
+        fb.frame(0.5);
+        fb.head(&d);
+        dims_frame(&mut d, &rig, &mut fb);
+    }
+    assert_eq!(fb.wakes, 1, "redrawn once, then quiet");
+}
+
+/// **The production sink's wake**: `GlDims::dim_settled` presents a frame when the host's frost body was
+/// baked for another dim than the one the field now gives, and for no other reason (the fake above
+/// counts by its own comparison; this one runs `popover::host::frost_body_stale` for real).
+#[test]
+fn the_production_sink_wakes_the_loop_only_for_a_frost_baked_for_another_dim() {
+    use super::modal::{DimSink, GlDims};
+    use crate::frame::backdrop::Dim;
+    let flat = Dim { tex: 0, tint: [0.0, 0.0, 0.0, 0.3] };
+    let field = Dim { tex: 7, tint: [0.35, 0.35, 0.35, 0.3] };
+    let woken = |baked: Option<Option<Dim>>, now: Option<Dim>| {
+        crate::popover::host::mock_frost_body(baked);
+        let mut present = plx_machine::present::Present::new();
+        let _ = present.take(0);
+        present.acknowledge(0);
+        assert!(!present.changed(), "a settled gate to start from");
+        GlDims::new(&mut present).dim_settled(now);
+        let changed = present.changed();
+        crate::popover::host::mock_frost_body(None);
+        changed
+    };
+    assert!(woken(Some(Some(flat)), Some(field)), "baked for the flat ink, the field's is drawn: one frame");
+    assert!(!woken(Some(Some(field)), Some(field)), "the body is the one for this dim: nothing owed");
+    assert!(!woken(None, Some(field)), "no frost stands: nothing to correct");
+}
+
+/// A frame that cannot bake a frost (a video-plane frame, a flat-ink dim) is never told to correct one.
+#[test]
+fn a_flat_dim_and_a_video_plane_frame_never_report_a_settled_dim() {
+    let (mut d, mut rig, _) = booted();
+    let a = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    modal_mut(&mut d, a).scrim_alpha = 0.5;
+    d.nav.modals.surface_mut(a).unwrap().motion = super::modal::PopoverMotion::at(1.0);
+    let mut fb = FakeFb::new(0.5);
+    fb.video_plane = true;
+    fb.baked = Some(None);
+    dims_frame(&mut d, &rig, &mut fb);
+    assert_eq!(fb.wakes, 0, "a video-plane frame has no frost to correct");
 }
 
 /// **The page is read on the frame that captured it, before any dim is seen.** That frame's GPU
@@ -579,7 +983,7 @@ fn modal_mut(d: &mut Dispatcher<FixtureHost>, id: EntryId) -> &mut crate::fixtur
 }
 
 /// **The dispatcher carries the opener's lifted element into the page pass, and re-takes the host
-/// snapshot exactly when it changes** (`Dispatcher::lifted_opener`, `draw_with`'s `lifted_last`,
+/// snapshot exactly when it changes** (`Dispatcher::lifted_opener`, `Dispatcher::settle_lift`'s `lifted_last`,
 /// `DrawFrame::lifted`). The card sections' half is graded in `cards`, the press's in `press`; this
 /// is the wiring between them, which nothing else names: delete the `f.lifted = lifted` hand-off
 /// and the page never leaves the card out; delete the change detection and the "card section took
@@ -590,7 +994,7 @@ fn modal_mut(d: &mut Dispatcher<FixtureHost>, id: EntryId) -> &mut crate::fixtur
 /// frames between them do not.
 #[test]
 fn the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_snapshot() {
-    use crate::popover::{host, lift_owns, set_lift_owns};
+    use crate::popover::host;
     let _guard = plx_base::testlock::serial();
     let (mut d, mut rig, _) = booted();
     let home = d.nav.top_page().unwrap().id;
@@ -610,7 +1014,7 @@ fn the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_s
     };
 
     for removal_by_prune in [false, true] {
-        set_lift_owns(true);
+        assert!(d.input.lift_receipt.is_none());
         step(&mut d, &mut rig, vec![]);
         assert_eq!(seen(&d), None, "no surface, no lifted element");
         // the card the menu opens from is the page's focus, and comes back to it on dismissal
@@ -623,16 +1027,16 @@ fn the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_s
 
         // mount: None -> Some. The flag a previous card left set is cleared, the snapshot dropped
         // once, and the page pass is handed the element to leave out.
-        set_lift_owns(true);
+        // A new target is observed only by the visible walk.
         let retakes = step(&mut d, &mut rig, vec![]);
         assert_eq!(seen(&d), Some(opener), "the page pass must be handed the lifted element");
-        assert!(!lift_owns(), "a change of the lifted element clears the card section's flag");
+        assert!(d.input.lift_receipt.is_none(), "fixture page omitted no card");
         assert_eq!(retakes, 1, "the mount re-takes the snapshot once");
         // the lift running: nothing changes, so nothing is cleared or re-taken, however long it runs
         for _ in 0..3 {
-            set_lift_owns(true);
+            let before = d.input.lift_receipt;
             assert_eq!(step(&mut d, &mut rig, vec![]), 0, "an unchanged lifted element re-takes nothing");
-            assert!(lift_owns(), "…and clears nothing");
+            assert_eq!(d.input.lift_receipt, before, "…and clears nothing");
             assert_eq!(seen(&d), Some(opener));
         }
 
@@ -641,25 +1045,25 @@ fn the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_s
         step(&mut d, &mut rig, vec![key(Key::Back, tick(0))]);
         assert_eq!(d.nav.modals.top().unwrap().phase, Phase::Closing);
         assert_eq!(d.lifted_opener(), Some((home, Some(opener))));
-        set_lift_owns(true);
+        let before = d.input.lift_receipt;
         assert_eq!(step(&mut d, &mut rig, vec![]), 0);
-        assert!(lift_owns());
+        assert_eq!(d.input.lift_receipt, before);
         assert_eq!(seen(&d), Some(opener));
 
         if !removal_by_prune {
             // stand-down: focus left the opener while the menu fades. Some -> None.
             d.set_focus(Some(FocusKey { entry: home, elem: 6 }));
-            set_lift_owns(true);
+            // Stand-down retires owned evidence.
             let retakes = step(&mut d, &mut rig, vec![]);
             assert!(d.nav.modals.top().is_some_and(|s| s.phase == Phase::Closing), "still fading");
             assert_eq!(seen(&d), None, "the page draws the card itself once the lift stood down");
-            assert!(!lift_owns());
+            assert!(d.input.lift_receipt.is_none());
             assert_eq!(retakes, 1, "the stand-down re-takes the snapshot once");
         }
         // run the fade out: the surface is pruned. For the run that never stood down this is the
         // Some -> None change; for the other nothing is left to change.
         let mut changes = 0;
-        set_lift_owns(true);
+        // Pruning the last surface cannot retain lift evidence.
         for _ in 0..200 {
             changes += step(&mut d, &mut rig, vec![]);
             if d.nav.modals.is_empty() { break; }
@@ -667,17 +1071,127 @@ fn the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_s
         assert!(d.nav.modals.is_empty(), "the menu faded out and was pruned");
         assert_eq!(seen(&d), None, "after prune the page owns every card");
         assert_eq!(changes, u32::from(removal_by_prune), "the removal is one change, and only when the lift still ran");
-        if removal_by_prune { assert!(!lift_owns(), "removal clears the flag"); }
+        if removal_by_prune { assert!(d.input.lift_receipt.is_none(), "removal clears the receipt"); }
         assert_eq!(step(&mut d, &mut rig, vec![]), 0);
-        set_lift_owns(false);
+        assert!(d.input.lift_receipt.is_none());
     }
 }
 
 
+/// **A change of the lifted element is decided BEFORE the page pass, never inside the draw**
+/// (`Dispatcher::settle_lift`, which the application calls at the head of the frame, before the host
+/// cache's page pass). The draw runs after that pass has served the held snapshot, so a flip decided
+/// there re-took the snapshot one frame late and the flip frame showed the old one: with focus moving
+/// off a closing menu's opener, the lift stood down on a frame whose snapshot still lacked the opener,
+/// so for that frame NOBODY drew it. The decision is a function of dispatcher state alone, so the
+/// pre-pass call makes it and the draw finds it made.
+///
+/// Red while the decision was `draw_with`'s: the pre-pass call re-took nothing, the draw did.
+#[test]
+fn a_change_of_the_lifted_element_retakes_the_snapshot_before_the_page_pass_not_inside_the_draw() {
+    use crate::popover::host;
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let opener = FocusKey { entry: home, elem: 0 };
+    let mut ms = 16;
+    // One frame in the production order up to the page pass: the steps WITHOUT the draw (the legacy
+    // loop's `frame_with(.., false)`), then the pre-pass decision, returning how often the snapshot
+    // was thrown away across it. The draw is `drawn` after.
+    let mut pre_pass = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, keys: Vec<_>| {
+        ms += 16;
+        let r = d.frame_with(rig, tick(ms), keys, vec![], &mut NoTap, false);
+        let before = host::invalidations();
+        d.settle_lift();
+        (host::invalidations() - before, r)
+    };
+    let drawn = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig| {
+        let before = host::invalidations();
+        d.draw(rig, true);
+        host::invalidations() - before
+    };
+
+    d.set_focus(Some(opener));
+    d.nav.next_style = Style::Compact;
+    d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+    pre_pass(&mut d, &mut rig, vec![]);
+    drawn(&mut d, &mut rig);
+    let id = d.nav.modals.top().expect("presented").entry.id;
+    modal_mut(&mut d, id).opener = Some((home, Some(opener)));
+
+    // mount: None -> Some
+    let (retakes, _) = pre_pass(&mut d, &mut rig, vec![]);
+    assert_eq!(retakes, 1, "the mount re-takes the snapshot in the pre-pass call");
+    assert_eq!(drawn(&mut d, &mut rig), 0, "the draw, after the page pass, decides nothing");
+    assert_eq!(pre_pass(&mut d, &mut rig, vec![]).0, 0, "an unchanged lifted element re-takes nothing");
+
+    // Back: the menu closes and the lift still holds the opener, the page's focus being on it
+    pre_pass(&mut d, &mut rig, vec![key(Key::Back, tick(0))]);
+    drawn(&mut d, &mut rig);
+    assert_eq!(d.nav.modals.top().unwrap().phase, Phase::Closing);
+    assert_eq!(d.lifted_opener(), Some((home, Some(opener))));
+
+    // stand-down: focus left the opener while the menu fades, Some -> None, decided in the pre-pass
+    d.set_focus(Some(FocusKey { entry: home, elem: 6 }));
+    let (retakes, _) = pre_pass(&mut d, &mut rig, vec![]);
+    assert_eq!(d.lifted_opener(), None, "premise: the lift stood down");
+    assert_eq!(retakes, 1, "the stand-down re-takes the snapshot in the pre-pass call, before any page pass");
+    assert_eq!(drawn(&mut d, &mut rig), 0, "the draw decides nothing");
+}
+
+/// **The BACK that dismisses a glass menu throws no host snapshot away.** A menu's own `Closing`
+/// handling is `Popover::dismiss`, which used to invalidate the snapshot unconditionally
+/// (`Popover::release`): the close's first frame then redrew the page into it, re-sourced the tab
+/// bar's blur and re-latched the dim field, 131% of a 60 Hz frame's GPU budget on the TV. The
+/// fixture modal owns a morphing popover the way both real menus do (`modal_owns_popover`), so the
+/// whole path is real: BACK, `NavOp::Dismiss`, `ScreenEvent::Closing`, `Popover::dismiss`.
+///
+/// The sibling `the_lifted_element_reaches_the_page_pass_and_every_change_of_it_retakes_the_snapshot`
+/// discards the BACK step's count; it cannot take this one's popover because the popover's open on
+/// Mount is itself an invalidation that test counts to one.
+#[test]
+fn the_back_that_dismisses_a_menu_retakes_no_host_snapshot() {
+    use crate::popover::host;
+    let _guard = plx_base::testlock::serial();
+    struct PopoverOff;
+    impl Drop for PopoverOff {
+        fn drop(&mut self) { crate::fixture::modal_owns_popover(false); }
+    }
+    crate::fixture::modal_owns_popover(true);
+    let _off = PopoverOff;
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let opener = FocusKey { entry: home, elem: 0 };
+    let mut ms = 16;
+    let mut step = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, keys: Vec<_>| {
+        ms += 16;
+        let before = host::invalidations();
+        let r = d.frame(rig, tick(ms), keys, vec![], &mut NoTap);
+        d.draw(rig, true);
+        d.prune(&r.unmounted);
+        host::invalidations() - before
+    };
+    d.set_focus(Some(opener));
+    d.nav.next_style = Style::Compact;
+    d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+    step(&mut d, &mut rig, vec![]);
+    let id = d.nav.modals.top().expect("presented").entry.id;
+    modal_mut(&mut d, id).opener = Some((home, Some(opener)));
+    assert!(modal_of(&d, id).popover.as_ref().is_some_and(|p| p.is_open()), "premise: the menu's popover opened on Mount");
+    // the menu settles: nothing re-takes the snapshot while it stays
+    for _ in 0..40 { step(&mut d, &mut rig, vec![]); }
+    assert!(modal_of(&d, id).popover.as_ref().is_some_and(|p| p.appear_settled()), "premise: the panel has landed");
+
+    let back = step(&mut d, &mut rig, vec![key(Key::Back, tick(0))]);
+    assert_eq!(d.nav.modals.top().unwrap().phase, Phase::Closing);
+    assert!(modal_of(&d, id).popover.as_ref().is_some_and(|p| !p.is_open() && p.visible()), "premise: the popover is fading");
+    assert_eq!(back, 0, "the BACK that dismisses the menu threw the host snapshot away");
+}
+
 /// **The top page's opener lift is the dispatcher's, drawn in the ONE lift pass after the last
 /// surface, on BOTH plans** (`Dispatcher::draw_with`, review R1/R3). The element a menu was opened
-/// from (a header pill, a card) is lit above the dim AND the panel so a panel grows out from under
-/// it; it was drawn by the application's page closure instead, so its place against the surfaces
+/// from (a header pill, a card) is lit above the dim AND the panel (a card whole, a morphing menu's
+/// opener at the morph's `opener_alpha`); it was drawn by the application's page closure instead, so its place against the surfaces
 /// depended on the plan: after them on `Owned` (`draw(.., true)`), BEFORE them on
 /// `LegacyThenSurfaces` (the closure ran, then `draw(.., false)` drew the panel on top of it). Red
 /// while the dispatcher never called `Screen::redraw_focused`.
@@ -743,6 +1257,52 @@ fn the_page_openers_lift_is_drawn_after_the_surfaces_on_both_plans() {
         let (_, before) = page(&d);
         d.draw(&mut rig, pages);
         assert_eq!(page(&d).1, before, "pages={pages}: focus moved off the opener: the page draws it, the lift stands down");
+    }
+}
+
+/// **A sheet a surface raises in front of its own opener is drawn ABOVE the lift** (the item menu's
+/// delete alert over a grid card). The lift paints the card above the dim and every panel, so an alert
+/// drawn in the surface's own pass lay under the card and the card covered its text. A surface that
+/// answers `Screen::draws_over_opener` is drawn again after the lift pass, on both plans, with the
+/// card still lifted (whole) under it; one that does not answer is never asked.
+#[test]
+fn a_surfaces_sheet_over_its_opener_is_drawn_after_the_lift() {
+    use crate::fixture::{FixtureModal, FixtureScreen};
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let opener = FocusKey { entry: home, elem: 0 };
+    let mut ms = 16;
+    let mut step = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, keys: Vec<_>| {
+        ms += 16;
+        let r = d.frame(rig, tick(ms), keys, vec![], &mut NoTap);
+        d.draw(rig, true);
+        d.prune(&r.unmounted);
+    };
+    let lift_at = |d: &Dispatcher<FixtureHost>| d.nav.entry(home).unwrap().inst.as_ref().unwrap().screen.as_any().unwrap()
+        .downcast_ref::<FixtureScreen>().unwrap().redrawn_at.get();
+    let modal = |d: &Dispatcher<FixtureHost>| d.nav.modals.top().unwrap().entry.inst.as_ref().unwrap().screen.as_any().unwrap()
+        .downcast_ref::<FixtureModal>().map(|m| (m.draw_at, m.over_at)).unwrap();
+    d.set_focus(Some(opener));
+    d.nav.next_style = Style::Compact;
+    d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+    step(&mut d, &mut rig, vec![]);
+    let id = d.nav.modals.top().expect("presented").entry.id;
+    modal_mut(&mut d, id).opener = Some((home, Some(opener)));
+    for _ in 0..200 {
+        step(&mut d, &mut rig, vec![]);
+        if d.nav.modals.top().is_some_and(|s| s.phase == Phase::Open) { break; }
+    }
+    assert_eq!(d.nav.modals.top().unwrap().phase, Phase::Open, "the menu is up");
+    assert_eq!(modal(&d).1, 0, "a surface that draws nothing over its opener is never asked to");
+
+    modal_mut(&mut d, id).over_opener = true;
+    for pages in [true, false] {
+        d.draw(&mut rig, pages);
+        let ((panel, over), lift) = (modal(&d), lift_at(&d));
+        assert_eq!(d.lifted_opener(), Some((home, Some(opener))), "pages={pages}: the card stays lifted under the sheet");
+        assert!(panel < lift, "pages={pages}: the surface's own pass is under the lift (panel {panel}, lift {lift})");
+        assert!(over > lift, "pages={pages}: the sheet is drawn AFTER the lift, over the card (sheet {over}, lift {lift})");
     }
 }
 
@@ -813,6 +1373,36 @@ fn a_request_freezes_inactive_group_cursors_before_focus_moves_during_the_fade()
     assert_eq!(d.nav.top_page().unwrap().id, home);
     assert!(d.return_state().remembered.contains(&(GroupId(71), 2)));
     assert!(!d.return_state().remembered.contains(&(GroupId(71), 4)));
+}
+
+#[test]
+fn an_addressed_covered_entry_seat_is_retained_without_stealing_the_modal_focus() {
+    use crate::screen::{Enter, FocusTarget, ScreenEvent};
+    use plx_machine::machine::{Delivery, Fx};
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let instance = d.nav.instance_of(home).unwrap();
+    let modal = open_modal(&mut d, &mut rig, Style::Sheet, 16);
+    let modal_focus = d.focus();
+    let requested = FocusKey { entry: home, elem: 1 };
+    let page = MachineId::Instance(instance);
+    d.emit(page, Fx::Deliver(page, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
+        focus: FocusTarget::Elem(requested),
+    }))));
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(modal)));
+    assert_eq!(d.focus(), modal_focus, "a covered page must not steal the active ring");
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(requested),
+        "an explicit addressed seat must survive until the returning owner uncovers");
+    d.emit(page, Fx::Deliver(page, Delivery::Screen(ScreenEvent::Enter(Enter::Fresh {
+        focus: FocusTarget::Elem(FocusKey { entry: modal, elem: 0 }),
+    }))));
+    d.frame(&mut rig, tick(40), vec![], vec![], &mut NoTap);
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(requested), "a key for another entry cannot replace the seat");
+    d.request(MachineId::Nav, NavOp::Dismiss(modal));
+    d.frame(&mut rig, tick(48), vec![], vec![], &mut NoTap);
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(home)));
+    assert_eq!(d.focus(), Some(requested), "normal restore validates and applies the retained target");
 }
 
 #[test]
@@ -1299,43 +1889,90 @@ fn a_surface_spring_and_a_page_spring_are_told_apart_by_the_idle_gate() {
     d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
 
     // the page alone: its spring is the HOST's motion
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     ms += 16;
     d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
-    assert!(plx_machine::idle::present_moving(), "the animated page steps a spring");
-    assert!(plx_machine::idle::page_moving(), "…and it is the page's own");
+    assert!(plx_machine::motion::report::present_moving(), "the animated page steps a spring");
+    assert!(plx_machine::motion::report::page_moving(), "…and it is the page's own");
 
     // a Compact surface leaves its host LIVE (`surface_policy`), so this frame steps BOTH bodies
     let _menu = open_modal(&mut d, &mut rig, Style::Compact, ms + 16);
     ms += 32;
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
-    assert!(plx_machine::idle::present_moving(), "both bodies are still in flight");
+    assert!(plx_machine::motion::report::present_moving(), "both bodies are still in flight");
     assert!(
-        plx_machine::idle::page_moving(),
+        plx_machine::motion::report::page_moving(),
         "the page under a Compact panel is still the page: its spring is host motion"
     );
 
     // …and once the page has settled, the surface's own spring is NOT host motion. `open_modal`
     // mounted a fresh surface, so its pop window is still open here.
     for _ in 0..60 {
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         ms += 16;
         d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
     }
-    assert!(!plx_machine::idle::page_moving(), "everything settled");
+    assert!(!plx_machine::motion::report::page_moving(), "everything settled");
     let surface = d.nav.modals.top().expect("the panel is up").entry.id;
     d.nav.modals.surface_mut(surface).unwrap().entry.inst.as_mut().unwrap()
         .screen.as_any_mut().and_then(|s| s.downcast_mut::<crate::fixture::FixtureModal>())
         .expect("the fixture surface").pop = 0.0;
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     ms += 16;
     d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
-    assert!(plx_machine::idle::present_moving(), "the surface's own spring is in flight");
+    assert!(plx_machine::motion::report::present_moving(), "the surface's own spring is in flight");
     assert!(
-        !plx_machine::idle::page_moving(),
+        !plx_machine::motion::report::page_moving(),
         "…and none of it is attributed to the page underneath"
     );
+}
+
+/// **A press on a surface's control is the surface's motion, never the page's.** The press spring
+/// is stepped by the dispatcher for whoever owns the dip; when that is a surface (the delete alert's
+/// Cancel), its spring-back runs on under the closing surface, and read as page motion it made
+/// `popover::host_refresh` draw the frozen host live on every frame of the close. Red before the
+/// dispatcher scoped the press to its owner: the surface's press read as the page moving. A press on
+/// the page is still the page's.
+#[test]
+fn a_press_on_a_surface_is_not_page_motion() {
+    use plx_machine::machine::{PressArm, PressFrom};
+    let _serial = plx_base::testlock::serial();
+    let (mut d, mut rig, ai) = booted();
+    let mut ms = 16;
+    let surface = open_modal(&mut d, &mut rig, Style::Compact, ms);
+    let sid = d.nav.modals.top().expect("the panel is up").entry.inst.as_ref().expect("mounted").id;
+    for _ in 0..60 {
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
+        ms += 16;
+        d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    }
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
+    ms += 16;
+    d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    assert!(!plx_machine::motion::report::present_moving(), "premise: everything settled");
+
+    let on_surface = FocusKey { entry: surface, elem: 1 };
+    d.input.arm(PressArm { key: on_surface, from: PressFrom::Key, holdable: false }, MachineId::Instance(sid), ms);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
+    ms += 16;
+    d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    assert!(plx_machine::motion::report::present_moving(), "the press dips");
+    assert!(!plx_machine::motion::report::page_moving(), "…on the surface, not the page under it");
+    d.input.cancel_press();
+    for _ in 0..30 {
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
+        ms += 16;
+        d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+        assert!(!plx_machine::motion::report::page_moving(), "the spring-back is the surface's too");
+    }
+
+    let on_page = FocusKey { entry: d.nav.top_page().expect("the page").id, elem: 100 };
+    d.input.arm(PressArm { key: on_page, from: PressFrom::Key, holdable: false }, MachineId::Instance(ai), ms);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
+    ms += 16;
+    d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    assert!(plx_machine::motion::report::page_moving(), "a press on the page is the page's motion");
 }
 
 /// A tap that grades the logical-state hash (the recorder's, the fixture's) asks for it by calling
@@ -1478,6 +2115,41 @@ fn a_held_surface_warms_its_text_instead_of_rasterising_it() {
     plx_gfx::text::reset_prewarm_for_test();
 }
 
+/// **A VISIBLE surface can hold content back and have its text warmed by the shared pass.** A
+/// Settings push commits at once, so the page it brings in was first rasterised in the push's
+/// first drawn frame (`textx33:18.2` on the television). While a surface answers
+/// `Screen::warms_text` the dispatcher walks `draw_warm` through the recorder, after the surface's
+/// own draw, and drains the queue under the page's prewarm budget in the same frame — and a
+/// surface that holds nothing back is not walked at all.
+#[test]
+fn a_visible_surface_has_the_content_it_holds_back_warmed_by_the_shared_pass() {
+    let _g = plx_base::testlock::serial();
+    let (mut d, mut rig, _) = booted();
+    open_modal(&mut d, &mut rig, Style::Compact, 16);
+    for i in 0..30u32 {
+        d.frame(&mut rig, tick(32 + i * 16), vec![], vec![], &mut NoTap);
+    }
+    assert!(!d.nav.modals.top().unwrap().motion.held(), "premise: the surface is up and visible");
+    let walks = |d: &Dispatcher<FixtureHost>| {
+        d.nav.modals.top().unwrap().entry.inst.as_ref().unwrap().screen.as_any().unwrap()
+            .downcast_ref::<crate::fixture::FixtureModal>().unwrap().warm_walks.clone()
+    };
+    plx_gfx::text::reset_prewarm_for_test();
+    d.frame(&mut rig, tick(700), vec![], vec![], &mut NoTap);
+    assert!(walks(&d).is_empty(), "a surface that holds nothing back is not walked");
+
+    crate::fixture::modal_warms_text(true);
+    d.frame(&mut rig, tick(716), vec![], vec![], &mut NoTap);
+    crate::fixture::modal_warms_text(false);
+    assert_eq!(walks(&d), vec![true], "walked once, through a recording painter");
+    assert!(
+        plx_gfx::text::prewarm_resident_for_test(b"held back text", 24, 0),
+        "…and drained in the same frame, before anything draws it"
+    );
+    assert!(!plx_gfx::text::prewarm_pending());
+    plx_gfx::text::reset_prewarm_for_test();
+}
+
 /// **A held surface's clock does not run, and its opener face is still drawn live.** A surface is
 /// HELD (`PopoverMotion::held`) for its capture frame and while its text warms — up to
 /// `SURFACE_TEXT_HOLD_MAX_MS`, six frames — at appear 0, walked through the text recorder. Two
@@ -1523,13 +2195,103 @@ fn a_held_surface_ticks_with_no_time_and_draws_its_held_face_live() {
     plx_gfx::text::reset_prewarm_for_test();
 }
 
+#[test]
+fn one_dispatchers_lift_never_suppresses_another_dispatchers_press_damage() {
+    use plx_machine::machine::{PressArm, PressFrom};
+    use crate::fixture::{FixtureView, FixtureViews, FixtureMeasure};
+    let _serial = plx_base::testlock::serial();
+    // The recorded job339 assertion below is deliberately unchanged.
+    let (mut a, _, ai) = booted();
+    let (mut b, _, bi) = booted();
+    let ak = FocusKey { entry: a.nav.top_page().unwrap().id, elem: 100 };
+    let bk = FocusKey { entry: b.nav.top_page().unwrap().id, elem: 200 };
+    a.input.arm(PressArm { key: ak, from: PressFrom::Key, holdable: true }, MachineId::Instance(ai), 0);
+    b.input.arm(PressArm { key: bk, from: PressFrom::Key, holdable: true }, MachineId::Instance(bi), 0);
+    a.input.tick(600, 0.016);
+    b.input.tick(600, 0.016);
+    a.input.cancel_press();
+    b.input.cancel_press();
+    let parts = a.parts(tick(600));
+    let view = FixtureView::default();
+    let cx = parts.cx::<FixtureHost>(FixtureViews { store: &view }, &FixtureMeasure);
+    let mut frame = crate::screen::DrawFrame::new(&cx, crate::Painter::root());
+    frame.lifted = Some(ak);
+    frame.lift_owner = Some(ai);
+    assert!(frame.leaves_out(ak.entry, ak.elem), "A's actual page draw omits its lifted card");
+    let b_events = b.input.tick(616, 0.016);
+    assert!(b_events.iter().any(|e| matches!(e, crate::input::PressEvent::PageDamage)),
+        "A's draw cannot suppress B's long-hold release page damage");
+    a.input.accept_lift(frame.lift_receipt().expect("A's local typed draw receipt"));
+    a.input.validate_lift(Some((ak, ai)));
+    assert!(!a.input.tick(616, 0.016).iter().any(|e| matches!(e, crate::input::PressEvent::PageDamage)),
+        "the matching A receipt suppresses only A's page damage");
+}
+
+#[test]
+fn two_dispatchers_keep_hold_lessons_and_retired_senders_independent_on_one_thread() {
+    use plx_machine::machine::{Fx, HoldHintEvent, HoldHintRead};
+    let (mut a, mut ar, ai) = booted();
+    let (mut b, mut br, bi) = booted();
+    a.emit(MachineId::Instance(ai), Fx::HoldHint(HoldHintEvent::Learned));
+    a.frame(&mut ar, tick(16), vec![], vec![], &mut NoTap);
+    b.frame(&mut br, tick(16), vec![], vec![], &mut NoTap);
+    assert_eq!(a.input.hold_hint, HoldHintRead { learned: true, card: true, pill: true, ..Default::default() });
+    assert_eq!(b.input.hold_hint, HoldHintRead::default(), "A's menu never teaches B");
+    b.emit(MachineId::Instance(bi), Fx::HoldHint(HoldHintEvent::ReadPill));
+    b.frame(&mut br, tick(32), vec![], vec![], &mut NoTap);
+    a.frame(&mut ar, tick(32), vec![], vec![], &mut NoTap);
+    assert_eq!(b.input.hold_hint, HoldHintRead { pill: true, ..Default::default() });
+    assert!(a.parts(tick(32)).hold_hint.learned);
+    assert!(!b.parts(tick(32)).hold_hint.learned);
+    a.request(MachineId::Nav, NavOp::Root(FixtureArg::Page(31)));
+    for ms in (48..=800).step_by(16) {
+        let report = a.frame(&mut ar, tick(ms), vec![], vec![], &mut NoTap);
+        a.prune(&report.unmounted);
+    }
+    assert!(a.nav.entry_of_instance(ai).is_none(), "the source lifetime is retired");
+    a.input.hold_hint = HoldHintRead { context: 2, ..Default::default() };
+    a.emit(MachineId::Instance(ai), Fx::HoldHint(HoldHintEvent::Learned));
+    a.frame(&mut ar, tick(816), vec![], vec![], &mut NoTap);
+    assert_eq!(a.input.hold_hint, HoldHintRead { context: 2, ..Default::default() },
+        "a late lesson cannot cross the retired sender lifetime");
+    assert!(b.input.hold_hint.pill && !b.input.hold_hint.card);
+}
+
+#[test]
+fn two_dispatchers_keep_their_modal_presentation_on_the_same_thread() {
+    let (mut a, mut ar, _) = booted();
+    let (mut b, mut br, _) = booted();
+    let id = open_modal(&mut a, &mut ar, Style::Compact, 16);
+    a.frame(&mut ar, tick(32), vec![], vec![], &mut NoTap);
+    let a_before = a.modal_presentation();
+    assert!(a_before.read.page_veiled() && a_before.read.host_cached && a_before.read.input_covered);
+    b.frame(&mut br, tick(32), vec![], vec![], &mut NoTap);
+    let b_rest = b.modal_presentation();
+    assert_eq!(b_rest.read, Default::default());
+    assert_eq!(a.modal_presentation().read, a_before.read,
+        "stepping B must not replace A's modal presentation");
+    assert!(!a_before.cache_key().same_snapshot(&b_rest.cache_key()), "identical entry counters are not runtime identity");
+    for n in 3..40 { a.frame(&mut ar, tick(n * 16), vec![], vec![], &mut NoTap); }
+    a.request(MachineId::Nav, NavOp::Dismiss(id));
+    a.frame(&mut ar, tick(640), vec![], vec![], &mut NoTap);
+    let closing = a.modal_presentation();
+    assert!(closing.read.host_cached && closing.read.closing_only && !closing.read.input_covered);
+    assert!(a_before.read.input_covered, "a captured render input cannot be edited by a later frame");
+    b.frame(&mut br, tick(640), vec![], vec![], &mut NoTap);
+    assert_eq!(a.modal_presentation().read, closing.read);
+    a.nav.modals.hide(id);
+    a.frame(&mut ar, tick(656), vec![], vec![], &mut NoTap);
+    assert_eq!(a.modal_presentation().read, Default::default(), "instant cancellation releases its own policy");
+    assert_eq!(b.modal_presentation().read, b_rest.read);
+}
+
 /// **The page knows when a menu veils it, before it ticks.** The dispatcher states the veil right
 /// after it steps the surfaces: full while a surface opens or stands open, the surface's own
 /// appear while it fades out, nothing once it has gone. A landing reads it on the page's tick in
 /// the same frame (`cards::landing`), so a Remove chosen in a menu moves the grid only after it.
 #[test]
 fn the_veil_follows_a_surface_through_its_fade_and_clears_when_it_goes() {
-    use crate::containers::modal::{page_veiled, VEIL, CLOSING_GONE};
+    use crate::containers::modal::CLOSING_GONE;
     let (mut d, mut rig, _) = booted();
     let id = open_modal(&mut d, &mut rig, Style::Compact, 16);
     let mut ms = 16;
@@ -1537,7 +2299,7 @@ fn the_veil_follows_a_surface_through_its_fade_and_clears_when_it_goes() {
         ms += 16;
         let r = d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
         d.prune(&r.unmounted);
-        assert!(page_veiled() && VEIL.with(|v| v.get()) == 1.0, "an opening or open surface veils the page");
+        assert!(d.modal_presentation().read.page_veiled() && d.modal_presentation().read.veil == 1.0, "an opening or open surface veils the page");
     }
     d.request(MachineId::Nav, NavOp::Dismiss(id));
     let mut frames = 0;
@@ -1545,19 +2307,19 @@ fn the_veil_follows_a_surface_through_its_fade_and_clears_when_it_goes() {
         ms += 16;
         frames += 1;
         let r = d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
-        let veil = VEIL.with(|v| v.get());
+        let veil = d.modal_presentation().read.veil;
         if let Some(s) = d.nav.modals.top().filter(|s| s.phase == Phase::Closing) {
             assert_eq!(veil, s.motion.appear.clamp(0.0, 1.0), "a fading surface veils by its appear");
-            assert_eq!(page_veiled(), veil >= CLOSING_GONE);
+            assert_eq!(d.modal_presentation().read.page_veiled(), veil >= CLOSING_GONE);
         }
         d.prune(&r.unmounted);
     }
     // a menu holds the page until it is gone: the veil clears when the menu is pruned (its
     // `CLOSING_GONE` frame), not in a tail the menu is still drawn through
-    assert!(frames < 200 && !page_veiled(), "the veil is clear by the time the surface is gone");
+    assert!(frames < 200 && !d.modal_presentation().read.page_veiled(), "the veil is clear by the time the surface is gone");
     ms += 16;
     d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
-    assert!(!page_veiled() && VEIL.with(|v| v.get()) == 0.0, "no surface, no veil");
+    assert!(!d.modal_presentation().read.page_veiled() && d.modal_presentation().read.veil == 0.0, "no surface, no veil");
 }
 
 /// **Asking for the page that is already on its way is not a second navigation.** The dip-out
@@ -1852,7 +2614,8 @@ fn select_tab_covers_the_root_rather_than_replacing_it_and_back_returns_to_it() 
 /// report #17): a `SelectTab` cover-and-mint always originates FROM the visible strip, so its
 /// first `FocusMoved` must read as a deliberate move (`By::Dir`, the same as a directional press
 /// — the thing that already makes `library::LibraryScreen`'s tile grow from rest instead of
-/// snapping, `pop_from_rest`, gated on `By::Dir | By::Pointer`), not as `By::Restore` ("this page
+/// snapping, the `Seen::of` gate of `plx_ui::cards`, which reads `By::Dir`, `By::Pointer` and
+/// `By::Script` as deliberate), not as `By::Restore` ("this page
 /// is back where it was", which was never true the first time a tab is visited this session and
 /// silently disabled every screen's own arrival animation for this one path). Before the fix,
 /// `FocusTarget::FirstInGroup`'s `By::Restore` made a fresh Home → Page(9) mint SNAP its first
@@ -1930,15 +2693,112 @@ impl super::transition::PageSnapshot for CountingSnapshot {
     fn release(&mut self) { self.valid = false; }
 }
 
+fn draw_and_swap(d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, ms: u32) {
+    d.present.take(ms);
+    d.draw(rig, true);
+    d.present.acknowledge(ms);
+}
+
 fn frozen_fixture() -> (Dispatcher<FixtureHost>, FixtureRig) {
     // Product opens this ledger once per loop before dispatch. Keep the isolated fixture from
     // inheriting another serialized spring test's last `page_moving` bit.
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     let (mut d, rig, _) = booted();
     d.page_snapshot = Box::<CountingSnapshot>::default();
     d.nav.tabs.stack.transition = Box::new(PageDip::new());
     (d, rig)
 }
+#[test]
+fn page_image_read_is_resampled_from_the_current_owned_body_and_visible_plan() {
+    use super::transition::PagePaint;
+    let _guard = plx_base::testlock::serial();
+    let (mut a, mut ar) = frozen_fixture();
+    let (mut b, mut br) = frozen_fixture();
+    a.nav.tabs.stack.transition.request(true);
+    a.draw(&mut ar, true);
+    let held = a.page_image_read();
+    assert!(held.is_held(), "successful capture holds the next tick");
+    b.draw(&mut br, true);
+    assert_eq!(a.page_image_read(), held, "B's live draw cannot change A's policy");
+    assert_eq!(b.page_image_read(), Default::default(), "B has no image identity");
+    a.page_snapshot.release();
+    assert_eq!(a.page_image_read(), held, "GPU eviction is not logical policy publication");
+    // The actual next visible plan, not eviction, re-establishes the captured page.
+    a.draw(&mut ar, true);
+    assert_eq!(a.page_image_read(), held);
+    let entry = a.nav.top_page().unwrap().id;
+    let replacement = a.nav.ids.instance();
+    a.nav.entry_mut(entry).unwrap().inst.as_mut().unwrap().id = replacement;
+    assert_eq!(a.page_image_read(), Default::default(), "same entry, new instance rejects old capture BEFORE a step");
+    assert_eq!(held.for_owner(entry, replacement), Default::default());
+    a.draw(&mut ar, true);
+    assert!(a.page_image_read().for_owner(entry, replacement).is_held(), "new body is recaptured, never shown stale");
+    a.reset_for_profile();
+    assert_eq!(a.page_image_read(), Default::default(), "reset has no stale owner identity");
+
+    let (mut d, _) = frozen_fixture();
+    d.nav.tabs.stack.transition.request(true);
+    assert_eq!(d.plan_page_image_for_test(0, false, false), Some(PagePaint::Capture));
+    assert!(d.parts(tick(0)).page_image.is_held());
+    d.nav.tabs.stack.transition = Box::new(PageDip::new());
+    assert_eq!(d.plan_page_image_for_test(16, true, false), Some(PagePaint::Held(1.0)));
+    assert!(d.parts(tick(16)).page_image.is_held(), "post-dip nonquiescent hold");
+    assert_eq!(d.plan_page_image_for_test(32, true, true), Some(PagePaint::ReplacementCapture));
+    assert!(d.parts(tick(32)).page_image.is_held(), "replacement capture still holds its following tick");
+    assert_eq!(d.plan_page_image_for_test(48, true, true), Some(PagePaint::Live));
+    assert_eq!(d.parts(tick(48)).page_image, Default::default(), "live release clears the identity");
+}
+
+#[test]
+fn page_image_projects_the_owned_transition_across_its_commit_before_the_next_draw() {
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig) = frozen_fixture();
+    let outgoing = d.nav.top_page().unwrap().id;
+    d.nav.tabs.stack.transition.request(true);
+    d.draw(&mut rig, true);
+    assert!(d.page_image_read().is_held());
+    d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(7)));
+    for n in 0..40 {
+        d.frame_with(&mut rig, tick(32 + n * 16), vec![], vec![], &mut NoTap, false);
+        if d.nav.top_page().unwrap().id != outgoing { break; }
+    }
+    let incoming = d.nav.top_page().unwrap();
+    assert_ne!(incoming.id, outgoing, "the floor committed a different page");
+    assert!(d.nav.tabs.stack.transition.in_flight(), "the new page is still under the owned dip");
+    assert!(d.page_image_read().for_owner(incoming.id, incoming.inst.as_ref().unwrap().id).is_held(),
+        "the committed page's Enter and first Tick must stay hidden before its capture draw");
+}
+
+#[test]
+fn page_image_policy_ignores_source_discovery_recording_and_surface_only_walks() {
+    let _guard = plx_base::testlock::serial();
+    let (mut d, mut rig) = frozen_fixture();
+    d.nav.tabs.stack.transition.request(true);
+    {
+        use crate::frame::backdrop::{self, Sources};
+        let _source = backdrop::discover(std::rc::Rc::new(std::cell::RefCell::new(Sources::default())));
+        d.draw(&mut rig, true);
+    }
+    assert_eq!(d.page_image_read(), Default::default(), "discovery cannot capture policy");
+    plx_gfx::gfx::without_frame_clear(|| crate::record_walk(|| { d.draw(&mut rig, true); }));
+    assert_eq!(d.page_image_read(), Default::default(), "recording cannot capture policy");
+    d.draw(&mut rig, false);
+    assert_eq!(d.page_image_read(), Default::default(), "surfaces cannot capture policy");
+    d.draw(&mut rig, true);
+    let held = d.page_image_read();
+    assert!(held.is_held());
+    {
+        use crate::frame::backdrop::{self, Sources};
+        let _source = backdrop::discover(std::rc::Rc::new(std::cell::RefCell::new(Sources::default())));
+        d.draw(&mut rig, true);
+    }
+    assert_eq!(d.page_image_read(), held, "discovery cannot release policy");
+    plx_gfx::gfx::without_frame_clear(|| crate::record_walk(|| { d.draw(&mut rig, true); }));
+    assert_eq!(d.page_image_read(), held, "recording cannot release policy");
+    d.draw(&mut rig, false);
+    assert_eq!(d.page_image_read(), held, "surface-only walk preserves page plan");
+}
+
 fn page_draw_order(d: &Dispatcher<FixtureHost>) -> usize {
     d.top_screen().unwrap().as_any().unwrap()
         .downcast_ref::<crate::fixture::FixtureScreen>().unwrap().draw_at
@@ -1972,7 +2832,7 @@ fn a_fully_tucked_chrome_band_is_not_drawn_at_all() {
     use crate::frame::backdrop::{self, Z};
     use crate::frame::glass::GlassPlan;
     let _guard = plx_base::testlock::serial();
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     let (mut d, mut rig, _) = booted();
     rig.chrome_glass = true;
     let frame = |d: &mut Dispatcher<FixtureHost>, rig: &mut FixtureRig, tuck: f32| -> (usize, Vec<Z>) {
@@ -2007,7 +2867,7 @@ fn a_skipped_chrome_frame_leaves_the_bar_material_flat() {
     use crate::frame::backdrop::{self, Z};
     use crate::frame::glass::GlassPlan;
     let _guard = plx_base::testlock::serial();
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     let (mut d, mut rig, _) = booted();
     let mut glass = GlassPlan::new();
     glass.set_tab_face_for_test(plx_gfx::gfx::GlassFace::NONE);
@@ -2054,7 +2914,7 @@ fn frozen_dispatch_resumes_live_after_settle() {
     d.draw(&mut rig, true);
     assert_eq!(page_draw_order(&d), held, "premise: page is held before settle");
     d.nav.tabs.stack.transition.cancel();
-    for i in 1..=20 { d.frame(&mut rig, tick(i * 16), vec![], vec![], &mut NoTap); }
+    for i in 1..=20 { crate::fixture::frame_and_swap(&mut d, &mut rig, tick(i * 16), vec![], vec![], &mut NoTap); }
     assert!(!d.nav.tabs.stack.transition.in_flight());
     d.draw(&mut rig, true);
     assert!(page_draw_order(&d) > held, "settled page is live again");
@@ -2068,16 +2928,16 @@ fn frozen_dispatch_holds_past_the_dip_while_page_motion_and_resource_work_remain
     d.page_snapshot = Box::new(CountingSnapshot { valid: false, begins: begins.clone(), ..Default::default() });
     d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(QUIESCENCE_PAGE)));
     d.frame_with(&mut rig, tick(0), vec![], vec![], &mut NoTap, false);
-    d.draw(&mut rig, true); // outgoing capture
+    draw_and_swap(&mut d, &mut rig, 0); // outgoing capture
 
     let mut floor_capture_draw = None;
     for i in 1..=29u32 {
         let ms = i * 16;
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         // Motion ends at 400 ms; a late first-frame resource keeps the hold through 464 ms.
         d.budget.note_queued((400..480).contains(&ms));
         d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
-        d.draw(&mut rig, true);
+        draw_and_swap(&mut d, &mut rig, ms);
         if d.top_arg() == Some(&FixtureArg::Page(QUIESCENCE_PAGE)) {
             let now = page_draw_order(&d);
             let floor = *floor_capture_draw.get_or_insert(now);
@@ -2089,17 +2949,17 @@ fn frozen_dispatch_holds_past_the_dip_while_page_motion_and_resource_work_remain
     assert!(!d.nav.tabs.stack.transition.in_flight(), "the 140 ms dip itself has ended");
     let held = floor_capture_draw.expect("destination captured at the floor");
 
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     d.budget.note_queued(false);
     d.frame_with(&mut rig, tick(480), vec![], vec![], &mut NoTap, false);
-    d.draw(&mut rig, true); // the one off-screen settled replacement capture
+    draw_and_swap(&mut d, &mut rig, 480); // the one off-screen settled replacement capture
     assert!(page_draw_order(&d) > held);
     assert_eq!(begins.get(), 3, "outgoing, incoming floor, and exactly one settled replacement");
 
     let replacement = page_draw_order(&d);
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     d.frame_with(&mut rig, tick(496), vec![], vec![], &mut NoTap, false);
-    d.draw(&mut rig, true);
+    draw_and_swap(&mut d, &mut rig, 496);
     assert!(page_draw_order(&d) > replacement, "live begins only after the matching image frame");
     assert_eq!(begins.get(), 3, "the handoff never captures a second replacement");
 }
@@ -2118,14 +2978,14 @@ fn a_held_page_has_its_text_resident_before_its_replacement_capture() {
     d.page_snapshot = Box::new(CountingSnapshot { valid: false, begins: begins.clone(), drawn_at: image_drawn.clone(), ..Default::default() });
     d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(7)));
     d.frame_with(&mut rig, tick(0), vec![], vec![], &mut NoTap, false);
-    d.draw(&mut rig, true); // outgoing capture
+    draw_and_swap(&mut d, &mut rig, 0); // outgoing capture
     let mut ms = 0;
     while d.top_arg() != Some(&FixtureArg::Page(7)) {
         ms += 16;
         assert!(ms < 400, "the push reaches its floor");
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
-        d.draw(&mut rig, true);
+        draw_and_swap(&mut d, &mut rig, ms);
     }
     // The page's text "lands" now: forget what the dip-out warmed.
     plx_gfx::text::reset_prewarm_for_test();
@@ -2139,9 +2999,9 @@ fn a_held_page_has_its_text_resident_before_its_replacement_capture() {
     let (floor_draw, recorded) = screen(&d);
     let floor_begins = begins.get();
     ms += 16;
-    plx_machine::idle::frame_begin(1.0 / 60.0);
+    plx_machine::motion::report::frame_begin(1.0 / 60.0);
     d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
-    d.draw(&mut rig, true);
+    draw_and_swap(&mut d, &mut rig, ms);
     assert_eq!(screen(&d).0, floor_draw, "premise: an image stands in for the page");
     assert!(screen(&d).1 > recorded, "the held page is walked through the text recorder");
     assert!(plx_gfx::text::prewarm_resident_for_test(b"pending page text", 24, 0));
@@ -2156,25 +3016,25 @@ fn a_held_page_has_its_text_resident_before_its_replacement_capture() {
     // them keeps the image. Without the gate the page settles and is captured inside this window.
     while d.nav.tabs.stack.transition.in_flight() {
         ms += 16;
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
-        d.draw(&mut rig, true);
+        draw_and_swap(&mut d, &mut rig, ms);
     }
     for _ in 0..10 {
         ms += 16;
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
         plx_gfx::text::queue_prewarm(c"late string".as_ptr(), 24, 0);
-        d.draw(&mut rig, true);
+        draw_and_swap(&mut d, &mut rig, ms);
         assert_eq!(begins.get(), floor_begins, "a pending prewarm defers the replacement capture");
     }
     let settled_at = ms;
     while begins.get() == floor_begins {
         ms += 16;
         assert!(ms < settled_at + 200, "the drained page is captured promptly");
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
-        d.draw(&mut rig, true);
+        draw_and_swap(&mut d, &mut rig, ms);
     }
     assert!(screen(&d).0 > floor_draw, "the replacement capture draws the page");
 }
@@ -2211,7 +3071,7 @@ fn every_dip_frame_gives_the_bar_glass_the_page_it_shows_at_its_alpha() {
     d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(7)));
     let mut dip_frames = 0;
     for i in 0..40u32 {
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         d.frame_with(&mut rig, tick(i * 16), vec![], vec![], &mut NoTap, false);
         let in_flight = d.nav.tabs.stack.transition.in_flight();
         let composite = d.backdrop_layers(1.0).into_iter()
@@ -2240,6 +3100,38 @@ fn every_dip_frame_gives_the_bar_glass_the_page_it_shows_at_its_alpha() {
     }
     assert!(dip_frames >= 8, "premise: the dip ran ({dip_frames} frames)");
     assert_eq!(d.top_arg(), Some(&FixtureArg::Page(7)));
+}
+
+/// **The replacement capture draws the page's own glass into the image it takes.** At quiescence
+/// the dispatcher captures the page live once more and shows that image for a frame before going
+/// live. Its layer published the image as BLOCKING, as for a held frame, so every glass on the page
+/// (the Library's scroll capsule) was refused inside the very capture that stands for it: the
+/// television showed the capsule's text over bare posters for that frame, a one-frame blink on
+/// every return to a scrolled grid. The capture frame's layer, like the floor's, must not block.
+#[test]
+fn the_replacement_capture_frame_does_not_block_the_page_it_captures() {
+    let _guard = plx_base::testlock::serial();
+    use crate::frame::backdrop::Z;
+    let (mut d, mut rig) = frozen_fixture();
+    let begins = std::rc::Rc::new(std::cell::Cell::new(0));
+    d.page_snapshot = Box::new(CountingSnapshot { begins: begins.clone(), ..Default::default() });
+    d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(7)));
+    let mut ms = 0;
+    let mut captures_after_dip = 0;
+    for _ in 0..120 {
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
+        d.frame_with(&mut rig, tick(ms), vec![], vec![], &mut NoTap, false);
+        let in_flight = d.nav.tabs.stack.transition.in_flight();
+        let blocks = d.backdrop_layers(1.0).into_iter().any(|layer| layer.z < Z::CHROME && layer.blocks);
+        let before = begins.get();
+        d.draw(&mut rig, true);
+        if !in_flight && begins.get() != before {
+            captures_after_dip += 1;
+            assert!(!blocks, "the replacement capture published a blocking image over the page it captures");
+        }
+        ms += 16;
+    }
+    assert!(captures_after_dip >= 1, "premise: a replacement capture ran");
 }
 
 #[test]
@@ -2294,6 +3186,16 @@ fn frozen_dispatch_capture_refusal_keeps_the_live_fallback() {
     d.draw(&mut rig, true);
     assert!(page_draw_order(&d) > before);
     assert!(!d.page_snapshot.valid());
+    assert_eq!(d.page_image_read(), Default::default(), "refused capture has no held owner");
+    // Refusal after a formerly successful capture must not retain its logical read either.
+    d.page_snapshot = Box::<CountingSnapshot>::default();
+    d.draw(&mut rig, true);
+    assert!(d.page_image_read().is_held());
+    d.page_snapshot = Box::new(Refused);
+    let before = page_draw_order(&d);
+    d.draw(&mut rig, true);
+    assert!(page_draw_order(&d) > before, "refused recapture really draws the page live");
+    assert_eq!(d.page_image_read(), Default::default(), "live fallback clears the old capture identity");
 }
 
 #[test]
@@ -2323,7 +3225,7 @@ fn a_held_page_image_keeps_the_placeholders_it_captured_counted() {
     let mut image_frames = 0;
     let mut live_frames = 0;
     for i in 0..40u32 {
-        plx_machine::idle::frame_begin(1.0 / 60.0);
+        plx_machine::motion::report::frame_begin(1.0 / 60.0);
         let ((), frame) = placeholder::capture(|| {
             d.frame_with(&mut rig, tick(i * 16), vec![], vec![], &mut NoTap, false);
             d.draw(&mut rig, true);
@@ -2417,4 +3319,156 @@ fn a_page_opened_over_a_closing_surface_returns_to_a_live_host() {
     let ev = events_of(&d, 0);
     let last = |name: &str| ev.rfind(&format!("\"{name}\""));
     assert!(last("uncover") > last("cover"), "the host ends uncovered: {ev}");
+}
+
+/// **`input_owner_after_dismissals`: who holds input once the dismissals already parked commit
+/// (#1424).** A surface that closes on a pick parks its own `Dismiss` and reports the pick to the
+/// page, whose command reaches the FIFO head before NAV COMMIT: `input_owner` still names the
+/// closing surface there, this names the page. Nothing parked, or only a `Dismiss` of another entry,
+/// changes nothing; after the commit the two agree.
+#[test]
+fn the_owner_after_dismissals_is_the_page_once_the_surfaces_dismiss_is_parked() {
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let menu = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(menu)), "premise: the surface holds input");
+    assert_eq!(d.input_owner_after_dismissals(), Some(InputOwner::Entry(menu)), "nothing parked: the same owner");
+
+    d.request(MachineId::Nav, NavOp::Dismiss(EntryId(menu.0 + 100)));
+    assert_eq!(d.input_owner_after_dismissals(), Some(InputOwner::Entry(menu)), "another entry's dismissal is not this surface's");
+
+    d.request(MachineId::Nav, NavOp::Dismiss(menu));
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(menu)), "parked, not committed: the container still says the surface");
+    assert_eq!(d.input_owner_after_dismissals(), Some(InputOwner::Entry(home)), "the page, once the dismissal commits");
+
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    assert_eq!(d.nav.modals.surface(menu).map(|s| s.phase), Some(Phase::Closing), "committed");
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(home)));
+    assert_eq!(d.input_owner_after_dismissals(), d.nav.input_owner(), "after the commit the two agree");
+}
+
+/// **A page op parked behind a menu's `Dismiss` keeps the host's return spot.** Go to Movie in the
+/// item hold menu parks the menu's `Dismiss`, then the app's `Push`, both captured on the menu's
+/// row. The row's key used to reach the host's `ret`, so its `Enter(Restored)` missed and the page
+/// ran to its top while the menu closed, and BACK came back to the top instead of the card.
+#[test]
+fn a_push_parked_behind_a_surfaces_dismiss_keeps_the_hosts_return_spot() {
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let card = FocusKey { entry: home, elem: 3 };
+    d.set_focus(Some(card));
+    let menu = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    let row = FocusKey { entry: menu, elem: 1 };
+    d.set_focus(Some(row));
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(card), "captured at the Present");
+    d.request(MachineId::Nav, NavOp::Dismiss(menu));
+    d.request(MachineId::Nav, NavOp::Push(FixtureArg::Page(20)));
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(card),
+        "the closing menu's row did not replace the host's return spot");
+}
+
+/// **A panel parked behind a menu's `Dismiss` keeps the host's return spot** (the hero's `…` menu's
+/// *Select Version* and *Audio & Subtitles* rows). The panel's `Present` is captured on the closing
+/// menu's row, like the page op above; stored on the page it made the panel's close (a pick, or BACK)
+/// restore focus onto the dead menu entry, and the page held none. The page keeps the spot it had when
+/// the MENU opened (the `…` it hangs off), and the panel's close restores it.
+#[test]
+fn a_panel_parked_behind_a_surfaces_dismiss_keeps_the_hosts_return_spot() {
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let opener = FocusKey { entry: home, elem: 1 };
+    d.set_focus(Some(opener));
+    let menu = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    d.set_focus(Some(FocusKey { entry: menu, elem: 5 }));
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(opener), "captured at the menu's Present");
+    d.request(MachineId::Nav, NavOp::Dismiss(menu));
+    d.nav.next_style = Style::Compact;
+    d.request(MachineId::Nav, NavOp::Present(FixtureArg::Modal));
+    d.frame(&mut rig, tick(32), vec![], vec![], &mut NoTap);
+    let panel = d.nav.modals.top().expect("the panel is up").entry.id;
+    assert_ne!(panel, menu, "premise: the panel is another surface than the menu");
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(opener),
+        "the closing menu's row did not replace the host's return spot");
+
+    d.request(MachineId::Nav, NavOp::Dismiss(panel));
+    for ms in (48..=400).step_by(16) {
+        d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(home)), "the page holds input again");
+    assert_eq!(d.focus(), Some(opener), "and focus is back on what the menu hung off, never none");
+}
+
+/// **A panel a page's own control opens returns to that control** (the hero's disc, the failure
+/// screen's *Audio & Subtitles* action): captured on the page, so it is the page's spot, and the
+/// panel's close restores it.
+#[test]
+fn a_panel_a_pages_control_opens_returns_to_that_control() {
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let opener = FocusKey { entry: home, elem: 1 };
+    d.set_focus(Some(opener));
+    let panel = open_modal(&mut d, &mut rig, Style::Compact, 16);
+    d.set_focus(Some(FocusKey { entry: panel, elem: 5 }));
+    assert_eq!(d.nav.entry(home).unwrap().ret.focus, Some(opener), "captured at the Present");
+    d.request(MachineId::Nav, NavOp::Dismiss(panel));
+    for ms in (32..=400).step_by(16) {
+        d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.focus(), Some(opener), "the control that opened the panel holds focus again");
+}
+
+/// **A `ret` lands where it was captured, whatever it carries** (`Navigation::captured_on`, the one rule both
+/// the page-op arm and the `Present` arm follow). The capturing owner travels with the parked op; the
+/// `ret`'s own focus is not a stand-in for it, so a `ret` with NO focus, captured on the page, cannot
+/// overwrite the return state of the surface that holds input when the op commits, while a `ret` captured
+/// on that surface still lands on it.
+#[test]
+fn a_ret_without_focus_lands_only_where_it_was_captured() {
+    use crate::screen::ReturnState;
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let surface = open_modal(&mut d, &mut rig, Style::Opaque { snapshot: true }, 16);
+    let spot = FocusKey { entry: surface, elem: 3 };
+    d.nav.entry_mut(surface).unwrap().ret.focus = Some(spot);
+    assert_eq!(d.nav.input_owner(), Some(InputOwner::Entry(surface)), "setup: the surface holds input at commit");
+
+    // captured on the page, no focus: the page-op arm may not land it on the surface
+    let _ = d.nav.request(NavOp::Push(FixtureArg::Page(20)), ReturnState { captured: Some(home), ..ReturnState::default() });
+    assert_eq!(d.nav.entry(surface).unwrap().ret.focus, Some(spot), "page-op arm: not captured on the surface");
+    // captured on the surface, no focus: it lands there (the state the surface was left in)
+    let _ = d.nav.request(NavOp::Push(FixtureArg::Page(21)), ReturnState { captured: Some(surface), ..ReturnState::default() });
+    assert_eq!(d.nav.entry(surface).unwrap().ret.focus, None, "page-op arm: captured on the surface, it lands there");
+    assert_eq!(d.nav.entry(surface).unwrap().ret.captured, None, "a stored ret carries no stale stamp");
+    let _ = d.nav.request(NavOp::Push(FixtureArg::Page(22)), ReturnState { captured: Some(home), ..ReturnState::default() });
+    assert_eq!(d.nav.entry(home).unwrap().ret.captured, None, "a ret stored on the page carries no stale stamp either");
+
+    // the `Present` arm follows the same rule
+    d.nav.entry_mut(surface).unwrap().ret.focus = Some(spot);
+    let _ = d.nav.request(NavOp::Present(FixtureArg::Modal), ReturnState { captured: Some(home), ..ReturnState::default() });
+    assert_eq!(d.nav.entry(surface).unwrap().ret.focus, Some(spot), "Present arm: not captured on the surface");
+}
+
+/// **The capturing entry travels with the `ret`** (`ReturnState::captured`, stamped by
+/// `Dispatcher::return_state`): a `ret` captured on the page, handed back through `request_with_return`
+/// after a surface took input, lands nowhere on that surface, and one with no capture (`default()`)
+/// lands nowhere at all. The owner at call time is not a stand-in, and neither is the `ret`'s focus.
+#[test]
+fn request_with_return_lands_a_ret_where_it_was_captured_not_where_the_owner_is_now() {
+    use crate::screen::ReturnState;
+    let (mut d, mut rig, _) = booted();
+    let home = d.nav.top_page().unwrap().id;
+    let page_ret = d.return_state();
+    assert_eq!(page_ret.captured, Some(home), "return_state stamps the owner that held input");
+    let surface = open_modal(&mut d, &mut rig, Style::Opaque { snapshot: true }, 16);
+    let spot = FocusKey { entry: surface, elem: 3 };
+    d.nav.entry_mut(surface).unwrap().ret.focus = Some(spot);
+
+    // captured on the page, no capture at all: neither may overwrite the surface's return state
+    d.request_with_return(MachineId::Nav, NavOp::Push(FixtureArg::Page(30)), page_ret);
+    d.request_with_return(MachineId::Nav, NavOp::Push(FixtureArg::Page(31)), ReturnState::default());
+    for ms in (32..=400).step_by(16) {
+        d.frame(&mut rig, tick(ms), vec![], vec![], &mut NoTap);
+    }
+    assert_eq!(d.nav.entry(surface).unwrap().ret.focus, Some(spot), "neither landed on the surface");
 }

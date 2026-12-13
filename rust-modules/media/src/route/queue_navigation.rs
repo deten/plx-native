@@ -1,15 +1,37 @@
 //! Queue transport policy and existing-queue window refresh for the episode controls.
-use super::{cur_rk, cur_sid, pq_id, pq_item_id, with_queue, PlaybackSession};
+use super::{cur_rk, cur_sid, pq_id, pq_item_id, pq_version, with_queue, PlaybackSession};
 use plx_plex::plex::{queue_index_of, QueueRow, ServerId};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// The longest the window re-read waits for the outgoing episode's `stopped` report to land
+/// (see [`QueueContinuation::refreshed`]): a stop on a slow server must not hold a start hostage.
+const STOP_WAIT: Duration = Duration::from_millis(1500);
+
+/// Queue coordinates for the target item while a queue-item switch (`skipTo`, Next/Prev, Up Next)
+/// resolves, before `apply_plan` installs the refreshed window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PendingQueueIdentity {
+    pub id: String,
+    pub item_id: String,
+    pub version: i64,
+    pub has_prev: bool,
+    pub has_next: bool,
+}
 
 /// An owned continuation of the server's existing queue, captured before request_play retires
 /// the outgoing state. Shared across resolve snapshots without copying a show's rows per frame.
 #[derive(Clone)]
 pub struct QueueContinuation {
     id: String,
+    version: i64,
     rows: Arc<Vec<QueueRow>>,
     selected: usize,
+    /// How many `state=stopped` reports had been announced when the continuation was captured,
+    /// which is after the outgoing episode's own (the handoff stops it before it requests the
+    /// next): the window re-read waits for these to land, so the rows it reads carry the position
+    /// that stop reported. `0` for a continuation built from rows alone.
+    stop: u64,
 }
 
 impl QueueContinuation {
@@ -26,9 +48,21 @@ impl QueueContinuation {
         Some(selected)
     }
 
-    fn from_queue(id: String, rows: Vec<QueueRow>, target: &QueueRow) -> Option<Self> {
+    pub(super) fn from_queue(id: String, rows: Vec<QueueRow>, target: &QueueRow) -> Option<Self> {
         let selected = Self::select(&id, &rows, target)?;
-        Some(Self { id, rows: Arc::new(rows), selected })
+        Some(Self { id, version: 0, rows: Arc::new(rows), selected, stop: 0 })
+    }
+
+    /// This continuation, its window re-read set to wait for the stops announced up to `stop`.
+    #[cfg(test)]
+    pub(super) fn awaiting(self, stop: u64) -> Self {
+        Self { stop, ..self }
+    }
+
+    /// The stop count the window re-read waits for.
+    #[cfg(test)]
+    pub(super) fn stop(&self) -> u64 {
+        self.stop
     }
 
     /// A queue the server has just made (Shuffle Show / Shuffle Season's shuffled queue), started
@@ -39,7 +73,10 @@ impl QueueContinuation {
             return None;
         }
         let target = rows.iter().find(|r| item_id != 0 && r.item_id == item_id)?.clone();
-        Self::from_queue(id.to_string(), rows, &target)
+        // Its window reads wait for the stops already announced, as a captured queue's do: a play
+        // stopped just before the shuffle may still be reporting a position into these rows.
+        let stop = super::decision::timeline_stops_announced();
+        Self::from_queue(id.to_string(), rows, &target).map(|queue| Self { stop, ..queue })
     }
 
     /// The row this continuation starts.
@@ -52,7 +89,13 @@ impl QueueContinuation {
         with_queue(ps, |rows| {
             let id = pq_id(ps);
             let selected = Self::select(&id, rows, target)?;
-            Some(Self { id, rows: Arc::new(rows.to_vec()), selected })
+            Some(Self {
+                id,
+                version: pq_version(ps),
+                rows: Arc::new(rows.to_vec()),
+                selected,
+                stop: super::decision::timeline_stops_announced(),
+            })
         })
     }
 
@@ -60,15 +103,33 @@ impl QueueContinuation {
         self.rows[self.selected].sid == sid && self.rows[self.selected].rk == rk
     }
 
-    fn with_window(&self, rows: Vec<QueueRow>) -> Self {
+    fn with_window(&self, version: i64, rows: Vec<QueueRow>) -> Self {
         Self::from_queue(self.id.clone(), rows, &self.rows[self.selected])
+            .map(|window| Self {
+                version: if version > 0 { version } else { self.version },
+                stop: self.stop,
+                ..window
+            })
             .unwrap_or_else(|| self.clone())
     }
 
+    /// This queue re-read around its selected item.
+    ///
+    /// **After the outgoing episode's `stopped` report has landed**: the rows carry each episode's
+    /// `viewOffset`, and a handoff (Previous, Next) re-reads them while that report is still on its
+    /// way, so a row read before it lands holds the position from before the viewer left. Stepping
+    /// back to the episode just left would then resume it from that stale point, and its next
+    /// report would write that over the real one. The wait is the shared stop fence
+    /// (`decision::TIMELINE_STOP_FENCE`), bounded by [`STOP_WAIT`].
     pub(super) fn refreshed(&self, client: &plx_plex::plex::Client) -> Self {
+        self.refreshed_within(client, STOP_WAIT)
+    }
+
+    pub(super) fn refreshed_within(&self, client: &plx_plex::plex::Client, bound: Duration) -> Self {
+        super::decision::wait_for_timeline_stop(self.stop, bound);
         client
-            .play_queue_window(&self.id, self.rows[self.selected].item_id)
-            .map(|rows| self.with_window(rows))
+            .play_queue_window_with_version(&self.id, self.rows[self.selected].item_id)
+            .map(|(version, rows)| self.with_window(version, rows))
             .unwrap_or_else(|| self.clone())
     }
 
@@ -76,6 +137,7 @@ impl QueueContinuation {
         super::decision::QueueInfo {
             id: self.id.clone(),
             item_id: self.rows[self.selected].item_id.to_string(),
+            version: self.version,
             up_next: self
                 .rows
                 .get(self.selected + 1)
@@ -84,17 +146,22 @@ impl QueueContinuation {
             machine_id: String::new(),
         }
     }
+
+    pub(super) fn pending_identity(&self) -> PendingQueueIdentity {
+        PendingQueueIdentity {
+            id: self.id.clone(),
+            item_id: self.rows[self.selected].item_id.to_string(),
+            version: self.version,
+            has_prev: self.selected > 0,
+            has_next: self.selected + 1 < self.rows.len(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QueueStep {
     Previous,
     Next,
-}
-
-/// At five seconds the Previous button becomes Restart. Before it, it asks for the prior item.
-pub fn previous_restarts(position_ns: i64) -> bool {
-    position_ns >= 5_000_000_000
 }
 
 /// The row now playing among `rows`, by the queue's identity rule (item id, rating key as the
@@ -126,6 +193,24 @@ pub fn queue_neighbors(ps: &PlaybackSession) -> (bool, bool) {
     })
 }
 
+/// Look up a queue row for Companion `skipTo` / `playMedia` queue navigation.
+/// When an explicit `item_id > 0` is given, only that exact `playQueueItemID` matches (never
+/// falling back to `rk` if that item lies outside the current window).
+pub fn queue_row_by_id_or_rk(ps: &PlaybackSession, item_id: i64, rk: &str) -> Option<QueueRow> {
+    with_queue(ps, |rows| {
+        if item_id > 0 {
+            rows.iter().find(|r| r.item_id == item_id).cloned()
+        } else if !rk.is_empty() {
+            let sid = cur_sid(ps);
+            rows.iter()
+                .find(|r| plx_plex::plex::same_item((r.sid, &r.rk), (sid, rk)))
+                .cloned()
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,14 +219,6 @@ mod tests {
     fn neighbor_of<'a>(rows: &'a [QueueRow], item_id: i64, sid: ServerId, rk: &str, step: QueueStep)
         -> Option<&'a QueueRow> {
         neighbor(rows, queue_index_of(rows, item_id, sid, rk)?, step)
-    }
-
-    #[test]
-    fn queue_navigation_previous_has_a_five_second_boundary() {
-        assert!(!previous_restarts(0));
-        assert!(!previous_restarts(4_999_999_999));
-        assert!(previous_restarts(5_000_000_000));
-        assert!(previous_restarts(90_000_000_000));
     }
 
     #[test]
@@ -195,13 +272,14 @@ mod tests {
             .collect();
         let handoff =
             QueueContinuation::from_queue("queue-7".into(), rows[..2].to_vec(), &rows[1]).unwrap();
-        let landed = handoff.with_window(rows.clone()).resolve();
+        let landed = handoff.with_window(9, rows.clone()).resolve();
         assert_eq!(landed.rows.len(), 3);
         assert_eq!(landed.item_id, "12");
+        assert_eq!(landed.version, 9);
         assert_eq!(landed.up_next.unwrap().rk, "13");
         // Empty/expired/wrong-item windows cannot discard the known predecessor or selection.
-        assert_eq!(handoff.with_window(Vec::new()).resolve().rows.len(), 2);
-        assert_eq!(handoff.with_window(rows[2..].to_vec()).resolve().item_id, "12");
+        assert_eq!(handoff.with_window(0, Vec::new()).resolve().rows.len(), 2);
+        assert_eq!(handoff.with_window(0, rows[2..].to_vec()).resolve().item_id, "12");
     }
 
     /// Shuffle Show / Shuffle Season: a queue the server has just made starts at the row it
@@ -227,7 +305,7 @@ mod tests {
         assert_eq!(landed.up_next.expect("the next row is an episode").rk, "10");
         // The read further into the queue keeps the order the server shuffled.
         let further = vec![row(701, "30"), row(702, "10"), row(703, "40"), row(704, "20")];
-        let read = start.with_window(further).resolve();
+        let read = start.with_window(0, further).resolve();
         assert_eq!(read.rows.iter().map(|r| r.rk.as_str()).collect::<Vec<_>>(), ["30", "10", "40", "20"]);
         // From the second row, the next is the third: a later advance reads on the same way.
         let second = QueueContinuation::from_queue(read.id.clone(), read.rows.clone(), &read.rows[1]).unwrap().resolve();

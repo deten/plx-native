@@ -8,8 +8,8 @@
 //! and the unknown-key rule (item 3), the per-profile offset record pruning (item 4) and what the
 //! file backend keeps at sign-out (item 15).
 use super::*;
-use plx_platform::storage::state::PublicPayload;
-use plx_platform::storage::{client, state, wire::*};
+use plx_os::storage::state::PublicPayload;
+use plx_os::storage::{client, state, wire::*};
 use serde_json::json;
 
 // ---- fixtures ----------------------------------------------------------------------------------
@@ -225,6 +225,11 @@ fn scalar_garbage_null_and_future_spellings_read_todays_fallback() {
     for scalar in scalars() {
         let garbage = [json!("garbage"), json!(42), Value::Null, json!([]), json!({"x":1}), scalar.future.clone()];
         for value in garbage {
+            // The position's gap and the size are numbers of px: 42 is a valid pick for either (the
+            // position's nearest rung, a size between Medium and Large).
+            if (scalar.key == "subtitle_position" || scalar.key == "subtitle_size") && value == json!(42) {
+                continue;
+            }
             let legacy_session = legacy_from(json!({ scalar.key: value.clone() }));
             assert_eq!(legacy_key(&legacy_session, scalar.key), scalar.fallback,
                 "legacy: {} = {value}", scalar.key);
@@ -388,7 +393,7 @@ fn nested_lists_are_soft_for_offsets_and_views_and_strict_for_last_library() {
 fn a_bad_language_reads_system_in_the_legacy_file() {
     for bad in [json!("future"), json!(42), Value::Null] {
         let s = legacy_from(json!({"language": bad}));
-        assert_eq!(s.language, plx_platform::i18n::Preference::System);
+        assert_eq!(s.language, plx_os::i18n::Preference::System);
     }
 }
 
@@ -455,7 +460,7 @@ fn a_future_canonical_preference_does_not_ride_through_the_session_object() {
 struct Db8 {
     record: Option<Value>,
 }
-impl plx_platform::storage::keymanager::Rpc for Db8 {
+impl plx_os::storage::keymanager::Rpc for Db8 {
     fn call(&mut self, uri: &str, payload: &Value) -> Result<Value, ErrorCode> {
         match uri {
             "luna://com.palm.db/get" => {
@@ -476,10 +481,10 @@ impl plx_platform::storage::keymanager::Rpc for Db8 {
     }
 }
 
-type Store = plx_platform::storage::backend::Backend<Db8>;
+type Store = plx_os::storage::backend::Backend<Db8>;
 
 fn store() -> Store {
-    plx_platform::storage::backend::Backend::new(
+    plx_os::storage::backend::Backend::new(
         Db8::default(), state::Flavor::Stable, "com.beb.plxnative.storage".into())
 }
 
@@ -526,7 +531,7 @@ fn skip_rows() -> Vec<SkipRow> {
     vec![
         SkipRow { key: "subtitle_size", set: |s| s.prefs.subtitle_size = SubtitleSize::Large,
             reset: |s| s.prefs.subtitle_size = SubtitleSize::default() },
-        SkipRow { key: "subtitle_position", set: |s| s.prefs.subtitle_position = SubtitlePosition::High,
+        SkipRow { key: "subtitle_position", set: |s| s.prefs.subtitle_position = SubtitlePosition::HIGH,
             reset: |s| s.prefs.subtitle_position = SubtitlePosition::default() },
         SkipRow { key: "next_episode_mode", set: |s| s.prefs.next_episode_mode = NextEpisodeMode::Off,
             reset: |s| s.prefs.next_episode_mode = NextEpisodeMode::default() },
@@ -676,10 +681,10 @@ impl Drop for Root {
 /// narrow.
 #[test]
 fn the_file_backend_keeps_only_the_language_and_resolution_at_sign_out() {
-    use plx_platform::i18n::Preference;
+    use plx_os::i18n::Preference;
     let _serial = plx_base::testlock::serial();
     let root = Root::new("signout-keeps-language");
-    let saved = plx_platform::i18n::saved_preference();
+    let saved = plx_os::i18n::saved_preference();
     redirect_for_test(None);
     redirect_candidates_for_test(Some(vec![root.dir.join("legacy-auth.json")]));
 
@@ -691,9 +696,9 @@ fn the_file_backend_keeps_only_the_language_and_resolution_at_sign_out() {
 
     // A new process has neither the session cache nor the confirmed-preference atomic.
     redirect_for_test(None);
-    plx_platform::i18n::set_saved_preference(Preference::System);
+    plx_os::i18n::set_saved_preference(Preference::System);
     let fresh = load_with_id(|| "new-install-id".into());
-    plx_platform::i18n::set_saved_preference(saved);
+    plx_os::i18n::set_saved_preference(saved);
 
     assert_eq!(fresh.language, Preference::Be, "language is kept");
     assert_eq!(fresh.ui_resolution(), UiResolution::Hd720, "and so is the Interface resolution");
@@ -715,10 +720,10 @@ fn the_file_backend_keeps_only_the_language_and_resolution_at_sign_out() {
 /// outlives a sign-out here.
 #[test]
 fn file_backend_sign_out_then_in_reads_the_defaults() {
-    use plx_platform::i18n::Preference;
+    use plx_os::i18n::Preference;
     let _serial = plx_base::testlock::serial();
     let root = Root::new("signout-profile-prefs");
-    let saved = plx_platform::i18n::saved_preference();
+    let saved = plx_os::i18n::saved_preference();
     redirect_for_test(None);
     redirect_candidates_for_test(Some(vec![root.dir.join("legacy-auth.json")]));
 
@@ -731,12 +736,36 @@ fn file_backend_sign_out_then_in_reads_the_defaults() {
     assert!(matches!(clear(), ClearOutcome::Durable { .. }));
 
     redirect_for_test(None);
-    plx_platform::i18n::set_saved_preference(Preference::System);
+    plx_os::i18n::set_saved_preference(Preference::System);
     let fresh = load_with_id(|| "new-install-id".into());
-    plx_platform::i18n::set_saved_preference(saved);
+    plx_os::i18n::set_saved_preference(saved);
 
     assert!(fresh.prefs.profile_prefs.is_empty(), "the profile's own picks did not survive");
     let seat = Seat::Seated { user: "u1".into(), stamp: crate::plex::grant::account_key("another-account") };
     assert_eq!(stored_effective::<SubtitleSizePref>(&fresh, &seat), SubtitleSize::Medium,
         "the profile reads the default: neither its pick nor the legacy Large is left");
+}
+
+#[test]
+fn remote_control_is_omitted_at_default_and_round_trips_off() {
+    assert_eq!(Preferences::default().remote_control, RemoteControl::On);
+    assert!(legacy(&Session::default()).get("remote_control").is_none());
+    assert!(public(&Session::default())["preferences"].get("remote_control").is_none());
+
+    let legacy_without: Session = legacy_from(json!({}));
+    assert_eq!(legacy_without.prefs.remote_control, RemoteControl::On);
+
+    let mut off_session = Session::default();
+    off_session.prefs.remote_control = RemoteControl::Off;
+    assert_eq!(legacy_key(&off_session, "remote_control"), Some(json!("off")));
+    assert_eq!(canonical_key(&off_session, "remote_control"), Some(json!("off")));
+
+    let parsed_off: Session = legacy_from(json!({ "remote_control": "off" }));
+    assert_eq!(parsed_off.prefs.remote_control, RemoteControl::Off);
+
+    for bad in [json!("future"), json!(null), json!(42), json!(false)] {
+        let parsed: Session = legacy_from(json!({ "remote_control": bad }));
+        assert_eq!(parsed.prefs.remote_control, RemoteControl::On);
+        assert!(legacy_key(&parsed, "remote_control").is_none());
+    }
 }

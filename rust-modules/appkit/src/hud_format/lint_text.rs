@@ -71,12 +71,12 @@
 //! catalog through a `LocaleContext` built from its tag (the way `LintLang` builds its labels), never from
 //! `i18n::current()`.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
 use plx_machine::machine::Measure;
-use plx_platform::i18n::{msg, LocaleContext, Preference};
+use plx_os::i18n::{msg, LocaleContext, Preference};
 use plx_ui::consts::SAFE;
 use plx_ui::fmt::KICKER_SEPARATOR;
 use plx_ui::Rect;
@@ -223,6 +223,7 @@ struct Texts<'a> {
     tag: &'static str,
     measure: &'a dyn Measure,
     locale: OnceCell<Option<LocaleContext>>,
+    end_times: RefCell<BTreeMap<i32, (String, f32)>>,
 }
 
 impl<'a> Texts<'a> {
@@ -232,6 +233,7 @@ impl<'a> Texts<'a> {
             tag: cx.lang.tag,
             measure: cx.measure,
             locale: OnceCell::new(),
+            end_times: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -239,6 +241,33 @@ impl<'a> Texts<'a> {
     /// hand): its numbered strings are then not checked.
     fn locale(&self) -> Option<&LocaleContext> {
         self.locale.get_or_init(|| locale_of(self.tag)).as_ref()
+    }
+
+    /// Widest combined clock for this language, checking both TV clock settings.
+    fn widest_end_time(&self, size: i32) -> Option<(String, f32)> {
+        if let Some(sample) = self.end_times.borrow().get(&size) {
+            return Some(sample.clone());
+        }
+        let preference = self.locale()?.preference();
+        let measure = self.measure;
+        let bold = clocks::REMAINING_BOLD;
+        let remaining = clocks::widest_clock(measure, size, bold, true);
+        let minute = 10 * clocks::widest_digit(measure, size, bold, 0..=5)
+            + clocks::widest_digit(measure, size, bold, 0..=9);
+        let run = clocks::end_time_run(size);
+        let mut widest = (String::new(), 0.0);
+        for clock in ["12", "24"] {
+            let locale = LocaleContext::resolve(preference, None, None, Some(clock), None);
+            for hour in 0..24 {
+                let time = locale.time_of_day([hour, minute as i32]).expect("valid civil time");
+                let width = run.width(measure, &[remaining.as_str(), time.as_str()]);
+                if width > widest.1 {
+                    widest = (format!("{remaining} \u{b7} {time}"), width);
+                }
+            }
+        }
+        self.end_times.borrow_mut().insert(size, widest.clone());
+        Some(widest)
     }
 
     /// The widest string `kind` can show for `bind`, at `size` in any weight of `bolds`, and its width.
@@ -520,7 +549,10 @@ fn obstacles(layout: &CompiledState, skip: SkipKind) -> Vec<(String, Rect)> {
                 found.push(("up_next.credits".to_owned(), rects.credits));
                 found.push(("up_next.next".to_owned(), rects.next));
             }
-            DrawOp::SkipPill { rects } => found.push(("skip".to_owned(), rects[skip as usize])),
+            DrawOp::SkipPill { rects, watch } => {
+                found.push(("skip".to_owned(), rects[skip as usize]));
+                if watch[skip as usize].w > 0.0 { found.push(("watch".to_owned(), watch[skip as usize])); }
+            }
             _ => {}
         }
     }
@@ -781,6 +813,15 @@ impl Scan<'_, '_> {
                 size,
                 site: Site::Band,
             };
+            self.judge_text(&op, string, measured, limits, skip, found);
+        }
+        if let Some((lane, (string, measured))) = rects.end_time.and_then(|lane| {
+            self.texts.widest_end_time(size).map(|sample| (lane, sample))
+        }) {
+            let rect = lane.rect;
+            let mut limits = clock_limits(rect, Grows::Left, obstacles, ends.then_some((elapsed, rects.elapsed)));
+            limits.push(Limit { room: rect.w, bound: Bound::Box });
+            let op = TextOp { pointer, rect, bind: "playbar end time", size, site: Site::Band };
             self.judge_text(&op, string, measured, limits, skip, found);
         }
     }
@@ -1090,7 +1131,7 @@ mod tests {
         )
     }
 
-    /// Every text finding of `lint_with` on `text` in all eleven languages.
+    /// Every text finding of `lint_with` on `text` in all fifteen languages.
     fn text_findings(text: &str, skew: f32) -> Vec<Finding> {
         lint_with(
             text,
@@ -1144,7 +1185,7 @@ mod tests {
     #[test]
     fn classic_and_the_fixtures_have_no_text_findings_in_any_language() {
         let langs = LintLang::shipped();
-        assert_eq!(langs.len(), 11);
+        assert_eq!(langs.len(), 15);
         for (name, text) in [
             ("classic", CLASSIC_HUD),
             ("reference", REFERENCE),
@@ -1188,7 +1229,7 @@ mod tests {
             .filter(|f| f.pointer == CHAPTERS_LABEL)
             .map(|f| f.ctx.lang.clone())
             .collect();
-        assert_eq!(tags.len(), 11, "{tags:?}");
+        assert_eq!(tags.len(), 15, "{tags:?}");
         // ... and the clock is the same in all of them, so its finding collapsed to one.
         let clocks: Vec<_> = found.iter().filter(|f| f.pointer == CLOCK).collect();
         assert!(clocks.iter().all(|f| f.ctx.lang.is_none()), "{clocks:?}");
@@ -1371,7 +1412,7 @@ mod tests {
         );
     }
 
-    /// The label is the language's: each of the eleven languages names its own, and a language whose button fits
+    /// The label is the language's: each of the fifteen languages names its own, and a language whose button fits
     /// is silent (a pill or button is judged by its own rect, not by a fixed list of languages).
     #[test]
     fn a_button_past_its_vstack_is_found_in_the_languages_it_is_wider_in() {
@@ -1380,7 +1421,7 @@ mod tests {
         let tags: BTreeSet<&str> = found.iter().filter_map(|f| f.ctx.lang.as_deref()).collect();
         assert_eq!(
             tags.len(),
-            11,
+            15,
             "the button outgrows 200 px in every shipped language: {tags:?}"
         );
         assert!(
@@ -1436,10 +1477,10 @@ mod tests {
             .filter(|f| f.pointer == FALLBACK)
             .map(|f| f.ctx.lang.clone().unwrap())
             .collect();
-        assert_eq!(fallback.len(), 11, "{fallback:?}");
+        assert_eq!(fallback.len(), 15, "{fallback:?}");
         assert_eq!(
             found.iter().filter(|f| f.pointer == FALLBACK).count(),
-            11,
+            15,
             "{found:?}"
         );
     }
@@ -1526,6 +1567,7 @@ mod tests {
             tag: lang.tag,
             measure,
             locale: OnceCell::new(),
+            end_times: RefCell::new(BTreeMap::new()),
         }
     }
 

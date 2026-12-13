@@ -11,6 +11,9 @@ pub mod sub_layout;
 pub mod track_label;
 pub mod track_names;
 use std::panic::catch_unwind;
+#[cfg(test)]
+#[path = "metadata_alt_sources_job_tests.rs"]
+mod metadata_alt_sources_job_tests;
 pub use episode_list::{EpisodeList, PAGE as EPISODE_PAGE};
 
 /// **Stage B of the store-ownership migration** (`docs/stores-as-machines.md`, D4): a borrowed
@@ -99,12 +102,74 @@ impl<'a> MetadataView<'a> {
     pub fn shuffle_answered(&self, gen: u32) -> Option<bool> {
         shuffle::shuffle_answered(self.adapter, gen)
     }
+    /// **What the page for `(sid, rk)` has to show** ([`DetailSlot`]): the loaded item, the settled
+    /// failure of its fetch, or neither yet. The one read a page that must tell "not here yet" from
+    /// "will not come" asks; [`Self::current`] and [`Self::detail_loading`] cannot say the second.
+    pub fn detail_slot(&self, sid: plx_plex::plex::ServerId, rk: &str) -> DetailSlot<'a> {
+        detail_slot(self.state, self.adapter, sid, rk)
+    }
     /// See [`detail_generation`] (free fn) for why a bare terminal `bool` is not enough identity.
     pub fn detail_generation(&self) -> u32 {
         detail_generation(self.adapter)
     }
     pub fn cached_playing(&self, sid: plx_plex::plex::ServerId, rk: &str) -> Option<PlayingItem> {
         cached_playing(self.state, sid, rk)
+    }
+    /// The tracks and part of the item the hero would start, read off the loaded page, for the
+    /// before-playback picker ([`PreplayTracks`]).
+    pub fn preplay_tracks(
+        &self, sid: plx_plex::plex::ServerId, rk: &str, version: Option<plx_plex::plex::MediaId>,
+    ) -> Option<PreplayTracks> {
+        preplay_tracks(self.state, sid, rk, version)
+    }
+    /// **The pre-play picks held for `(sid, rk)`** ([`PreplayPick`]), one per file: what a resolve
+    /// snapshots (`ResolveEnv::picks`) to apply to the item it plans.
+    pub fn picks_of(&self, sid: plx_plex::plex::ServerId, rk: &str) -> Vec<PreplayPick> {
+        picks_of(self.state, sid, rk).copied().collect()
+    }
+    /// **The playing item's tracks for the failure screen's picker**: the item that was playing when
+    /// `(sid, rk)` failed, with the lists it was started with and the part the failed attempt addressed
+    /// (`part_id`, `> 0`). `None` when the playing item is another one, or the attempt has no part, or it
+    /// has no stream to show. The ONE rule behind both the read-out's *Audio & Subtitles* entry
+    /// ([`Self::has_failed_tracks`]) and the panel's rows, so the entry is offered exactly when the panel
+    /// has something in it.
+    pub fn failed_tracks(
+        &self, sid: plx_plex::plex::ServerId, rk: &str, part_id: i64, pick: Option<PreplayPick>,
+    ) -> Option<PreplayTracks> {
+        let p = self.playing()
+            .filter(|p| part_id > 0 && plx_plex::plex::same_item((p.sid, p.rk.as_str()), (sid, rk)))
+            .filter(|p| !p.audio.is_empty() || !p.subs.is_empty())?;
+        Some(PreplayTracks {
+            sid: p.sid,
+            rk: p.rk.clone(),
+            kind: p.kind.clone(),
+            show_rk: p.show_rk.clone(),
+            part: format!("/library/parts/{part_id}/"),
+            audio: p.audio.clone(),
+            subs: p.subs.clone(),
+            pick,
+        })
+    }
+    /// **The playing item's versions for the failure screen's Select Version**: the item that was playing when
+    /// `(sid, rk)` failed, when it has more than one version. `None` for another playing item or a single file. The ONE
+    /// rule behind both the read-out's *Select Version* entry and the panel's rows, so the entry is offered exactly when
+    /// the panel has something to choose from.
+    pub fn failed_versions(&self, sid: plx_plex::plex::ServerId, rk: &str) -> Option<&'a [crate::pms::MediaVersion]> {
+        self.playing()
+            .filter(|p| plx_plex::plex::same_item((p.sid, p.rk.as_str()), (sid, rk)))
+            .map(|p| p.versions.as_slice())
+            .filter(|versions| versions.len() > 1)
+    }
+    /// [`Self::failed_tracks`] is `Some`, asked once per presentation capture.
+    pub fn has_failed_tracks(&self, sid: plx_plex::plex::ServerId, rk: &str, part_id: i64) -> bool {
+        self.failed_tracks(sid, rk, part_id, None).is_some()
+    }
+    /// Would [`Self::preplay_tracks`] return `Some`, without cloning the lists: the hero's Audio &
+    /// Subtitles disc gate, asked every frame.
+    pub fn has_preplay_tracks(
+        &self, sid: plx_plex::plex::ServerId, rk: &str, version: Option<plx_plex::plex::MediaId>,
+    ) -> bool {
+        has_preplay_tracks(self.state, sid, rk, version)
     }
     /// Has the viewer already put this exact segment behind them? Keyed on the segment, not the
     /// marker value (the server can re-send the same marker with another end), and shared by the
@@ -153,6 +218,31 @@ pub struct Playhead {
     pub dur_ns: i64,
 }
 
+/// **What a Detail page for one `(sid, rk)` has to show**, as the store answers it
+/// ([`MetadataView::detail_slot`]). Three states, because a page needs three answers: a spinner
+/// (`Waiting`), the item (`Loaded`) and a way out of a fetch that will not come (`Failed`). The
+/// fetch cannot say WHY it failed (`Client::metadata` answers `None` for a transport failure, a
+/// refusal, a missing item and an unparseable body alike), so `Failed` carries no cause.
+#[derive(Clone, Copy)]
+pub enum DetailSlot<'a> {
+    /// Nothing is loaded for the address and no answer has settled against it: not asked yet, or
+    /// the request is in flight ([`MetadataView::detail_loading`]).
+    Waiting,
+    /// The item is loaded. It stays `Loaded` through a refresh that fails: a page that has its
+    /// item keeps it.
+    Loaded(&'a Detail),
+    /// The request settled and nothing was loaded: the server did not answer, refused, or no longer
+    /// has the item. Only a new request ([`MetadataCmd::RequestDetail`]) leaves this state.
+    Failed,
+}
+
+/// The address a detail fetch settled without an item for ([`MetadataState::detail_failure`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetailFailure {
+    sid: plx_plex::plex::ServerId,
+    rk: String,
+}
+
 /// One Metadata owner's main-thread-only logical state (`docs/stores-as-machines.md`). Production
 /// gains one through `stores::metadata::MetadataStore`; the worker-touched half is
 /// [`MetadataAdapter`].
@@ -163,6 +253,12 @@ pub struct MetadataState {
     /// Where in that order the detail read now out was issued ([`MetadataCmd::RequestDetail`]).
     detail_stamp: crate::viewledger::Stamp,
     current: Option<Detail>,
+    /// The item whose detail fetch SETTLED WITHOUT ONE and has no loaded page to fall back on
+    /// ([`DetailFailure`]). Written only by [`settle_detail_failed`] (the landing of a failed, dropped
+    /// or refused fetch, and a request refused for capacity), and cleared by every request, every
+    /// landed item and every close, so it only ever describes the latest request. Read only through
+    /// [`DetailSlot`], never as a flag.
+    detail_failure: Option<DetailFailure>,
     now: Option<NowPlaying>,
     playing: Option<PlayingItem>,
     /// Segments the user has already skipped in THIS playback — see the retired `SKIPPED` static's
@@ -173,6 +269,22 @@ pub struct MetadataState {
     /// both — a subtitle downloaded mid-playback is installed and selected on the part — so
     /// [`cached_playing`] refuses it for this item until a page read after the playback lands.
     played_since_load: Option<(plx_plex::plex::ServerId, String)>,
+    /// **The one pre-play pick** ([`PreplayPick`]): what the viewer chose in the Audio & Subtitles
+    /// panel for an item before it plays, one per file (`part_id`). The resolve snapshots it
+    /// (`MetadataView::picks_of`) and applies it to the item it plans, and the panel is seeded from it
+    /// ([`PreplayTracks::pick`]). **One lifecycle, one writer ([`pick_step`]), three events**: the viewer's
+    /// choice (`MetadataCmd::PatchTracks`); the START of a playable, non-preview playback of the item's
+    /// file (`MetadataCmd::SpendPick`, so Resume after an in-player change reads the server's selection and
+    /// not a stale pick, while a refused first attempt keeps the pick for the next one). **The spend is on the
+    /// engine's confirmation, not on the plan's landing**: `route::apply_plan` only names the pair on the
+    /// session, `route::settle_route_start`'s `Started` edge (whichever backend) releases it as one typed
+    /// effect, and the loop sends it (`route::spend_confirmed_picks`). An engine that fails to start
+    /// (`NoRoute`, `StartFailed`), and a superseded or abandoned attempt, spend nothing, so BACK then Play still
+    /// finds the pick. The last event is the page's end (`clear`, `clear_item`, `reset`, and the landing of
+    /// another item).
+    /// A re-read of the SAME page touches nothing: the viewer's Off must outlive the watch toggle's
+    /// read-back.
+    picks: Vec<(plx_plex::plex::ServerId, String, PreplayPick)>,
     alt: AltStore,
     /// The IO this owner has asked the application to start and the application has not yet taken
     /// (`MetadataStore::take_jobs`): one [`crate::stores::StoreJob::Detail`] per accepted detail
@@ -376,11 +488,11 @@ impl CrewRole {
         }
     }
 
-    fn display(self, locale: &plx_platform::i18n::LocaleContext) -> &'static str {
+    fn display(self, locale: &plx_os::i18n::LocaleContext) -> &'static str {
         match self {
-            Self::Director => plx_platform::i18n::msg::browse_crew_director_in(locale),
-            Self::Writer => plx_platform::i18n::msg::browse_crew_writer_in(locale),
-            Self::DirectorWriter => plx_platform::i18n::msg::browse_crew_director_writer_in(locale),
+            Self::Director => plx_os::i18n::msg::browse_crew_director_in(locale),
+            Self::Writer => plx_os::i18n::msg::browse_crew_writer_in(locale),
+            Self::DirectorWriter => plx_os::i18n::msg::browse_crew_director_writer_in(locale),
         }
     }
 }
@@ -466,6 +578,19 @@ impl Dovi {
         bl_present: false,
         rpu_present: false,
     };
+
+    pub fn of_stream(s: &plx_plex::plex::Stream) -> Option<Dovi> {
+        (s.dovi_present != 0).then(|| Dovi {
+            present: true,
+            profile: s.dovi_profile,
+            bl_compat: s.dovi_bl_compat_id,
+            el_present: s.dovi_el_present != 0,
+            level: s.dovi_level,
+            version: Dovi::parse_version(&s.dovi_version),
+            bl_present: s.dovi_bl_present != 0,
+            rpu_present: s.dovi_rpu_present != 0,
+        })
+    }
 
     /// [`Self::version`] back as the dotted string the server sent (`"1.0"`), or `None` when it
     /// sent none. `None` and `Some("0.0")` are different answers and the panel draws only the
@@ -575,7 +700,7 @@ impl Dovi {
     ///
     /// `signal` retains `nodv`'s diagnostic asymmetry: it withholds a Profile-5-style declaration,
     /// but does not suppress a compatible Profile 8 on a supported set. `capability` must be a
-    /// definite [`Supported`](plx_platform::devcaps::dv::DvCapability::Supported), and
+    /// definite [`Supported`](plx_os::devcaps::dv::DvCapability::Supported), and
     /// `video_carries_dv` ([`dv_video_codec`]) closes the old Profile 9 disagreement where the gate
     /// declared AVC and the payload's codec guard silently discarded the node.
     ///
@@ -616,7 +741,7 @@ impl Dovi {
     pub fn presentation(
         &self,
         signal: bool,
-        capability: plx_platform::devcaps::dv::DvCapability,
+        capability: plx_os::devcaps::dv::DvCapability,
         video_carries_dv: bool,
     ) -> DvPresentation {
         if !self.present {
@@ -631,7 +756,7 @@ impl Dovi {
         // Presence of our node enables libpf's DV path even on a television which cannot display
         // it. libplayerAPIs' own platform metadata does not protect that seam, so only this app's
         // affirmative configd result may make the declaration eligible.
-        let declare = capability == plx_platform::devcaps::dv::DvCapability::Supported
+        let declare = capability == plx_os::devcaps::dv::DvCapability::Supported
             && video_carries_dv
             && (signal || !self.base_layer_unusable());
         if !declare || self.profile <= 0 {
@@ -703,13 +828,13 @@ pub enum DvPresentation {
 /// installed decision exactly.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DvDecision {
-    pub capability: plx_platform::devcaps::dv::DvCapability,
+    pub capability: plx_os::devcaps::dv::DvCapability,
     pub presentation: DvPresentation,
 }
 
 impl DvDecision {
     pub const NONE: Self = Self {
-        capability: plx_platform::devcaps::dv::DvCapability::Unknown,
+        capability: plx_os::devcaps::dv::DvCapability::Unknown,
         presentation: DvPresentation::NotDv,
     };
 }
@@ -884,7 +1009,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-fn is_zero(n: &i64) -> bool {
+pub(crate) fn is_zero(n: &i64) -> bool {
     *n == 0
 }
 
@@ -1010,7 +1135,7 @@ impl Extra {
     /// Human subtype for the extras shelf caption, in the UI language. Unknown subtypes read as
     /// the generic extra. The match is on PMS's own subtype names, which are never drawn.
     pub fn caption(&self) -> &'static str {
-        use plx_platform::i18n::msg;
+        use plx_os::i18n::msg;
         match self.subtype.as_str() {
             "trailer" => msg::browse_detail_trailer(),
             "behindTheScenes" => msg::browse_extra_behind_the_scenes(),
@@ -1065,8 +1190,8 @@ impl ExtraContext {
     /// The HUD's word for this kind, in the UI language.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Trailer => plx_platform::i18n::msg::browse_detail_trailer(),
-            Self::Extra => plx_platform::i18n::msg::browse_extra_extra(),
+            Self::Trailer => plx_os::i18n::msg::browse_detail_trailer(),
+            Self::Extra => plx_os::i18n::msg::browse_extra_extra(),
         }
     }
 }
@@ -1254,6 +1379,11 @@ pub struct RelatedTail {
     /// held stay the head and one window.
     #[serde(default, skip_serializing_if = "crate::stores::paging::RowState::is_default")]
     pub row: crate::stores::paging::RowState,
+    /// Monotonic count of landed tail pages (`pump_related_pages`), so `plx_ui::cards::Shelf`'s
+    /// paging state (`CardSource::page_epoch`) settles its flight even on terminal (`more = false`)
+    /// or `offset = 0` landings.
+    #[serde(skip)]
+    pub epoch: u32,
 }
 
 impl RelatedTail {
@@ -1372,14 +1502,22 @@ fn mark_skipped(state: &mut MetadataState, m: Marker) {
 ///
 /// Deliberately narrow: only when a successor EXISTS (a movie's tail must not grow a Skip
 /// Credits pill pointing nowhere), only when the item carries no credits marker AT ALL (a server
-/// that said "credits start at 41:03" must not be second-guessed at 30s-before-end), and only
-/// when the item is long enough that its tail is clearly an ending (> 3x the window, so a short
-/// clip does not spend a third of its runtime offering the next one).
-pub const TAIL_WINDOW_MS: i64 = 30_000;
+/// that said "credits start at 41:03" must not be second-guessed by a guess), and only when the
+/// item is long enough that its tail is clearly an ending ([`TAIL_MIN_DURATION_MS`]).
+///
+/// The window is one Up Next countdown (`appkit::up_next::COUNTDOWN_MS`): the tile comes up with
+/// the countdown running and both end with the item. The server did not say where the credits
+/// start, so a longer guess would cut the end of a show that has none (a short whose last 20 s
+/// are still story).
+pub const TAIL_WINDOW_MS: i64 = 10_000;
+
+/// The shortest item that gets a made-up tail: under a minute and a half an item is a clip, not
+/// an episode with an ending to hand off from.
+pub const TAIL_MIN_DURATION_MS: i64 = 90_000;
 
 /// The pure half of [`MetadataView::synthesized_tail_marker`] — the window geometry alone, host-testable.
 pub fn tail_marker(pos_ms: i64, dur_ms: i64) -> Option<Marker> {
-    if dur_ms < TAIL_WINDOW_MS * 3 {
+    if dur_ms < TAIL_MIN_DURATION_MS {
         return None;
     }
     let start_ms = dur_ms - TAIL_WINDOW_MS;
@@ -1574,6 +1712,21 @@ fn convert_ratings(it: &plx_plex::plex::Metadata) -> Vec<Rating> {
     out
 }
 
+/// Ownership of the episode stream facts stored on a show detail page.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum EpisodeStreams {
+    #[default]
+    Unavailable,
+    Loaded(String),
+    /// Old recordings fetched the on-deck episode when one existed and omitted the owner.
+    LegacyOnDeck,
+}
+
+impl EpisodeStreams {
+    fn legacy() -> Self { Self::LegacyOnDeck }
+    fn is_legacy(&self) -> bool { matches!(self, Self::LegacyOnDeck) }
+}
+
 #[derive(Default, Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Detail {
@@ -1585,6 +1738,11 @@ pub struct Detail {
     #[serde(with = "record::server_id")]
     pub sid: plx_plex::plex::ServerId,
     pub rk: String,
+    /// Host-captured dev input; never recorded and neutral on decode. Some(empty) forces no credit.
+    #[serde(skip, default)]
+    pub source_override: Option<String>,
+    #[serde(skip, default)]
+    pub source_credit: String,
     /// Which SERVER this item was fetched from, as the OWNER'S HANDLE ("friend") — empty whenever
     /// it came from the signed-in user's own server, which is every item today.
     ///
@@ -1613,6 +1771,10 @@ pub struct Detail {
     /// Edition identity, presented in the hero's metadata rather than appended to its title.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub edition: String,
+    /// The stamped clearLogo, or empty when the image list contains no usable logo.
+    /// Absent from older responses and recordings, which use the legacy lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     pub year: i64,
     pub rating: String, // contentRating
     pub summary: String,
@@ -1638,9 +1800,12 @@ pub struct Detail {
     pub acodec: String, // Media[0].audioCodec
     #[serde(with = "record::float_bits")]
     pub video_fps: f64, // video Stream frameRate (0 = unknown); feeds the Load esInfo
+    /// Episode whose streams were loaded into a show page. Its displayed season may since have changed.
+    #[serde(default = "EpisodeStreams::legacy", skip_serializing_if = "EpisodeStreams::is_legacy")]
+    pub episode_streams: EpisodeStreams,
     // ---- the PRIMARY version's technical fields (plex::Metadata::media_version(None) = Media[0], NOT a
     // best-of pick — a multi-version item has more, and the user chooses among them in the Play Version
-    // picker, by `MediaId`). For a SHOW these are borrowed from its first episode, like the
+    // picker, by `MediaId`). For a SHOW these are borrowed from its hero episode, like the
     // About footer's audio/subtitle lists. `bitrate`/`width`/`height` are unused by the UI today
     // and carried for the video-quality ladder ("26.1 Mbps 4K (Original)").
     pub video_resolution: String, // "4k" | "1080" | "720" | "sd" — the hero's media badge
@@ -1685,6 +1850,10 @@ pub struct Detail {
     pub dovi: Dovi,
     pub art: String,
     pub thumb: String,
+    /// Server-relative theme music path (`grandparentTheme || parentTheme || theme`), or empty
+    /// when neither this item nor its show advertises a theme.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub theme: String,
     /// The item's own `UltraBlurColors` corners (tl, tr, br, bl — the ring order
     /// [`plex::UltraBlurColors::corners`](plx_plex::plex::UltraBlurColors::corners) owns) and whether
     /// the server sent a usable envelope — what keys the detail page's ambient GROUND. It lives on
@@ -1741,15 +1910,94 @@ pub struct Detail {
     /// hero's Play Version disc; empty for a single-version item and for a show or season.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<crate::pms::MediaVersion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub version_parts: Vec<VersionPart>,
 }
 
 impl Detail {
+    pub fn show_started(&self) -> bool {
+        self.on_deck.as_ref().is_some_and(|ep| ep.resume_ms > 0 || ep.watched)
+            || self.seasons.iter().any(|s| s.viewed_leaf_count > 0)
+    }
+
+    pub fn resume_episode(&self) -> Option<&Episode> {
+        self.on_deck.as_ref().filter(|_| self.show_started())
+    }
+
+    /// The show hero resumes its underway episode, otherwise it starts the displayed season.
+    pub fn play_episode(&self) -> Option<&Episode> {
+        self.resume_episode().or_else(|| self.episodes.first())
+    }
+
+    /// Older recordings predate the explicit owner and loaded the on-deck episode if present.
+    pub fn stream_episode_key(&self) -> Option<&str> {
+        match &self.episode_streams {
+            EpisodeStreams::Unavailable => None,
+            EpisodeStreams::Loaded(rk) => Some(rk),
+            EpisodeStreams::LegacyOnDeck => self.on_deck.as_ref().map(|e| e.rk.as_str()),
+        }
+    }
+
+    /// **The item Play starts from this page, the one definition**: the page's own item, or on a show
+    /// page its play episode ([`Self::play_episode`]). The key of everything that is about "what Play
+    /// plays": the remembered version choice and the facts line that describes it, the Select Version
+    /// list, the Audio & Subtitles picker and its stored pick. Never the show on a show page.
+    pub fn play_rk(&self) -> &str {
+        if self.is_show { self.play_episode().map_or(self.rk.as_str(), |ep| ep.rk.as_str()) } else { &self.rk }
+    }
+
+    /// The episode a show page's `audio`/`subs` describe when that is `rk` AND it is the episode Play
+    /// starts ([`Self::play_rk`]): a show carries no streams of its own, `backfill_episode` fills them
+    /// from the hero's episode and names it ([`Self::stream_episode_key`]).
+    pub fn play_episode_streaming(&self, rk: &str) -> Option<&Episode> {
+        self.play_episode().filter(|ep| ep.rk == rk && self.stream_episode_key() == Some(rk))
+    }
+
+    /// **The part key of the file `audio` and `subs` describe**: the page's own, or on a show page (which
+    /// carries no file of its own) the part of the episode whose streams were backfilled
+    /// ([`Self::stream_episode_key`]). Empty when neither is known. The key a pre-play pick is found by
+    /// (`plx_plex::plex::part_id_of`).
+    pub fn streams_part(&self) -> &str {
+        if self.has_own_file() {
+            return &self.part;
+        }
+        self.play_episode().filter(|ep| self.stream_episode_key() == Some(ep.rk.as_str())).map_or("", |ep| ep.part.as_str())
+    }
+
+    /// The versions this page knows for item `rk`: its own for the page's item, an episode's for an
+    /// episode of its strip that carries them. `None` is "not known" (the item is not on this page,
+    /// or its versions were not fetched), which is not the same as "has none".
+    pub fn versions_known(&self, rk: &str) -> Option<&[crate::pms::MediaVersion]> {
+        let known = if self.rk == rk {
+            &self.versions
+        } else {
+            &self.episodes.position(rk).and_then(|i| self.episodes.get(i))?.versions
+        };
+        (!known.is_empty()).then_some(known.as_slice())
+    }
+
+    /// **The show an episode played from this page belongs to**, which the play queue is built
+    /// from so the episodes BEFORE it are in the queue: a show page's own key, a season page's
+    /// parent, an episode page's grandparent, empty for anything else (a movie). The `show_rk` field
+    /// alone is the grandparent key and stays empty on a show page and on a season page.
+    pub fn episodes_show_rk(&self) -> &str {
+        if self.is_show {
+            &self.rk
+        } else if self.kind == "season" {
+            &self.parent_rk
+        } else if self.kind == "episode" {
+            &self.show_rk
+        } else {
+            ""
+        }
+    }
+
     /// **Does this item have a FILE of its own?** — the rule behind the *Track information* sheet
     /// (`screens::tracks_panel`) and the Languages column's press gate on the detail page.
     ///
     /// It is `part` rather than `is_show` on purpose. A SHOW container carries no `Media` of its
-    /// own — `parse_streams` backfills its audio/subtitle lists from episode 1 for the About footer
-    /// — so on a show page a track sheet would print episode 1's path, size and bitrate under the
+    /// own — `parse_streams` backfills its audio/subtitle lists from the hero episode for the About footer
+    /// — so on a show page a track sheet would print that episode's path, size and bitrate under the
     /// show's name. That is not a truncation of the truth, it is a different file, and `part` is
     /// exactly the field that is empty when the item has no file of its own ("Media[0].Part[0].key
     /// for a leaf (movie/episode); empty for a show").
@@ -1760,6 +2008,25 @@ impl Detail {
     /// Detail's seven layout reads asked before the page's own item had landed.
     pub fn has_own_file(&self) -> bool {
         !self.part.is_empty()
+    }
+
+    /// **Whether this page holds the item `(sid, rk)`** for a pre-play pick, and as what: the page IS
+    /// that item and carries a file of its own (its own `kind` and `show_rk`), or it is a show page whose
+    /// backfilled episode is `rk` ([`Self::play_episode_streaming`]; an `"episode"` of this show). The ONE
+    /// item-identity predicate `preplay_source` (what the picker shows) and `pick_step`'s `Chose` (where a
+    /// pick may land) both ask. It is only that: `preplay_source` also refuses an item that has played
+    /// since the page loaded (`played_since_load`), a page with no audio list and a part that names no
+    /// file, and `Chose` asks none of those (it takes `pick.part_id > 0` and nothing about the version or
+    /// the part's listing, since it has no `version` to resolve the part against).
+    pub fn held_item(&self, sid: plx_plex::plex::ServerId, rk: &str) -> Option<(&str, &str)> {
+        if self.sid != sid {
+            return None;
+        }
+        if plx_plex::plex::same_item((self.sid, &self.rk), (sid, rk)) && self.has_own_file() {
+            return Some((self.kind.as_str(), self.show_rk.as_str()));
+        }
+        self.play_episode_streaming(rk)?;
+        Some(("episode", self.rk.as_str()))
     }
 
     /// The extras row whose rating key is `rk`, if this detail carries it.
@@ -1800,20 +2067,17 @@ impl Detail {
     ///
     /// dev: **`/tmp/plxnative-shared` WINS WHEN ARMED** — the precedence every trigger in this app
     /// has (`crate::dev`'s module doc: `plxnative-token` beats the signed-in session), and the
-    /// phrase to grep for, because the same stand-in is read by the owned Home's hero run and
-    /// the two must agree. (The owned `screens::search::render`'s owner annotation reads the real
-    /// registry unconditionally and does not consult this trigger — a gap the cutover left open,
-    /// not a third agreement point.) A trigger exists to FORCE
+    /// phrase to grep for. (Home's hero draws no credit since board CW-13 v2, so the Detail page's
+    /// facts row is the one presentation of the phrase; the owned `screens::search::render`'s owner
+    /// annotation reads the real registry unconditionally and does not consult this trigger — a gap
+    /// the cutover left open.) A trigger exists to FORCE
     /// a state, so an armed one outranks the real answer, and an armed EMPTY file forces the
     /// absence of a handle rather than doing nothing. It stamps one handle onto every item this
-    /// session loads, which is what a fully-borrowed library looks like. Read ONCE (see
-    /// [`dev_source`]) — the trigger surface is boot state, and this is reached from a draw.
+    /// session loads, which is what a fully-borrowed library looks like. M4 captures that optional
+    /// value at live launch/held execution in the host, not at draw time. Controlled host entry
+    /// creates a fresh owner and controlled installation neutralizes the retained override.
     pub fn source(&self) -> String {
-        dev_source().map(str::to_owned).unwrap_or_else(|| {
-            plx_plex::plex::server_facts(self.sid)
-                .map(|f| f.handle.clone())
-                .unwrap_or_default()
-        })
+        self.source_override.as_ref().unwrap_or(&self.source_credit).clone()
     }
 
     /// How many tiles the Cast & Crew shelf holds: every actor, then every crew credit.
@@ -1833,10 +2097,10 @@ impl Detail {
     /// Only the crew array owns job identities. An actor whose server-provided character is
     /// named "Director" must retain that exact character name in every locale.
     pub fn credit_role(&self, i: usize) -> Option<&str> {
-        self.credit_role_in(i, plx_platform::i18n::current())
+        self.credit_role_in(i, plx_os::i18n::current())
     }
 
-    fn credit_role_in(&self, i: usize, locale: &plx_platform::i18n::LocaleContext) -> Option<&str> {
+    fn credit_role_in(&self, i: usize, locale: &plx_os::i18n::LocaleContext) -> Option<&str> {
         let credit = self.credit(i)?;
         if i < self.cast.len() {
             return Some(&credit.role);
@@ -2034,6 +2298,8 @@ fn patch_loaded_offset(state: &mut MetadataState, at: &crate::viewstate::ViewAt,
 fn clear(state: &mut MetadataState, adapter: &MetadataAdapter) {
     supersede_detail(adapter);
     state.current = None;
+    state.detail_failure = None;
+    pick_step(state, PickEvent::PageGone);
     // The *Also available* copies describe the item that is going, so they go with it. Nothing
     // reads them afterwards — the store is addressed and no page's pair can match an empty one —
     // but a departing page should not leave another item's list in memory for the next one to be
@@ -2055,7 +2321,11 @@ fn clear_item(state: &mut MetadataState, adapter: &MetadataAdapter, sid: plx_ple
     }
     if state.current.as_ref().is_some_and(|d| same(d.sid, &d.rk)) {
         state.current = None;
+        pick_step(state, PickEvent::PageGone);
         alt_clear(state);
+    }
+    if state.detail_failure.as_ref().is_some_and(|f| same(f.sid, &f.rk)) {
+        state.detail_failure = None;
     }
 }
 
@@ -2090,9 +2360,11 @@ fn withdraw(adapter: &MetadataAdapter, sid: plx_plex::plex::ServerId, rk: &str) 
 fn reset(state: &mut MetadataState, adapter: &MetadataAdapter) {
     supersede_detail(adapter);
     state.current = None;
+    state.detail_failure = None;
     state.now = None;
     state.playing = None;
     state.played_since_load = None;
+    pick_step(state, PickEvent::PageGone);
     state.skipped.clear();
     alt_clear(state);
 }
@@ -2109,6 +2381,7 @@ fn reset(state: &mut MetadataState, adapter: &MetadataAdapter) {
 pub fn set_current_for_test(state: &mut MetadataState, d: Option<Detail>) {
     plx_base::testlock::assert_held("the detail store (set_current_for_test)");
     state.current = d;
+    state.detail_failure = None;
 }
 
 /// TEST-ONLY in-place edit of the loaded item, for a test that lands an episode page or drops one
@@ -2142,7 +2415,7 @@ pub fn set_playing_chapters_for_test(state: &mut MetadataState, chapters: Vec<Ch
 /// A compact descriptor of the item currently *playing*, for the in-player Info card. Unlike
 /// `current()` (which stays on the detail page's show/movie), this always describes the playing
 /// **leaf**: an episode carries the show title + SxEy + episode name + its still; a movie carries the
-/// movie title + landscape art. Set by the play paths — `sync_now_playing()` after a leaf load, or
+/// movie title + poster. Set by the play paths — `sync_now_playing()` after a leaf load, or
 /// explicitly by show-page episode play (where `current()` is still the show).
 #[derive(Clone, Debug)]
 pub struct NowPlaying {
@@ -2158,6 +2431,8 @@ pub struct NowPlaying {
     /// not. Gates the player HUD's `S# · E#` kicker line: filtering on `is_episode` there rendered
     /// `S0 · E0` under a show trailer, since a show trailer has no episode address to print.
     pub is_real_episode: bool,
+    /// True only for the movie leaf itself; false for trailers/extras even when their parent is a movie.
+    pub is_movie: bool,
     pub title: String, // big title: show title (episode) or movie title
     pub ep_title: String, // episode name (episode only)
     pub season: i64,
@@ -2166,7 +2441,7 @@ pub struct NowPlaying {
     pub year: i64,
     pub dur_ms: i64,
     pub rating: String,
-    pub thumb: String, // 16:9 still (episode) / landscape art (movie)
+    pub thumb: String, // 16:9 still (episode) / poster (movie)
     pub detail_rk: String, // "Go to Show"/"Go to Movie" target
 }
 fn set_now_playing(state: &mut MetadataState, np: Option<NowPlaying>) {
@@ -2179,6 +2454,7 @@ fn sync_now_playing(state: &mut MetadataState) {
         "episode" => Some(NowPlaying {
             is_episode: true,
             is_real_episode: true,
+            is_movie: false,
             title: d.show_title.clone(),
             ep_title: d.title.clone(),
             season: d.season,
@@ -2193,6 +2469,7 @@ fn sync_now_playing(state: &mut MetadataState) {
         "movie" => Some(NowPlaying {
             is_episode: false,
             is_real_episode: false,
+            is_movie: true,
             title: d.title.clone(),
             ep_title: String::new(),
             season: 0,
@@ -2201,10 +2478,10 @@ fn sync_now_playing(state: &mut MetadataState) {
             year: d.year,
             dur_ms: d.dur_ms,
             rating: d.rating.clone(),
-            thumb: if !d.art.is_empty() {
-                d.art.clone()
-            } else {
+            thumb: if !d.thumb.is_empty() {
                 d.thumb.clone()
+            } else {
+                d.art.clone()
             },
             detail_rk: d.rk.clone(),
         }),
@@ -2232,6 +2509,7 @@ pub fn trailer_now_playing(
         // An extra is never a real episode leaf, whatever kind its parent is — `season`/`index`
         // below are placeholder zeros, not an address, so the HUD kicker must not read them.
         is_real_episode: false,
+        is_movie: false,
         title: d.title.clone(),
         ep_title: extra.hud_title(&d.title).to_string(),
         season: 0,
@@ -2240,10 +2518,10 @@ pub fn trailer_now_playing(
         year: d.year,
         dur_ms: extra.dur_ms,
         rating: d.rating.clone(),
-        thumb: if !d.art.is_empty() {
-            d.art.clone()
-        } else {
+        thumb: if !d.thumb.is_empty() {
             d.thumb.clone()
+        } else {
+            d.art.clone()
         },
         detail_rk: d.rk.clone(),
     })
@@ -2258,27 +2536,8 @@ pub fn trailer_now_playing(
 // worker's (`fetch_episodes`, `fetch_episode_page`) are handed the one the runner resolved when it
 // started that job. Either way the row is stamped with its slot — an item fetched from slot 1
 // must be recorded as slot 1's whatever `client()` answers with by the time the fetch returns.
-/// The stand-in handle, read ONCE. The trigger surface is boot state, and [`Detail::source`] is
-/// reached from a draw — a `stat` per frame inside one is exactly what `crate::dev`'s doc forbids.
-/// Compiled out with the `devtriggers` feature, like every other trigger, so a release build folds
-/// this to `None` and the whole call to the registry read below it.
-#[cfg(not(any(test, feature = "test-support")))]
-fn dev_source() -> Option<&'static str> {
-    if crate::stores::tape::active() { return None; }
-    // Function-local, not process-wide mutable state: one dev-trigger stat per process, kept off
-    // the per-frame draw path the doc above forbids. Without `devtriggers`, `plx_base::devtrig::read`
-    // is a `None`-returning stub, so a release build pays one cheap `get_or_init` for a value
-    // that is always `None` — not worth a cfg to avoid.
-    static SEEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    SEEN.get_or_init(|| plx_base::devtrig::read("shared")).as_deref()
-}
-/// The host suite must not depend on what this dev Mac happens to have under `/tmp`: an armed
-/// `plxnative-shared` would outrank the registry and make every credit assertion here read the
-/// trigger's handle instead. [`alt_dev_stand_in`] states the same rule the same way.
-#[cfg(any(test, feature = "test-support"))]
-fn dev_source() -> Option<&'static str> {
-    None
-}
+// Dev trigger reads/source latch live in the application's scenarios host; fetches accept values.
+
 
 fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::ServerId, rk: &str) -> Option<(Detail, String)> {
     let it = client.metadata(rk)?;
@@ -2287,6 +2546,8 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
     let blur = it.ultra_blur_colors.and_then(|u| u.corners());
     let mut d = Detail {
         sid,
+        source_override: None,
+        source_credit: String::new(),
         rk: rk.to_string(),
         // the portable identity — what "Also available" resolves across the other sources
         guid: it.guid.clone(),
@@ -2299,6 +2560,7 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         index: it.index,
         title: it.title.clone(),
         edition: it.edition_title.clone(),
+        logo: it.clear_logo().map(str::to_owned),
         year: it.year,
         rating: it.content_rating.clone(),
         summary: it.summary.clone(),
@@ -2317,7 +2579,8 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         acodec: media0.map(|m| m.audio_codec.clone()).unwrap_or_default(),
         video_fps: 0.0, // set from the video Stream by parse_streams below
         // likewise set by parse_streams (one assignment point), which for a SHOW runs a second
-        // time over its first episode — the show container carries no Media of its own
+        // time over its hero episode — the show container carries no Media of its own
+        episode_streams: EpisodeStreams::Unavailable,
         video_resolution: String::new(),
         width: 0,
         height: 0,
@@ -2333,6 +2596,7 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         dovi: Dovi::default(),
         art: it.art.clone(),
         thumb: it.thumb.clone(),
+        theme: it.effective_theme().to_string(),
         blur: blur.unwrap_or_default(),
         has_blur: blur.is_some(),
         genres: it.genre.iter().map(|t| t.tag.clone()).collect(),
@@ -2371,9 +2635,10 @@ fn fetch_detail(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::Se
         extras: Vec::new(),
         trailer_rk: String::new(),
         versions: if it.kind == "movie" || it.kind == "episode" { crate::pms::versions_of(&it) } else { Vec::new() },
+        version_parts: Vec::new(),
     };
     // audio/subtitle streams (movies carry Media/Part/Stream; a show does not — its
-    // episodes do, so load_detail backfills a show's streams from its first episode).
+    // episodes do, so load_detail backfills a show's streams from its hero episode).
     parse_streams(&it, &mut d);
     Some((d, it.primary_extra_key.clone()))
 }
@@ -2452,6 +2717,25 @@ pub struct Streams {
     pub dovi: Dovi,
 }
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct VersionPart {
+    pub id: plx_plex::plex::MediaId,
+    pub part: String,
+    pub audio: Vec<Stream>,
+    pub subs: Vec<Stream>,
+}
+
+fn version_parts_of(it: &plx_plex::plex::Metadata) -> Vec<VersionPart> {
+    it.media
+        .iter()
+        .filter_map(|m| {
+            let p = m.part.first()?;
+            let s = convert_streams(&p.stream);
+            Some(VersionPart { id: m.id, part: p.key.clone(), audio: s.audio, subs: s.subs })
+        })
+        .collect()
+}
+
 fn convert_streams(streams: &[plx_plex::plex::Stream]) -> Streams {
     let (mut audio, mut subs, mut fps) = (Vec::new(), Vec::new(), 0.0);
     let mut hdr = false;
@@ -2507,17 +2791,8 @@ fn convert_streams(streams: &[plx_plex::plex::Stream]) -> Streams {
                 // so this costs nothing and is not a change to any measured behaviour — it is the
                 // one assignment here whose failure is silent and wrong rather than silent and
                 // cosmetic.
-                if s.dovi_present != 0 {
-                    dovi = Dovi {
-                        present: true,
-                        profile: s.dovi_profile,
-                        bl_compat: s.dovi_bl_compat_id,
-                        el_present: s.dovi_el_present != 0,
-                        level: s.dovi_level,
-                        version: Dovi::parse_version(&s.dovi_version),
-                        bl_present: s.dovi_bl_present != 0,
-                        rpu_present: s.dovi_rpu_present != 0,
-                    };
+                if let Some(record) = Dovi::of_stream(s) {
+                    dovi = record;
                 }
                 // The video track ITSELF, kept rather than reduced to `fps`/`hdr`/`dovi`. It is the
                 // only place the stream's own bitrate, profile, bit depth and chroma survive, and
@@ -2575,13 +2850,62 @@ mod convert_streams_tests {
         assert!(!s.audio[1].can_normalize_loudness);
         assert!(!s.video.expect("video track").can_normalize_loudness);
     }
+
+    #[test]
+    fn each_version_keeps_its_own_part_and_tracks() {
+        fn media(id: i64, key: &str, acodec: &str, sub_lang: &str) -> plx_plex::plex::Media {
+            plx_plex::plex::Media {
+                id: plx_plex::plex::MediaId(id),
+                part: vec![plx_plex::plex::MediaPart {
+                    key: key.into(),
+                    stream: vec![
+                        plx_plex::plex::Stream { stream_type: 1, codec: "hevc".into(), ..Default::default() },
+                        plx_plex::plex::Stream { stream_type: 2, codec: acodec.into(), ..Default::default() },
+                        plx_plex::plex::Stream { stream_type: 3, language_code: sub_lang.into(), ..Default::default() },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        }
+        let it = plx_plex::plex::Metadata {
+            media: vec![
+                media(11, "/library/parts/21/1/uhd.mkv", "truehd", "ita"),
+                media(12, "/library/parts/22/1/fhd.mkv", "ac3", "eng"),
+                plx_plex::plex::Media { id: plx_plex::plex::MediaId(13), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let parts = version_parts_of(&it);
+        let seen: Vec<_> = parts
+            .iter()
+            .map(|p| (p.id.0, p.part.as_str(), p.audio.iter().map(|a| a.codec.as_str()).collect::<Vec<_>>(), p.subs.iter().map(|s| s.lang_code.as_str()).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (11, "/library/parts/21/1/uhd.mkv", vec!["truehd"], vec!["ita"]),
+                (12, "/library/parts/22/1/fhd.mkv", vec!["ac3"], vec!["eng"]),
+            ]
+        );
+        let mut d = Detail::default();
+        parse_streams(&it, &mut d);
+        assert_eq!(d.version_parts.len(), 2, "the backfill a show page takes from its episode keeps them too");
+        let single = plx_plex::plex::Metadata {
+            media: vec![media(11, "/library/parts/21/1/uhd.mkv", "truehd", "ita")],
+            ..Default::default()
+        };
+        parse_streams(&single, &mut d);
+        assert!(d.version_parts.is_empty(), "a single version keeps none");
+    }
 }
 
 /// parse an item's Media[0].Part[0].Stream[] into d.audio / d.subs (the About footer), plus that
 /// same version's technical fields (resolution/size/bitrate — the hero's media badge). Both ride
 /// the ONE version (see `plex::Metadata::media_version`), and both are borrowed from a show's
-/// first episode by the same call in `fetch_item_streams`, so they can't describe different files.
+/// hero episode by the same call in `backfill_episode`, so they can't describe different files.
 fn parse_streams(it: &plx_plex::plex::Metadata, d: &mut Detail) {
+    d.version_parts = if crate::pms::versions_of(it).is_empty() { Vec::new() } else { version_parts_of(it) };
     if let Some(m) = it.media_version(None).map(|(_, m)| m) {
         d.video_resolution = m.video_resolution.clone();
         d.width = m.width;
@@ -2622,6 +2946,91 @@ fn parse_streams(it: &plx_plex::plex::Metadata, d: &mut Detail) {
 // from a SHOW page found a show container (which carries no Chapter[]) and the tab silently
 // vanished — while a `current()` holding some OTHER leaf would have seeked with its offsets.
 
+/// **What the viewer decided about the item's subtitle before playback** (#1532), one value of
+/// [`PreplayPick`]. `Server`: nothing chosen, the selection flags and then the rules decide.
+/// `Off`: the viewer chose no subtitle, which no flag can say (nothing selected is also what an
+/// untouched item with no server selection looks like, and the account's "always show" rule then
+/// turns a track on), so the plan's ladder ranks it with the viewer's own pick
+/// (`route::pick_subtitle`). `Track(id)`: the viewer chose that stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubPick {
+    #[default]
+    Server,
+    Off,
+    Track(i64),
+}
+
+/// **The one pre-play pick** (#1532): the tracks the viewer chose for an item's file in the Audio &
+/// Subtitles panel, as stream ids. **A file is named by its part** (`part_id`, the number in
+/// `.../parts/{id}/..`): the store holds one pick per `(item, part)`, every read finds it by the part
+/// ([`Self::for_file`]) and the start of a playback spends it by the part (`MetadataCmd::SpendPick`). A file
+/// with no audio stream has no audio id to name it, which is why the key is not one. The metadata store owns it (`MetadataState::picks`, which says how it
+/// lives and ends; `MetadataCmd::PatchTracks` writes it) and everything else reads it: the panel is seeded
+/// from [`PreplayTracks::pick`], and the resolve applies it to the item it plans
+/// ([`PreplayPick::apply`]) whichever way that item arrived (the loaded page's copy, a default fetch
+/// or a named version's fetch), so a pick can neither be lost nor addressed to another file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreplayPick {
+    /// The part the selection PUT addresses (the number in `.../parts/{id}/..`): the file the pick is
+    /// for. `0` is "unknown", a pick no one could find or spend, so the store never holds one.
+    pub part_id: i64,
+    pub audio_sid: i64,
+    pub sub: SubPick,
+}
+
+impl PreplayPick {
+    /// Does this pick describe the file whose part is `part_id`? The one comparison of the file key; an
+    /// unknown part (`0`) is no file.
+    pub fn is_for(&self, part_id: i64) -> bool {
+        part_id > 0 && self.part_id == part_id
+    }
+
+    /// **The one lookup of the pick that is for a file**: the first of `picks` held for `part_id`. The plan ([`PlayingItem::apply_picks`], `ResolveEnv::under_pick`), the panel's seed
+    /// ([`preplay_tracks`]) and [`Self::applied`] (the facts line, the Track information sheet) all find
+    /// it here, over the store's own picks or a snapshot of them.
+    pub fn for_file<'a>(picks: impl IntoIterator<Item = &'a PreplayPick>, part_id: i64) -> Option<&'a PreplayPick> {
+        picks.into_iter().find(|p| p.is_for(part_id))
+    }
+
+    /// **A file's tracks as they will play under `picks`, the one read every display takes**: the pick that
+    /// is for the file applied over its own flags ([`Self::apply`]), the page's streams untouched when
+    /// none is, and then nothing is cloned. `session_audio` is the pick's audio as the plan's session audio
+    /// (`0`: none), what the plan's audio ladder ranks first.
+    pub fn applied<'a>(picks: &[PreplayPick], part_id: i64, audio: &'a [Stream], subs: &'a [Stream]) -> PickedTracks<'a> {
+        let Some(pick) = Self::for_file(picks, part_id) else {
+            return PickedTracks { audio: std::borrow::Cow::Borrowed(audio), subs: std::borrow::Cow::Borrowed(subs), session_audio: 0 };
+        };
+        let (mut audio, mut subs) = (audio.to_vec(), subs.to_vec());
+        pick.apply(part_id, &mut audio, &mut subs);
+        PickedTracks { audio: std::borrow::Cow::Owned(audio), subs: std::borrow::Cow::Owned(subs), session_audio: pick.audio_sid }
+    }
+
+    /// The pick over a file's own selection flags: the audio checked is the pick's, a subtitle track
+    /// is the one checked, Off leaves none, and `Server` keeps what the server selected. Returns
+    /// the subtitle half for [`PlayingItem::sub_choice`]. Nothing happens for a pick of another file.
+    pub fn apply(&self, part_id: i64, audio: &mut [Stream], subs: &mut [Stream]) -> SubPick {
+        if !self.is_for(part_id) {
+            return SubPick::Server;
+        }
+        for s in audio.iter_mut() {
+            s.selected = s.id == self.audio_sid;
+        }
+        match self.sub {
+            SubPick::Server => {}
+            SubPick::Off => subs.iter_mut().for_each(|s| s.selected = false),
+            SubPick::Track(id) => subs.iter_mut().for_each(|s| s.selected = s.id == id),
+        }
+        self.sub
+    }
+}
+
+/// A file's audio and subtitle lists under the viewer's pre-play pick ([`PreplayPick::applied`]).
+pub struct PickedTracks<'a> {
+    pub audio: std::borrow::Cow<'a, [Stream]>,
+    pub subs: std::borrow::Cow<'a, [Stream]>,
+    pub session_audio: i64,
+}
+
 #[derive(Clone)]
 pub struct PlayingItem {
     /// The server the played leaf lives on. This is the store that feeds PLAYBACK — the track
@@ -2637,6 +3046,8 @@ pub struct PlayingItem {
     /// The played item's own Plex type (`movie` | `episode` | `track` | `clip` | ...), empty when
     /// the server sent none. Read from the same `type` the detail page's [`Detail::kind`] reads.
     pub kind: String,
+    /// Positive PMS item duration for the selected leaf, in milliseconds. Missing stays unknown.
+    pub duration_ms: Option<u64>,
     pub audio: Vec<Stream>,
     pub subs: Vec<Stream>,
     pub video_fps: f64, // the played leaf's video fps (0 = unknown) — feeds the Load esInfo
@@ -2647,10 +3058,12 @@ pub struct PlayingItem {
     /// `/decision` (issue #22's over-claim class — docs/plex-pass-audit.md, closing section).
     pub width: i64,
     pub height: i64,
-    /// Whole-file bitrate in kbps (`Media[0].bitrate`). Auto uses this—not merely the video
+    /// Whole-file bitrate in kbps of the version that plays (`Media[0]`'s unless another version was
+    /// fetched). Auto uses this—not merely the video
     /// stream's rate—when deciding whether a remote connection has enough headroom to carry the
     /// original file, because the transport also has to carry audio and container overhead.
     pub bitrate: i64,
+    pub video_kbps: i64,
     /// The played leaf's Dolby Vision layering — the direct-play gate's other refusal, beside the
     /// frame size above and for the same reason: the local fallback never asks PMS, so a file
     /// whose base layer we cannot display correctly (Profile 5, or a dual layer the feed path does
@@ -2663,6 +3076,24 @@ pub struct PlayingItem {
     /// (`convert_streams`' `hdr`). The SOURCE's fact, not the picture's: a server re-encode to SDR
     /// keeps it true, so the HDR overlay dim also asks the route (`route::overlay_gain`).
     pub hdr: bool,
+    /// The subtitle half of the pre-play pick this item was planned under ([`PreplayPick::apply`],
+    /// the one writer); `Server` when none applies.
+    pub sub_choice: SubPick,
+    /// Every version (file) of a movie or episode that has more than one (`pms::versions_of`, empty otherwise): what the
+    /// failure screen's Select Version lists, so a play started from anywhere (Home, Continue Watching, Up Next), with no
+    /// Detail of the item loaded, still has the list the viewer cannot otherwise see. Taken from the metadata the plan
+    /// fetched or the loaded page already held, so it costs no request.
+    pub versions: Vec<crate::pms::MediaVersion>,
+}
+
+impl PlayingItem {
+    /// **Plan under the viewer's pre-play pick**: the one that is for this item's file, if any
+    /// ([`PreplayPick::apply`], the only writer of `sub_choice`).
+    pub fn apply_picks(&mut self, picks: &[PreplayPick], part_id: i64) {
+        if let Some(pick) = PreplayPick::for_file(picks, part_id) {
+            self.sub_choice = pick.apply(part_id, &mut self.audio, &mut self.subs);
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2675,16 +3106,20 @@ impl PlayingItem {
             rk: "rk".into(),
             show_rk: String::new(),
             kind: String::new(),
+            duration_ms: None,
             audio: Vec::new(),
             subs,
             video_fps: 0.0,
             width: 0,
             height: 0,
             bitrate: 0,
+            video_kbps: 0,
             dovi: Default::default(),
             markers: Vec::new(),
             chapters: Vec::new(),
             hdr: false,
+            sub_choice: SubPick::Server,
+            versions: Vec::new(),
         }
     }
 }
@@ -2723,17 +3158,158 @@ fn cached_playing(state: &MetadataState, sid: plx_plex::plex::ServerId, rk: &str
             rk: rk.to_string(),
             show_rk: d.show_rk.clone(),
             kind: d.kind.clone(),
+            duration_ms: u64::try_from(d.dur_ms).ok().filter(|ms| *ms > 0),
             audio: d.audio.clone(),
             subs: d.subs.clone(),
             video_fps: d.video_fps,
             width: d.width,
             height: d.height,
             bitrate: d.bitrate,
+            video_kbps: d.video.as_ref().map_or(0, |v| v.bitrate),
             dovi: d.dovi,
             markers: d.markers.clone(),
             chapters: d.chapters.clone(),
             hdr: d.hdr,
+            sub_choice: SubPick::Server,
+            versions: d.versions.clone(),
         })
+}
+
+/// **What the before-playback track picker (#1532) is shown for the item the hero would start**,
+/// read off the loaded page: the item's own identity, its file's part key (the selection PUT
+/// addresses the part) and its audio and subtitle lists exactly as the page holds them.
+#[derive(Clone)]
+pub struct PreplayTracks {
+    pub sid: plx_plex::plex::ServerId,
+    pub rk: String,
+    /// The Plex type (`movie`, `episode`) and, for an episode, its show: the track memory's key.
+    pub kind: String,
+    pub show_rk: String,
+    pub part: String,
+    pub audio: Vec<Stream>,
+    pub subs: Vec<Stream>,
+    /// What was already picked for this file, the one value the panel is seeded from
+    /// ([`PreplayPick`]): the store's, or for the failure screen the session's held pick.
+    pub pick: Option<PreplayPick>,
+}
+
+/// **Where the picker's tracks come from**, borrowed from the loaded page: the identity of the item
+/// they describe and its file's part and lists.
+struct PreplaySource<'a> {
+    kind: &'a str,
+    show_rk: &'a str,
+    part: &'a str,
+    audio: &'a [Stream],
+    subs: &'a [Stream],
+}
+
+/// MAIN THREAD: the picker's source for `(sid, rk)`, or `None` when the loaded page cannot say.
+/// Two shapes hold the item's streams: the page of a leaf that IS `(sid, rk)`, and a show page whose
+/// backfilled streams are `rk`'s (the episode Play starts, so on a show page the picker is shown the
+/// episode's tracks and part, never "the show's"). The same two refusals as [`cached_playing`]: the
+/// pair identity, and an item that has played since the page loaded, whose selection has moved
+/// under the page's copy.
+///
+/// **Which file**: `version` is the one Play takes (`route::taken_version`: the viewer's selection while its
+/// media is listed, else what plays unasked), so the rows and
+/// the part the PUT addresses are that file's, the file Play will start; a version the page does not
+/// list is the default file, as it is for the plan. `None` is "nothing to show" (no streams, no
+/// part), the ONE rule [`preplay_tracks`] (the rows) and [`has_preplay_tracks`] (the hero's disc
+/// gate, asked every frame) both follow.
+fn preplay_source<'a>(
+    state: &'a MetadataState, sid: plx_plex::plex::ServerId, rk: &str, version: Option<plx_plex::plex::MediaId>,
+) -> Option<PreplaySource<'a>> {
+    if state.played_since_load.as_ref().is_some_and(|(s, r)| plx_plex::plex::same_item((*s, r), (sid, rk))) {
+        return None;
+    }
+    let d = current(state).filter(|d| d.sid == sid && !d.audio.is_empty())?;
+    let (kind, show_rk) = d.held_item(sid, rk)?;
+    // the file the page's streams describe: the page's own, or the backfilled episode's
+    let default_part = d.streams_part();
+    let chosen = version.and_then(|id| d.version_parts.iter().find(|p| p.id == id));
+    let (part, audio, subs) = match chosen {
+        Some(v) => (v.part.as_str(), v.audio.as_slice(), v.subs.as_slice()),
+        None => (default_part, d.audio.as_slice(), d.subs.as_slice()),
+    };
+    // The offer follows the rule `failed_tracks` does: a part key that names no file (`part_id_of` is 0)
+    // has no pick to be found by and no part for the PUT to address.
+    (plx_plex::plex::part_id_of(part) > 0 && !audio.is_empty()).then_some(PreplaySource { kind, show_rk, part, audio, subs })
+}
+
+fn preplay_tracks(
+    state: &MetadataState, sid: plx_plex::plex::ServerId, rk: &str, version: Option<plx_plex::plex::MediaId>,
+) -> Option<PreplayTracks> {
+    let src = preplay_source(state, sid, rk, version)?;
+    let pick = PreplayPick::for_file(picks_of(state, sid, rk), plx_plex::plex::part_id_of(src.part)).copied();
+    Some(PreplayTracks {
+        sid,
+        rk: rk.to_string(),
+        kind: src.kind.to_string(),
+        show_rk: src.show_rk.to_string(),
+        part: src.part.to_string(),
+        audio: src.audio.to_vec(),
+        subs: src.subs.to_vec(),
+        pick,
+    })
+}
+
+fn has_preplay_tracks(
+    state: &MetadataState, sid: plx_plex::plex::ServerId, rk: &str, version: Option<plx_plex::plex::MediaId>,
+) -> bool {
+    preplay_source(state, sid, rk, version).is_some()
+}
+
+/// **The three events of a pre-play pick's life**, the only inputs of [`pick_step`].
+enum PickEvent<'a> {
+    /// The viewer chose `pick` for `(sid, rk)` in the Audio & Subtitles panel (`MetadataCmd::PatchTracks`).
+    Chose { sid: plx_plex::plex::ServerId, rk: &'a str, pick: PreplayPick },
+    /// A playable, non-preview playback of the item `(sid, rk)` started on the file whose part is `part_id`
+    /// (`MetadataCmd::SpendPick`, sent by the loop once the engine confirmed the start): the pick for that file, whether or not that
+    /// playback was planned under it, is the viewer's word for a start that has now happened.
+    Started { sid: plx_plex::plex::ServerId, rk: &'a str, part_id: i64 },
+    /// The page the picks were chosen on ended: it closed ([`clear`], [`clear_item`], [`reset`]) or
+    /// another item's page replaced it (`install_landed_detail`). A show page's picks are keyed by the
+    /// episode, the page by the show, so no key could name them from the page's close and none needs to.
+    PageGone,
+}
+
+/// MAIN THREAD, **the ONE writer of the pre-play picks** (`MetadataState::picks`): nothing else in the
+/// store adds, replaces or removes one, and every reader goes through [`picks_of`]. Returns whether the
+/// held picks changed.
+fn pick_step(state: &mut MetadataState, event: PickEvent<'_>) -> bool {
+    let held = state.picks.len();
+    match event {
+        PickEvent::Chose { sid, rk, pick } => {
+            // A pick that names no part could be neither found nor spent.
+            if pick.part_id <= 0 {
+                return false;
+            }
+            // Lands only when the loaded page holds the item ([`preplay_source`]'s two shapes).
+            if !current(state).is_some_and(|d| d.held_item(sid, rk).is_some()) {
+                return false;
+            }
+            let file = |s: &plx_plex::plex::ServerId, r: &String, p: &PreplayPick| {
+                plx_plex::plex::same_item((*s, r.as_str()), (sid, rk)) && p.part_id == pick.part_id
+            };
+            // It replaces what was held for the same file.
+            match state.picks.iter_mut().find(|(s, r, p)| file(s, r, p)) {
+                Some((_, _, held)) => return std::mem::replace(held, pick) != pick,
+                None => state.picks.push((sid, rk.to_string(), pick)),
+            }
+        }
+        PickEvent::Started { sid, rk, part_id } => {
+            state.picks.retain(|(s, r, p)| !(plx_plex::plex::same_item((*s, r.as_str()), (sid, rk)) && p.is_for(part_id)));
+        }
+        PickEvent::PageGone => state.picks.clear(),
+    }
+    state.picks.len() != held
+}
+
+/// The picks held for `(sid, rk)`, one per file.
+fn picks_of<'a>(
+    state: &'a MetadataState, sid: plx_plex::plex::ServerId, rk: &'a str,
+) -> impl Iterator<Item = &'a PreplayPick> {
+    state.picks.iter().filter(move |(s, r, _)| plx_plex::plex::same_item((*s, r.as_str()), (sid, rk))).map(|(_, _, p)| p)
 }
 
 /// `client` is the caller's own client for `sid`, the server `rk` is a key on. It runs on the
@@ -2752,10 +3328,20 @@ pub fn fetch_playing_item(
     rk: &str,
     want: Option<plx_plex::plex::MediaId>,
 ) -> Option<(PlayingItem, Option<PlayedVersion>)> {
+    fetch_playing_item_choosing(client, sid, rk, |_| want)
+}
+
+pub fn fetch_playing_item_choosing(
+    client: &'static plx_plex::plex::Client,
+    sid: plx_plex::plex::ServerId,
+    rk: &str,
+    choose: impl FnOnce(&plx_plex::plex::Metadata) -> Option<plx_plex::plex::MediaId>,
+) -> Option<(PlayingItem, Option<PlayedVersion>)> {
     if rk.is_empty() {
         return None;
     }
     let it = client.metadata(rk);
+    let want = it.as_ref().and_then(choose);
     Some(playing_version_from(sid, rk, it.as_ref(), want))
 }
 
@@ -2789,6 +3375,22 @@ pub fn playing_version_from(
     (playing_item_of(sid, rk, it, media), played)
 }
 
+#[cfg(test)]
+#[test]
+fn selected_part_duration_precedes_item_duration_and_unknown_stays_unknown() {
+    let item: plx_plex::plex::Metadata = serde_json::from_str(
+        r#"{"duration":600000,"Media":[{"id":1,"Part":[{"key":"/first","duration":500000}]},{"id":2,"Part":[{"key":"/second","duration":450000}]}]}"#,
+    ).expect("PMS item fixture");
+    let sid = plx_plex::plex::ServerId::from_raw(0);
+    let (selected, _) = playing_version_from(sid, "item", Some(&item), Some(plx_plex::plex::MediaId(2)));
+    assert_eq!(selected.duration_ms, Some(450_000));
+    let unknown: plx_plex::plex::Metadata = serde_json::from_str(
+        r#"{"Media":[{"id":2,"Part":[{"key":"/second"}]}]}"#,
+    ).expect("PMS item without duration");
+    let (selected, _) = playing_version_from(sid, "item", Some(&unknown), Some(plx_plex::plex::MediaId(2)));
+    assert_eq!(selected.duration_ms, None);
+}
+
 /// The conversion half of [`fetch_playing_item`] for the default version, pure so the parse is
 /// testable without a server.
 #[cfg(test)]
@@ -2819,6 +3421,7 @@ fn playing_item_of(
     let st = media
         .and_then(|m| m.part.first().map(|p| convert_streams(&p.stream)))
         .unwrap_or_default();
+    let video_kbps = st.video.as_ref().map_or(0, |v| v.bitrate);
     let (audio, subs, video_fps, dovi, hdr) = (st.audio, st.subs, st.fps, st.dovi, st.hdr);
     let show_rk = it
         .as_ref()
@@ -2833,16 +3436,25 @@ fn playing_item_of(
         rk: rk.to_string(),
         show_rk,
         kind,
+        duration_ms: media.and_then(|m| m.part.first())
+            .and_then(|part| u64::try_from(part.duration).ok()).filter(|ms| *ms > 0)
+            .or_else(|| it.and_then(|it| u64::try_from(it.duration).ok()).filter(|ms| *ms > 0)),
         audio,
         subs,
         video_fps,
         width,
         height,
         bitrate,
+        video_kbps,
         dovi,
         markers,
         chapters,
         hdr,
+        sub_choice: SubPick::Server,
+        versions: it
+            .filter(|it| it.kind == "movie" || it.kind == "episode")
+            .map(crate::pms::versions_of)
+            .unwrap_or_default(),
     }
 }
 
@@ -3289,12 +3901,15 @@ mod lang_matches_tests {
     }
 }
 
-/// fetch one item's full metadata and parse its streams into `d` — used to borrow a
-/// show's first-episode audio/subtitle tracks (the show container carries none).
-fn fetch_item_streams(client: &'static plx_plex::plex::Client, rk: &str, d: &mut Detail) {
-    if let Some(it) = client.metadata(rk) {
-        parse_streams(&it, d);
+/// Install the hero episode's primary stream facts and the complete list of alternate versions.
+fn backfill_episode(d: &mut Detail, rk: String, it: &plx_plex::plex::Metadata) {
+    if it.default_part().is_none() { return; }
+    parse_streams(it, d);
+    let versions = crate::pms::versions_of(it);
+    if d.episodes.position(&rk).and_then(|i| d.episodes.get(i)).is_some_and(|ep| ep.versions != versions) {
+        d.episodes.edit(&rk, |ep| ep.versions = versions);
     }
+    d.episode_streams = EpisodeStreams::Loaded(rk);
 }
 
 fn fetch_seasons(client: &'static plx_plex::plex::Client, rk: &str) -> Vec<Season> {
@@ -3709,19 +4324,18 @@ fn selected_season_number(state: &MetadataState, sid: plx_plex::plex::ServerId, 
 /// see that deletion's note below). Keep it
 /// that way: installing the result is the caller's job, and on the async path that must happen on
 /// the main thread (see the `DETAIL_LANDING`/`land_detail` note).
-pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::ServerId, rk: &str, prefer: Option<i64>) -> Option<Detail> {
+pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::ServerId, rk: &str, prefer: Option<i64>, source_override: Option<String>) -> Option<Detail> {
     // `ms=` is the whole chain's wall clock. It is the exact cost `request_detail` moves off the
     // SDL loop, so it is the number to read when judging whether a call site can afford to block
     // — note the framedrop breakdown CANNOT show it (fd_pc0 starts after event handling).
-    let t0 = std::time::Instant::now();
+    let t0 = crate::instruments::start();
     // The ONE line that says a detail page was asked for and got nothing — the summary at the end
     // of this function prints on success only, and nothing downstream can speak for the failure.
-    // Its worst shape is the page opened through `detail::open_rk`, which clears before requesting:
-    // `current()` is then None, `detail_loading()` settles the moment this lands so the spinner
-    // GOES, and the page sits on the catalog row's hero art with an empty body that nothing
-    // re-requests. The other request sites keep whatever was loaded, so they degrade more quietly —
-    // but all four are equally silent in the log without this, and byte-identical to the user
-    // never having pressed OK.
+    // Its worst shape is the page opened on an item with nothing loaded: `current()` is None and
+    // `detail_loading()` settles the moment this lands, so the spinner goes. The store then records the
+    // failure ([`DetailSlot::Failed`], [`settle_detail_failed`]) and the page offers *Try again*; the
+    // other request sites keep whatever was loaded, so they degrade more quietly — but all four are
+    // equally silent in the log without this.
     //
     // Worded as "no metadata" rather than "the GET failed": `fetch_detail` is `client.metadata(rk)?`,
     // and `metadata` answers `None` for a transport failure, a non-2xx and an unparseable body alike.
@@ -3741,6 +4355,7 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
             // instead of logging it), which would read as a fact about an item that never loaded.
             return None;
         };
+        d.source_override = source_override;
         // Movie/show: the extras GET. Episode/season pages never show the Trailer control, so
         // they must not pay extras I/O.
         let extras = extras_wanted(&d.kind)
@@ -3756,16 +4371,18 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
             .map(|ep| plx_base::task::beside(s, "detail-hero", move || client.metadata(&ep)));
         if d.is_show {
             load_show_seasons(client, rk, &mut d, prefer);
-            match on_deck {
-                Some(on_deck) => {
-                    if let Some(it) = on_deck.finish() {
-                        parse_streams(&it, &mut d);
-                    }
-                }
-                None => {
-                    if let Some(ep_rk) = d.episodes.first().map(|e| e.rk.clone()) {
-                        fetch_item_streams(client, &ep_rk, &mut d);
-                    }
+            let deck_item = on_deck.and_then(|job| job.finish());
+            if let (Some(ep), Some(it)) = (&mut d.on_deck, &deck_item) {
+                ep.versions = crate::pms::versions_of(it);
+            }
+            if let Some(target) = d.play_episode().map(|e| e.rk.clone()) {
+                let streams = if d.on_deck.as_ref().is_some_and(|ep| ep.rk == target) {
+                    deck_item
+                } else {
+                    client.metadata(&target)
+                };
+                if let Some(it) = streams {
+                    backfill_episode(&mut d, target, &it);
                 }
             }
             // NB `part`/`vcodec`/`acodec` are deliberately NOT backfilled. They are the item's OWN
@@ -3820,7 +4437,7 @@ pub fn fetch_full(client: &'static plx_plex::plex::Client, sid: plx_plex::plex::
     plx_base::eventlog::log(&format!(
         "detail: sid={} rk={} show={} genres={} cast={} crew={} seasons={} eps={} related={} collection={} audio={} subs={} trailer={} extras={} ms={}",
         d.sid.raw(), d.rk, d.is_show, d.genres.len(), d.cast.len(), d.crew.len(), d.seasons.len(), d.episodes.len(),
-        d.related.len(), d.collection.as_ref().map_or(0, |c| c.members.len()), d.audio.len(), d.subs.len(), u8::from(d.trailer().is_some()), extras_src, t0.elapsed().as_millis()
+        d.related.len(), d.collection.as_ref().map_or(0, |c| c.members.len()), d.audio.len(), d.subs.len(), u8::from(d.trailer().is_some()), extras_src, crate::instruments::elapsed(t0).as_millis()
     ));
     Some(d)
 }
@@ -3857,6 +4474,22 @@ fn detail_request_status(adapter: &MetadataAdapter, sid: plx_plex::plex::ServerI
     let want = adapter.detail_want.lock().unwrap_or_else(|e| e.into_inner());
     want.as_ref().filter(|(wanted_sid, wanted_rk)| *wanted_sid == sid && wanted_rk == rk)
         .map(|_| detail_loading(adapter))
+}
+
+/// The page for `(sid, rk)`: its loaded item first (a refresh that failed leaves it), then a request
+/// still in flight for the address (a retry's spinner, whatever an earlier attempt settled), then
+/// the recorded failure.
+fn detail_slot<'a>(state: &'a MetadataState, adapter: &MetadataAdapter, sid: plx_plex::plex::ServerId, rk: &str) -> DetailSlot<'a> {
+    if let Some(d) = state.current.as_ref().filter(|d| plx_plex::plex::same_item((d.sid, &d.rk), (sid, rk))) {
+        return DetailSlot::Loaded(d);
+    }
+    if detail_request_status(adapter, sid, rk) == Some(true) {
+        return DetailSlot::Waiting;
+    }
+    match &state.detail_failure {
+        Some(f) if plx_plex::plex::same_item((f.sid, &f.rk), (sid, rk)) => DetailSlot::Failed,
+        _ => DetailSlot::Waiting,
+    }
 }
 
 /// Generation of the most recently admitted detail request (bumped once, synchronously, by
@@ -3903,10 +4536,21 @@ pub fn detail_inflight_for_test(adapter: &MetadataAdapter) -> u32 {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn land_detail_for_test(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, sid: plx_plex::plex::ServerId, rk: &str, gen: u32, detail: Option<Detail>) -> bool {
+pub fn land_detail_for_test(keys: &plx_plex::plex::ClientKeys, controlled: bool,
+    state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, sid: plx_plex::plex::ServerId, rk: &str, gen: u32, detail: Option<Detail>) -> bool {
     plx_base::testlock::assert_held("the detail store (land_detail_for_test)");
     land_detail(adapter, sid, rk, gen, detail);
-    pump_detail(state, adapter)
+    pump_detail(state, adapter, keys, controlled)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn alt_sources_owed_for_test(adapter: &MetadataAdapter) -> bool {
+    use std::sync::atomic::Ordering;
+    adapter.alt_gen.load(Ordering::SeqCst) != adapter.alt_done.load(Ordering::SeqCst)
+}
+#[cfg(any(test, feature = "test-support"))]
+pub fn alt_sources_ready_for_test(adapter: &MetadataAdapter) -> bool {
+    adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 fn detail_addr(gen: u32) -> plx_machine::machine::Addr {
@@ -4025,9 +4669,15 @@ impl plx_machine::job::Port<(DetailKey, Option<Detail>)> for DetailPort {
 /// the job (see [`DetailReq`]).
 fn request_detail(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, sid: plx_plex::plex::ServerId, rk: &str, prefer: Option<i64>) {
     let (_, addr, admission) = begin_detail_request(adapter, sid, rk);
+    // A new request ends the failure of the last one: the page it is for is back to loading.
+    state.detail_failure = None;
     // A request refused for capacity owns no worker and emits no job: `begin_detail_request` has
-    // already settled it synchronously, and nothing will ever answer it.
-    if admission.is_err() { return; }
+    // already settled it synchronously, and nothing will ever answer it, so the failure is recorded
+    // here, where a landing would have recorded it.
+    if admission.is_err() {
+        settle_detail_failed(state, Some(&(sid, rk.to_string())));
+        return;
+    }
     state.jobs.push(crate::stores::StoreJob::Detail(
         plx_machine::job::Job { addr, req: DetailReq { sid, rk: rk.to_string(), prefer } },
         DetailPort::of(adapter),
@@ -4101,8 +4751,13 @@ pub fn finish_detail_fetch(
 /// `#[cfg(test)]` arms (`AltInstall`, `AltRestampOwners`) exist only so tests can seed the
 /// alt-sources store the way a landed resolve or a facts-epoch move would — production reaches
 /// both through `pump_alt_sources`, a same-file call, never as a dispatched `Cmd`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, cmd: crate::stores::metadata::MetadataCmd) -> bool {
+    run_with_keys(state, adapter, cmd, Some(&crate::pms::registry_keys_for_test()))
+}
+pub fn run_with_keys(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, cmd: crate::stores::metadata::MetadataCmd, keys: Option<&plx_plex::plex::ClientKeys>) -> bool {
     use crate::stores::metadata::MetadataCmd;
+    let _ = keys;
     match cmd {
         MetadataCmd::RequestDetail { sid, rk } => {
             let prefer = selected_season_number(state, sid, &rk);
@@ -4159,6 +4814,8 @@ pub fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>,
             true
         }
         MetadataCmd::AppendPlayingSub { sid, rk, stream } => append_playing_sub(state, sid, &rk, stream),
+        MetadataCmd::PatchTracks { sid, rk, pick } => pick_step(state, PickEvent::Chose { sid, rk: &rk, pick }),
+        MetadataCmd::SpendPick { sid, rk, part_id } => pick_step(state, PickEvent::Started { sid, rk: &rk, part_id }),
         MetadataCmd::MarkSkipped(m) => {
             mark_skipped(state, m);
             true
@@ -4173,18 +4830,26 @@ pub fn run(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>,
         }
         MetadataCmd::RequestShuffle { sid, rk } => shuffle::request_shuffle(state, adapter, sid, rk),
         #[cfg(any(test, feature = "test-support"))]
-        MetadataCmd::AltInstall { sid, rk, copies } => alt_install(state, sid, &rk, copies),
+        MetadataCmd::AltInstall { sid, rk, copies } => {
+            let Some(keys) = keys else { debug_assert!(false, "Metadata AltInstall requires captured keys"); return false; };
+            alt_install(state, sid, &rk, copies, keys)
+        },
         #[cfg(any(test, feature = "test-support"))]
-        MetadataCmd::AltRestampOwners => alt_restamp_owners(state),
+        MetadataCmd::AltRestampOwners => {
+            let Some(keys) = keys else { debug_assert!(false, "Metadata AltRestampOwners requires captured keys"); return false; };
+            alt_restamp_owners(state, keys)
+        },
     }
 }
 
 /// MAIN THREAD, once a frame, ROUTE-UNCONDITIONAL (a landing must never depend on which screen is
 /// mounted — the play paths request a detail from Home and flip straight to the player). Installs
-/// a landed fetch into CURRENT and returns true when a fresh item was published. A stale landing —
-/// superseded by a newer request, by a blocking load, or by `clear()` when the page closed — is
-/// dropped.
+/// a landed fetch into CURRENT and returns true when the store changed for its readers: a fresh item
+/// was published, or the awaited item's fetch settled without one ([`settle_detail_failed`]). A stale
+/// landing — superseded by a newer request, by a blocking load, or by `clear()` when the page closed
+/// — is dropped.
 pub fn pump_detail_with_gate(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>,
+    keys: &plx_plex::plex::ClientKeys, controlled: bool,
     gate: &plx_machine::landgate::Gate) -> bool {
     use plx_machine::landing::Lane;
     use std::sync::atomic::Ordering;
@@ -4192,7 +4857,7 @@ pub fn pump_detail_with_gate(state: &mut MetadataState, adapter: &std::sync::Arc
     // Under a replay this drains on the frame the recording drained it on (§3.3 step 3,
     // `plx_machine::landgate`); off one it is the same call. The gate wraps the QUEUE drain and not the
     // supersede/install below, so a held frame leaves the record in the landing untouched.
-    let out = if crate::stores::tape::active() {
+    let out = if controlled {
         crate::stores::take_landings(gate, crate::stores::StoreId::Metadata, || {
             crate::stores::tape::poll_apply("metadata", 0,
                 || record::drain_live(adapter, &want), |replies| record::supply(adapter, replies, &want))
@@ -4215,7 +4880,7 @@ pub fn pump_detail_with_gate(state: &mut MetadataState, adapter: &std::sync::Arc
             out
         })
     };
-    let mut fresh = false;
+    let mut fresh = restamp_detail_source(state, keys);
     for rec in out {
         let gen = rec.addr.req.0;
         if gen != adapter.detail_gen.load(Ordering::SeqCst) {
@@ -4224,29 +4889,70 @@ pub fn pump_detail_with_gate(state: &mut MetadataState, adapter: &std::sync::Arc
         adapter.detail_done.store(gen, Ordering::SeqCst);
         let d = match rec.lane {
             Lane::Data(_, d) => d,
-            // nothing arrived and nothing will: the spinner is settled, the page keeps its item
+            // nothing arrived and nothing will: the spinner is settled and the page keeps the item
+            // it has, or, with none, is Failed ([`settle_detail_failed`])
             Lane::Dropped(_) | Lane::Refused(_) => None,
         };
-        fresh |= install_landed_detail(state, adapter, d);
+        fresh |= match d {
+            Some(d) => install_landed_detail(state, adapter, Some(d), keys, controlled),
+            None => settle_detail_failed(state, want.as_ref()),
+        };
     }
     fresh
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn pump_detail(state: &mut MetadataState,
-    adapter: &std::sync::Arc<MetadataAdapter>) -> bool {
-    pump_detail_with_gate(state, adapter, plx_machine::landgate::fixture_gate())
+    adapter: &std::sync::Arc<MetadataAdapter>, keys: &plx_plex::plex::ClientKeys, controlled: bool) -> bool {
+    pump_detail_with_gate(state, adapter, keys, controlled, plx_machine::landgate::fixture_gate())
 }
 
-/// Install a landed fetch: a `None` (the fetch failed or panicked) keeps the previously loaded
-/// item. The landing carries no title of its own, so the line naming WHICH page it was is
-/// written at the fetch site (`fetch_full`) — read it there rather than adding an anonymous one
-/// here. ONE arrival is not covered by that: a worker that PANICKED lands `None` too, and never
-/// reached `fetch_full`'s line. `task`'s panic logger names the thread and the source location,
-/// so the failure is in the log — it just is not in these words, and a `None` here with no
-/// `detail:` line above it is that case.
-fn install_landed_detail(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, d: Option<Detail>) -> bool {
-    let Some(d) = d else { return false };
+/// A fetch settled with no item for the awaited address (it failed, panicked, was dropped or
+/// refused, or its admission was refused for capacity): record it as [`DetailSlot::Failed`] so the
+/// page can say so, where it used to read exactly like a fetch not yet answered. A page that has its
+/// item keeps it, and records nothing: a refresh that fails is no reason to take the page away. The
+/// item another page holds is kept too (`current` is not this fetch's to clear). Returns true when
+/// the store changed for its readers.
+///
+/// The landing carries no title of its own, so the line naming WHICH page it was is written at the
+/// fetch site (`fetch_full`) — read it there rather than adding an anonymous one here. ONE arrival
+/// is not covered by that: a worker that PANICKED lands `None` too, and never reached
+/// `fetch_full`'s line. `task`'s panic logger names the thread and the source location, so the
+/// failure is in the log — it just is not in these words, and a failure here with no `detail:` line
+/// above it is that case.
+fn settle_detail_failed(state: &mut MetadataState, awaited: Option<&DetailKey>) -> bool {
+    let Some((sid, rk)) = awaited else { return false };
+    if state.current.as_ref().is_some_and(|d| plx_plex::plex::same_item((d.sid, &d.rk), (*sid, rk))) {
+        return false;
+    }
+    let failure = DetailFailure { sid: *sid, rk: rk.clone() };
+    if state.detail_failure.as_ref() == Some(&failure) {
+        return false;
+    }
+    state.detail_failure = Some(failure);
+    true
+}
+
+fn restamp_detail_source(state: &mut MetadataState, keys: &plx_plex::plex::ClientKeys) -> bool {
+    let Some(detail) = state.current.as_mut() else { return false };
+    let credit = keys.facts(detail.sid).and_then(|facts| facts.described)
+        .map_or("", |facts| facts.handle.as_str());
+    if detail.source_credit == credit { return false; }
+    detail.source_credit.clear();
+    detail.source_credit.push_str(credit);
+    true
+}
+/// Install a landed item. A `None` installs nothing and is not this function's to judge: the pump
+/// sends a failed fetch to [`settle_detail_failed`], which knows the awaited address. The failure of
+/// an earlier request ([`MetadataState::detail_failure`]) ends with an item landing: the page the item
+/// is for is `Loaded`, and no other page's request is still the awaited one.
+fn install_landed_detail(state: &mut MetadataState, adapter: &std::sync::Arc<MetadataAdapter>, d: Option<Detail>,
+    keys: &plx_plex::plex::ClientKeys, controlled: bool) -> bool {
+    let Some(mut d) = d else { return false };
+    state.detail_failure = None;
+    if controlled { d.source_override = None; }
+    d.source_credit = keys.facts(d.sid).and_then(|facts| facts.described)
+        .map(|facts| facts.handle.clone()).unwrap_or_default();
     // The LANDING is what defines which show's episodes are current, so the season supersede has
     // to happen here as well as at request time: a tab hop issued while this load was in flight
     // spawned a fetch against the OLD item, and its landing would patch these fresh episodes.
@@ -4254,10 +4960,19 @@ fn install_landed_detail(state: &mut MetadataState, adapter: &std::sync::Arc<Met
     // Ask the other sources about this item BEFORE the move: the resolve needs the item's own
     // server and its portable guid, and this is the one place both are known on the main thread.
     // A page with no guid, or a one-server install, spawns nothing.
-    request_alt_sources(state, adapter, d.sid, &d.rk, &d.guid);
-    // a page read now is read after any playback that has landed: its streams are the server's
-    if state.played_since_load.as_ref().is_some_and(|(s, r)| plx_plex::plex::same_item((*s, r), (d.sid, &d.rk))) {
-        state.played_since_load = None;
+    request_alt_sources(state, adapter, d.sid, &d.rk, &d.guid, keys);
+    // A page read now is read after any playback that has landed: the streams it describes are the
+    // server's, so the playback marker of every item the page's streams are about is spent: its own and,
+    // on a show page, the episode its backfill read ([`Detail::stream_episode_key`]), which is the one
+    // Play starts. A pick is NOT spent by a read (see [`MetadataState::picks`]): it lives as long as the
+    // page does, so the same item read again keeps it and another item's page ends it.
+    for rk in std::iter::once(d.rk.as_str()).chain(d.stream_episode_key()) {
+        if state.played_since_load.as_ref().is_some_and(|(s, r)| plx_plex::plex::same_item((*s, r), (d.sid, rk))) {
+            state.played_since_load = None;
+        }
+    }
+    if !state.current.as_ref().is_some_and(|old| plx_plex::plex::same_item((old.sid, &old.rk), (d.sid, &d.rk))) {
+        pick_step(state, PickEvent::PageGone);
     }
     let mut d = d;
     if let Some(old) = state.current.as_ref() {
@@ -4309,7 +5024,7 @@ fn carry_related_window(old: &Detail, d: &mut Detail) {
     }
     let t = &mut d.related_tail;
     (t.positions, t.hubs, t.row) = (positions, was.hubs.clone(), was.row.clone());
-    (t.offset, t.end, t.total, t.more) = (was.offset, was.end, was.total, was.more);
+    (t.offset, t.end, t.total, t.more, t.epoch) = (was.offset, was.end, was.total, was.more, was.epoch);
     d.related.extend(cards);
 }
 
@@ -4431,12 +5146,13 @@ struct AltStore {
     sid: plx_plex::plex::ServerId,
     rk: String,
     copies: Vec<AltCopy>,
-    /// Does the headless stand-in own `copies`? Set where [`alt_dev_stand_in`] writes them, cleared
+    /// Does the headless stand-in own `copies`? Set by the explicit host answer, cleared
     /// by a real landing. Always `false` in a release build, where the stand-in is compiled out.
     stand_in: bool,
     /// Which item the stand-in has already had its one chance at, so it is built ONCE per item
     /// rather than on every frame.
     stand_in_rk: String,
+    clients: plx_plex::plex::ClientKeys,
 }
 
 /// The copies held for `(sid, rk)` — EMPTY for any other item, and for an item nothing has landed
@@ -4478,13 +5194,14 @@ fn alt_install(
     item_sid: plx_plex::plex::ServerId,
     item_rk: &str,
     list: Vec<AltCopy>,
+    keys: &plx_plex::plex::ClientKeys,
 ) -> bool {
     let mut list = list;
     // **The worker's stamp is not trusted.** `resolve_alt_sources` reads the credit on a background
     // thread, and a resolve dispatched before a roster refresh re-grades that credit lands after
     // it — past `pump_alt_sources`' facts epoch, which it has already consumed. Regrading here is
     // the only point that sees both the list and the current answer.
-    alt_regrade(&mut list, false);
+    alt_regrade(&mut list, false, keys);
     let held = &mut state.alt;
     let same = plx_plex::plex::same_item((held.sid, held.rk.as_str()), (item_sid, item_rk))
         && held.copies == list
@@ -4512,10 +5229,10 @@ fn alt_install(
 /// **MAIN THREAD**, like every other reader and writer of this store — [`pump_alt_sources`] is its
 /// only caller and runs on the SDL loop. The workers in this chain touch the mutex-protected
 /// result slot and never the store.
-fn alt_restamp_owners(state: &mut MetadataState) -> bool {
+fn alt_restamp_owners(state: &mut MetadataState, keys: &plx_plex::plex::ClientKeys) -> bool {
     let held = &mut state.alt;
     let stand_in = held.stand_in;
-    alt_regrade(&mut held.copies, stand_in)
+    alt_regrade(&mut held.copies, stand_in, keys)
 }
 
 /// **Re-read a copy list's CREDITS from the registry**, `true` when any of them moved.
@@ -4527,7 +5244,7 @@ fn alt_restamp_owners(state: &mut MetadataState) -> bool {
 /// Stamping it on the worker as well would be a third opinion; the worker's value is simply
 /// overwritten here.
 ///
-/// **Skipped entirely while the headless stand-in owns the list** — see [`alt_dev_stand_in`], whose
+/// **Skipped entirely while the headless stand-in owns the list** — the explicit host stand-in's
 /// whole purpose is to FABRICATE a borrowed copy on a slot the registry describes as ours. The
 /// trigger outranks the real answer everywhere else in this app for the same reason.
 ///
@@ -4535,13 +5252,13 @@ fn alt_restamp_owners(state: &mut MetadataState) -> bool {
 /// what it was for one round, and is a different statement. A real resolve can land over a stand-in
 /// list, and an armed-but-EMPTY trigger builds no stand-in at all; on both, "armed" would have gone
 /// on suppressing the regrade for a list the stand-in does not own.
-fn alt_regrade(list: &mut [AltCopy], stand_in_owns: bool) -> bool {
+fn alt_regrade(list: &mut [AltCopy], stand_in_owns: bool, keys: &plx_plex::plex::ClientKeys) -> bool {
     if stand_in_owns {
         return false;
     }
     let mut moved = false;
     for c in list.iter_mut() {
-        let credit = plx_plex::plex::server_facts(c.sid)
+        let credit = keys.facts(c.sid).and_then(|facts| facts.described)
             .map(|f| f.handle.clone())
             .unwrap_or_default();
         // `None` is the absence of an owner and must not become `Some("")` — the same guard
@@ -4557,11 +5274,10 @@ fn alt_regrade(list: &mut [AltCopy], stand_in_owns: bool) -> bool {
 
 /// Drop copies whose grant left the live registry while the page holding them stayed mounted.
 /// Called only when the registry generation moves, so the ordinary per-frame path pays nothing.
-fn alt_prune_inactive(state: &mut MetadataState) -> bool {
+fn alt_prune_inactive(state: &mut MetadataState, keys: &plx_plex::plex::ClientKeys) -> bool {
     let held = &mut state.alt;
     let before = held.copies.len();
-    held.copies
-        .retain(|c| plx_plex::plex::client_for(c.sid).is_some());
+    held.copies.retain(|c| keys.key(c.sid).is_some());
     held.copies.len() != before
 }
 
@@ -4586,85 +5302,137 @@ fn alt_clear(state: &mut MetadataState) {
 /// function skipped `sid` on its first outing and the button stayed absent on a device with two
 /// copies of the same guid.)
 ///
-/// Sources are captured here, on the main thread, as a plain list of ids — the worker resolves each
-/// through `client_for` and never asks what is current.
+/// Sources are captured on the main thread as an ordered list including origin. The worker
+/// resolves each through the supplied snapshot-fenced KeyedClients, never an ambient client lookup.
 ///
 /// `sid` is the ITEM's own server, captured with `rk` at the call site because the two are one
 /// identity: it rides through [`AltResult`] to [`alt_install`], which files the landing under it rather than
 /// under the rk alone. Without it a resolve parked on a dead share's `connect(2)` timeout lands on
 /// whatever page holds the same ratingKey when it finally answers, which across two servers is the
 /// ordinary case rather than an exotic one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetaAltSourcesReq {
+    pub sid: plx_plex::plex::ServerId,
+    pub rk: String,
+    pub guid: String,
+    pub roster_gen: u32,
+    pub others: Vec<plx_plex::plex::ServerId>,
+    pub keys: plx_plex::plex::ClientKeys,
+}
+
+#[derive(Clone)]
+pub struct MetaAltSourcesPort {
+    adapter: std::sync::Arc<MetadataAdapter>,
+    addr: plx_machine::machine::Addr,
+    sid: plx_plex::plex::ServerId,
+    rk: String,
+    roster_gen: u32,
+}
+impl std::fmt::Debug for MetaAltSourcesPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MetaAltSourcesPort").field(&std::sync::Arc::as_ptr(&self.adapter)).finish()
+    }
+}
+impl PartialEq for MetaAltSourcesPort {
+    fn eq(&self, other: &Self) -> bool { std::sync::Arc::ptr_eq(&self.adapter, &other.adapter) }
+}
+impl Eq for MetaAltSourcesPort {}
+impl plx_machine::job::Port<Vec<AltCopy>> for MetaAltSourcesPort {
+    fn done(&self, addr: plx_machine::machine::Addr, list: Vec<AltCopy>) {
+        use std::sync::atomic::Ordering;
+        // Lock order: alt_slot first, then generation load/increment/clear. Every generation
+        // writer uses this same lock, so an old publisher cannot overwrite a newer slot.
+        let mut slot = self.adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if addr != self.addr || addr != alt_addr(self.adapter.alt_gen.load(Ordering::SeqCst)) { return; }
+        *slot = Some(AltResult { gen: addr.req.0, roster_gen: self.roster_gen,
+            sid: self.sid, rk: self.rk.clone(), list });
+        // Posting is not settlement: the gated by-value take still owes this generation.
+    }
+    fn refused(&self, addr: plx_machine::machine::Addr) {
+        if addr != self.addr { return; }
+        self.adapter.alt_done.fetch_max(addr.req.0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn alt_addr(gen: u32) -> plx_machine::machine::Addr { detail_addr(gen) }
+
 fn request_alt_sources(
-    _state: &mut MetadataState,
+    state: &mut MetadataState,
     adapter: &std::sync::Arc<MetadataAdapter>,
     sid: plx_plex::plex::ServerId,
     rk: &str,
     guid: &str,
+    keys: &plx_plex::plex::ClientKeys,
 ) {
     use std::sync::atomic::Ordering;
+    let mut slot = adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner());
     let gen = adapter.alt_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let roster_gen = plx_plex::plex::server_roster_gen();
+    let roster_gen = keys.roster_gen();
+    if state.alt.clients != *keys { state.alt.clients.clone_from(keys); }
     adapter.alt_roster_gen.store(roster_gen, Ordering::SeqCst);
-    *adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // A request that never goes out owes no answer: `alt_done` catches up on every early return
-    // (and on a refused spawn below), and only a spawned worker leaves it behind `alt_gen`.
+    *slot = None;
     if guid.is_empty() {
-        adapter.alt_done.store(gen, Ordering::SeqCst);
-        return; // nothing portable to match on; the panel stays absent
+        adapter.alt_done.fetch_max(gen, Ordering::SeqCst);
+        return;
     }
-    let others: Vec<plx_plex::plex::ServerId> = plx_plex::plex::server_ids().collect();
+    let others: Vec<plx_plex::plex::ServerId> = keys.slots().collect();
     if others.len() < 2 {
-        adapter.alt_done.store(gen, Ordering::SeqCst);
-        return; // a one-server install pays nothing: no worker, no query, no control
+        adapter.alt_done.fetch_max(gen, Ordering::SeqCst);
+        return;
     }
-    let (rk, guid) = (rk.to_string(), guid.to_string());
-    let n = others.len();
-    let adapter = std::sync::Arc::clone(adapter);
-    let refused = std::sync::Arc::clone(&adapter);
-    let spawned = plx_base::task::spawn_small("altsrc", move || {
-        let list = catch_unwind(|| resolve_alt_sources(&others, &guid)).unwrap_or_default();
-        // The one line that makes this chain debuggable from a device log. A guid is a public
-        // metadata id — not an address, a token or a machine. It was filed as "safe to log" on
-        // exactly that reasoning, and the reasoning is incomplete: a Plex GUID names the WORK,
-        // globally and stably, which is LG's "Content Viewing Information" and the one category
-        // this app's Data Safety declaration answers "Not collected" to. It stays here because it
-        // is the only string that says WHICH lookup this was, and `eventlog::scrub::scrub_viewing`
-        // rewrites it to `plex://<guid>` before the line reaches the disk.
-        plx_base::eventlog::log(&format!(
-            "altsrc: asked {n} source(s) for {guid} -> {} copy(ies)",
-            list.len()
-        ));
-        *adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(AltResult {
-            gen,
-            roster_gen,
-            sid,
-            rk,
-            list,
-        });
-    });
-    if !spawned {
-        refused.alt_done.store(gen, Ordering::SeqCst);
-    }
+    state.jobs.push(crate::stores::StoreJob::MetaAltSources(
+        plx_machine::job::Job { addr: alt_addr(gen), req: MetaAltSourcesReq {
+            sid, rk: rk.to_owned(), guid: guid.to_owned(), roster_gen, others, keys: keys.clone(),
+        } },
+        MetaAltSourcesPort { adapter: adapter.clone(), addr: alt_addr(gen), sid, rk: rk.to_owned(), roster_gen },
+    ));
 }
 
-/// WORKER. One `find_by_guid` per source, projected into rows. Pure of app state apart from the
-/// registry (an atomic read whose clients are never freed), so it is gradeable against a fixture.
+pub fn finish_alt_sources_job(port: &MetaAltSourcesPort, addr: plx_machine::machine::Addr,
+    lookup: fn(plx_plex::plex::ServerId) -> Option<&'static plx_plex::plex::Client>,
+    req: MetaAltSourcesReq) {
+    finish_alt_sources_with(port, addr, req, |req| {
+        resolve_alt_sources(&req.others, &req.guid, plx_plex::plex::KeyedClients::new(&req.keys, lookup))
+    });
+}
+
+fn finish_alt_sources_with(port: &MetaAltSourcesPort, addr: plx_machine::machine::Addr,
+    req: MetaAltSourcesReq, resolve: impl FnOnce(&MetaAltSourcesReq) -> Vec<AltCopy> + std::panic::UnwindSafe) {
+    use plx_machine::job::Port;
+    let list = catch_unwind(|| resolve(&req)).unwrap_or_default();
+    // GUIDs are viewing information; eventlog's scrub_viewing retains the scrubbed diagnostic.
+    plx_base::eventlog::log(&format!("altsrc: asked {} source(s) for {} -> {} copy(ies)",
+        req.others.len(), req.guid, list.len()));
+    port.done(addr, list);
+}
+
+/// WORKER. One `find_by_guid` per source, through explicit snapshot-fenced clients. Owner facts
+/// projection remains a registry read; the injected network seam makes the resolution gradeable.
 fn resolve_alt_sources(
     others: &[plx_plex::plex::ServerId],
     guid: &str,
+    clients: plx_plex::plex::KeyedClients<'_>,
+) -> Vec<AltCopy> {
+    resolve_alt_sources_with(others, guid, clients, |_, c, guid| c.find_by_guid(guid))
+}
+
+fn resolve_alt_sources_with(
+    others: &[plx_plex::plex::ServerId], guid: &str,
+    clients: plx_plex::plex::KeyedClients<'_>,
+    mut read: impl FnMut(plx_plex::plex::ServerId, &'static plx_plex::plex::Client, &str) -> Option<plx_plex::plex::MediaContainer>,
 ) -> Vec<AltCopy> {
     let mut out = Vec::new();
     for &id in others {
-        let Some(c) = plx_plex::plex::client_for(id) else {
+        let Some(c) = clients.client(id) else {
             continue;
         };
         // `None` here is "did not answer" and `Some(empty)` is "does not have it" — both contribute
         // no row, but only the second is a fact about the library. They are not collapsed at the
         // client (see `find_by_guid`) so a later revision can say "not reachable" in the panel.
-        let Some(mc) = c.find_by_guid(guid) else {
+        let Some(mc) = read(id, c, guid) else {
             continue;
         };
-        let handle = plx_plex::plex::server_facts(id)
+        let handle = clients.facts(id).and_then(|facts| facts.described)
             .map(|f| f.handle.clone())
             .unwrap_or_default();
         out.extend(alt_copies_from(id, &handle, &mc));
@@ -4720,215 +5488,152 @@ fn alt_copies_from(
 /// repaints from its own arm. `alt_sources::install` used to call `idle::invalidate()` from inside
 /// the data layer instead, which is the shape phase 4 replaced.
 pub fn pump_alt_sources_with_gate(state: &mut MetadataState, adapter: &MetadataAdapter,
+    keys: &plx_plex::plex::ClientKeys, controlled: bool, stand_in: Option<Vec<AltCopy>>,
     gate: &plx_machine::landgate::Gate) -> bool {
-    pump_alt_sources_with_library(state, adapter, None, gate)
+    let mut pass = begin_alt_sources(state, adapter, keys, controlled);
+    let answer = pass.take_request().map(|request| request.answer(stand_in));
+    pass.finish(answer, gate)
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn pump_alt_sources(state: &mut MetadataState, adapter: &MetadataAdapter) -> bool {
-    pump_alt_sources_with_gate(state, adapter, plx_machine::landgate::fixture_gate())
+pub fn pump_alt_sources(state: &mut MetadataState, adapter: &MetadataAdapter,
+    keys: &plx_plex::plex::ClientKeys, controlled: bool, stand_in: Option<Vec<AltCopy>>) -> bool {
+    pump_alt_sources_with_gate(state, adapter, keys, controlled, stand_in, plx_machine::landgate::fixture_gate())
 }
 
-pub fn pump_alt_sources_with_directory_and_gate(
-    state: &mut MetadataState,
-    adapter: &MetadataAdapter,
-    directory: crate::stores::browse::DirectoryView<'_>,
-    gate: &plx_machine::landgate::Gate,
-) -> bool {
-    let library = directory.current()
-        .and_then(|section| directory.sections().get(section))
-        .map(|section| section.row.title.as_str())
-        .unwrap_or("");
-    pump_alt_sources_with_library(state, adapter, Some(library), gate)
+/// Compatibility callers supply neutral/scripted answers through the same ordered phases.
+pub fn begin_alt_sources<'a>(state: &'a mut MetadataState, adapter: &'a MetadataAdapter,
+    keys: &'a plx_plex::plex::ClientKeys, controlled: bool) -> AltSourcesPass<'a> {
+    pump_alt_sources_with_library(state, adapter, keys, controlled)
 }
 
-fn pump_alt_sources_with_library(
-    state: &mut MetadataState,
-    adapter: &MetadataAdapter,
-    library: Option<&str>,
-    gate: &plx_machine::landgate::Gate,
-) -> bool {
+/// Only a due noncontrolled chance produces this owned minimal host request.
+pub struct AltStandInReq {
+    pub rk: String,
+    pub res: String,
+    pub dur_ms: i64,
+    identity: std::sync::Arc<()>,
+}
+pub struct AltStandInAnswer {
+    identity: std::sync::Arc<()>,
+    list: Option<Vec<AltCopy>>,
+}
+impl AltStandInReq {
+    pub fn answer(self, list: Option<Vec<AltCopy>>) -> AltStandInAnswer {
+        AltStandInAnswer { identity: self.identity, list }
+    }
+}
+
+/// A single-use same-call capability. The exclusive state borrow prohibits clear/reset,
+/// away-and-back, another step, or publication until finish. The shared keys borrow forbids
+/// refill during host registration. There is no owned stale token or separate transaction runtime.
+///
+/// Clear/reset and away-and-back cannot interleave with a live pass:
+/// ```compile_fail
+/// use plx_data::stores::metadata::{MetadataStore, MetadataCmd};
+/// let mut store = MetadataStore::default();
+/// let keys = plx_plex::plex::ClientKeys::default();
+/// let pass = store.begin_alt_sources(&keys, false);
+/// store.run(MetadataCmd::Reset);
+/// pass.finish(None, &plx_machine::landgate::Gate::default());
+/// ```
+/// Consuming finish forbids reuse:
+/// ```compile_fail
+/// let mut store = plx_data::stores::metadata::MetadataStore::default();
+/// let keys = plx_plex::plex::ClientKeys::default();
+/// let pass = store.begin_alt_sources(&keys, false);
+/// let gate = plx_machine::landgate::Gate::default();
+/// pass.finish(None, &gate);
+/// pass.finish(None, &gate);
+/// ```
+#[must_use]
+pub struct AltSourcesPass<'a> {
+    state: &'a mut MetadataState,
+    adapter: &'a MetadataAdapter,
+    _keys: &'a plx_plex::plex::ClientKeys,
+    roster_gen: u32,
+    gen: u32,
+    changed: bool,
+    identity: Option<std::sync::Arc<()>>,
+    request: Option<AltStandInReq>,
+}
+impl AltSourcesPass<'_> {
+    pub fn take_request(&mut self) -> Option<AltStandInReq> { self.request.take() }
+    pub fn finish(self, answer: Option<AltStandInAnswer>, gate: &plx_machine::landgate::Gate) -> bool {
+        use std::sync::atomic::Ordering;
+        let Self { state, adapter, _keys: keys, roster_gen, gen, mut changed, identity, .. } = self;
+        if gen != adapter.alt_gen.load(Ordering::SeqCst) { return false; }
+        if let Some(answer) = answer {
+            if !identity.as_ref().is_some_and(|id| std::sync::Arc::ptr_eq(id, &answer.identity)) { return false; }
+            if let (Some(list), Some(d)) = (answer.list, state.current.as_ref()) {
+                state.alt.sid = d.sid;
+                state.alt.rk = d.rk.clone();
+                state.alt.copies = list;
+                state.alt.stand_in = true;
+                changed = true;
+            }
+        }
+        // Real wins AFTER the stand-in, using the PRE-registration roster captured by begin.
+        let taken = crate::stores::take_landing_owed(gate, crate::stores::StoreId::Metadata,
+            || adapter.alt_gen.load(Ordering::SeqCst) != adapter.alt_done.load(Ordering::SeqCst), || {
+            let mut slot = adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.take() {
+                Some(r) if r.gen != adapter.alt_gen.load(Ordering::SeqCst) => None,
+                other => other,
+            }
+        });
+        let Some(r) = taken else { return changed };
+        adapter.alt_done.fetch_max(r.gen, Ordering::SeqCst);
+        if r.gen != adapter.alt_gen.load(Ordering::SeqCst) || r.roster_gen != roster_gen { return changed; }
+        changed | alt_install(state, r.sid, &r.rk, r.list, keys)
+    }
+}
+
+fn pump_alt_sources_with_library<'a>(
+    state: &'a mut MetadataState,
+    adapter: &'a MetadataAdapter,
+    keys: &'a plx_plex::plex::ClientKeys,
+    controlled: bool,
+) -> AltSourcesPass<'a> {
     use std::sync::atomic::Ordering;
     let mut changed = false;
-    let roster_gen = plx_plex::plex::server_roster_gen();
-    if adapter.alt_roster_gen.swap(roster_gen, Ordering::SeqCst) != roster_gen {
-        // the in-flight answer is now stale and nothing replaces it, so the request is SETTLED
-        // here (`alt_done` caught up), or a dump-mode take would wait for it forever
-        let gen = adapter.alt_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        adapter.alt_done.store(gen, Ordering::SeqCst);
-        *adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        changed |= alt_prune_inactive(state);
-    }
-    // A source being RE-DESCRIBED is not the server set changing, and answering it the same way
-    // would be wrong twice: the copies are still the right copies (a re-graded "Shared by …" credit
-    // says nothing about which servers hold the item), and invalidating a resolve in flight would
-    // leave the control absent until the page was remounted, since nothing here re-asks. So the
-    // two epochs are read separately and this one only re-stamps what the rows SAY.
-    let facts_gen = plx_plex::plex::server_facts_gen();
-    if adapter.alt_facts_gen.swap(facts_gen, Ordering::SeqCst) != facts_gen {
-        changed |= alt_restamp_owners(state);
-    }
-    changed |= alt_pump_stand_in(state, library);
-    // the landing GATE (§3.3 step 3): a replay takes this on its recorded frame. The roster and
-    // facts re-stamps above are NOT gated — they follow other stores' landings, which are gated
-    // where those land.
-    // DUMP MODE: owed while the current generation is unsettled. A superseded request's late
-    // answer is dropped INSIDE the take, so it neither ends the wait nor settles the new request.
-    let taken = crate::stores::take_landing_owed(gate, crate::stores::StoreId::Metadata,
-        || adapter.alt_gen.load(Ordering::SeqCst) != adapter.alt_done.load(Ordering::SeqCst), || {
+    let roster_gen = keys.roster_gen();
+    if adapter.alt_roster_gen.swap(roster_gen, Ordering::SeqCst) != roster_gen
+        || !state.alt.clients.slots().eq(keys.slots()) || !state.alt.clients.iter().eq(keys.iter()) {
+        // Same lock protocol as request generation/clear and port publication.
         let mut slot = adapter.alt_slot.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.take() {
-            Some(r) if r.gen != adapter.alt_gen.load(Ordering::SeqCst) => None,
-            other => other,
-        }
-    });
-    let Some(r) = taken else { return changed };
-    adapter.alt_done.store(r.gen, Ordering::SeqCst);
-    if r.gen != adapter.alt_gen.load(Ordering::SeqCst) || r.roster_gen != roster_gen {
-        return changed; // superseded: the page moved on while this was in flight
+        let gen = adapter.alt_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        adapter.alt_done.fetch_max(gen, Ordering::SeqCst);
+        *slot = None;
+        changed |= alt_prune_inactive(state, keys);
     }
-    // The store is ADDRESSED, so this landing is filed under the PAIR it was asked for and a reader
-    // on another page sees nothing — the generation test alone cannot see a page that was opened,
-    // left and re-opened between spawn and landing, and the rk alone cannot see the two servers'
-    // keys colliding, which they do by default.
-    changed | alt_install(state, r.sid, &r.rk, r.list)
-}
-
-// ---- the headless stand-in ---------------------------------------------------------------------
-//
-// Reached through `devtrig::read`, so the whole of it is absent from a `RELEASE=1` build at compile
-// time along with the rest of the `/tmp` surface. The trigger literal is
-// `/tmp/plxnative-shared`, spelled here for the catalog grep in `docs/agent-reference.md`.
-
-/// Build the headless stand-in once the item has LANDED — called every frame by
-/// [`pump_alt_sources`], and doing nothing at all in the ordinary case (two string compares, no
-/// allocation).
-///
-/// It cannot be built when the fetch is dispatched: a mount deliberately clears [`current`] for the
-/// whole 2-5 round-trip window, so at that moment there is no runtime, no resolution class and no
-/// title to build a copy of the item FROM.
-fn alt_pump_stand_in(state: &mut MetadataState, library: Option<&str>) -> bool {
-    if crate::stores::tape::active() { return false; }
-    let Some(d) = state.current.as_ref() else { return false };
-    if d.rk == state.alt.stand_in_rk {
-        return false; // this item has already had its chance — one string compare
+    let facts_gen = keys.facts_gen();
+    if adapter.alt_facts_gen.swap(facts_gen, Ordering::SeqCst) != facts_gen || state.alt.clients != *keys {
+        changed |= alt_restamp_owners(state, keys);
     }
-    // Marked whatever the outcome, so the ordinary build — where the trigger is not armed at all —
-    // opens the `/tmp` file ONCE per item rather than on every frame of it.
-    state.alt.stand_in_rk = d.rk.clone();
-    let d = state.current.as_ref().unwrap();
-    let Some(list) = alt_dev_stand_in(d, library) else { return false };
-    let d = state.current.as_ref().unwrap();
-    let held = &mut state.alt;
-    held.sid = d.sid;
-    held.rk = d.rk.clone();
-    held.copies = list;
-    held.stand_in = true;
-    true
+    if state.alt.clients != *keys { state.alt.clients.clone_from(keys); }
+    changed |= restamp_detail_source(state, keys);
+    // Allocate pass identity only for a due request; ordinary/not-due frames allocate nothing.
+    // Controlled suppression precedes chance consumption and ALL host IO/cache access.
+    let request = if controlled { None } else {
+        state.current.as_ref().filter(|d| d.rk != state.alt.stand_in_rk).map(|d| {
+            state.alt.stand_in_rk = d.rk.clone();
+            AltStandInReq { rk: d.rk.clone(), res: d.video_resolution.clone(), dur_ms: d.dur_ms,
+                identity: std::sync::Arc::new(()) }
+        })
+    };
+    let identity = request.as_ref().map(|request| request.identity.clone());
+    AltSourcesPass { state, adapter, _keys: keys, roster_gen,
+        gen: adapter.alt_gen.load(Ordering::SeqCst), changed, identity, request }
 }
 
-/// A DRAW-ONLY copy list for `/tmp/plxnative-shared=<handle>`, so the *Also available* panel and
-/// the control that opens it can be judged on a television before the multi-server data layer
-/// exists.
-///
-/// **It reuses the trigger the hero's own "Shared by …" run is judged through** rather than adding
-/// a second one for the same deliverable: that trigger already means "pretend this item came from
-/// `<handle>`", and a second copy of the film on `<handle>`'s source is the other half of the same
-/// pretence.
-///
-/// What it stands in for, exactly:
-///
-/// * **your copy** is the real one — the page's own ratingKey, on the current server, with the
-///   loaded item's own runtime and resolution class, in the library the browse store says you are
-///   in. Nothing about it is invented, which is what makes the TICK meaningful.
-/// * **their copy** is that same film on a SECOND REGISTRY SLOT ([`alt_stand_in_slot`]). It is a
-///   real slot with a real client, so OK on it performs the real source switch and opens a real
-///   page — the one behaviour of the panel that cannot be judged from a still.
-/// * its resolution is **one class better than yours**, and that is the stand-in's ONE invention.
-///   It exists because the ordering rule is otherwise unobservable: the design's own example is a
-///   1080p copy you are standing on sorting above a friend's 4K one, which is the case that
-///   separates "the copy that plays" from "the best copy". With two equal badges the panel cannot
-///   show that it got the rule right.
-///
-/// `None` (and no stand-in) when the trigger is not armed.
-///
-/// NB this is **not** one of the two "WINS WHEN ARMED" precedence sites ([`fetch_detail`],
-/// `screens::home`'s `dev_source`), which pick between the trigger and a real answer. There is no
-/// real answer here to outrank: an unarmed trigger means no panel content at all, and an
-/// armed-but-EMPTY file means the same, because a copy list has to be attributed to somebody.
-#[cfg(not(any(test, feature = "test-support")))]
-fn alt_dev_stand_in(d: &Detail, library: Option<&str>) -> Option<Vec<AltCopy>> {
-    let handle = plx_base::devtrig::read("shared").filter(|h| !h.is_empty())?;
-    // The application supplies the retained owner publication on every production pump. A
-    // compatibility caller with no directory cannot honestly name the library, so it cannot arm
-    // this visual stand-in.
-    let library = library?;
-    let here = plx_plex::plex::current_server();
-    let theirs = alt_stand_in_slot()?;
-    let v = alt_stand_in(
-        &handle,
-        library,
-        &d.rk,
-        &d.video_resolution,
-        d.dur_ms,
-        here,
-        theirs,
-    );
-    plx_base::eventlog::log(&format!(
-        "altsources: stand-in for rk={} on slot {} (dev)",
-        d.rk,
-        theirs.raw()
-    ));
-    Some(v)
-}
-#[cfg(any(test, feature = "test-support"))]
-fn alt_dev_stand_in(_d: &Detail, _library: Option<&str>) -> Option<Vec<AltCopy>> {
-    None // the host suite must not depend on what this dev Mac happens to have under /tmp
-}
+// ---- the pure half of the headless stand-in ---------------------------------------------------
 
-/// The registry slot the stand-in's borrowed copy lives on — a REAL one, because the point of the
-/// stand-in is to exercise the switch.
-///
-/// A genuinely different server if one is registered. Otherwise the current server registered a
-/// SECOND time under a synthetic machine id: from everything this feature does — counting sources,
-/// resolving a client, switching, refetching — that is a second source, and because it is the same
-/// machine the ratingKey it carries is honestly the same film. What it cannot stand in for is a
-/// server going offline, or a library and a resolution that differ for real.
-///
-/// The token comes from the harness's own `/tmp/plxnative-token`, which is the only place a session
-/// token is available to a dev path; with no token there is nothing to build a working client from,
-/// so there is no stand-in at all rather than one that 401s.
-#[cfg(not(any(test, feature = "test-support")))]
-fn alt_stand_in_slot() -> Option<plx_plex::plex::ServerId> {
-    let here = plx_plex::plex::current_server();
-    // `server_ids`, never `0..server_count()`: slot numbers are permanent and a sign-out retires
-    // the ones below the registry's floor, so the live roster is a window and not a prefix.
-    let other =
-        plx_plex::plex::server_ids().find(|&id| id != here && plx_plex::plex::client_for(id).is_some());
-    if let Some(id) = other {
-        return Some(id); // a real second server is already registered — use it
-    }
-    let c = plx_plex::plex::client_opt()?;
-    let token = plx_base::devtrig::read("token").filter(|t| !t.is_empty())?;
-    // …and a registry with no room left answers `UNSET`, which is no stand-in at all rather than
-    // one that resolves to whatever happens to be current.
-    Some(plx_plex::plex::register(
-        &format!("standin-{}", c.machine_id()),
-        c.host(),
-        c.port(),
-        &token,
-    ))
-    .filter(|id| id.is_set())
-}
-
-/// [`alt_dev_stand_in`]'s pure half — the two copies it describes, so the shape of what a device
-/// capture is looking at is itself host-graded.
-///
-/// **D3 note**: the census flagged this as "MUTATOR-adjacent" by name alone; it is not — it
-/// touches no crate-global state at all, just builds and returns a `Vec<AltCopy>` from its
-/// arguments. `screens/alt_sources_tests.rs` calls it directly to grade that shape, which is
-/// exactly what the doc above says it exists for; kept `pub` rather than routed through a
-/// `Cmd`, since it is a pure reader/builder, not a mutator the gate has any reason to restrict.
+/// Build two visual copies from explicit host inputs, without IO or registry reads. The host
+/// owns shared/token reads and second-slot selection/registration in `src/dev/scenarios/metadata.rs`.
+/// The current-server copy retains runtime/resolution/library; the borrowed copy has one invented
+/// improvement, its resolution class. Both target real navigable slots. A gated real landing
+/// replaces this list; an armed trigger does not suppress real credit regrading.
 pub fn alt_stand_in(
     handle: &str,
     library: &str,
@@ -4958,7 +5663,7 @@ pub fn alt_stand_in(
 }
 
 /// The resolution class one rung above `res`, in `screens::alt_sources`' `scan_lines` vocabulary —
-/// the stand-in's single invention (see [`alt_dev_stand_in`]). Anything already at the top, or
+/// the stand-in's single invention (see [`alt_stand_in`]). Anything already at the top, or
 /// unrecognised, is returned unchanged rather than promoted into a class that does not exist.
 fn alt_one_class_better(res: &str) -> String {
     match res.trim().to_ascii_lowercase().as_str() {
@@ -5660,6 +6365,7 @@ pub fn pump_related_pages(state: &mut MetadataState, adapter: &MetadataAdapter) 
         t.positions = rows.iter().map(|(position, _)| *position).collect();
         d.related.extend(rows.into_iter().map(|(_, m)| std::sync::Arc::try_unwrap(m).unwrap_or_else(|m| (*m).clone())));
         (t.offset, t.end, t.total, t.more, t.hubs, t.row) = (info.offset, info.end, info.total, info.more, hubs, state);
+        t.epoch = t.epoch.wrapping_add(1);
         since = since.min(l.stamp);
         changed = true;
     }
@@ -5960,8 +6666,8 @@ mod marker_tests {
 
     /// The Plex-Pass-free tail: a server without credits detection ships no markers, so the last
     /// [`TAIL_WINDOW_MS`] of an episode stands in as the credits segment (final, ending at the
-    /// duration) — the geometry Up Next arms from. Short items never grow one: a 60s clip
-    /// offering "next" for half its runtime is worse than no offer.
+    /// duration) — the geometry Up Next arms from. Items shorter than [`TAIL_MIN_DURATION_MS`] never
+    /// grow one.
     #[test]
     fn the_tail_window_stands_in_for_undetected_credits() {
         let dur = 22 * 60 * 1000; // a 22-minute episode
@@ -5978,12 +6684,16 @@ mod marker_tests {
             "the last frame still offers it"
         );
         assert!(
-            tail_marker(80_000, 89_999).is_none(),
+            tail_marker(TAIL_MIN_DURATION_MS - 2, TAIL_MIN_DURATION_MS - 1).is_none(),
             "short items never grow a tail"
         );
         assert!(
             tail_marker(0, 0).is_none(),
             "no duration published (a transcode mid-probe)"
+        );
+        assert!(
+            tail_marker(TAIL_MIN_DURATION_MS - 1, TAIL_MIN_DURATION_MS).is_some(),
+            "the shortest item that gets one"
         );
     }
 
@@ -6136,6 +6846,27 @@ mod episode_tests {
             both.resume_ms, 120_000,
             "and keeps the resume point the player needs"
         );
+    }
+}
+
+#[cfg(test)]
+mod episodes_show_rk_tests {
+    use super::*;
+
+    /// **The show an episode played from a page belongs to, per kind of page**: the play queue is
+    /// built from it (`route::request_play`), so the episodes before the played one are in the
+    /// queue and Previous has somewhere to go. Only the pages that play episodes have one.
+    #[test]
+    fn each_page_that_plays_episodes_names_its_show() {
+        let show = Detail { is_show: true, kind: "show".into(), rk: "50".into(), ..Default::default() };
+        assert_eq!(show.episodes_show_rk(), "50", "a show page's own key");
+        let season = Detail { kind: "season".into(), rk: "60".into(), parent_rk: "50".into(), ..Default::default() };
+        assert_eq!(season.episodes_show_rk(), "50", "a season page's parent");
+        let episode = Detail { kind: "episode".into(), rk: "101".into(), show_rk: "50".into(), ..Default::default() };
+        assert_eq!(episode.episodes_show_rk(), "50", "an episode page's grandparent");
+        let movie = Detail { kind: "movie".into(), rk: "9".into(), show_rk: "50".into(), ..Default::default() };
+        assert_eq!(movie.episodes_show_rk(), "", "a movie has no show, whatever a stale field holds");
+        assert_eq!(Detail::default().episodes_show_rk(), "");
     }
 }
 
@@ -6649,6 +7380,44 @@ mod trailer_tests {
         assert_eq!(show.detail_rk, "show");
         set_current_for_test(&mut state, None);
     }
+
+    #[test]
+    fn movie_now_playing_prefers_poster_thumb_over_background_art() {
+        let _g = plx_base::testlock::serial();
+        let mut state = MetadataState::default();
+        set_current_for_test(&mut state, Some(Detail {
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: "movie".into(),
+            kind: "movie".into(),
+            title: "Movie".into(),
+            thumb: "/poster".into(),
+            art: "/background".into(),
+            extras: vec![Extra {
+                rk: "9".into(),
+                title: "Trailer".into(),
+                dur_ms: 90_000,
+                part: "/p".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        sync_now_playing(&mut state);
+        assert_eq!(state.now.as_ref().map(|n| n.thumb.as_str()), Some("/poster"));
+        let trailer = trailer_now_playing(&state, plx_plex::plex::ServerId::UNSET, "9").unwrap();
+        assert_eq!(trailer.thumb, "/poster");
+
+        set_current_for_test(&mut state, Some(Detail {
+            sid: plx_plex::plex::ServerId::UNSET,
+            rk: "movie".into(),
+            kind: "movie".into(),
+            title: "Movie".into(),
+            thumb: String::new(),
+            art: "/background".into(),
+            ..Default::default()
+        }));
+        sync_now_playing(&mut state);
+        assert_eq!(state.now.as_ref().map(|n| n.thumb.as_str()), Some("/background"));
+    }
 }
 
 #[cfg(test)]
@@ -6752,3 +7521,7 @@ mod alt_runtime_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "metadata/captured_inputs_tests.rs"]
+mod captured_inputs_tests;

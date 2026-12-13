@@ -33,6 +33,24 @@ as `webos-caps: … answer=unsupported source=webos3`). Device-measured 2026-10-
 access unit and never starts its clock (0:00 forever), and the same build with the declaration
 removed plays. One set measured; webOS 4+ and an unreadable version keep configd's answer.
 
+**On webOS 5.5.0-19 (`jhericurl-jervisbay`) a Dolby Vision play withdraws its declaration at a
+landing the splitter would skip** (#1166). The 5.5.0-19 `libgstdvsplitter.so` (built only when the
+Load carries the node) lets only an HEVC IDR be the first picture after its init or a flush, so a file
+whose later random access points are CRAs sits on Buffering after every seek and every resume
+(observed on a CX). The 6.5.3-47 image's splitter has the same dispatch in its disassembly, but the C1
+presents a CRA landing with the node (`docs/measurements/issue1166-cra.md`), so 6.5.3-47 has no row.
+The shared device table (`devcaps::EXCLUSIONS`) declares 5.5.0-19 IDR-first (`Caps::dv_first_picture`); a landing
+keyframe that is not an IDR (the demuxer classifies it, `aq::hevc_irap_not_idr`) is then not fed:
+the Feed's `dv_start` guard (`play-feed/src/dv_start.rs`) holds it and raises a withdrawal (`FeedLoad::dv_landing_due`), and the pump withdraws the route's declaration (`route::withdraw_dv_presentation`: exactly what
+Off would have planned, the probed capability kept) and reloads once at the same target. For a build
+nobody has read, the same guard withdraws after 4 s with no position update once 700 ms of video was
+accepted. The withdrawal lasts for the rest of that play (Diagnostics reads `base-layer (supported)`,
+the viewer gets the HDR10 base layer, a seek back to 0:00 stays HDR10, and so does a return to
+Original after a trip to HLS, because the stored Original candidate is downgraded with the route);
+the next play is planned again. Only a declared direct play is withdrawn: a Profile 5 (no base layer) and a remux that copies
+the video are reported in the log and fed as before. `platform_gate` is not the vehicle: it removes
+Dolby Vision from every play on a set, while this keeps it wherever the landing is an IDR.
+
 | Source | Confirmed supported | Unsupported / unknown |
 |---|---|---|
 | **P8 single-layer, CCID 1/2/4** | declare + direct play | no node; direct-play the HDR10/SDR/HLG base |
@@ -87,6 +105,90 @@ fields with `profileId: 10`. Nothing here was decompiled: that libpf's AV1 caps 
 the same Dolby Vision tail was measured on a webOS 6 set (LG C1, webOS 6.5.3, 2026-10-18): an
 AV1 Profile 10.1 file direct-played with the node put the panel in Dolby Vision and played through,
 where without it the same file showed HDR10. It is unmeasured on any other firmware, and the webOS 4.5 dev set never reaches it (no AV1 row in its codec table).
+
+### 1a. Active-area offsets from another raster (#1367)
+
+**The bug class.** An RPU's Level 5 block is the picture's active area, as four offsets (`left`,
+`right`, `top`, `bottom`), and the TV's Dolby Vision engine blanks everything outside it. A
+re-encode cropped from a letterboxed master keeps the master's L5 in every RPU. The report: a
+1920x802 Profile 8.1 file cut from a 3840x2160 master (`dovi_tool info -s`: `L5 offsets: top=276,
+bottom=277, left=0, right=0`) played on an LG C8 (webOS 4.4.3, Feed) as a strip 249 rows high,
+802 - 553. With Dolby Vision off it played whole: the RPU NALs are still fed (nothing drops
+`UNSPEC62` on that path), but the pipeline is built without Dolby Vision, so nothing applies them
+and the HDR10 base layer shows.
+
+**The rule** (`ff::dv_active_area_is_foreign`, per RPU, against the raster the demuxer reports:
+`codecpar`, the displayed one, 1920x802 and not the coded 808). A wrong keep cuts real picture; a
+wrong clear only shows the black bars the encode itself carries, which is what `dovi_tool --crop`
+does. So it leans to clear:
+1. All-zero offsets, or an unknown raster: nothing to do.
+2. **A raster that is not 16:9** (`width * 9 != height * 16`) was cropped and has no bars for an
+   active area to describe: ANY nonzero offsets are cleared. This is what catches 1920x1038 (a 1.85:1
+   master's `top=bottom=42` leaves a plausible 2.01:1 and would still blank 84 rows), 1920x960
+   (`120 / 120`, 2.67:1), 3840x1600 and 4096x2160, which a test of the area's shape alone keeps.
+3. **A 16:9 raster** keeps offsets that can describe it (`ff::dv_active_area_fits`): `left + right <
+   width`, `top + bottom < height`, and an area no wider than 3:1 (`DV_AREA_WIDEST`) and no narrower
+   than 1:2 (`DV_AREA_NARROWEST`); no released picture is wider than 2.76:1 (Ultra Panavision 70) or
+   narrower than 9:16 portrait. A genuine 1920x1080 letterbox (`top=138`, `bottom=139`, 2.39:1) and
+   a 3840x2160 master's own `276 / 277` are kept. Plus a per-stream **latch**
+   (`ff::DvActiveArea::foreign_seen`, owned by the demux loop): once one RPU of the stream has been
+   cleared, every later RPU with nonzero offsets is cleared too, which catches a variable-aspect 4K
+   master downscaled to 1080p, whose 1.90:1 scenes (`69 / 70`) look plausible on their own.
+
+**What is fed.** `ff::packet_to_annexb` checks every HEVC RPU of every profile, the Profile 7
+conversion's output included. When the rule fires, `ff::clear_foreign_active_area` zeroes the four
+offsets (`DoviRpu::crop`) and writes the RPU again, every other field kept; the event log says
+`ff: DV RPU #n active area ... cannot describe WxH; cleared`. Any other RPU is fed as it reached the
+check, not re-serialised: the original bytes, or for a converted Profile 7 the conversion's output.
+That covers offsets that are kept, no L5 block, an RPU that does not parse (a Profile 7 one is
+still dropped, as before) and a raster the demuxer did not report.
+
+**Firmware evidence.** W18O `libkadaptor.so.2.0.1`, `dolbyGenerateRegNLuts_IP` at `0xe620c`, writes
+the L5 offsets into the DM registers `Active_area_*`.
+
+**Limits.** Three, none verified:
+- The URI engine, where the TV reads the file itself, is not covered: nothing of the file passes
+  through this app. Nor is AV1 Profile 10 on the Feed path, whose RPUs go through
+  `av1_packet_to_tu` and are not checked.
+- A 16:9 picture whose first foreign offsets still leave a plausible area is kept: a 1080p downscale
+  of a 1.85:1 master that kept its 4K offsets (`top=bottom=42`, 1.93:1 left) passes and blanks 21
+  rows of picture at each edge. Nothing in the file says the offsets are not its own.
+- It is not verified on a device: our dev set's W19H `libkadaptor` has no `active_area` string, so
+  it cannot reproduce the strip, and the reporter's C8 is where the failure was seen.
+
+### 1b. RPUs with no configuration record
+
+**The bug class.** A remux can drop the container's Dolby Vision record (the MP4 `dvcC`/`dvvC`, the
+Matroska `BlockAdditionMapping`) and keep the RPUs (`UNSPEC62`) in every access unit. The server reads
+the record, so it reports no Dolby Vision (a Jellyfin server called one such file HDR10+), the route
+declares no node, and the panel shows the HDR10 base layer while every RPU is still fed. Seen on an LG
+C1 on 2026-11-18: the active-area check of 1a was rewriting the RPUs of a play that declared none.
+
+**The rule.** For an HEVC stream with no record, the demuxer reads its first eight packets
+(`ff::RpuOnlyScan`) and reports, once per open, what the first RPU says (`FeedRaw::rpu_dovi`): Profile 5
+(`bl_compat` 0) or Profile 8 over a PQ (1) or HLG (4) base layer, the compatibility read from the
+stream's transfer since there is no record to read it from. An RPU that maps an enhancement layer (a
+Profile 7, whose conversion keys on the record), an enhancement-layer NAL in the packet, an RPU that does
+not parse and a Profile 8 over any other transfer report nothing. Once the Load has returned and no
+flight is out, the pump asks the route to declare it (`route::declare_rpu_dovi`): the decision the
+record would have frozen, through `frozen_dv_decision` with the Dolby Vision setting frozen at the
+resolve (`RpuDv::Open`, set for a file with no record) and the capability the route froze. Only a
+direct play declares, and not during an Original trial that has not shown a picture yet (the plain
+seek waits for it too): a server remux's `start.mkv` begins at its offset, so the reload's seek would
+land wrong, and its report leaves the play open. Off and a set without confirmed support decline and
+close it. A declaration rewrites the installed route, the file's own declaration and the stored Auto
+Original candidate. A source whose base layer is unusable forbids a video copy on every rebuild
+(`is_no_video_copy` reads the file's declaration, not only the route's contract, which a return to
+Original resets), so an inferred Profile 5, like one with a record, is never offered to the server for a
+copy. That does not give an inferred Profile 5 a correct server route: the server has no record either,
+so its encode is of the base layer and nothing declares it, the same picture the copy gave. The play
+reloads once at the newest tap, else where the Engine was aimed. The reloaded Load carries the node and
+the landing guard (#1166) arms as for any declared direct play; a withdrawal later in the play closes
+it, so it is not undone.
+
+**Limits.** Every play of such a file pays one extra Load (nothing remembers the finding), a remux the
+server makes of it is not declared, and the URI engine is not covered. Not yet compared on a set
+against the same film with its record.
 
 ---
 
@@ -299,6 +401,10 @@ vs transcoded"; `/tmp/plxnative-nofps` withholds the esInfo fps rational (withho
 **worse** — 163/160 misses against 82/3 — which is how we learned the pipeline's lattice depends on
 what we send, shortly before learning it does not depend on it in the way we hoped).
 
+`/tmp/plxnative-dvfirstpicture` (a file holding `idr` or `any`, `devtriggers` builds, read at boot) forces
+the splitter rule for this run: `idr` makes every non-IDR landing withdraw, `any` turns a listed
+build's row off so the 4 s watch is what fires (#1166).
+
 Capability experiments use two presence-only, boot-latched triggers:
 `/tmp/plxnative-dvcaps0` forces Unsupported and `/tmp/plxnative-dvcaps1` forces Supported. If both
 exist, `dvcaps0` wins and the conflict is logged. Restart the app between cases; changing a file
@@ -470,6 +576,15 @@ human at the panel, check whether the platform already publishes it.
 
 ## 7. Open
 
+- **The IDR-first splitter (#1166).** The NAL-type tables of the 4.10.2 (`b38aedc9`, `4096b724`) and
+  6.5.3-47 (`239b3e04`) splitters are read (`docs/measurements/issue1166-cra.md`): 4.10.2 admits 16
+  to 21, so a CRA first is accepted and the dev set cannot reproduce the hang; 6.5.3-47's table admits only
+  19 and 20, yet the C1 presents a CRA landing with the node, so the C1 has no row (the playback path
+  there does not stop at that table). Still open: the 4 s threshold is unmeasured on any 5.x or 6.x set; the watch reads the
+  pipeline's 5 Hz position updates (`SHARED.frames`), not presented pictures, so a firmware that
+  keeps sending them while presenting nothing is not caught (a listed build is covered by its row);
+  the panel's Dolby Vision to HDR10 switch on the withdrawing reload and a PMS video-copy remux
+  landing on a CRA are unmeasured.
 - **Profile 7.** Converted to 8.1 in-app (§1), which plays the base layer and the dynamic metadata
   and discards a full enhancement layer's residual detail. Playing that detail would need to know
   whether `gst_dvbin_pipeline_dovi_dual` can be fed from a single appsrc, or whether a second one

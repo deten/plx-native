@@ -6,8 +6,12 @@
 //! per-playback session id, PlayQueue ids, and the SELECTED audio/subtitle stream ids, so
 //! /status/sessions shows the right track and the Direct Play vs Transcode badge
 //! (correlated by the active encoder's coupled `X-Plex-Session-Identifier == session=`).
+//! PMS keeps a dashboard row for every session id that ever reported `playing` until that id goes
+//! quiet for minutes, whatever the encoder stop and `/status/sessions/close` did; a report with
+//! `state=stopped` and `continuing=1` ([`TimelineReport::continuing`]) retires the row of an id
+//! the playback has moved off (issue #1236).
 use super::client::{Client, QueryBuilder};
-use super::params::TimelineReport;
+use super::params::{ServerStop, TimelineAnswer, TimelineReport};
 use super::servers::ServerId;
 
 impl Client {
@@ -20,6 +24,19 @@ impl Client {
     /// same success line for all four. The reporting is `crate::route::scrobble_stop`'s; this
     /// only has to stop throwing the answer away.
     pub fn timeline(&self, r: &TimelineReport) -> bool {
+        self.post_ok(&self.timeline_query(r))
+    }
+
+    pub fn timeline_answer(&self, r: &TimelineReport) -> TimelineAnswer {
+        match self.post_accepting_json(&self.timeline_query(r)) {
+            Some(body) => TimelineAnswer { taken: true, stop: server_stop_of(&body) },
+            None => TimelineAnswer::default(),
+        }
+    }
+
+    /// The request path and query of one report, without the token. Its own function so the wire
+    /// shape is graded without a server.
+    fn timeline_query(&self, r: &TimelineReport) -> String {
         let q = QueryBuilder::new("/:/timeline")
             .str("ratingKey", r.rating_key)
             .str("key", &format!("/library/metadata/{}", r.rating_key))
@@ -33,8 +50,9 @@ impl Client {
             .opt_str("playQueueID", r.play_queue_id)
             .opt_str("playQueueItemID", r.play_queue_item_id)
             .opt_int("audioStreamID", r.audio_stream_id)
-            .opt_int("subtitleStreamID", r.subtitle_stream_id);
-        self.post_ok(&q.build())
+            .opt_int("subtitleStreamID", r.subtitle_stream_id)
+            .opt_int("continuing", i64::from(r.continuing));
+        q.build()
     }
 
     /// GET /identity → the server's stable machineIdentifier (None on failure/empty).
@@ -50,14 +68,26 @@ impl Client {
     /// POST /playQueues for one item. Best-effort: None on failure — the timeline still works,
     /// just without the queue ids (and the player without an Up Next).
     ///
-    /// `continuous=1` is what makes the response carry the show's remaining episodes after the
-    /// one being played, each as a FULL `Metadata` row (thumb, S/E, duration, viewOffset, and
-    /// `Media[0].Part[0].key` + codecs — everything `route::request_play` needs). The Up Next control
-    /// screen is therefore free: it reads [`PlayQueueResult::next`] from the queue this playback
-    /// already had to create, instead of asking the server what plays next.
+    /// **An episode's queue is the SHOW's, with the episode selected in it** (`show_rk` non-empty):
+    /// the request names the show as the `uri` and the episode as the `key`
+    /// ([`show_queue_query`]). The queue then holds the episodes BEFORE the one playing as well as
+    /// after it, which is what Previous needs: the episode-only request below answers the playing
+    /// episode and its successors and nothing before, so a play started fresh had no predecessor
+    /// row and the Previous disc could only ever be a restart of the current episode. This shape
+    /// is spec- and client-derived, not observed on a live server (`docs/pms-api.md`, "A show-keyed PlayQueue"),
+    /// so the answer is accepted only when its selected row IS the requested episode
+    /// ([`PlayQueueResult::selects`]); a server that ignored `key`, or refused, falls back to the
+    /// episode request, which is exactly what every play sent before.
     ///
-    /// Trailer extras omit `continuous`: a continuous extras queue can be sibling clips, and EOS
-    /// must not Up-Next into a featurette. `opt_int` drops the param when `continuous` is false.
+    /// The episode request's `continuous=1` is what makes the response carry the show's remaining
+    /// episodes after the one being played, each as a FULL `Metadata` row (thumb, S/E, duration,
+    /// viewOffset, and `Media[0].Part[0].key` + codecs — everything `route::request_play` needs).
+    /// The Up Next control screen is therefore free: it reads [`PlayQueueResult::next`] from the
+    /// queue this playback already had to create, instead of asking the server what plays next.
+    ///
+    /// Trailer extras omit `continuous` (and pass no `show_rk`): a continuous extras queue can be
+    /// sibling clips, and EOS must not Up-Next into a featurette. `opt_int` drops the param when
+    /// `continuous` is false.
     ///
     /// The WHOLE window is kept, as [`QueueRow`]s — the queue this round trip already paid for is
     /// the queue a list can draw and jump around in, and throwing it away meant re-asking the
@@ -66,15 +96,23 @@ impl Client {
         &self,
         machine_id: &str,
         rating_key: &str,
+        show_rk: &str,
         session: &str,
         continuous: bool,
     ) -> Option<PlayQueueResult> {
-        let uri = format!(
-            "server://{machine_id}/com.plexapp.plugins.library/library/metadata/{rating_key}"
-        );
+        if continuous && !show_rk.is_empty() {
+            let q = self.playback_identity(show_queue_query(machine_id, show_rk, rating_key, session));
+            let asked = self
+                .post_json(&q.build())
+                .map(|mc| PlayQueueResult::of(mc, self.id(), rating_key))
+                .filter(|queue| queue.selects(rating_key, self.id()));
+            if let Some(queue) = asked {
+                return Some(self.complete_before(queue));
+            }
+        }
         let q = QueryBuilder::new("/playQueues")
             .str("type", "video")
-            .str("uri", &uri)
+            .str("uri", &item_uri(machine_id, rating_key))
             .opt_int("continuous", i64::from(continuous))
             .int("shuffle", 0)
             .int("repeat", 0)
@@ -85,6 +123,32 @@ impl Client {
             self.id(),
             rating_key,
         ))
+    }
+
+    /// A queue the server says has rows before the selected one, but whose answer OPENS on the
+    /// selected row (a window that starts where playback does), is read again around its selected
+    /// item with the existing window read ([`Client::play_queue_window`]), so Previous is not lost
+    /// to the page the create answered with. A read that fails, or that does not hold the selected
+    /// row, leaves the answer as it was.
+    pub(super) fn complete_before(&self, queue: PlayQueueResult) -> PlayQueueResult {
+        if !queue.opens_on_selected_with_rows_before() {
+            return queue;
+        }
+        self.complete_selected_window(queue)
+    }
+
+    pub(super) fn complete_around_selected(&self, queue: PlayQueueResult) -> PlayQueueResult {
+        if !queue.needs_window_completion() {
+            return queue;
+        }
+        self.complete_selected_window(queue)
+    }
+
+    fn complete_selected_window(&self, queue: PlayQueueResult) -> PlayQueueResult {
+        match self.play_queue_window_snapshot(&queue.id.to_string(), queue.selected_item_id) {
+            Some(snapshot) => queue.with_window_snapshot(snapshot),
+            None => queue,
+        }
     }
 
     /// POST /playQueues for every episode of a show or of one season, in an order the server
@@ -102,11 +166,30 @@ impl Client {
     }
 }
 
+/// The `uri` naming one library item on the server `machine_id`, the form `POST /playQueues` takes
+/// (the simple `/library/metadata/{rk}` form answers HTTP 400, `docs/pms-api.md`, "PlayQueue for an
+/// extra").
+fn item_uri(machine_id: &str, rating_key: &str) -> String {
+    format!("server://{machine_id}/com.plexapp.plugins.library/library/metadata/{rating_key}")
+}
+
+/// The `POST /playQueues` that builds an episode's queue from its SHOW: the show is the `uri`, the
+/// episode the `key` ("the key of the first item to play", `docs/plex-openapi.json`), no
+/// `continuous` (the queue already spans every episode, before and after the keyed one). Its own
+/// function so the wire shape is graded without a server.
+fn show_queue_query(machine_id: &str, show_rk: &str, rating_key: &str, session: &str) -> QueryBuilder {
+    QueryBuilder::new("/playQueues")
+        .str("type", "video")
+        .str("uri", &item_uri(machine_id, show_rk))
+        .str("key", &format!("/library/metadata/{rating_key}"))
+        .int("shuffle", 0)
+        .int("repeat", 0)
+        .str("X-Plex-Session-Identifier", session)
+}
+
 /// The request [`Client::create_shuffled_play_queue`] posts, before the client's identity.
 fn shuffled_queue_query(machine_id: &str, container_rk: &str) -> QueryBuilder {
-    let uri = format!(
-        "server://{machine_id}/com.plexapp.plugins.library/library/metadata/{container_rk}/children"
-    );
+    let uri = format!("{}/children", item_uri(machine_id, container_rk));
     QueryBuilder::new("/playQueues")
         .str("type", "video")
         .str("uri", &uri)
@@ -235,13 +318,56 @@ pub fn queue_index_of(
 /// The queue row that follows the selected one — None at the end of the queue, and None when the
 /// selection matches no row at all (handing back `items[1]` there would start something the user
 /// was never watching).
-fn next_after<'a>(
+pub(super) fn next_after<'a>(
     items: &'a [QueueRow],
     selected_item_id: i64,
     sid: ServerId,
     rating_key: &str,
 ) -> Option<&'a QueueRow> {
     items.get(queue_index_of(items, selected_item_id, sid, rating_key)? + 1)
+}
+
+fn server_stop_of(body: &[u8]) -> Option<ServerStop> {
+    let reply: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let container = reply.get("MediaContainer")?;
+    let code = container.get("terminationCode")?;
+    let code = code.as_i64().or_else(|| code.as_str()?.trim().parse().ok())?;
+    let reason = container.get("terminationText").and_then(serde_json::Value::as_str).unwrap_or_default();
+    Some(ServerStop { code, reason: reason.to_owned() })
+}
+
+#[cfg(test)]
+mod server_stop_tests {
+    use super::{server_stop_of, ServerStop};
+
+    #[test]
+    fn a_termination_on_the_answer_is_read_with_its_reason() {
+        let stop = |code, reason: &str| Some(ServerStop { code, reason: reason.to_owned() });
+        assert_eq!(
+            server_stop_of(br#"{"MediaContainer":{"size":0,"terminationCode":2006,"terminationText":"stopped"}}"#),
+            stop(2006, "stopped")
+        );
+        assert_eq!(
+            server_stop_of(br#"{"MediaContainer":{"terminationCode":"2006","terminationText":"stopped"}}"#),
+            stop(2006, "stopped")
+        );
+        assert_eq!(server_stop_of(br#"{"MediaContainer":{"terminationCode":2006}}"#), stop(2006, ""));
+    }
+
+    #[test]
+    fn an_ordinary_or_unreadable_answer_stops_nothing() {
+        let bodies: [&[u8]; 6] = [
+            b"",
+            b"<MediaContainer size=\"0\"/>",
+            br#"{"MediaContainer":{"size":0}}"#,
+            br#"{"MediaContainer":{"terminationCode":null}}"#,
+            br#"{"MediaContainer":{"terminationCode":"soon"}}"#,
+            br#"{}"#,
+        ];
+        for body in bodies {
+            assert_eq!(server_stop_of(body), None, "{}", String::from_utf8_lossy(body));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -310,6 +436,84 @@ mod tests {
             "trailer sessions must not send continuous=1"
         );
     }
+
+    /// **The wire shape of an episode's show-based queue**: the SHOW is the `uri`, the episode the
+    /// `key` (as a library path), and there is no `continuous` (the queue spans the show before and
+    /// after the keyed episode). The episode-only request keeps `continuous=1` and the episode as
+    /// its `uri`, so the two cannot be confused.
+    #[test]
+    fn an_episodes_queue_is_asked_of_its_show_with_the_episode_as_the_key() {
+        let show = show_queue_query("machine", "50", "102", "sess").build();
+        assert!(show.starts_with("/playQueues?"), "{show}");
+        assert!(show.contains("uri=server%3A%2F%2Fmachine%2Fcom.plexapp.plugins.library%2Flibrary%2Fmetadata%2F50"), "{show}");
+        assert!(show.contains("key=%2Flibrary%2Fmetadata%2F102"), "{show}");
+        assert!(!show.contains("continuous"), "{show}");
+        let episode = QueryBuilder::new("/playQueues")
+            .str("uri", &item_uri("machine", "102"))
+            .opt_int("continuous", 1)
+            .build();
+        assert!(episode.contains("metadata%2F102") && !episode.contains("key="), "{episode}");
+        assert!(episode.contains("continuous=1"), "{episode}");
+    }
+
+    /// A queue body whose selected row (`playQueueSelectedItemID`) is `selected` of rows
+    /// `101..=104` (item ids 7001..=7004), `offset` rows before it in the whole queue, the window
+    /// starting at row `from`.
+    fn season(selected: i64, offset: i64, from: usize) -> PlayQueueResult {
+        let rows: Vec<String> = (from..4)
+            .map(|n| format!(r#"{{"playQueueItemID":{},"ratingKey":"{}","type":"episode","index":{}}}"#, 7001 + n, 101 + n, n + 1))
+            .collect();
+        result(
+            &format!(
+                r#"{{"MediaContainer":{{"size":{},"playQueueID":88,"playQueueSelectedItemID":{selected},
+                "playQueueSelectedItemOffset":{offset},"playQueueTotalCount":4,"Metadata":[{}]}}}}"#,
+                rows.len(),
+                rows.join(",")
+            ),
+            "102",
+        )
+    }
+
+    /// **A show-based queue is believed only when it selects the episode asked for.** A server that
+    /// ignored `key` answers the first row, a stale one some other episode: neither may stand for
+    /// the playing episode (its queue item id is what the timeline reports, and its successor is
+    /// Up Next).
+    #[test]
+    fn a_show_queue_is_accepted_only_when_it_selects_the_requested_episode() {
+        assert!(season(7002, 1, 0).selects("102", Q), "the keyed episode is the selected row");
+        assert!(!season(7001, 0, 0).selects("102", Q), "the key was ignored: the first row is selected");
+        assert!(!season(7003, 2, 0).selects("102", Q), "another row is selected");
+        assert!(!season(9999, 0, 0).selects("102", Q), "a selected id no row has");
+        assert!(!season(7002, 1, 0).selects("102", ServerId::from_raw(3)), "a queue of another server is not this episode's");
+    }
+
+    /// The window read is spent only when the create answered with a window that opens ON the
+    /// selected row while the server says rows precede it: the predecessors it lost.
+    #[test]
+    fn a_window_that_opens_on_the_selected_row_with_rows_before_it_is_read_again() {
+        assert!(season(7002, 1, 1).opens_on_selected_with_rows_before(), "opens on 102, one row before it");
+        assert!(!season(7002, 1, 0).opens_on_selected_with_rows_before(), "the predecessor is already in the window");
+        assert!(!season(7001, 0, 0).opens_on_selected_with_rows_before(), "nothing before the first row");
+        assert!(!season(7002, 0, 1).opens_on_selected_with_rows_before(), "the server reports no rows before it");
+    }
+
+    /// The re-read window replaces the rows (and the successor), keeps the selection and the queue
+    /// id, and is refused when it does not hold the selected row.
+    #[test]
+    fn a_re_read_window_replaces_the_rows_and_never_the_selection() {
+        let opened = season(7002, 1, 1);
+        assert_eq!(rks(&opened.items), ["102", "103", "104"]);
+        let window: Vec<QueueRow> = (0..4)
+            .map(|n| QueueRow { item_id: 7001 + n, sid: Q, rk: (101 + n).to_string(), ..Default::default() })
+            .collect();
+        let full = season(7002, 1, 1).with_window(window.clone());
+        assert_eq!(rks(&full.items), ["101", "102", "103", "104"]);
+        assert_eq!((full.id, full.selected_item_id), (88, 7002));
+        assert_eq!(full.next.as_ref().map(|n| n.rk.as_str()), Some("103"));
+        let without = season(7002, 1, 1).with_window(window[..1].to_vec());
+        assert_eq!(rks(&without.items), ["102", "103", "104"], "a window that lost the selected row is ignored");
+    }
+
     /// A response body through the SHIPPED mapping — the same call `create_play_queue` makes once
     /// its POST returns, so these tests cannot pass on a projection the app does not use.
     fn result(body: &str, rating_key: &str) -> PlayQueueResult {
@@ -500,6 +704,162 @@ mod tests {
         );
         assert_eq!(bare.rk, "775", "the rest of the row still projects");
     }
+
+    /// Issue #1236: `continuing=1` is what takes a retired session's row off the dashboard, and
+    /// it is only true of a report that says so. Every ordinary report (playing, paused, the
+    /// final `stopped`) must not carry the key at all, so a server sees the same request it
+    /// always did.
+    #[test]
+    fn continuing_rides_the_timeline_query_only_when_true() {
+        use super::super::params::TimelineState;
+        let client = Client::new(
+            ServerId::from_raw(3),
+            "machine",
+            crate::plex::Origin::http("10.0.0.1", 32400),
+            "tok",
+            "cid-1236",
+        );
+        let query = |state, continuing| {
+            client.timeline_query(&TimelineReport {
+                rating_key: "42",
+                state,
+                time_ms: 20_000,
+                duration_ms: 60_000,
+                session: "logical-abr-1",
+                play_queue_id: "pq",
+                play_queue_item_id: "pqi",
+                audio_stream_id: 0,
+                subtitle_stream_id: 0,
+                continuing,
+            })
+        };
+
+        let retired = query(TimelineState::Stopped, true);
+        assert!(retired.starts_with("/:/timeline?ratingKey=42&"), "{retired}");
+        assert!(retired.contains("&state=stopped&"), "{retired}");
+        assert!(retired.contains("&continuing=1"), "{retired}");
+        assert!(retired.contains("&X-Plex-Session-Identifier=logical-abr-1&"), "{retired}");
+
+        for state in [TimelineState::Playing, TimelineState::Paused, TimelineState::Stopped] {
+            let ordinary = query(state, false);
+            assert!(!ordinary.contains("continuing"), "{ordinary}");
+        }
+    }
+
+    #[test]
+    fn with_window_and_version_updates_version_on_accept_and_preserves_on_reject() {
+        let sid = ServerId::from_raw(2);
+        let initial: PlayQueueResult = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":3,"playQueueSelectedItemID":7002,
+                "playQueueSelectedItemOffset":1,"playQueueTotalCount":4,"Metadata":[
+                {"playQueueItemID":7002,"ratingKey":"102","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "102",
+        );
+        let mismatched = vec![QueueRow { item_id: 9999, sid, rk: "199".into(), ..Default::default() }];
+        let rejected = initial.with_window_and_version(mismatched, 9);
+        assert_eq!((rejected.version, rejected.items.len()), (3, 1));
+        assert_eq!(rejected.items[0].item_id, 7002);
+
+        let completed = vec![
+            QueueRow { item_id: 7001, sid, rk: "101".into(), ..Default::default() },
+            QueueRow { item_id: 7002, sid, rk: "102".into(), ..Default::default() },
+            QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() },
+        ];
+        // Stale or unversioned snapshots must not overwrite a newer versioned result.
+        let stale = rejected.with_window_and_version(completed.clone(), 2);
+        assert_eq!((stale.version, stale.items.len(), stale.remaining), (3, 1, 2));
+        let unversioned = stale.with_window_and_version(completed.clone(), 0);
+        assert_eq!((unversioned.version, unversioned.items.len(), unversioned.remaining), (3, 1, 2));
+
+        let accepted = unversioned.with_window_and_version(completed, 9);
+        assert_eq!((accepted.version, accepted.items.len()), (9, 3));
+        assert_eq!(accepted.next.as_ref().map(|r| r.rk.as_str()), Some("103"));
+        assert_eq!((accepted.before, accepted.remaining), (1, 1));
+    }
+
+    #[test]
+    fn with_window_snapshot_updates_before_and_remaining_from_whole_queue_counts() {
+        let sid = ServerId::from_raw(2);
+        let initial = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":3,"playQueueSelectedItemID":7003,
+                "playQueueSelectedItemOffset":2,"playQueueTotalCount":6,"Metadata":[
+                {"playQueueItemID":7003,"ratingKey":"103","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "103",
+        );
+        assert_eq!((initial.before, initial.remaining), (2, 3));
+
+        // Queue shrinks on the server (total_count=3, 7003 is now last at offset 2 -> remaining=0).
+        let completed = initial.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 4,
+            total_count: 3,
+            selected_item_id: 7002,
+            selected_item_offset: 1,
+            rows: vec![
+                QueueRow { item_id: 7001, sid, rk: "101".into(), ..Default::default() },
+                QueueRow { item_id: 7002, sid, rk: "102".into(), ..Default::default() },
+                QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() },
+            ],
+        });
+        assert_eq!((completed.version, completed.before, completed.remaining), (4, 2, 0));
+        assert!(completed.next.is_none());
+
+        // Absent counters fall back to the completed window offsets while still rejecting stale versions.
+        let stale_snapshot = completed.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 3,
+            total_count: 10,
+            selected_item_id: 7002,
+            selected_item_offset: 5,
+            rows: vec![QueueRow { item_id: 7003, sid, rk: "103".into(), ..Default::default() }],
+        });
+        assert_eq!((stale_snapshot.version, stale_snapshot.before, stale_snapshot.remaining, stale_snapshot.items.len()), (4, 2, 0, 3));
+    }
+
+    #[test]
+    fn with_window_snapshot_preserves_whole_queue_counts_when_orig_selected_is_off_window() {
+        let sid = ServerId::from_raw(2);
+        let mut initial = PlayQueueResult::of(
+            serde_json::from_str::<Envelope>(
+                r#"{"MediaContainer":{
+                "playQueueID":12,"playQueueVersion":5,"playQueueSelectedItemID":7151,
+                "playQueueSelectedItemOffset":150,"playQueueTotalCount":200,"Metadata":[
+                {"playQueueItemID":7151,"ratingKey":"251","type":"episode"}]}}"#,
+            )
+            .unwrap()
+            .media_container,
+            sid,
+            "251",
+        );
+        initial.before = 150;
+        initial.remaining = 49;
+
+        // Reselected item 7151 is 150 rows into a 200-item queue while the server's own
+        // playQueueSelectedItemID (7001) sits outside the returned 3-row completion window.
+        let completed = initial.with_window_snapshot(super::super::queue_window::QueueWindowSnapshot {
+            version: 5,
+            total_count: 200,
+            selected_item_id: 7001,
+            selected_item_offset: 0,
+            rows: vec![
+                QueueRow { item_id: 7150, sid, rk: "250".into(), ..Default::default() },
+                QueueRow { item_id: 7151, sid, rk: "251".into(), ..Default::default() },
+                QueueRow { item_id: 7152, sid, rk: "252".into(), ..Default::default() },
+            ],
+        });
+        assert_eq!((completed.version, completed.before, completed.remaining), (5, 150, 49));
+        assert_eq!(completed.next.as_ref().map(|r| r.rk.as_str()), Some("252"));
+    }
 }
 
 /// What a POST /playQueues gives the app: the two ids the `/:/timeline` report carries, plus the
@@ -508,6 +868,8 @@ mod tests {
 pub struct PlayQueueResult {
     pub id: i64,
     pub selected_item_id: i64,
+    /// `playQueueVersion` (0 = absent) — bumped by PMS whenever items are added, removed, or reordered.
+    pub version: i64,
     /// items queued AFTER the one now playing (0 = this is the last)
     pub remaining: i64,
     /// The returned window of the queue, projected — the row now playing INCLUDED, in queue order,
@@ -520,12 +882,115 @@ pub struct PlayQueueResult {
     /// continuous queue is just itself — verified live: total count 1). A copy of the `items` row
     /// after the selected one; one lean row is worth not making every caller redo the lookup.
     pub next: Option<QueueRow>,
+    /// `playQueueSelectedItemOffset`: how many rows the WHOLE queue holds before the selected one
+    /// (0 when the server omitted it). A window that opens on the selected row while this is above
+    /// zero has lost the predecessors the server says exist ([`Self::opens_on_selected_with_rows_before`]).
+    pub(super) before: i64,
 }
 
 impl PlayQueueResult {
+    /// Whether the selected row of this answer IS `rating_key` on `sid`: the check a queue built
+    /// from the show with the episode as its `key` must pass before the app believes it. A server
+    /// that ignored the `key` answers a queue selected on some other row, whose item ids the
+    /// timeline would then report for the wrong episode and whose Up Next would be wrong.
+    pub(super) fn selects(&self, rating_key: &str, sid: ServerId) -> bool {
+        // By the queue item id alone: the rating-key fallback of `queue_index_of` would believe a
+        // `playQueueSelectedItemID` that names no row, and the timeline reports that id.
+        self.selected_item_id != 0
+            && self.items.iter().any(|row| {
+                row.item_id == self.selected_item_id
+                    && super::same_item((row.sid, &row.rk), (sid, rating_key))
+            })
+    }
+
+    /// The server says rows precede the selected one, and the returned window starts ON it.
+    pub(super) fn opens_on_selected_with_rows_before(&self) -> bool {
+        self.before > 0
+            && self.selected_item_id != 0
+            && self.items.first().is_some_and(|row| row.item_id == self.selected_item_id)
+    }
+
+    /// True when the returned window lacks rows needed for Previous (`opens_on_selected_with_rows_before`)
+    /// or Next (`remaining > 0` with no following row inside the window).
+    pub(super) fn needs_window_completion(&self) -> bool {
+        self.opens_on_selected_with_rows_before()
+            || (self.remaining > 0 && self.next.is_none() && self.selected_item_id != 0)
+    }
+
+    /// This result over `rows`, a window read of the same queue around the selected row, adopting
+    /// `version` when fresh and rows match. Only a window that holds the selected row and is not
+    /// older or unversioned relative to `self.version` replaces the answer.
+    pub(super) fn with_window_and_version(
+        self,
+        rows: Vec<QueueRow>,
+        version: i64,
+    ) -> PlayQueueResult {
+        self.with_window_snapshot(super::queue_window::QueueWindowSnapshot {
+            version,
+            total_count: 0,
+            selected_item_id: 0,
+            selected_item_offset: 0,
+            rows,
+        })
+    }
+
+    pub(super) fn with_window_snapshot(
+        self,
+        snapshot: super::queue_window::QueueWindowSnapshot,
+    ) -> PlayQueueResult {
+        let super::queue_window::QueueWindowSnapshot {
+            version,
+            total_count,
+            selected_item_id: orig_selected_id,
+            selected_item_offset: selected_offset,
+            rows,
+        } = snapshot;
+        if self.version > 0 && (version <= 0 || version < self.version) {
+            return self;
+        }
+        let Some(selected) = self.items.iter().find(|row| row.item_id == self.selected_item_id) else {
+            return self;
+        };
+        let (sid, rk) = (selected.sid, selected.rk.clone());
+        let Some(pos) = rows
+            .iter()
+            .position(|row| row.item_id == self.selected_item_id && row.rk == rk)
+        else {
+            return self;
+        };
+        let (before, remaining) = if total_count > 0 {
+            super::queue_window::whole_window_counts(
+                &rows,
+                pos,
+                total_count,
+                orig_selected_id,
+                selected_offset,
+            )
+            .unwrap_or((self.before, self.remaining))
+        } else if version > 0 && version != self.version {
+            (pos as i64, (rows.len() - 1 - pos) as i64)
+        } else {
+            (self.before, self.remaining)
+        };
+        let next = next_after(&rows, self.selected_item_id, sid, &rk).cloned();
+        let version = if version > 0 { version } else { self.version };
+        PlayQueueResult {
+            items: rows,
+            next,
+            version,
+            before,
+            remaining,
+            ..self
+        }
+    }
+
+    fn with_window(self, rows: Vec<QueueRow>) -> PlayQueueResult {
+        self.with_window_and_version(rows, 0)
+    }
+
     /// The WHOLE response→result mapping, kept out of `create_play_queue` so the host tests grade
     /// the code that ships instead of a copy of it (only the request build is left up there).
-    fn of(
+    pub(super) fn of(
         mc: super::models::MediaContainer,
         sid: super::ServerId,
         rating_key: &str,
@@ -547,9 +1012,11 @@ impl PlayQueueResult {
         PlayQueueResult {
             id: mc.play_queue_id,
             selected_item_id: selected,
+            version: mc.play_queue_version.max(0),
             remaining,
             items,
             next,
+            before: mc.play_queue_selected_item_offset.max(0),
         }
     }
 }

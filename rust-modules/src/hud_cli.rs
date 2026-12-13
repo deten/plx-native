@@ -18,7 +18,7 @@ const INSPECT: &str = "--hud-inspect";
 const EXIT_CLEAN: i32 = 0;
 const EXIT_FINDINGS: i32 = 1;
 const EXIT_USAGE: i32 = 2;
-const USAGE: &str = "usage: plxnative-sim --hud-lint <file|directory> [--format text|json] [--lang all|<tag>] [--text-skew <profile>] | --hud-pack <directory> --out <file> [--format text|json] | --hud-schema manifest|hud --version 1.0 | --hud-export builtin:classic --out <file> | --hud-info | --hud-text-metrics [--lang all|<tag>] | --hud-inspect <file|directory> [--lang all|<tag>]";
+const USAGE: &str = "usage: plxnative-sim --hud-lint <file|directory> [--format text|json] [--lang all|<tag>] [--text-skew <profile>] | --hud-pack <directory> --out <file> [--format text|json] | --hud-schema manifest|hud --version <major.minor> | --hud-export builtin:classic --out <file> | --hud-info | --hud-text-metrics [--lang all|<tag>] | --hud-inspect <file|directory> [--lang all|<tag>]";
 
 pub fn wants(args: &[String]) -> bool {
     args.iter().any(|arg| matches!(arg.as_str(), LINT | SCHEMA | EXPORT | PACK | INFO | METRICS | INSPECT))
@@ -31,7 +31,7 @@ enum Command {
     Lint { file: String, format: Format, langs: Vec<LintLang>, skew: Option<String> },
     Pack { directory: String, output: String, format: Format },
     Inspect { file: String, langs: Vec<LintLang> },
-    Schema { manifest: bool },
+    Schema { manifest: bool, version: schema::Since },
     Export { id: String, output: String },
     Info,
     Metrics { langs: Vec<LintLang> },
@@ -102,12 +102,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
         INFO => Ok(Command::Info),
         EXPORT => Ok(Command::Export { id: operand, output: output.ok_or("--hud-export requires --out")? }),
         SCHEMA => {
-            if version.as_deref() != Some("1.0") { return Err("--hud-schema requires --version 1.0".into()); }
-            match operand.as_str() {
-                "manifest" => Ok(Command::Schema { manifest: true }),
-                "hud" => Ok(Command::Schema { manifest: false }),
-                _ => Err("--hud-schema needs manifest or hud".into()),
-            }
+            let (manifest, mut versions): (_, Box<dyn Iterator<Item = schema::Since>>) = match operand.as_str() {
+                "manifest" => (true, Box::new(std::iter::once(bundle::CURRENT))),
+                "hud" => (false, Box::new(schema::versions())),
+                _ => return Err("--hud-schema needs manifest or hud".into()),
+            };
+            let version = version.ok_or("--hud-schema requires --version <major.minor>")?;
+            let version = versions.find(|(major, minor)| version == format!("{major}.{minor}"))
+                .ok_or_else(|| format!("unsupported {operand} schema version {version}"))?;
+            Ok(Command::Schema { manifest, version })
         }
         _ => unreachable!("mode was checked"),
     }
@@ -156,8 +159,8 @@ pub(crate) fn run(
     let command = match parse(args) { Ok(command) => command, Err(reason) => return usage(err, &reason, true) };
     match command {
         Command::Info => { emit(out, &crate::hud_tools::info()); EXIT_CLEAN }
-        Command::Schema { manifest } => {
-            emit(out, &if manifest { schema_emit::emit_manifest(bundle::CURRENT) } else { schema_emit::emit(schema::CURRENT) });
+        Command::Schema { manifest, version } => {
+            emit(out, &if manifest { schema_emit::emit_manifest(version) } else { schema_emit::emit(version) });
             EXIT_CLEAN
         }
         Command::Export { id, output } => {
@@ -266,7 +269,7 @@ mod tests {
     use std::rc::Rc;
 
     const BUILTIN_CLASSIC: &str = plx_appkit::hud_format::CLASSIC_HUD;
-    #[cfg(feature = "hostsim")]
+    #[cfg(feature = "sim")]
     const CLASSIC_FIXTURE: &str = include_str!("../appkit/src/hud_format/fixtures/classic/hud.json");
     const REFERENCE_FIXTURE: &str = include_str!("../appkit/src/hud_format/fixtures/reference/hud.json");
 
@@ -274,15 +277,23 @@ mod tests {
         list.iter().map(|a| (*a).to_owned()).collect()
     }
 
+    fn fixture_archive(text: &str) -> Vec<u8> {
+        if text == BUILTIN_CLASSIC {
+            super::BUILTIN_CLASSIC.to_vec()
+        } else {
+            plx_appkit::hud_format::fixtures::with_hud_resources("reference", text)
+        }
+    }
+
     /// The whole lint with the tests' one measure, `ShippedMeasure`, for both passes.
     fn lint_report(text: &str, langs: &[LintLang], opts: &LintOptions) -> Linted {
-        let bytes = plx_appkit::hud_format::fixtures::with_hud_resources("reference", text);
+        let bytes = fixture_archive(text);
         let decoded = bundle::read(&bytes, None);
         lint_decoded(&decoded, &ShippedMeasure, &ShippedMeasure, langs, opts)
     }
 
     fn expected_json(file: &str, hud: &str, findings: &[Finding], costs: &[StateCostLine]) -> String {
-        let bytes = plx_appkit::hud_format::fixtures::with_hud_resources("reference", hud);
+        let bytes = fixture_archive(hud);
         let digest = bundle::read(&bytes, None).sha256;
         format!("{:#}\n", report::with_digest(report::to_json_with_costs(file, findings, costs), digest))
     }
@@ -340,7 +351,7 @@ mod tests {
         price: &dyn Fn() -> Result<Box<dyn Measure>, String>,
     ) -> (i32, String, String) {
         let (mut out, mut err) = (String::new(), String::new());
-        let source = |path: &str| read(path).map(|text| Source::Archive(plx_appkit::hud_format::fixtures::with_hud_resources("reference", &text)));
+        let source = |path: &str| read(path).map(|text| Source::Archive(fixture_archive(&text)));
         let io = Io { read: &source, text: read, write: &|_, _| Ok(()) };
         let code = run(&args(list), &io, measure, price, &|| panic!("font identities requested outside metrics"), &mut out, &mut err);
         (code, out, err)
@@ -351,7 +362,7 @@ mod tests {
         let (code,out,err) = go(&["--hud-info"], &|_| panic!("info read a file"), &never);
         assert_eq!((code,err.as_str()),(0,""));
         let info: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(info["languages"].as_array().unwrap().len(),11);
+        assert_eq!(info["languages"].as_array().unwrap().len(),15);
         let (code,out,err) = go(&["--hud-inspect","ref.json","--lang","de"], &serve(REFERENCE_FIXTURE), &shipped);
         assert_eq!((code,err.as_str()),(0,""));
         let info: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -527,7 +538,7 @@ mod tests {
             (&["--hud-lint", "p.json", "--format", "xml"], "--format is text or json, not \"xml\""),
             (&["--hud-lint", "p.json", "--format", "json", "--format", "text"], "--format given twice"),
             (&["--hud-lint", "p.json", "--lang"], "--lang needs a value"),
-            (&["--hud-lint", "p.json", "--lang", "xx"], "--lang is all or one of en es be fr it pt de hu ru pl nl, not"),
+            (&["--hud-lint", "p.json", "--lang", "xx"], "--lang is all or one of en es be ca fr it pt de hu ru pl nl hr sq zh, not"),
             (&["--hud-lint", "p.json", "--lang", "system"], "not \"system\""),
             (&["--hud-lint", "p.json", "--lang", "de", "--lang", "fr"], "--lang given twice"),
             (&["--hud-export"], "--hud-export needs a package id"),
@@ -620,7 +631,7 @@ mod tests {
         let (code, _, _) = go_priced(&["--hud-lint", "dir/my hud.json", "--lang", "all"], &reader, &factory, &price);
         assert_eq!(code, 0);
         assert_eq!(read.take(), ["dir/my hud.json"]);
-        assert_eq!((built.get(), priced.get()), (1, 1), "each measurer is built once, for all eleven languages");
+        assert_eq!((built.get(), priced.get()), (1, 1), "each measurer is built once, for all fifteen languages");
     }
 
     #[test]
@@ -629,11 +640,11 @@ mod tests {
         let all = widths(&["--lang", "all"]);
         assert!(de > 0, "a compile measures text");
         assert_eq!(widths(&[]), all, "all is the default");
-        let tags = ["en", "es", "be", "fr", "it", "pt", "de", "hu", "ru", "pl", "nl"];
+        let tags = ["en", "es", "be", "ca", "fr", "it", "pt", "de", "hu", "ru", "pl", "nl", "hr", "sq", "zh"];
         let each: usize = tags.iter().map(|tag| widths(&["--lang", tag])).sum();
-        assert_eq!(all, each, "the all run is the eleven single-language runs");
+        assert_eq!(all, each, "the all run is the fifteen single-language runs");
         assert!(all > de);
-        assert!(all >= 5 * de, "eleven languages, not two: all {all}, de {de}");
+        assert!(all >= 5 * de, "fifteen languages, not two: all {all}, de {de}");
     }
 
     #[test]
@@ -714,8 +725,8 @@ mod tests {
 
     #[test]
     fn each_document_schema_uses_the_native_emitter_without_loading_files_or_fonts() {
-        for (kind, expected) in [("manifest", schema_emit::emit_manifest(bundle::CURRENT)), ("hud", schema_emit::emit(schema::CURRENT))] {
-            let (code, out, err) = go(&["--hud-schema", kind, "--version", "1.0"], &|_| panic!("schema read input"), &never);
+        for (kind, version, expected) in [("manifest", "1.0", schema_emit::emit_manifest(bundle::CURRENT)), ("hud", "1.0", schema_emit::emit((1, 0))), ("hud", "1.1", schema_emit::emit((1, 1)))] {
+            let (code, out, err) = go(&["--hud-schema", kind, "--version", version], &|_| panic!("schema read input"), &never);
             assert_eq!((code, err.as_str()), (0, ""));
             assert_eq!(out, format!("{expected:#}\n"));
         }
@@ -741,13 +752,13 @@ mod tests {
     /// `line_h`/`cap_h` that went through `text_tex` would upload a GL texture with no context and take
     /// the whole binary down with a SIGSEGV, which CI would not see and `--hud-lint` would.
     ///
-    /// **In a child process, and only under `hostsim`.** The font switch (`TEXT_OK`), the resolved
+    /// **In a child process, and only under `sim`.** The font switch (`TEXT_OK`), the resolved
     /// application directory and the face paths are each set once per process and never taken back, so a
     /// test that shares a process with any other width or path test would grade that test's state (and
-    /// leave this one's behind). `PLXNATIVE_APP_DIR` is honoured only by a `hostsim` build
+    /// leave this one's behind). `PLXNATIVE_APP_DIR` is honoured only by a `sim` build
     /// (`paths::ENV_STEERABLE`), and the child must START with it: the directory is resolved on first
     /// use. A crash in the child is the parent's assertion failure, not a dead test binary.
-    #[cfg(feature = "hostsim")]
+    #[cfg(feature = "sim")]
     #[test]
     fn the_headless_fonts_measure_and_lint_the_classic_without_a_gl_context() {
         const NAME: &str = "the_headless_fonts_measure_and_lint_the_classic_without_a_gl_context";
@@ -792,13 +803,13 @@ mod tests {
             assert_eq!(price.width(&c, size, bold), ShippedMeasure.width(&c, size, bold), "{text:?} at {size} bold={bold}");
         }
         assert_eq!((price.line_h(28), price.cap_h(28)), (ShippedMeasure.line_h(28), ShippedMeasure.cap_h(28)));
-        // and the whole tool over both real measurers: the classic and the reference in all eleven languages
+        // and the whole tool over both real measurers: the classic and the reference in all fifteen languages
         // are not rejected, and the cost lines are the television's (`ShippedMeasure`'s), not SDL_ttf's
         for (name, text) in [("classic", CLASSIC_FIXTURE), ("reference", REFERENCE_FIXTURE)] {
             let file = format!("{name}.plxhud");
             let read = move |_: &str| -> Result<String, String> { Ok(text.to_owned()) };
             let (mut out, mut err) = (String::new(), String::new());
-            let source = |path: &str| read(path).map(|text| Source::Archive(plx_appkit::hud_format::fixtures::with_hud_resources("reference", &text)));
+            let source = |path: &str| read(path).map(|text| Source::Archive(fixture_archive(&text)));
             let io = Io { read: &source, text: &read, write: &|_, _| Ok(()) };
             let code = run(&args(&["--hud-lint", &file, "--lang", "all"]), &io, &ttf_measure, &price_measure, &crate::hud_tools::font_hashes, &mut out, &mut err);
             assert_eq!((code, err.as_str()), (0, ""), "{name}: {out}");

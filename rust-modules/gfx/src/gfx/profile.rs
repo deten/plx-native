@@ -107,6 +107,11 @@ mod imp {
         "glass.sharp",
         // A menu's glass on frozen ground (`gfx::draw_glass_frozen`): the panel quad alone.
         "glass.frozen",
+        // A menu's frost BUILD (`FrameCache::frost_build_owed`): the frozen page's blur, once per snapshot.
+        "glass.frost_build",
+        // The frost body's dim-and-ceiling bake (`FrameCache::frost_bake_owed`): one 1/8-resolution pass.
+        "glass.bake",
+        // `glassload`'s frost quad, a full-resolution quad into framebuffer 0 (NOT a menu's frost build).
         "glass.frost",
         "glass.foreground",
         "panel.glass",
@@ -118,6 +123,9 @@ mod imp {
         "dt.about",
         "dt.alt",
         "dt.bio",
+        "dt.channel_entry",
+        "dt.item_menu",
+        "dt.preplay",
         "dt.tracks",
         "dt.versions",
         "hm.backdrop",
@@ -130,10 +138,12 @@ mod imp {
         "lb.document",
         "lb.rail",
         "lb.menu",
+        "ltv.filter",
         "rc.clear",
         "rc.ground",
         "rc.rows",
         "st.ground",
+        "wl.menu",
     ];
 
     /// Resolve a trigger's contents to a phase name, or explain why it is not one.
@@ -719,6 +729,18 @@ mod tests {
                 continue;
             }
             literals_after(text, "phase(\"", &mut called);
+            // A menu host passes its draw phase through `menu_screen_methods!(<host type>, "dt.…")`, which expands to
+            // `phase($phase, ..)`: the literal sits at the host's call site, so read the first string after the `(`.
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find("menu_screen_methods!(") {
+                rest = &rest[at + "menu_screen_methods!(".len()..];
+                let args = &rest[..rest.find(')').unwrap_or(rest.len())];
+                if let Some(open) = args.find('"') {
+                    if let Some(len) = args[open + 1..].find('"') {
+                        called.insert(args[open + 1..open + 1 + len].to_string());
+                    }
+                }
+            }
             literals_after(text, "draw_span(\"", &mut called);
             named.push_str(text);
         }

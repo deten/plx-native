@@ -5,6 +5,8 @@
 
 use super::*;
 use super::test_support::{frame, tick, Pms};
+#[cfg(feature = "play-feed")]
+use super::test_support::PreviewReset;
 use crate::app::deeplink::{self, DeepLink};
 use crate::app::input;
 use plx_plex::plex::ServerId;
@@ -25,8 +27,9 @@ struct Rig {
     ps: plx_media::route::PlaybackSession,
     pa: plx_media::player::adapter::PlayerAdapter,
     d: Dispatcher<AppHost>,
-    bridge: Bridge,
+    bridge: crate::app::runtime_owners::Harness,
     link: DeepLink,
+    driver: crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver,
     wait: Option<input::MenuPlayAwait>,
     sid: ServerId,
     i: u32,
@@ -41,21 +44,23 @@ impl Rig {
         assert!(plx_net::net::global_init() && plx_net::net::available() && plx_net::net::threaded_tls_ready());
         let mt = unsafe { plx_base::task::MainThread::assume() };
         let pms = Pms::serve(one_movie);
-        let _ = plx_platform::tv::launch::take_all();
+        let _ = plx_os::tv::launch::take_all();
         plx_plex::plex::reset_servers_for_test();
         let sid = plx_plex::plex::register_for_test("deeplink", "127.0.0.1", pms.port, "t", "c-deeplink");
         plx_plex::plex::client_for(sid).unwrap().set_link(plx_plex::plex::probe::Location::Local);
         assert!(plx_plex::plex::set_current(sid));
         let mut d = Dispatcher::<AppHost>::new();
-        let mut bridge = Bridge::for_test(|| 0);
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
         frame(&mut d, &mut bridge, root, tick(0), vec![]);
         d.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
         Rig {
             ps: plx_media::route::PlaybackSession::default(),
             pa: plx_media::player::adapter::PlayerAdapter::new(mt),
             d,
-            bridge,
+            bridge: owner,
             link: DeepLink::default(),
+            driver: crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::new(),
             wait: None,
             sid,
             i: 1,
@@ -90,19 +95,28 @@ impl Rig {
         {
             // A test Bridge's store runner parks a detail fetch until the test runs it; run it
             // here, off the frame, where the worker thread would have.
-            self.bridge.run_held_store_jobs_for_test();
+            let mut bridge = self.bridge.bridge();
+            bridge.run_held_store_jobs_for_test();
             {
                 let _frame = plx_base::task::FrameScope::enter();
-                self.bridge.metadata_pump_detail();
+                bridge.metadata_pump_detail();
                 let now = tick(self.i).ms;
-                deeplink::frame(&mut self.d, &mut self.link, &mut self.wait, true, false, now);
+                deeplink::frame_with_driver(
+                    &mut self.d,
+                    &mut self.link,
+                    &mut self.wait,
+                    Some(&mut self.driver),
+                    true,
+                    false,
+                    now,
+                );
                 unsafe {
-                    input::menu_play_tick(&mut self.ps, &mut self.pa, &mut self.d, &mut self.bridge,
+                    input::menu_play_tick(&mut self.ps, &mut self.pa, &mut self.d, &mut bridge,
                         &mut self.wait, now);
                 }
             }
-            super::frame(&mut self.d, &mut self.bridge, tick(self.i), vec![]);
-            self.bridge.assert_no_store_jobs_left_for_test();
+            super::frame(&mut self.d, &mut bridge, tick(self.i), vec![]);
+            bridge.assert_no_store_jobs_left_for_test();
             self.i += 1;
         }
     }
@@ -121,8 +135,8 @@ fn a_paramless_relaunch_right_behind_a_link_does_not_lose_it() {
     let mut rig = Rig::new(AppArg::Home);
     // The cold argv link and a second tile press (no `plex` object) both arrive before a frame
     // takes either: the later, link-less payload must not displace the link.
-    plx_platform::tv::launch::offer(&payload(KNOWN));
-    plx_platform::tv::launch::offer(r#"{"event":"relaunch","parameters":{}}"#);
+    plx_os::tv::launch::offer(&payload(KNOWN));
+    plx_os::tv::launch::offer(r#"{"event":"relaunch","parameters":{}}"#);
     rig.run();
     assert!(rig.stack() == vec![
         AppArg::Home,
@@ -135,13 +149,13 @@ fn a_paramless_relaunch_right_behind_a_link_does_not_lose_it() {
 fn a_link_lands_on_its_detail_page_with_home_alone_behind_it() {
     let mut rig = Rig::new(AppArg::Home);
     // Whatever stands above Home when the link is due is unwound: here, another item's page.
-    open_detail(&mut rig.d, &mut rig.bridge, rig.sid, "other", None, None);
-    frame(&mut rig.d, &mut rig.bridge, AppArg::Content(ContentArg::Detail { sid: rig.sid, rk: "other".into() }),
+    open_detail(&mut rig.d, &mut rig.bridge.bridge(), rig.sid, "other", None, None);
+    frame(&mut rig.d, &mut rig.bridge.bridge(), AppArg::Content(ContentArg::Detail { sid: rig.sid, rk: "other".into() }),
         tick(rig.i), vec![]);
     assert_eq!(rig.stack().len(), 2);
 
     // Arrives the way a relaunch does, mid-session, and is taken by the tick.
-    plx_platform::tv::launch::offer(&payload(KNOWN));
+    plx_os::tv::launch::offer(&payload(KNOWN));
     rig.run();
     assert!(rig.stack() == vec![
         AppArg::Home,
@@ -153,7 +167,7 @@ fn a_link_lands_on_its_detail_page_with_home_alone_behind_it() {
 #[test]
 fn a_key_the_server_does_not_know_leaves_home_in_place() {
     let mut rig = Rig::new(AppArg::Home);
-    plx_platform::tv::launch::offer(&payload("999"));
+    plx_os::tv::launch::offer(&payload("999"));
     rig.run();
     assert!(rig.stack() == vec![AppArg::Home], "Home alone stays");
     plx_plex::plex::reset_servers_for_test();
@@ -164,7 +178,7 @@ fn a_key_the_server_does_not_know_leaves_home_in_place() {
 #[test]
 fn a_link_with_no_account_waits_through_sign_in() {
     let mut rig = Rig::new(AppArg::Login);
-    plx_platform::tv::launch::offer(&payload(KNOWN));
+    plx_os::tv::launch::offer(&payload(KNOWN));
     rig.frames(60);
     assert!(rig.stack() == vec![AppArg::Login], "sign-in stays alone");
     assert!(!rig.link.is_idle(), "the link is still pending");
@@ -185,7 +199,7 @@ fn a_link_waits_under_the_consent_sheet() {
     open_first_run_consent_at(&mut rig.d, 0);
     rig.frames(20);
     assert!(rig.d.surface_up(), "premise: the sheet is up");
-    plx_platform::tv::launch::offer(&payload(KNOWN));
+    plx_os::tv::launch::offer(&payload(KNOWN));
     rig.frames(60);
     assert!(rig.bridge.metadata_view().detail_request_status(rig.sid, KNOWN).is_none(),
         "the link asked for its item under the sheet");
@@ -204,7 +218,7 @@ fn a_link_waits_under_the_consent_sheet() {
 #[test]
 fn a_link_with_a_server_survives_sign_in() {
     let mut rig = Rig::new(AppArg::Login);
-    plx_platform::tv::launch::offer(&payload_naming(&rig));
+    plx_os::tv::launch::offer(&payload_naming(&rig));
     rig.frames(20);
     nav_root(&mut rig.d, AppArg::Home);
     rig.run();
@@ -221,7 +235,7 @@ fn a_link_with_a_server_survives_sign_in() {
 fn a_serverless_link_that_waited_across_sign_in_is_dropped() {
     plx_base::eventlog::with_private_log(|| {
         let mut rig = Rig::new(AppArg::Login);
-        plx_platform::tv::launch::offer(&payload(KNOWN));
+        plx_os::tv::launch::offer(&payload(KNOWN));
         rig.frames(20);
         nav_root(&mut rig.d, AppArg::Home);
         rig.run();
@@ -233,16 +247,12 @@ fn a_serverless_link_that_waited_across_sign_in_is_dropped() {
     });
 }
 
+#[cfg(feature = "play-feed")]
 fn play_payload(rk: &str) -> String {
     format!(r#"{{"event":"launch","parameters":{{"plex":{{"ratingKey":"{rk}","action":"play"}}}}}}"#)
 }
 
-/// Puts a preview back to Idle when the test ends, however it ends (the machine is process-wide).
-struct PreviewReset;
-impl Drop for PreviewReset {
-    fn drop(&mut self) { plx_media::player::preview::reset_for_test(); }
-}
-
+#[cfg(feature = "play-feed")]
 impl Rig {
     /// Frames until the link's item is the loaded detail, then a few more for the wait to act.
     fn until_loaded(&mut self) {
@@ -260,6 +270,7 @@ impl Rig {
 /// A preview whose Load has not returned when it is halted (the trailer on the page the link
 /// unwinds): the session is a preview and the machine stays `Abandoning` across every halt, as a
 /// real one does until the Load returns.
+#[cfg(feature = "play-feed")]
 fn hold_a_preview(rig: &mut Rig) {
     plx_media::route::mark_preview_for_test(&mut rig.ps);
     plx_media::player::preview::hold_load_for_test(true);
@@ -269,12 +280,13 @@ fn hold_a_preview(rig: &mut Rig) {
 /// A Play link whose item lands while a preview is still letting go of the engine does not play
 /// through it: the wait stays armed, and the Play starts once, when the preview is gone.
 #[test]
+#[cfg(feature = "play-feed")] // drives the Feed engine's preview
 fn a_play_landing_waits_for_an_abandoning_preview() {
     use plx_media::player::preview;
     let mut rig = Rig::new(AppArg::Home);
     let _reset = PreviewReset;
     hold_a_preview(&mut rig);
-    plx_platform::tv::launch::offer(&play_payload(KNOWN));
+    plx_os::tv::launch::offer(&play_payload(KNOWN));
     rig.until_loaded();
     assert!(preview::abandoning(), "premise: the halt left the preview abandoning");
     assert!(!plx_media::route::play_pending(), "the Play went through an engine a preview still holds");
@@ -291,16 +303,423 @@ fn a_play_landing_waits_for_an_abandoning_preview() {
 /// …and a preview that never lets go does not hold the link forever: the wait's own deadline ends
 /// it, with a line saying why, and nothing plays.
 #[test]
+#[cfg(feature = "play-feed")] // drives the Feed engine's preview
 fn a_play_landing_behind_a_preview_that_never_returns_gives_up() {
     plx_base::eventlog::with_private_log(|| {
         let mut rig = Rig::new(AppArg::Home);
         let _reset = PreviewReset;
         hold_a_preview(&mut rig);
-        plx_platform::tv::launch::offer(&play_payload(KNOWN));
+        plx_os::tv::launch::offer(&play_payload(KNOWN));
         rig.run();
         assert!(!plx_media::route::play_pending(), "the Play went through an engine a preview still holds");
         let log = std::fs::read_to_string(plx_base::eventlog::events_log()).unwrap_or_default();
         assert!(log.contains(&format!("deeplink: not opened, rk={KNOWN} (engine busy)")), "log was: {log}");
         plx_plex::plex::reset_servers_for_test();
     });
+}
+
+#[test]
+fn companion_link_dismisses_non_consent_modals_and_never_dismisses_first_run_consent() {
+    let mut rig = Rig::new(AppArg::Home);
+    let machine = plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned();
+
+    // 1. FirstRunConsent must block landing and must never be auto-dismissed.
+    open_first_run_consent_at(&mut rig.d, 0);
+    rig.frames(20);
+    assert!(rig.d.surface_up() && super::consent_up(&rig.d));
+    let link = deeplink::Link::for_companion_play(
+        Some(machine),
+        KNOWN.into(),
+        Some(0),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(link);
+    rig.frames(40);
+    assert!(super::consent_up(&rig.d), "FirstRunConsent must never be dismissed");
+    assert!(rig.bridge.metadata_view().detail_request_status(rig.sid, KNOWN).is_none());
+
+    // 2. User answers consent -> link 1 lands -> then Settings is opened -> Companion link 2 dismisses Settings and lands.
+    dismiss_surfaces(&mut rig.d);
+    rig.run();
+    assert!(!super::consent_up(&rig.d));
+    assert!(plx_media::route::play_pending(), "link 1 started once consent dismissed");
+    plx_media::route::cancel_play(&mut rig.ps);
+    assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+
+    open_settings(&mut rig.d);
+    rig.frames(20);
+    assert!(super::settings_up(&rig.d));
+    let link2 = deeplink::Link::for_companion_play(
+        Some(plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned()),
+        KNOWN.into(),
+        Some(0),
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(link2);
+    rig.run();
+    assert!(!super::settings_up(&rig.d), "Settings must be dismissed");
+    assert!(plx_media::route::play_pending(), "Companion link started playback");
+    plx_media::route::cancel_play(&mut rig.ps);
+    assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+    plx_plex::plex::reset_servers_for_test();
+}
+
+static PQ_RECORDED_PATHS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn pq_pms(path: &str) -> (&'static str, String) {
+    PQ_RECORDED_PATHS.lock().unwrap().push(path.to_owned());
+    if path == format!("/library/metadata/{KNOWN}") {
+        ("200 OK", format!(r#"{{"MediaContainer":{{"size":1,"Metadata":[
+            {{"ratingKey":"{KNOWN}","type":"movie","title":"Film","viewOffset":60000,"duration":5400000,"Media":[{{"Part":[{{"key":"/library/parts/1/f.mkv"}}]}}]}}]}}}}"#))
+    } else if path.starts_with("/playQueues/888") {
+        ("200 OK", r#"{"MediaContainer":{"playQueueID":888,"playQueueSelectedItemID":1,"Metadata":[]}}"#.into())
+    } else {
+        ("404 Not Found", String::new())
+    }
+}
+
+#[test]
+fn companion_link_adopts_play_queue_id_through_deeplink_seam() {
+    let _guard = plx_base::testlock::serial();
+    assert!(plx_net::net::global_init() && plx_net::net::available() && plx_net::net::threaded_tls_ready());
+    PQ_RECORDED_PATHS.lock().unwrap().clear();
+    let pms = Pms::serve(pq_pms);
+    let mt = unsafe { plx_base::task::MainThread::assume() };
+    let _ = plx_os::tv::launch::take_all();
+    plx_plex::plex::reset_servers_for_test();
+    let sid = plx_plex::plex::register_for_test("pq-link", "127.0.0.1", pms.port, "t", "c-pq-link");
+    plx_plex::plex::client_for(sid).unwrap().set_link(plx_plex::plex::probe::Location::Local);
+    assert!(plx_plex::plex::set_current(sid));
+    let mut rig = Rig {
+        ps: plx_media::route::PlaybackSession::default(),
+        pa: plx_media::player::adapter::PlayerAdapter::new(mt),
+        d: Dispatcher::<AppHost>::new(),
+        bridge: crate::app::runtime_owners::Harness::new(|| 0),
+        link: DeepLink::default(),
+        driver: crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::new(),
+        wait: None,
+        sid,
+        i: 1,
+        _pms: pms,
+        _guard,
+    };
+    {
+        let mut b = rig.bridge.bridge();
+        frame(&mut rig.d, &mut b, AppArg::Home, tick(0), vec![]);
+    }
+    rig.d.nav.tabs.stack.transition = Box::new(plx_ui::containers::transition::Immediate);
+    let machine = plx_plex::plex::client_for(sid).unwrap().machine_id().to_owned();
+    let link = deeplink::Link::for_companion_play(
+        Some(machine),
+        KNOWN.into(),
+        Some(0),
+        Some(888),
+        None,
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(link);
+    rig.run();
+    assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+    plx_media::route::cancel_play(&mut rig.ps);
+    let seen = PQ_RECORDED_PATHS.lock().unwrap().clone();
+    assert!(seen.iter().any(|p| p.starts_with("/playQueues/888")), "expected GET /playQueues/888, got {seen:?}");
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn transient_tls_preflight_registers_on_main_thread_and_retires_on_miss_unplayable_and_exit() {
+    use plx_net::net::{mint_cert, spawn_scripted, Reply, TestCaGuard};
+    use plx_plex::plex::{session, Origin};
+
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = session::TempSession::new("deeplink-tls-route");
+    session::save(&session::Session {
+        client_id: "c-deeplink-tls".into(),
+        ..Default::default()
+    });
+
+    let cert = std::sync::Arc::new(mint_cert(&["127.0.0.1"]));
+    let _ca = TestCaGuard::install(&cert.pem, "deeplink-tls-route");
+    let guest_machine = "m-tls-guest";
+    let identity_body = format!(r#"{{"MediaContainer":{{"machineIdentifier":"{guest_machine}"}}}}"#).into_bytes();
+    let movie_body = r#"{"MediaContainer":{"size":1,"Metadata":[
+        {"ratingKey":"101","type":"movie","title":"Guest Film","duration":5400000,"Media":[{"Part":[{"key":"/library/parts/1/f.mkv"}]}]}]}}"#
+        .as_bytes()
+        .to_vec();
+    let empty_show_body = r#"{"MediaContainer":{"size":1,"Metadata":[
+        {"ratingKey":"202","type":"show","title":"Empty Show"}]}}"#
+        .as_bytes()
+        .to_vec();
+    let tls_srv = spawn_scripted(
+        std::sync::Arc::clone(&cert),
+        [
+            ("/identity", Reply::ok(identity_body)),
+            ("/library/metadata/101", Reply::ok(movie_body)),
+            ("/library/metadata/202", Reply::ok(empty_show_body)),
+        ],
+    );
+    let tls_origin = Origin::parse(&format!("https://127.0.0.1:{}", tls_srv.port)).unwrap();
+    let perm_count = plx_plex::plex::server_count();
+
+    // 1. Valid TLS preflight -> main-thread registration -> playback -> retired on exit.
+    let target = deeplink::TransientPreflight {
+        machine_id: guest_machine.into(),
+        origin: tls_origin.clone(),
+        token: "transient-guest".into(),
+        pin: None,
+    };
+    let link = deeplink::Link::for_companion_play(
+        Some(guest_machine.into()),
+        "101".into(),
+        Some(0),
+        None,
+        Some(target.clone()),
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(link);
+    rig.run();
+    assert!(plx_media::route::play_pending(), "transient Companion play started");
+    let ephem_sid = plx_media::route::request_sid(&rig.ps).expect("request_sid populated");
+    assert_ne!(ephem_sid, rig.sid);
+    assert!(plx_plex::plex::is_ephemeral_server(ephem_sid));
+    assert_eq!(plx_plex::plex::server_count(), perm_count, "ephemeral slot stays outside permanent roster");
+    crate::app::run::end_playback_for_exit(&mut rig.ps, &mut rig.pa);
+    plx_media::route::cancel_play(&mut rig.ps);
+    assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+    assert!(!plx_plex::plex::is_ephemeral_server(ephem_sid), "exit must retire ephemeral slot");
+
+    // 2. 404 miss on transient server retires ephemeral slot and never opens DetailPage.
+    let miss_link = deeplink::Link::for_companion_play(
+        Some(guest_machine.into()),
+        "404".into(),
+        Some(0),
+        None,
+        Some(target.clone()),
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(miss_link);
+    rig.run();
+    let miss_sid = ServerId::from_raw(ephem_sid.raw() + 1);
+    assert!(!plx_plex::plex::is_ephemeral_server(miss_sid), "404 miss must retire ephemeral slot");
+    assert!(plx_plex::plex::client_for(miss_sid).is_none(), "retired slot no longer resolves");
+    assert!(rig.stack() == vec![AppArg::Home], "miss must never open DetailPage");
+
+    // 3. Unplayable item (empty show) retires ephemeral slot and never opens DetailPage.
+    let empty_link = deeplink::Link::for_companion_play(
+        Some(guest_machine.into()),
+        "202".into(),
+        Some(0),
+        None,
+        Some(target.clone()),
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(empty_link);
+    rig.run();
+    let empty_sid = ServerId::from_raw(miss_sid.raw() + 1);
+    assert!(!plx_plex::plex::is_ephemeral_server(empty_sid), "unplayable item must retire ephemeral slot");
+    assert!(plx_plex::plex::client_for(empty_sid).is_none(), "retired slot no longer resolves");
+    assert!(rig.stack() == vec![AppArg::Home], "unplayable must never open DetailPage");
+
+    // 4. Wrong machineIdentifier fails preflight without allocating any slot.
+    let bad_next_sid = ServerId::from_raw(empty_sid.raw() + 1);
+    let bad_target = deeplink::TransientPreflight {
+        machine_id: "m-wrong-id".into(),
+        origin: tls_origin,
+        token: "transient-bad".into(),
+        pin: None,
+    };
+    let bad_link = deeplink::Link::for_companion_play(
+        Some("m-wrong-id".into()),
+        "101".into(),
+        None,
+        None,
+        Some(bad_target),
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(bad_link);
+    rig.run();
+    assert!(plx_plex::plex::client_for(bad_next_sid).is_none(), "failed preflight allocates zero slots");
+
+    // Confirm miss + empty allocated exactly two slots and failed preflight allocated zero.
+    let after_bad_link = deeplink::Link::for_companion_play(
+        Some(guest_machine.into()),
+        "101".into(),
+        Some(0),
+        None,
+        Some(target),
+        false,
+    )
+    .unwrap();
+    rig.driver.enqueue_external_link(after_bad_link);
+    rig.run();
+    assert_eq!(plx_media::route::request_sid(&rig.ps), Some(bad_next_sid));
+    crate::app::run::end_playback_for_exit(&mut rig.ps, &mut rig.pa);
+    plx_media::route::cancel_play(&mut rig.ps);
+    assert!(plx_media::route::wait_resolve_workers_for_test(std::time::Duration::from_secs(5)));
+    assert!(!plx_plex::plex::is_ephemeral_server(bad_next_sid));
+
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn superseding_preflight_spawns_without_starving_and_drains_stale_without_allocating_slots() {
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = plx_plex::plex::session::TempSession::new("deeplink-supersede");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "c-deeplink-sup".into(),
+        ..Default::default()
+    });
+    let mut fixture_driver = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+    let origin = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+
+    // Link 1 starts preflight gen 1.
+    let t1 = deeplink::TransientPreflight {
+        machine_id: "m-sup-1".into(),
+        origin: origin.clone(),
+        token: "transient-1".into(),
+        pin: None,
+    };
+    let l1 = deeplink::Link::for_companion_play(Some("m-sup-1".into()), "1".into(), None, None, Some(t1), false).unwrap();
+    fixture_driver.enqueue_external_link(l1);
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 100);
+    let started1 = fixture_driver.take_started_for_test();
+    assert_eq!(started1.len(), 1);
+    let gen1 = started1[0].gen;
+
+    // Link 2 supersedes Link 1 -> spawns gen 2 immediately without waiting for gen 1.
+    let t2 = deeplink::TransientPreflight {
+        machine_id: "m-sup-2".into(),
+        origin,
+        token: "transient-2".into(),
+        pin: None,
+    };
+    let l2 = deeplink::Link::for_companion_play(Some("m-sup-2".into()), "2".into(), None, None, Some(t2), false).unwrap();
+    fixture_driver.enqueue_external_link(l2);
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 116);
+    let started2 = fixture_driver.take_started_for_test();
+    assert_eq!(started2.len(), 1);
+    let gen2 = started2[0].gen;
+    assert_ne!(gen1, gen2);
+
+    // Stale gen 1 completion arrives first -> drained cleanly without allocating any ephemeral slot.
+    let next_ephem_slot = ServerId::from_raw(rig.sid.raw() + 1);
+    fixture_driver.push_completion_for_test(gen1, deeplink::PreflightOutcome::Verified);
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 132);
+    assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "stale gen 1 must allocate zero slots");
+    assert!(rig.wait.is_none());
+
+    // Now gen 2 completes AND Link 3 arrives in the SAME frame -> Link 3 steps first, so gen 2 never allocates a slot!
+    let machine_perm = plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned();
+    let l3 = deeplink::Link::for_companion_play(Some(machine_perm), KNOWN.into(), Some(0), None, None, false).unwrap();
+    fixture_driver.push_completion_for_test(gen2, deeplink::PreflightOutcome::Verified);
+    fixture_driver.enqueue_external_link(l3);
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 148);
+    assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "same-frame superseded link 2 must allocate zero slots");
+    assert!(rig.wait.is_some(), "Link 3 armed MenuPlayAwait");
+    crate::app::input::retire_menu_play_await(&mut rig.wait);
+
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn same_frame_superseding_link_for_unavailable_server_prevents_stale_preflight_exit_and_slot_alloc() {
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = plx_plex::plex::session::TempSession::new("deeplink-same-frame-supersede");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "c-same-frame-sup".into(),
+        ..Default::default()
+    });
+    let mut fixture_driver = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+    let origin = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+
+    // Link A starts preflight gen 1 while a playback session stands.
+    let t_a = deeplink::TransientPreflight {
+        machine_id: "m-guest-a".into(),
+        origin,
+        token: "transient-a".into(),
+        pin: None,
+    };
+    let l_a = deeplink::Link::for_companion_play(Some("m-guest-a".into()), "10".into(), None, None, Some(t_a), false).unwrap();
+    fixture_driver.enqueue_external_link(l_a);
+    let (outs_start, leaves_start) = deeplink::step_with_driver(
+        &rig.d, &mut rig.link, Some(&mut fixture_driver), true, true, 100,
+    );
+    assert!(!leaves_start);
+    deeplink::perform_all(outs_start, &mut rig.d, &mut rig.wait, Some(&mut fixture_driver), 100);
+    let gen_a = fixture_driver.take_started_for_test()[0].gen;
+
+    // Link A's /identity completes in the SAME frame that superseding Link B (unavailable server) arrives.
+    let next_ephem_slot = ServerId::from_raw(rig.sid.raw() + 1);
+    fixture_driver.push_completion_for_test(gen_a, deeplink::PreflightOutcome::Verified);
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some("m-unavailable".into()),
+        "20".into(),
+        deeplink::Action::Play,
+    ));
+    let (outs_same, leaves_same) = deeplink::step_with_driver(
+        &rig.d, &mut rig.link, Some(&mut fixture_driver), true, true, 116,
+    );
+    assert!(!leaves_same, "stale A completion must NOT emit PlayerReq::Exit after B arrived");
+    assert!(
+        !outs_same.iter().any(|o| o.fx.iter().any(|f| matches!(f, plx_machine::machine::Fx::App(plx_screens::registry::AppFx::Player(_))))),
+        "must emit zero PlayerReq::Exit effects"
+    );
+    deeplink::perform_all(outs_same, &mut rig.d, &mut rig.wait, Some(&mut fixture_driver), 116);
+    assert!(plx_plex::plex::client_for(next_ephem_slot).is_none(), "must allocate zero ephemeral slots");
+    assert!(rig.wait.is_none());
+
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn unresolved_launcher_link_keeps_armed_await_until_new_link_arms() {
+    let mut rig = Rig::new(AppArg::Home);
+    let _session = plx_plex::plex::session::TempSession::new("deeplink-unresolved-keeps-await");
+    plx_plex::plex::session::save(&plx_plex::plex::session::Session {
+        client_id: "c-unresolved-await".into(),
+        ..Default::default()
+    });
+    let mut fixture_driver = crate::app::adapters::deeplink_preflight::DeeplinkPreflightDriver::fixture();
+    let tls = plx_plex::plex::Origin::parse("https://127.0.0.1:32443").unwrap();
+    let ephem_a = plx_plex::plex::register_ephemeral_companion_with_client_id(
+        "m-ephem-a", &tls, "transient-a", None, "c-unresolved-await",
+    );
+    rig.wait = Some(input::MenuPlayAwait::for_external_launch(
+        ephem_a, "101".into(), false, Some(0), None, true, 100,
+    ));
+
+    // Unresolved launcher link B arrives (naming an unavailable server): must NOT cancel A's armed await.
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some("m-missing-srv".into()),
+        KNOWN.into(),
+        deeplink::Action::Play,
+    ));
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 116);
+    assert!(rig.wait.is_some(), "unresolved link B must not cancel A's active MenuPlayAwait");
+    assert!(plx_plex::plex::is_ephemeral_server(ephem_a), "A's ephemeral slot stays live while A is armed");
+
+    // Now a resolvable link C arms on permanent server -> replaces and retires A's ephemeral slot.
+    let perm_machine = plx_plex::plex::client_for(rig.sid).unwrap().machine_id().to_owned();
+    fixture_driver.enqueue_external_link(deeplink::Link::simple(
+        Some(perm_machine),
+        KNOWN.into(),
+        deeplink::Action::Open,
+    ));
+    deeplink::frame_with_driver(&mut rig.d, &mut rig.link, &mut rig.wait, Some(&mut fixture_driver), true, false, 132);
+    assert!(rig.wait.is_some(), "C armed new MenuPlayAwait");
+    assert!(!plx_plex::plex::is_ephemeral_server(ephem_a), "arming C must retire replaced ephemeral A");
+    crate::app::input::retire_menu_play_await(&mut rig.wait);
+
+    plx_plex::plex::reset_servers_for_test();
 }

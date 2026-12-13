@@ -20,9 +20,9 @@
 //! operation-count test in `form_tests.rs` pins the bound.
 //!
 //! Three more things a declared row carries for pages that drill in: a [`RowKind::Nav`] row gets the drill-in chevron when it is
-//! built; a [`RowKind::Choice`] row declared with [`FormSection::choice`] derives its checkmark from
+//! built (and a [`RowKind::Stepper`] its two stepper chevrons); a [`RowKind::Choice`] row declared with [`FormSection::choice`] derives its checkmark from
 //! a current-value predicate instead of a hand-set flag; and an item can be
-//! [`FormSection::disabled`] — drawn dim, still focusable (the viewer can land on it and read why),
+//! [`FormSection::disabled`] — the shared DISABLED state ([`Row::disabled`]: soft, a ghost focus pill), still focusable (the viewer can land on it and read why),
 //! and never activated by [`FormTable::activate`], so OK and RIGHT cannot act on it and no caller
 //! carries its own guard. A table is (re)installed by one of FOUR operations — [`FormTable::set`]
 //! (Settings' snap), [`FormTable::open`], [`FormTable::refresh`], [`FormTable::restore`] — because
@@ -49,11 +49,24 @@ pub trait RowKeys {
     /// landing wins over the engine's key until the engine's next `FocusMoved` (see
     /// [`FormTable::note_engine_key`]).
     fn reseat(&self) -> Option<RowKey>;
+    /// The accessibility name of the row at `index` ([`FormId::a11y`]), when its id declares one:
+    /// what `TablePart` projects as the row's id instead of `row.<n>`. A map with no names (the
+    /// default) leaves every row to its position.
+    fn a11y_name(&self, _index: usize) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A page's row id type names its keys once, so call sites do not repeat them.
 pub trait FormId {
     fn key(&self) -> RowKey;
+    /// **The row's accessibility name** (`a11y`): one lowercase word (`[a-z][a-z0-9_]*`, unique in
+    /// its form) a UI test reaches the row by (`playback.direct_play`). `None`, the default, leaves
+    /// the row to its ordinal among the element rows (`row.<n>`): right for a position-keyed list, wrong for a
+    /// page whose rows move, which should name them.
+    fn a11y(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// What activating an item does. Presentation (chevron, knob, checkmark) stays on the [`Row`].
@@ -64,6 +77,11 @@ pub enum RowKind<Dest> {
     Toggle,
     Choice,
     Button,
+    /// **A stepper**: LEFT and RIGHT step the row's value one way or the other, pressed or held
+    /// (`ui::menu` answers them with `Out::Stepped`), and OK is the page's own ([`Activation::Action`]).
+    /// The row wears the stepper's chevrons ([`crate::table::Steps`]); a row declared without them is
+    /// given both, as a Nav row is given its chevron.
+    Stepper,
 }
 
 /// What [`FormTable::activate`] asks the caller to do.
@@ -71,6 +89,14 @@ pub enum RowKind<Dest> {
 pub enum Activation<A, Dest> {
     Push(Dest),
     Action(A),
+}
+
+/// What a re-typed row keeps of its binding ([`Form::map`]): the focus key and the kind and action in the new
+/// alphabet. Its identity is the one `map`'s `id` answered, and `disabled` carries over.
+pub struct Rebind<A, Dest> {
+    pub key: RowKey,
+    pub kind: RowKind<Dest>,
+    pub action: A,
 }
 
 /// A focusable row's non-visual half, kept parallel to the table by [`FormTable`] alone.
@@ -85,7 +111,9 @@ pub struct Binding<Id, A, Dest> {
 }
 
 enum Slot<Id, A, Dest> {
-    Item(Binding<Id, A, Dest>, Row),
+    /// A focusable row: its binding, its presentation and its accessibility name ([`FormId::a11y`];
+    /// the name belongs to the row, so it rides along when [`Form::map`] re-types the binding).
+    Item(Binding<Id, A, Dest>, Row, Option<&'static str>),
     /// A separator or note: takes a layout index, has no id/key/action, never focusable.
     Inert(Row),
 }
@@ -123,19 +151,27 @@ impl<Id, A, Dest> FormSection<Id, A, Dest> {
         self.visible = v;
         self
     }
-    /// A focusable row with an explicit key (dynamic rows: per-page base + position).
-    pub fn item_keyed(
+    /// A focusable row with an explicit key (dynamic rows: per-page base + position). It has no
+    /// accessibility name, so it is `row.<n>`.
+    pub fn item_keyed(self, id: Id, key: RowKey, kind: RowKind<Dest>, action: A, row: Row) -> Self {
+        self.push_item(id, key, kind, action, row, None)
+    }
+    /// The one place a focusable row is declared: [`Self::item_keyed`] (no accessibility name) and
+    /// [`Self::item`] (the id's own) both come here.
+    fn push_item(
         mut self,
         id: Id,
         key: RowKey,
         kind: RowKind<Dest>,
         action: A,
         row: Row,
+        a11y: Option<&'static str>,
     ) -> Self {
         // a drill-in row always reads as one: the chevron comes from the kind, never a second call
         // (an explicit trailing icon the caller chose stays)
-        let row = match (&kind, row.ticon) {
-            (RowKind::Nav(_), None) => row.chevron(true),
+        let row = match (&kind, row.ticon, row.stepper) {
+            (RowKind::Nav(_), None, _) => row.chevron(true),
+            (RowKind::Stepper, _, None) => row.stepper(crate::table::Steps::BOTH),
             _ => row,
         };
         self.push(Slot::Item(
@@ -147,19 +183,37 @@ impl<Id, A, Dest> FormSection<Id, A, Dest> {
                 disabled: false,
             },
             row,
+            a11y,
         ));
         self
     }
-    /// Mark the item just declared DISABLED when `cond` holds: drawn dim ([`Row::dim`]), still
-    /// focusable, and never activated ([`FormTable::activate`] answers `None` for OK and RIGHT
-    /// alike). A no-op when the last slot is not an item, and when the last declaration was an
-    /// [`Self::item_if`] / [`Self::item_keyed_if`] that was skipped: `.item_if(false, …)
-    /// .disabled(true)` ("dim it during this state") must not dim the row BEFORE the one that was
-    /// never declared.
+    /// Mark the item just declared DISABLED when `cond` holds: the shared DISABLED control state
+    /// ([`Row::disabled`]). It is drawn soft (dim off the pill, the ghost pill under focus, its
+    /// reason, when it has one, as the row's value), still focusable so the viewer can land on it and
+    /// read why, and never activated: [`FormTable::activate`] answers `None` for OK, RIGHT and a click
+    /// alike (a pointer click reaches it as an `Activate` of the row's key), so no caller carries its own guard. A no-op when the last slot is not an
+    /// item, and when the last declaration was an [`Self::item_if`] / [`Self::item_keyed_if`] that
+    /// was skipped: `.item_if(false, …).disabled(true)` ("dim it during this state") must not
+    /// disable the row BEFORE the one that was never declared.
     pub fn disabled(mut self, cond: bool) -> Self {
-        if let Some(Slot::Item(b, row)) = self.slots.last_mut().filter(|_| cond && !self.skipped) {
+        if let Some(Slot::Item(b, row, _)) = self.slots.last_mut().filter(|_| cond && !self.skipped) {
             b.disabled = true;
-            row.dim = true;
+            row.disabled = true;
+        }
+        self
+    }
+    /// Make the item just declared **INERT** when `cond` holds: it stays in the table, drawn dimmed
+    /// ([`Row::inert`]), but it becomes an inert slot - no binding, no key, no accessibility name -
+    /// so focus travel skips it in both directions and nothing can activate it. Where
+    /// [`Self::disabled`] keeps the row focusable so the viewer can read why it does nothing, this is
+    /// for an action that does not exist right now and has no reason worth a stop of focus (Library
+    /// order's Reset row while the order is the server's own). Like [`Self::disabled`] it is a no-op
+    /// when the last slot is not an item, or the last declaration was an `_if` that was skipped.
+    pub fn inert(mut self, cond: bool) -> Self {
+        if cond && !self.skipped && matches!(self.slots.last(), Some(Slot::Item(..))) {
+            if let Some(Slot::Item(_, row, _)) = self.slots.pop() {
+                self.push(Slot::Inert(row.inert(true)));
+            }
         }
         self
     }
@@ -191,10 +245,11 @@ impl<Id, A, Dest> FormSection<Id, A, Dest> {
     }
 }
 impl<Id: FormId, A, Dest> FormSection<Id, A, Dest> {
-    /// A focusable row; its key comes from [`FormId::key`].
+    /// A focusable row; its key comes from [`FormId::key`] and its accessibility name from
+    /// [`FormId::a11y`].
     pub fn item(self, id: Id, kind: RowKind<Dest>, action: A, row: Row) -> Self {
-        let key = id.key();
-        self.item_keyed(id, key, kind, action, row)
+        let (key, a11y) = (id.key(), id.a11y());
+        self.push_item(id, key, kind, action, row, a11y)
     }
     /// A [`RowKind::Choice`] row whose checkmark is derived, not hand-set: it is checked when
     /// `is_current(&id)` holds, so a picker declares its rows once and passes the page's current
@@ -217,6 +272,9 @@ impl<Id: FormId, A, Dest> FormSection<Id, A, Dest> {
 /// An ordered list of sections, built by a PURE function of plain inputs.
 pub struct Form<Id, A, Dest> {
     sections: Vec<FormSection<Id, A, Dest>>,
+    /// Rows that have changed shape since a page above this one was opened from them: `(was, is)`
+    /// ([`Self::alias`]).
+    aliases: Vec<(Id, Id)>,
 }
 impl<Id, A, Dest> Default for Form<Id, A, Dest> {
     fn default() -> Self {
@@ -227,16 +285,33 @@ impl<Id, A, Dest> Form<Id, A, Dest> {
     pub fn new() -> Self {
         Self {
             sections: Vec::new(),
+            aliases: Vec::new(),
         }
     }
     pub fn section(mut self, s: FormSection<Id, A, Dest>) -> Self {
         self.sections.push(s);
         self
     }
+    /// **Say that the row `is` now stands for the row `was`**: a row can change shape under a viewer while a page
+    /// above it is open (a language that dropped to one track is a direct row now, and the reverse), and the page
+    /// above remembers the row it was opened from by its identity. A pop that lands on this form seats the cursor on
+    /// `is` where it would have sought `was` ([`Self::stands_for`]).
+    pub fn alias(mut self, was: Id, is: Id) -> Self {
+        self.aliases.push((was, is));
+        self
+    }
+    /// The row of this form that stands for the row `id` NOW: what [`Self::alias`] said, else `id` itself.
+    pub fn stands_for(&self, id: &Id) -> Id
+    where
+        Id: PartialEq + Clone,
+    {
+        self.aliases.iter().find(|(was, _)| was == id).map_or_else(|| id.clone(), |(_, is)| is.clone())
+    }
     /// `other`'s sections after this form's own: a page that embeds a list built elsewhere (the
     /// Library's Sort & Filter menu holds the Sources list) keeps that list's sections whole.
     pub fn then(mut self, other: Self) -> Self {
         self.sections.extend(other.sections);
+        self.aliases.extend(other.aliases);
         self
     }
     /// Does the built form hold a focusable row `id` (in a visible section)? What a rebuild asks
@@ -249,7 +324,7 @@ impl<Id, A, Dest> Form<Id, A, Dest> {
             .iter()
             .filter(|s| s.visible)
             .flat_map(|s| &s.slots)
-            .any(|slot| matches!(slot, Slot::Item(b, _) if &b.id == id))
+            .any(|slot| matches!(slot, Slot::Item(b, _, _) if &b.id == id))
     }
     /// The form's slots in layout order (visible sections only): `Some(binding)` for a focusable
     /// row, `None` for a separator or note. A READ of what was declared — for a caller that must
@@ -260,17 +335,27 @@ impl<Id, A, Dest> Form<Id, A, Dest> {
             .filter(|s| s.visible)
             .flat_map(|s| &s.slots)
             .map(|slot| match slot {
-                Slot::Item(b, _) => Some(b),
+                Slot::Item(b, _, _) => Some(b),
                 Slot::Inert(_) => None,
             })
             .collect()
     }
-    /// Re-type every focusable row: `f` gets each binding and answers its replacement, or `None` to
-    /// demote the row to an inert slot — still DRAWN exactly as declared, but never focusable.
-    /// Sections, headers, accessories and every row's presentation pass through untouched, so a
-    /// shared builder (`appkit::source_list::form`) serves a surface that has its own row identities.
-    pub fn map<Id2, A2>(self, mut f: impl FnMut(Binding<Id, A, Dest>) -> Option<Binding<Id2, A2, Dest>>) -> Form<Id2, A2, Dest> {
+    /// **Re-type the form**: the ONE way a form moves to another row alphabet. `id` names each row's identity in
+    /// the new alphabet, once (`None` demotes the row to an inert slot: still DRAWN exactly as declared, never
+    /// focusable); `row` then gets the old identity, the new one, and the row's kind and action, and answers the new
+    /// [`Rebind`] (key, kind, action). The form's aliases ([`Self::alias`]) go through the same `id`, so what a
+    /// page declares about a pop survives the re-typing, and an alias naming a row `id` refuses is dropped. A
+    /// `disabled` row stays disabled. Sections, headers, accessories and every row's presentation pass through
+    /// untouched, so a shared builder (`appkit::source_list::form`, `appkit::track_rows`) serves a surface that has
+    /// its own row identities.
+    pub fn map<Id2, A2, Dest2>(
+        self,
+        mut id: impl FnMut(&Id) -> Option<Id2>,
+        mut row: impl FnMut(&Id, &Id2, RowKind<Dest>, A) -> Rebind<A2, Dest2>,
+    ) -> Form<Id2, A2, Dest2> {
+        let aliases = self.aliases.into_iter().filter_map(|(was, is)| Some((id(&was)?, id(&is)?))).collect();
         Form {
+            aliases,
             sections: self
                 .sections
                 .into_iter()
@@ -282,46 +367,59 @@ impl<Id, A, Dest> Form<Id, A, Dest> {
                         .slots
                         .into_iter()
                         .map(|slot| match slot {
-                            Slot::Item(b, row) => match f(b) {
-                                Some(b2) => Slot::Item(b2, row),
-                                None => Slot::Inert(row),
+                            Slot::Item(b, row_, name) => match id(&b.id) {
+                                Some(id2) => {
+                                    let Rebind { key, kind, action } = row(&b.id, &id2, b.kind, b.action);
+                                    Slot::Item(Binding { id: id2, key, kind, action, disabled: b.disabled }, row_, name)
+                                }
+                                None => Slot::Inert(row_),
                             },
-                            Slot::Inert(row) => Slot::Inert(row),
+                            Slot::Inert(row_) => Slot::Inert(row_),
                         })
                         .collect(),
                 })
                 .collect(),
         }
     }
-    /// Exactly the `Vec<Section>` a hand builder would make, and the bindings indexed by GLOBAL
-    /// row index (`None` at inert slots).
-    fn build(self) -> (Vec<Section>, Vec<Option<Binding<Id, A, Dest>>>) {
+    /// Exactly the `Vec<Section>` a hand builder would make, and the bindings and accessibility
+    /// names indexed by GLOBAL row index (`None` at inert slots).
+    fn build(self) -> Built<Id, A, Dest> {
         let mut sections = Vec::new();
         let mut bindings = Vec::new();
+        let mut names = Vec::new();
         for fs in self.sections.into_iter().filter(|s| s.visible) {
             let mut sec = fs.head;
             for slot in fs.slots {
                 match slot {
-                    Slot::Item(b, row) => {
+                    Slot::Item(b, row, name) => {
                         sec.rows.push(row);
                         bindings.push(Some(b));
+                        names.push(name);
                     }
                     Slot::Inert(row) => {
                         sec.rows.push(row);
                         bindings.push(None);
+                        names.push(None);
                     }
                 }
             }
             sections.push(sec);
         }
-        (sections, bindings)
+        (sections, bindings, names)
     }
 }
+
+/// What [`Form::build`] makes: the sections the table draws, and, by global row index, each row's
+/// binding (`None` at an inert slot) and accessibility name.
+type Built<Id, A, Dest> = (Vec<Section>, Vec<Option<Binding<Id, A, Dest>>>, Vec<Option<&'static str>>);
 
 /// A [`TableView`] and its row bindings, replaced together by [`FormTable::set`].
 pub struct FormTable<Id, A, Dest> {
     pub table: TableView,
     bindings: Vec<Option<Binding<Id, A, Dest>>>,
+    /// Each row's accessibility name ([`FormId::a11y`]), by global row index, installed with the
+    /// bindings it parallels.
+    names: Vec<Option<&'static str>>,
     key_ceiling: u32,
     /// The key the focus engine last reported holding. A rebuild can reassign it to another row
     /// (a position-keyed row moves up), so it is compared by identity after [`Self::set`].
@@ -334,9 +432,41 @@ pub struct FormTable<Id, A, Dest> {
 impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     /// `key_ceiling`: every [`RowKey`] must be below it (the page's key band; debug-asserted).
     pub const fn new(key_ceiling: u32) -> Self {
+        Self::with_class(key_ceiling, crate::menu::Class::Picker)
+    }
+
+    /// [`Self::new`] whose table is of the size class `class` says ([`TableView::with_class`]), fixed here.
+    pub const fn with_class(key_ceiling: u32, class: crate::menu::Class) -> Self {
         Self {
-            table: TableView::new(),
+            table: TableView::with_class(class),
             bindings: Vec::new(),
+            names: Vec::new(),
+            key_ceiling,
+            engine_key: None,
+            reseat: None,
+        }
+    }
+
+    /// **An empty form dressed like this one** ([`TableView::blank_like`]): the same key band and table class, no rows.
+    /// A page that is built to be measured or warmed without being shown ([`crate::menu::Menu::prewarm_aside`]) lives in it.
+    pub fn blank_like(&self) -> Self {
+        Self {
+            table: self.table.blank_like(),
+            bindings: Vec::new(),
+            names: Vec::new(),
+            key_ceiling: self.key_ceiling,
+            engine_key: None,
+            reseat: None,
+        }
+    }
+
+    /// [`Self::new`] over a route page's table ([`TableView::page`]): how every page drawn in a
+    /// `RouteLayout` builds its form, so the page look is the design system's, never the screen's.
+    pub const fn page(key_ceiling: u32) -> Self {
+        Self {
+            table: TableView::page(),
+            bindings: Vec::new(),
+            names: Vec::new(),
             key_ceiling,
             engine_key: None,
             reseat: None,
@@ -361,6 +491,17 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
         self.install_keeping(form, keep, false, false);
     }
 
+    /// [`Self::set_sliding`] for an ACTION MENU rebuilt under the cursor: a `keep` that survives glides (the
+    /// pill and the scroll stay where they are); one that vanished does NOT slide onto its neighbour but opens
+    /// afresh on `initial` (else [`TableView::opening_row`]), as [`Self::open`] does.
+    pub fn set_sliding_or_open(&mut self, form: Form<Id, A, Dest>, keep: Option<&Id>, initial: Option<&Id>) {
+        if keep.is_some_and(|k| form.contains(k)) {
+            self.install_keeping(form, keep, true, false);
+        } else {
+            self.open(form, initial);
+        }
+    }
+
     /// [`Self::set`] for a rebuild that happens UNDER the cursor and must not move the scroll or
     /// the highlight pill — a toggled switch on a list that has scrolled: the pill and the scroll
     /// keep gliding from where they are instead of snapping (`TableView::set_sections`'s `slide`).
@@ -372,14 +513,68 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     /// The shared body of [`Self::set`], [`Self::set_or_open`] and [`Self::set_sliding`]: land on
     /// `keep` by identity (`neighbour`: else its nearest survivor), snapping unless `slide`.
     fn install_keeping(&mut self, form: Form<Id, A, Dest>, keep: Option<&Id>, slide: bool, neighbour: bool) {
-        let (sections, bindings) = self.check(form);
+        let (sections, bindings, names) = self.check(form);
         let landing = keep.and_then(|k| self.landing_for(k, &bindings, neighbour));
+        let before = self.drawn_keys();
+        let lift = self.lift_key();
         self.bindings = bindings;
+        self.names = names;
         match landing {
             Some(i) => self.table.set_sections(sections, i as i32, slide),
             None => self.table.open_sections(sections),
         }
+        self.glide_reordered(&before);
+        self.follow_lift(lift);
         self.reseat_after_install();
+    }
+
+    /// The key of the row the table's lift belongs to (held, or landing after a drop): the identity a
+    /// reinstall follows it by ([`Self::follow_lift`]).
+    fn lift_key(&self) -> Option<RowKey> {
+        let at = usize::try_from(self.table.lift_owner()?).ok()?;
+        self.bindings.get(at)?.as_ref().map(|b| b.key)
+    }
+
+    /// **Hand the lift to the row that was lifted**, by key, wherever the install put it; with no such
+    /// row (it left the form, or the page was opened afresh) the lift is dropped, never left on the
+    /// row that stands in its old slot.
+    fn follow_lift(&mut self, key: Option<RowKey>) {
+        let to = key.and_then(|key| self.index_of_key(key)).map(|i| i as i32);
+        self.table.carry_lift(to);
+    }
+
+    /// Each keyed row's key and where the table DRAWS it now, by global row index (`None` at an
+    /// inert slot): the "before" of a reorder, captured ahead of a reinstall.
+    fn drawn_keys(&self) -> Vec<Option<(RowKey, f32)>> {
+        let tops = self.table.drawn_tops();
+        self.bindings.iter().zip(tops).map(|(b, top)| b.as_ref().map(|b| (b.key, top))).collect()
+    }
+
+    /// **Glide the rows a reinstall REORDERED**: the keyed rows that stand in both `before` and the
+    /// form just installed, compared by key. When their relative order is unchanged (a row appeared
+    /// or went, a value changed) nothing glides and every existing caller cuts exactly as it did;
+    /// when it changed, every surviving row slides from where it was drawn to its new slot
+    /// ([`TableView::glide_from`]). The page decides the order; this only reads it.
+    fn glide_reordered(&mut self, before: &[Option<(RowKey, f32)>]) {
+        let from: Vec<Option<(usize, f32)>> = self
+            .bindings
+            .iter()
+            .map(|b| {
+                let key = b.as_ref()?.key;
+                before.iter().position(|o| o.is_some_and(|(k, _)| k == key)).map(|j| (j, before[j].map_or(0.0, |(_, top)| top)))
+            })
+            .collect();
+        let mut seen = from.iter().flatten().map(|(j, _)| *j);
+        let mut last = None;
+        let reordered = seen.any(|j| {
+            let out = last.is_some_and(|l| j < l);
+            last = Some(j);
+            out
+        });
+        if reordered {
+            let tops: Vec<Option<f32>> = from.iter().map(|f| f.map(|(_, top)| top)).collect();
+            self.table.glide_from(&tops);
+        }
     }
 
     /// **Open** a page: snap the pill, scroll to the top and focus `initial` when the form has it,
@@ -387,13 +582,15 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     /// old order to fall back through: a page's initial focus is an explicit id the caller chose,
     /// and a missing one is simply "no initial".
     pub fn open(&mut self, form: Form<Id, A, Dest>, initial: Option<&Id>) {
-        let (sections, bindings) = self.check(form);
+        let (sections, bindings, names) = self.check(form);
         let at = initial.and_then(|id| Self::position_of(&bindings, id));
         self.bindings = bindings;
+        self.names = names;
         match at {
             Some(i) => self.table.set_sections(sections, i as i32, false),
             None => self.table.open_sections(sections),
         }
+        self.follow_lift(None);
         self.reseat_after_install();
     }
 
@@ -411,8 +608,10 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     /// "sensible row" when the viewer's row is gone, e.g. the checked track), then the old-order
     /// neighbour as in [`Self::set`]. Each step applies only when the new form still has that id.
     pub fn refresh_with(&mut self, form: Form<Id, A, Dest>, prefer: Option<&Id>, fallback: Option<&Id>) {
-        let (sections, bindings) = self.check(form);
+        let (sections, bindings, names) = self.check(form);
         let find = |id: &Id| Self::position_of(&bindings, id);
+        let before = self.drawn_keys();
+        let lift = self.lift_key();
         let keep = self.selected_id().cloned();
         let landing = prefer
             .and_then(find)
@@ -420,7 +619,10 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
             .or_else(|| fallback.and_then(find))
             .or_else(|| keep.as_ref().and_then(|k| self.landing_for(k, &bindings, true)));
         self.bindings = bindings;
+        self.names = names;
         self.table.set_sections_or_open(sections, landing.map(|i| i as i32), true);
+        self.glide_reordered(&before);
+        self.follow_lift(lift);
         self.reseat_after_install();
     }
 
@@ -428,10 +630,12 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     /// [`TableView::opening_row`]) and the scroll is put back at `scroll` (see
     /// [`TableView::scroll_pos`]), so the list comes back exactly as it was left.
     pub fn restore(&mut self, form: Form<Id, A, Dest>, id: Option<&Id>, scroll: f32) {
-        let (sections, bindings) = self.check(form);
+        let (sections, bindings, names) = self.check(form);
         let at = id.and_then(|id| Self::position_of(&bindings, id));
         self.bindings = bindings;
+        self.names = names;
         self.table.restore_sections(sections, at.map(|i| i as i32), scroll);
+        self.follow_lift(None);
         self.reseat_after_install();
     }
 
@@ -440,8 +644,8 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
     }
 
     /// Build the form and, in debug builds, assert its ids and keys are unique and below the ceiling.
-    fn check(&self, form: Form<Id, A, Dest>) -> (Vec<Section>, Vec<Option<Binding<Id, A, Dest>>>) {
-        let (sections, bindings) = form.build();
+    fn check(&self, form: Form<Id, A, Dest>) -> Built<Id, A, Dest> {
+        let (sections, bindings, names) = form.build();
         #[cfg(debug_assertions)]
         {
             let items: Vec<&Binding<Id, A, Dest>> = bindings.iter().flatten().collect();
@@ -458,7 +662,7 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
                 }
             }
         }
-        (sections, bindings)
+        (sections, bindings, names)
     }
 
     /// The landing is by identity; the engine still holds the key it had. If that key no longer
@@ -511,6 +715,12 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> FormTable<Id, A, Dest> {
             .iter()
             .position(|b| b.as_ref().is_some_and(|b| b.key == key))
     }
+    /// Can focus land on the row `key` names right now? It is bound AND a stop of the table
+    /// ([`Row::selectable`](crate::table::Row::selectable): a row that waits while another is held is
+    /// bound but no stop). `false` for a key the form does not know.
+    pub fn lands_on(&self, key: RowKey) -> bool {
+        self.index_of_key(key).and_then(|i| crate::geom::table_row(&self.table, i)).is_some_and(|row| row.selectable())
+    }
     /// The id under the table's current selection.
     pub fn selected_id(&self) -> Option<&Id> {
         usize::try_from(self.table.sel)
@@ -557,5 +767,8 @@ impl<Id: PartialEq + Clone, A: Clone, Dest: Clone> RowKeys for FormTable<Id, A, 
     }
     fn reseat(&self) -> Option<RowKey> {
         self.reseat
+    }
+    fn a11y_name(&self, index: usize) -> Option<&'static str> {
+        self.names.get(index).copied().flatten()
     }
 }

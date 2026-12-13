@@ -635,7 +635,8 @@ HERO_CENTRE_MIN_X = 0.60 * ART[0]
 HERO_FRAME_EPS = 1.0
 # Composition policy for these stills: keep the focal subject out of the lower-right 35%.
 # This is an art-selection reserve, not the live bounds of variable-length People text.
-# Text contrast is checked separately against the actual UI geometry in widgets_hero_scrim_tests.
+# Text contrast is checked separately against the actual UI geometry in widgets_hero_shade_tests (Home) and
+# widgets_hero_scrim_tests (Detail).
 HERO_SUBJECT_FOOT = 0.65 * ART[1]
 
 # The layout numbers the zones come from, each COPIED here and pinned to where it lives in the Rust
@@ -649,16 +650,12 @@ HERO_PINS = {
     "SCR_W": ["rust-modules/base/src/surface.rs", "const", "LOGICAL_W", 1920.0],
     "SCR_H": ["rust-modules/base/src/surface.rs", "const", "LOGICAL_H", 1080.0],
     "MARGIN_X": ["rust-modules/ui/src/consts.rs", "const", "MARGIN_X", 96.0],
-    "PEEK_Y": ["rust-modules/ui/src/consts.rs", "const", "PEEK_Y", 791.0],
+    "PEEK_Y": ["rust-modules/ui/src/consts.rs", "const", "PEEK_Y", 742.0],
     "TITLE_DY": ["rust-modules/ui/src/consts.rs", "const", "TITLE_DY", 34.0],
     "TEXT_W": ["rust-modules/ui/src/theme.rs", "const", "hero::TEXT_W", 943.0],
     "COL_W": ["rust-modules/ui/src/landing_hero.rs", "const", "COL_W", 943.0],
-    "TEXT_BOTTOM": ["rust-modules/ui/src/landing_hero.rs", "const", "TEXT_BOTTOM", 692.0],
-    "SPACE_MD": ["rust-modules/ui/src/theme.rs", "const", "space::MD", 24.0],
+    "HOME_ACTIONS_Y": ["rust-modules/ui/src/theme.rs", "const", "hero::HOME_ACTIONS_Y", 668.0],
     "CTRL_H": ["rust-modules/ui/src/widgets.rs", "const", "CTRL_H", 60.0],
-    "HERO_SCRIM_W": ["rust-modules/ui/src/widgets.rs", "const", "HERO_SCRIM_W", 1920.0],
-    "HERO_SCRIM_TOP": ["rust-modules/ui/src/widgets.rs", "const", "HERO_SCRIM_TOP", 162.0],
-    "HERO_SCRIM_R_TOP": ["rust-modules/ui/src/widgets.rs", "const", "HERO_SCRIM_R_TOP", 302.4],
     "DETAIL_TITLE_BOTTOM": ["rust-modules/ui/src/detail_layout.rs", "const", "TITLE_BOTTOM", 566.0],
     "HERO_LOGO_H_MAX": ["rust-modules/ui/src/theme.rs", "const", "logo::HERO_H_MAX", 240.0],
     "DETAIL_FACTS_TOP": ["rust-modules/ui/src/detail_layout.rs", "literal", r"minimum\.facts_y,\s*([0-9.]+)", 714.0],
@@ -669,7 +666,7 @@ HERO_PINS = {
     "PEOPLE_MAX_LINES": ["rust-modules/ui/src/detail_layout.rs", "const", "PEOPLE_MAX_LINES", 4.0],
     # The formulas the zones rebuild from those numbers:
     "HOME_ROW_RULE": ["rust-modules/screens/src/home/mod.rs", "text",
-                      "const HERO_ROW_Y: f32 = HERO_TEXT_BOTTOM + theme::space::MD;", None],
+                      "const HERO_ROW_Y: f32 = theme::hero::HOME_ACTIONS_Y;", None],
     "HOME_CTRL_RULE": ["rust-modules/screens/src/home/mod.rs", "text",
                        "const HERO_CTRL_D: f32 = StatusOverlay::CTRL_H;", None],
     "HOME_SHELF_HEADING_RULE": ["rust-modules/screens/src/home/mod.rs", "text", "row_y - TITLE_DY - lift", None],
@@ -764,7 +761,7 @@ def check_hero_pins(pins=None, root=None):
 
 def hero_zones(pins=None):
     """The rectangles ([x0, y0, x1, y1], frame pixels) hero art must keep its subject out of, built
-    from the pinned layout numbers. `advisory` ones are reported, never gated."""
+    from the pinned layout numbers."""
     v = {n: p[3] for n, p in (HERO_PINS if pins is None else pins).items()}
     w, h = v["SCR_W"], v["SCR_H"]
     text_r = v["MARGIN_X"] + v["HERO_TEXT_W"]
@@ -773,11 +770,12 @@ def hero_zones(pins=None):
     def zone(name, rect, uses, **extra):
         return dict(name=name, rect=rect, uses=uses, **extra)
     return [
-        # Home: the logo (paints up from the band to y 178), title, meta, synopsis and the CTA row
-        # (HERO_ROW_Y = TEXT_BOTTOM + MD, CTRL_H tall), all in the COL_W column from the margin.
+        # Home: the logo, title, the one block above the actions (an episode's label or the synopsis)
+        # and the CTA row (HERO_ROW_Y = HOME_ACTIONS_Y, CTRL_H tall), all in the COL_W column from
+        # the margin; the logo paints up from the ladder's title band to at most HERO_LOGO_TOP_HOME.
         zone("home text column", [v["MARGIN_X"], v["HERO_LOGO_TOP_HOME"], v["MARGIN_X"] + v["COL_W"],
-                                  v["TEXT_BOTTOM"] + v["SPACE_MD"] + v["CTRL_H"]],
-             ["MARGIN_X", "HERO_LOGO_TOP_HOME", "TEXT_W", "COL_W", "TEXT_BOTTOM", "SPACE_MD", "CTRL_H"]),
+                                  v["HOME_ACTIONS_Y"] + v["CTRL_H"]],
+             ["MARGIN_X", "HERO_LOGO_TOP_HOME", "TEXT_W", "COL_W", "HOME_ACTIONS_Y", "CTRL_H"]),
         # The peek shelf: its heading draws TITLE_DY above the row origin PEEK_Y, its cards below.
         zone("home shelf row", [0.0, v["PEEK_Y"] - v["TITLE_DY"], w, h], ["PEEK_Y", "TITLE_DY", "SCR_H", "SCR_W"]),
         # Detail: logo, identity line, synopsis and buttons, to the synopsis' wrap edge. The chain
@@ -792,11 +790,6 @@ def hero_zones(pins=None):
         # The existing lower-right art-selection reserve, independent of variable People text.
         zone("detail starring column", [people_l, HERO_SUBJECT_FOOT, w - v["MARGIN_X"], h],
              ["SCR_W", "MARGIN_X", "PEOPLE_W", "SCR_H"]),
-        # The left wedge's scrim: it darkens, it does not hide, so its share is only printed.
-        zone("hero scrim", [0.0, v["HERO_SCRIM_TOP"], v["HERO_SCRIM_W"], h],
-             ["HERO_SCRIM_TOP", "HERO_SCRIM_W", "SCR_H"], advisory=True),
-        zone("right scrim feather", [people_l, v["HERO_SCRIM_R_TOP"], w, h],
-             ["HERO_SCRIM_R_TOP", "SCR_W", "SCR_H", "MARGIN_X", "PEOPLE_W"], advisory=True),
     ]
 
 
@@ -832,7 +825,7 @@ def hero_geometry(assets, rec):
     (not a cover crop), `no-subject`, `bad-subject`, `outside-source`, `outside-frame` (the crop cuts
     the subject off), `centre-left`, and `overlap:<zone>` per gated zone it touches."""
     out = {"verdict": "fail", "reasons": [], "box": None, "overlaps": {}, "centre_x": None,
-           "scrim_share": None, "source": None}
+           "source": None}
     art = rec.get("art")
     if not art:
         return dict(out, verdict="skip", reasons=["no-art"])
@@ -860,16 +853,11 @@ def hero_geometry(assets, rec):
     out["centre_x"] = (box[0] + box[2]) / 2
     if out["centre_x"] < HERO_CENTRE_MIN_X:
         out["reasons"].append("centre-left")
-    area = (box[2] - box[0]) * (box[3] - box[1])
     for z in hero_zones():
         hit = _overlap(box, z["rect"])
-        if z.get("advisory"):
-            if z["name"] == "hero scrim":
-                out["scrim_share"] = hit / area
-        else:
-            out["overlaps"][z["name"]] = hit
-            if hit:
-                out["reasons"].append(f"overlap:{z['name']}")
+        out["overlaps"][z["name"]] = hit
+        if hit:
+            out["reasons"].append(f"overlap:{z['name']}")
     out["verdict"] = "fail" if out["reasons"] else "pass"
     return out
 
@@ -985,8 +973,7 @@ def hero_report(assets, catalog):
     gated zone, and the verdict."""
     print("hero zones (frame pixels x0 y0 x1 y1); each number is pinned to the Rust source in HERO_PINS:")
     for z in hero_zones():
-        tag = " (advisory)" if z.get("advisory") else ""
-        print(f"  {z['name']:<24} {' '.join(f'{n:g}' for n in z['rect'])}{tag}")
+        print(f"  {z['name']:<24} {' '.join(f'{n:g}' for n in z['rect'])}")
     print("pins (python copy == Rust source, checked by `check --complete`):")
     for name, (file, kind, key, value) in HERO_PINS.items():
         print(f"  {name:<24} {'' if value is None else f'{value:g}':<7} {file} {kind} {key}")
@@ -1003,9 +990,8 @@ def hero_report(assets, catalog):
         subject = json.dumps(art.get("subject")) if art.get("subject") is not None else "-"
         box = "-" if v["box"] is None else "[" + ", ".join(f"{n:.0f}" for n in v["box"]) + "]"
         hits = ", ".join(f"{n} {a:.0f}px2" for n, a in v["overlaps"].items() if a) or "-"
-        scrim = "-" if v["scrim_share"] is None else f"{v['scrim_share']:.0%}"
         print(f"{key:<26} {src:>10} {recipe:<14} subject {subject} -> {box} overlaps {hits} "
-              f"scrim {scrim} {v['verdict']} {', '.join(v['reasons']) or '-'}")
+              f"{v['verdict']} {', '.join(v['reasons']) or '-'}")
     print(f"\nhero art: {counts['pass']} pass, {counts['fail']} fail, {counts['skip']} skip (no art)")
 
 
@@ -1346,7 +1332,7 @@ def site_credits(assets, catalog, dst=SITE_CREDITS):
 
     used = [name for name in LICENCE_TEXTS if any(a["licence"] == name for a in assets.values())]
     licences = ", ".join(f'<a href="{esc(LICENCE_TEXTS[n])}" rel="license">{esc(n)}</a>' for n in used)
-    repo = "https://github.com/GLinnik21/plx-native/blob/main/"
+    repo = "https://github.com/plyn-tv/plyn/blob/main/"
     sections = "\n".join(section("film", "Films") + section("series", "Series")
                          + (section("person", "People") if any(w["kind"] == "person" for w in works) else []))
     page = f"""<!doctype html>
@@ -1356,29 +1342,29 @@ def site_credits(assets, catalog, dst=SITE_CREDITS):
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="description" content="Credits and licences for the openly licensed artwork in the PlxNative screenshots and demo video." />
-    <title>Artwork credits — PlxNative</title>
-    <link rel="canonical" href="https://plxnative.com/credits.html" />
+    <meta name="description" content="Credits and licences for the openly licensed artwork in the Płyń screenshots and demo video." />
+    <title>Artwork credits — Płyń</title>
+    <link rel="canonical" href="https://plyn.tv/credits.html" />
     <link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="48x48" href="icons/favicon-48.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
     <meta name="theme-color" content="#202022" />
     <meta property="og:type" content="website" />
-    <meta property="og:site_name" content="PlxNative" />
-    <meta property="og:url" content="https://plxnative.com/credits.html" />
-    <meta property="og:title" content="Artwork credits — PlxNative" />
-    <meta property="og:description" content="Credits and licences for the openly licensed artwork in the PlxNative screenshots and demo video." />
-    <meta property="og:image" content="https://plxnative.com/media/og-card.jpg" />
+    <meta property="og:site_name" content="Płyń" />
+    <meta property="og:url" content="https://plyn.tv/credits.html" />
+    <meta property="og:title" content="Artwork credits — Płyń" />
+    <meta property="og:description" content="Credits and licences for the openly licensed artwork in the Płyń screenshots and demo video." />
+    <meta property="og:image" content="https://plyn.tv/media/og-card.jpg" />
     <meta property="og:image:type" content="image/jpeg" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="PlxNative home screen on an LG TV, next to the headline: Plex that feels fast on LG TVs." />
+    <meta property="og:image:alt" content="Płyń home screen on an LG TV, next to the headline: Plex that feels fast on LG TVs." />
     <meta property="og:locale" content="en_US" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Artwork credits — PlxNative" />
-    <meta name="twitter:description" content="Credits and licences for the openly licensed artwork in the PlxNative screenshots and demo video." />
-    <meta name="twitter:image" content="https://plxnative.com/media/og-card.jpg" />
-    <meta name="twitter:image:alt" content="PlxNative home screen on an LG TV, next to the headline: Plex that feels fast on LG TVs." />
+    <meta name="twitter:title" content="Artwork credits — Płyń" />
+    <meta name="twitter:description" content="Credits and licences for the openly licensed artwork in the Płyń screenshots and demo video." />
+    <meta name="twitter:image" content="https://plyn.tv/media/og-card.jpg" />
+    <meta name="twitter:image:alt" content="Płyń home screen on an LG TV, next to the headline: Plex that feels fast on LG TVs." />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -1387,23 +1373,78 @@ def site_credits(assets, catalog, dst=SITE_CREDITS):
       <main class="page-root">
         <header class="site-header">
           <div class="header-bar">
-            <a class="brand" href="./" aria-label="Back to PlxNative">
-              <span class="brand-mark"><img src="icons/brand-mark.png" alt="" width="22" height="22" /></span>
-              <span class="brand-name"><span class="back-arrow" aria-hidden="true">&larr;</span> PlxNative</span>
+            <a class="brand" href="./" aria-label="Back to Płyń">
+              <span class="back-arrow" aria-hidden="true">&larr;</span>
+              <img class="brand-wordmark" src="icons/brand-mark.png" alt="Płyń" width="28" height="28" />
             </a>
             <nav class="site-nav" aria-label="Primary navigation">
               <a href="./#features">Features</a>
-              <a href="./#approach">Approach</a>
+              <a href="./#approach">Why native</a>
               <a href="./#faq">FAQ</a>
+              <a href="/nightly/">Nightly</a>
+              <a href="/troubleshooting/">Help</a>
             </nav>
             <div class="header-actions">
-              <a class="header-github" href="https://github.com/GLinnik21/plx-native" aria-label="PlxNative on GitHub">
+              <a class="header-github" href="https://github.com/plyn-tv/plyn" aria-label="Płyń on GitHub">
                 <svg class="gh-icon" viewBox="0 0 24 24" width="21" height="21" fill="currentColor" aria-hidden="true"><path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.76c-2.92.64-3.54-1.4-3.54-1.4-.48-1.22-1.17-1.55-1.17-1.55-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.6 2.46 1.14 3.06.87.1-.68.37-1.14.67-1.4-2.33-.27-4.78-1.17-4.78-5.2 0-1.15.41-2.09 1.08-2.83-.11-.27-.47-1.34.1-2.79 0 0 .88-.28 2.88 1.08a9.98 9.98 0 0 1 5.24 0c2-1.36 2.88-1.08 2.88-1.08.57 1.45.21 2.52.1 2.79.67.74 1.08 1.68 1.08 2.83 0 4.04-2.46 4.93-4.8 5.19.38.33.72.97.72 1.96v2.9c0 .28.19.62.73.51A10.5 10.5 0 0 0 12 1.5Z"></path></svg>
               </a>
               <a class="header-kofi" href="https://ko-fi.com/0xbeb" aria-label="Support the project on Ko-fi" title="Support the project on Ko-fi">
                 <svg class="kofi-icon" viewBox="-1 0 242 194" width="25" height="20" fill="currentColor" aria-hidden="true"><mask id="kofi-cut" maskUnits="userSpaceOnUse" x="-1" y="0" width="242" height="194"><rect x="-1" y="0" width="242" height="194" fill="white"></rect><path d="M15.1975 67.7674C15.1975 37.5285 33.3866 21.164 54.7559 18.4334C70.8987 16.387 90.906 16.1589 114.544 16.1589C151.372 16.1589 160.919 16.6151 174.559 17.9772C206.617 21.1576 225.255 40.937 225.255 69.3577V72.9941C225.255 99.3687 205.932 120.966 179.786 123.234C177.74 130.058 174.559 136.874 170.238 143.698C160.235 159.156 140.228 178.707 103.4 178.707H96.1264C66.1155 178.707 42.9277 165.751 29.0595 142.107C16.7814 121.422 15.1912 98.4563 15.1912 67.7674" fill="black"></path><path d="M32.2469 67.9899C32.2469 97.3168 34.0654 116.184 43.6127 133.689C54.5225 153.924 74.3018 161.653 96.8117 161.653H103.857C133.411 161.653 147.736 147.329 155.693 134.829C159.558 128.462 162.966 121.417 164.784 112.547L166.147 106.864H174.332C192.521 106.864 208.208 92.09 208.208 73.2166V69.8082C208.208 48.6669 195.024 37.5228 172.058 34.7987C159.102 33.6646 151.372 33.2084 114.538 33.2084C89.7602 33.2084 72.0272 33.4364 58.6152 35.4828C39.7483 38.2134 32.2407 48.8951 32.2407 67.9899" fill="white"></path><path d="M166.158 83.6801C166.158 86.4107 168.204 88.4572 171.841 88.4572C183.435 88.4572 189.802 81.8619 189.802 70.9523C189.802 60.0427 183.435 53.2195 171.841 53.2195C168.204 53.2195 166.158 55.2657 166.158 57.9963V83.6866V83.6801Z" fill="black"></path><path d="M54.5321 82.3198C54.5321 95.732 62.0332 107.326 71.5807 116.424C77.9478 122.562 87.9515 128.93 94.7685 133.022C96.8147 134.157 98.8611 134.841 101.136 134.841C103.866 134.841 106.134 134.157 107.959 133.022C114.782 128.93 124.779 122.562 130.919 116.424C140.694 107.332 148.195 95.7383 148.195 82.3198C148.195 67.7673 137.286 54.8115 121.599 54.8115C112.28 54.8115 105.912 59.5882 101.136 66.1772C96.8147 59.582 90.2259 54.8115 80.9001 54.8115C64.9855 54.8115 54.5256 67.7673 54.5256 82.3198" fill="black"></path></mask><path d="M96.1344 193.911C61.1312 193.911 32.6597 178.256 15.9721 149.829C1.19788 124.912 -0.00585938 97.9229 -0.00585938 67.7662C-0.00585938 49.8876 5.37293 34.3215 15.5413 22.7466C24.8861 12.1157 38.1271 5.22907 52.8317 3.35378C70.2858 1.14271 91.9848 0.958984 114.545 0.958984C151.259 0.958984 161.63 1.4088 176.075 2.85328C195.29 4.76026 211.458 11.932 222.824 23.5955C234.368 35.4428 240.469 51.2624 240.469 69.3627V72.9994C240.469 103.885 219.821 129.733 191.046 136.759C188.898 141.827 186.237 146.871 183.089 151.837L183.006 151.964C172.869 167.632 149.042 193.918 103.401 193.918H96.1281L96.1344 193.911Z" mask="url(#kofi-cut)"></path></svg>
               </a>
               <a class="header-cta" href="/#install">Install</a>
+              <details class="header-menu">
+                <summary class="header-menu-btn" aria-label="Open navigation menu">
+                  <span class="header-menu-icon" aria-hidden="true"></span>
+                </summary>
+                <nav class="header-menu-sheet" aria-label="Mobile navigation">
+                  <div class="header-menu-list">
+                    <a class="header-menu-link" href="./#features">
+                      <span class="header-menu-text">
+                        <span class="header-menu-title">Features</span>
+                        <span class="header-menu-sub">Interface, playback &amp; controls</span>
+                      </span>
+                      <svg class="header-menu-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                    </a>
+                    <a class="header-menu-link" href="./#approach">
+                      <span class="header-menu-text">
+                        <span class="header-menu-title">Why native</span>
+                        <span class="header-menu-sub">Rust &amp; OpenGL, no TV browser</span>
+                      </span>
+                      <svg class="header-menu-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                    </a>
+                    <a class="header-menu-link" href="./#faq">
+                      <span class="header-menu-text">
+                        <span class="header-menu-title">FAQ</span>
+                        <span class="header-menu-sub">Compatibility &amp; common questions</span>
+                      </span>
+                      <svg class="header-menu-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                    </a>
+                    <a class="header-menu-link" href="/nightly/">
+                      <span class="header-menu-text">
+                        <span class="header-menu-title">Nightly builds</span>
+                        <span class="header-menu-sub">Early LG webOS &amp; Samsung Tizen builds</span>
+                      </span>
+                      <svg class="header-menu-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                    </a>
+                    <a class="header-menu-link" href="/troubleshooting/">
+                      <span class="header-menu-text">
+                        <span class="header-menu-title">Troubleshooting</span>
+                        <span class="header-menu-sub">Logs, playback &amp; connection help</span>
+                      </span>
+                      <svg class="header-menu-chev" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"></path></svg>
+                    </a>
+                  </div>
+                  <div class="header-menu-footer">
+                    <a class="header-menu-action" href="https://github.com/plyn-tv/plyn">
+                      <svg viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M12 1.5a10.5 10.5 0 0 0-3.32 20.46c.53.1.72-.23.72-.5v-1.76c-2.92.64-3.54-1.4-3.54-1.4-.48-1.22-1.17-1.55-1.17-1.55-.95-.65.07-.64.07-.64 1.06.08 1.61 1.09 1.61 1.09.94 1.6 2.46 1.14 3.06.87.1-.68.37-1.14.67-1.4-2.33-.27-4.78-1.17-4.78-5.2 0-1.15.41-2.09 1.08-2.83-.11-.27-.47-1.34.1-2.79 0 0 .88-.28 2.88 1.08a9.98 9.98 0 0 1 5.24 0c2-1.36 2.88-1.08 2.88-1.08.57 1.45.21 2.52.1 2.79.67.74 1.08 1.68 1.08 2.83 0 4.04-2.46 4.93-4.8 5.19.38.33.72.97.72 1.96v2.9c0 .28.19.62.73.51A10.5 10.5 0 0 0 12 1.5Z"></path></svg>
+                      <span>GitHub</span>
+                    </a>
+                    <a class="header-menu-action" href="https://ko-fi.com/0xbeb">
+                      <span>Support on Ko-fi</span>
+                    </a>
+                  </div>
+                </nav>
+              </details>
             </div>
           </div>
         </header>
@@ -1411,7 +1452,7 @@ def site_credits(assets, catalog, dst=SITE_CREDITS):
         <section class="credits-intro" aria-labelledby="credits-title">
           <h1 id="credits-title">Artwork credits</h1>
           <p class="lead">
-            The screenshots and the demo video on this site show PlxNative browsing a demo library made entirely of openly
+            The screenshots and the demo video on this site show Płyń browsing a demo library made entirely of openly
             licensed and public-domain works: open movies by Blender Studio and others.
           </p>
           <p>

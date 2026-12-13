@@ -1,7 +1,7 @@
-//! **The Play Version list**: one row per version (`Media[]` entry) of a movie or episode, drawn
-//! on two surfaces — the item menu's Play Version page (`screens::item_menu`) and the panel the
-//! Detail hero's Play Version disc opens (`screens::versions_panel`). One builder, so the two can
-//! never word one version two ways.
+//! **The Select Version list**: one row per version (`Media[]` entry) of a movie or episode, drawn
+//! on two surfaces — the item menu's Select Version page (`screens::item_menu`) and the panel the
+//! Detail hero's Select Version disc opens (`screens::versions_panel`). One builder, so the two can
+//! never word one version two ways. A row only CHOOSES its file; the check mark rides the one Play takes.
 //!
 //! Pure over its inputs ([`MediaVersion`]s and the caller's row identity and action), so the
 //! labels and the fit are host-testable without a menu or a page.
@@ -9,27 +9,47 @@ use plx_data::pms::MediaVersion;
 use plx_ui::form::{FormId, FormSection, RowKind};
 use plx_ui::table::Row;
 
-/// The list's heading: "Play Version".
+/// The list's heading: "Select Version".
 pub fn title() -> &'static str {
-    plx_platform::i18n::msg::browse_menu_play_version_title()
+    plx_os::i18n::msg::browse_menu_select_version_title()
 }
 
 /// **The list as one section**, in the server's order: row `n` is `versions[n]`, identified by
-/// `id(n)` and reporting `act(&versions[n])`. Every row is a button that plays.
+/// `id(n)` and reporting `act(&versions[n])`. Every row is a button that CHOOSES its version, and
+/// the one `checked` names (the file Play takes now) wears the check mark. A row is disabled, with
+/// the reason said once, when `unavailable` gives the reason nothing can play (a platform that
+/// composed no playback driver): every row is then disabled (`FormSection::disabled`, which makes
+/// it answer no press) and the reason is the note under the rows (`FormSection::note`, the shared
+/// line for a reason that belongs to the rows above it: it wraps, where a per-row value would not
+/// fit beside a version's label and detail).
+///
+/// `refused` is a version whose row is disabled with the others enabled: the failure screen's list on a refusal, where
+/// choosing the file that just failed would repeat the request the row withholds (`player::version_repeat_refused`). It
+/// is the same disabled row (it answers no press), with no reason of its own.
+///
+/// `header` is the section heading: [`title()`] for a list that stands alone, `""` under a page header that
+/// already names it (the menu's pushed page: the back-mark header says "Select Version" once).
 pub fn section<Id: FormId, A, D>(
+    header: &str,
     versions: &[MediaVersion],
     id: impl Fn(u16) -> Id,
     act: impl Fn(&MediaVersion) -> A,
+    checked: Option<plx_plex::plex::MediaId>,
+    refused: Option<plx_plex::plex::MediaId>,
+    unavailable: Option<&str>,
 ) -> FormSection<Id, A, D> {
-    let mut sec = FormSection::new(title());
+    let mut sec = FormSection::new(header);
     for (n, (v, (label, detail))) in versions.iter().zip(labels(versions)).enumerate() {
-        let mut row = Row::new(label);
+        let mut row = Row::new(label).checked(checked == Some(v.id));
         if !detail.is_empty() {
             row = row.detail(detail);
         }
-        sec = sec.item(id(n as u16), RowKind::Button, act(v), row);
+        sec = sec.item(id(n as u16), RowKind::Button, act(v), row).disabled(unavailable.is_some() || refused == Some(v.id));
     }
-    sec
+    match unavailable {
+        Some(why) => sec.note(why),
+        None => sec,
+    }
 }
 
 /// What each version's row says: `"25.2 Mbps · 4K"`, over the facts that DIFFER between the
@@ -43,8 +63,8 @@ pub fn labels(versions: &[MediaVersion]) -> Vec<(String, String)> {
     let audio = |v: &MediaVersion| {
         let codec = plx_data::metadata::friendly_codec(&v.acodec);
         let channels = match v.channels {
-            1 => plx_platform::i18n::msg::widgets_tracks_mono().to_string(),
-            2 => plx_platform::i18n::msg::widgets_tracks_stereo().to_string(),
+            1 => plx_os::i18n::msg::widgets_tracks_mono().to_string(),
+            2 => plx_os::i18n::msg::widgets_tracks_stereo().to_string(),
             6 => "5.1".to_string(),
             8 => "7.1".to_string(),
             _ => String::new(),
@@ -115,7 +135,7 @@ mod tests {
     /// (here the video codec and HDR, and the size), never a fact they share (audio, container).
     #[test]
     fn a_version_row_says_what_differs() {
-        let _g = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+        let _g = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
         let rows = labels(&sample());
         assert_eq!(rows[0].0, "25.2 Mbps \u{b7} 4K");
         assert_eq!(rows[1].0, "10.9 Mbps \u{b7} 1080p");
@@ -128,19 +148,59 @@ mod tests {
     /// The list fits a menu panel in every shipped language, measured with the device's advances.
     #[test]
     fn the_list_fits_in_every_language() {
-        use plx_platform::i18n::{language_on_this_thread_for_test, SHIPPED};
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
         let measure = plx_base::fontcov::advances::ShippedMeasure;
         let mut out = Vec::new();
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
-            let mut form: FormTable<Pos, plx_plex::plex::MediaId, Infallible> = FormTable::new(plx_ui::table_screen::BAND_BASE);
-            form.set(Form::new().section(section(&sample(), Pos, |v| v.id)), None);
-            form.table.compact = false;
-            let tag = format!("{} versions", language.tag());
-            out.extend(form.table.menu_cap_failure(&measure, &tag));
-            out.extend(form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, &tag));
-            out.extend(form.table.app_fit_failures_hugged(&tag));
+            // Both states: the rows that play, and the rows a platform with no driver disables
+            // under the one note that says why.
+            for unavailable in [None, Some(plx_os::i18n::msg::browse_detail_no_playback())] {
+                let mut form: FormTable<Pos, plx_plex::plex::MediaId, Infallible> = FormTable::new(plx_ui::table_screen::BAND_BASE);
+                // The check mark takes the leading column, so the list is fitted with one shown.
+                form.set(Form::new().section(section(title(), &sample(), Pos, |v| v.id, Some(sample()[1].id), None, unavailable)), None);
+                let tag = format!("{} versions{}", language.tag(), if unavailable.is_some() { " (no playback)" } else { "" });
+                out.extend(form.table.menu_cap_failure(&measure, &tag));
+                out.extend(form.table.app_fit_failures(plx_ui::table::MENU_MAX_W, &tag));
+                out.extend(form.table.app_fit_failures_hugged(&tag));
+            }
         }
         plx_ui::table::assert_no_fit_failures(&out);
+    }
+
+    /// A refused version's row alone is disabled and presses nothing; the others press as before.
+    #[test]
+    fn a_refused_version_is_one_disabled_row() {
+        let mut form: FormTable<Pos, plx_plex::plex::MediaId, Infallible> = FormTable::new(plx_ui::table_screen::BAND_BASE);
+        form.set(Form::new().section(section(title(), &sample(), Pos, |v| v.id, Some(sample()[1].id), Some(sample()[1].id), None)), None);
+        let rows: Vec<_> = form.table.sections.iter().flat_map(|s| s.rows.iter()).filter(|row| !row.is_note()).collect();
+        assert_eq!((rows[0].disabled, rows[1].disabled), (false, true));
+        assert!(form.activate(0).is_some(), "the other file still presses");
+        assert!(form.activate(1).is_none(), "the refused one answers no press");
+    }
+
+    /// With a reason every row is disabled and answers no press, and the reason is said once, as the
+    /// note under them; a list with none is the buttons that play and no note.
+    #[test]
+    fn an_unavailable_list_is_disabled_rows_that_press_nothing() {
+        let _g = plx_os::i18n::language_on_this_thread_for_test(plx_os::i18n::Preference::En);
+        let why = plx_os::i18n::msg::browse_detail_no_playback();
+        for (unavailable, disabled) in [(None, false), (Some(why), true)] {
+            let mut form: FormTable<Pos, plx_plex::plex::MediaId, Infallible> = FormTable::new(plx_ui::table_screen::BAND_BASE);
+            form.set(Form::new().section(section(title(), &sample(), Pos, |v| v.id, None, None, unavailable)), None);
+            let rows: Vec<_> = form.table.sections.iter().flat_map(|s| s.rows.iter()).collect();
+            let versions: Vec<_> = rows.iter().filter(|row| !row.is_note()).collect();
+            let notes: Vec<_> = rows.iter().filter(|row| row.is_note()).collect();
+            assert_eq!(versions.len(), 2);
+            for (i, row) in versions.iter().enumerate() {
+                assert_eq!(row.disabled, disabled, "row {i}");
+                assert_eq!(row.value, None, "row {i}: the reason is not repeated per row");
+            }
+            assert_eq!(notes.iter().map(|row| row.label.as_str()).collect::<Vec<_>>(),
+                unavailable.into_iter().collect::<Vec<_>>(), "the one note says why");
+            for i in 0..2 {
+                assert_eq!(form.activate(i).is_some(), !disabled, "row {i}: a disabled row answers no press");
+            }
+        }
     }
 }

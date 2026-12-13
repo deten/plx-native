@@ -26,6 +26,10 @@
 //! - `detail_loading() -> bool`, `season_loading() -> bool` — status flags for a spinner/read-out.
 //! - `detail_request_status(sid, rk) -> Option<bool>` — the addressed detail request: `None` for
 //!   another target, `Some(true)` while pending, `Some(false)` after success or failure settles.
+//! - `detail_slot(sid, rk) -> DetailSlot` — what the page for that address has to show: `Loaded`
+//!   (its item, kept through a refresh that fails), `Failed` (the fetch settled with no item and
+//!   nothing is loaded for it: the page offers a retry) or `Waiting`. The fetch cannot say why it
+//!   failed, so `Failed` carries no cause.
 //! - `active_marker(head: Playhead) -> Option<Marker>`,
 //!   `synthesized_tail_marker(head: Playhead, has_next: bool) -> Option<Marker>` — the
 //!   skip-segment/Up-Next window logic; both take the playhead (`is_playing`, `playpos_ns`,
@@ -88,6 +92,10 @@
 //!   change, answers whether it actually changed anything.
 //! - `InstallPlaying(Option<PlayingItem>)` → `metadata::install_playing` — the playback plan's leaf
 //!   (`route.rs`).
+//! - `PatchTracks{sid, rk, pick}` / `SpendPick{sid, rk, part_id}` → `metadata::pick_step` — the pre-play
+//!   pick's events: the viewer's choice in the Audio & Subtitles panel, and the start of a playback of its
+//!   file. Its third event is the page's end: `Clear`, `ClearItem`, `Reset` and the landing of another
+//!   item drop every pick. `pick_step` is the one writer of all three.
 //! - `MarkSkipped(Marker)` → `metadata::mark_skipped`.
 //! - `RetirePlaying` → `metadata::retire_playing`, `RetirePlayingItem` → `metadata::retire_playing_item`
 //!   — see that function's doc for why the two descriptions of "what was playing" must retire
@@ -234,6 +242,20 @@ pub enum MetadataCmd {
     /// leaf — and lands only on the same `(sid, rk)`. A stream that is the SAME subtitle as one
     /// already listed (`Stream::same_subtitle`, under a new id) replaces it rather than joining it.
     AppendPlayingSub { sid: ServerId, rk: String, stream: crate::metadata::Stream },
+    /// A track pick made BEFORE playback (the Audio & Subtitles panel, #1532) was taken by the
+    /// server: held as the store's [`crate::metadata::PreplayPick`] for `(sid, rk)`'s file (every write
+    /// of the picks goes through `metadata::pick_step`).
+    /// Lands only when the loaded page holds that item's streams (the item's own page, or the show
+    /// page whose backfilled streams are that episode's). Readers: the panel's seed and the resolve,
+    /// which applies it to the item it plans.
+    PatchTracks { sid: ServerId, rk: String, pick: crate::metadata::PreplayPick },
+    /// A playable, non-preview playback of `(sid, rk)` has STARTED on the file whose part is `part_id`
+    /// (sent by the loop once the engine confirmed it, `route::spend_confirmed_picks`; a plan that landed
+    /// but never started spends nothing): a pick is the viewer's word for the first start and no more, so the
+    /// pick held for that file is spent, whether or not that playback was planned under it (a retry that
+    /// carries the failure screen's pair is not). The only spend; nothing else but the page's own close or
+    /// replacement removes a pick.
+    SpendPick { sid: ServerId, rk: String, part_id: i64 },
     MarkSkipped(crate::metadata::Marker),
     RetirePlaying,
     RetirePlayingItem,
@@ -354,7 +376,13 @@ impl MetadataStore {
     /// `Clear` — see the struct doc. `Reset` (the server/profile switch) DOES rotate, before the
     /// state clears, so a worker spawned before the reset can only land into the retired `Arc` —
     /// mirrors `PersonStore::run`/`SearchStore::run_with_directory`'s `Reset` arm.
-    pub fn run(&mut self, cmd: MetadataCmd) -> bool {
+    pub fn run(&mut self, cmd: MetadataCmd) -> bool { self.run_with_optional_keys(cmd, None) }
+
+    pub fn run_with_keys(&mut self, cmd: MetadataCmd, keys: &plx_plex::plex::ClientKeys) -> bool {
+        self.run_with_optional_keys(cmd, Some(keys))
+    }
+
+    fn run_with_optional_keys(&mut self, cmd: MetadataCmd, keys: Option<&plx_plex::plex::ClientKeys>) -> bool {
         if matches!(&cmd, MetadataCmd::Reset) {
             self.adapter = Arc::new(Default::default());
         }
@@ -362,7 +390,7 @@ impl MetadataStore {
         // is drawn) raises no notice: a notice relayouts a mounted Detail page. Every other
         // command bumps whatever it returned.
         let view_edit = matches!(&cmd, MetadataCmd::ApplyView { .. });
-        let changed = crate::metadata::run(&mut self.state, &self.adapter, cmd);
+        let changed = crate::metadata::run_with_keys(&mut self.state, &self.adapter, cmd, keys);
         if changed || !view_edit {
             self.bump();
         }
@@ -374,27 +402,33 @@ impl MetadataStore {
         self.adapter.clone()
     }
 
-    /// Route-unconditional landing/spawn pass across detail, season and alt-sources — the same
-    /// three pumps `Machine::step`'s `StoreEv::Pump` arm already drives.
-    pub fn pump(&mut self, gate: &plx_machine::landgate::Gate) -> bool {
-        let detail = self.pump_detail_with_gate(gate);
+    /// Refuse a compatibility Pump with no explicit keys/dev input before taking any landing.
+    fn pump_without_input(&mut self) -> bool {
+        plx_base::eventlog::log("metadata: Pump without keys/dev input — dropped");
+        debug_assert!(false, "metadata Pump requires explicit keys/dev input");
+        false
+    }
+
+    /// Explicit-input aggregate landing pass. Its caller owns the same-call outbox drain.
+    pub fn pump(&mut self, keys: &plx_plex::plex::ClientKeys, controlled: bool, stand_in: Option<Vec<crate::metadata::AltCopy>>, gate: &plx_machine::landgate::Gate) -> bool {
+        let detail = self.pump_detail_with_gate(keys, controlled, gate);
         let season = self.pump_season_with_gate(gate);
         let related = self.pump_related();
-        let alt = crate::metadata::pump_alt_sources_with_gate(&mut self.state, &self.adapter, gate);
+        let alt = crate::metadata::pump_alt_sources_with_gate(&mut self.state, &self.adapter, keys, controlled, stand_in, gate);
         if alt { self.bump(); }
         detail || season || related || alt
     }
 
     /// The async detail landing alone — `app/run.rs`'s own call site, pumped before season.
-    pub fn pump_detail_with_gate(&mut self, gate: &plx_machine::landgate::Gate) -> bool {
-        let changed = crate::metadata::pump_detail_with_gate(&mut self.state, &self.adapter, gate);
+    pub fn pump_detail_with_gate(&mut self, keys: &plx_plex::plex::ClientKeys, controlled: bool, gate: &plx_machine::landgate::Gate) -> bool {
+        let changed = crate::metadata::pump_detail_with_gate(&mut self.state, &self.adapter, keys, controlled, gate);
         if changed { self.bump(); }
         changed
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn pump_detail(&mut self) -> bool {
-        self.pump_detail_with_gate(plx_machine::landgate::fixture_gate())
+    pub fn pump_detail(&mut self, keys: &plx_plex::plex::ClientKeys, controlled: bool) -> bool {
+        self.pump_detail_with_gate(keys, controlled, plx_machine::landgate::fixture_gate())
     }
 
     /// The async season landing alone — `app/run.rs`'s own call site, pumped after detail.
@@ -427,15 +461,12 @@ impl MetadataStore {
     }
 
     /// The cross-source alt-sources resolve, scoped by the Bridge's retained Browse directory.
-    pub fn pump_alt_sources_with_directory(
-        &mut self,
-        directory: crate::stores::browse::DirectoryView<'_>,
-        gate: &plx_machine::landgate::Gate,
-    ) -> bool {
-        let changed = crate::metadata::pump_alt_sources_with_directory_and_gate(
-            &mut self.state, &self.adapter, directory, gate);
-        if changed { self.bump(); }
-        changed
+    pub fn begin_alt_sources<'a>(&'a mut self, keys: &'a plx_plex::plex::ClientKeys,
+        controlled: bool) -> MetadataAltPass<'a> {
+        MetadataAltPass {
+            pass: crate::metadata::begin_alt_sources(&mut self.state, &self.adapter, keys, controlled),
+            notice_gen: &self.notice_gen, notice_dirty: &self.notice_dirty,
+        }
     }
 
     /// Borrowed read handle, shaped like `crate::person::PersonStore::view`.
@@ -449,6 +480,25 @@ impl MetadataStore {
 /// store owns draining it, in the same call. The application's Bridge runs a command through
 /// `Stores::metadata_run` and drains right after it (`docs/sans-io.md`, "The store job lane"),
 /// which is the rule a new caller of this `step` has to meet by itself.
+/// Store-owned pass folds the entire begin -> host -> finish into ONE notice.
+#[must_use]
+pub struct MetadataAltPass<'a> {
+    pass: crate::metadata::AltSourcesPass<'a>,
+    notice_gen: &'a AtomicU32,
+    notice_dirty: &'a AtomicBool,
+}
+impl MetadataAltPass<'_> {
+    pub fn take_request(&mut self) -> Option<crate::metadata::AltStandInReq> { self.pass.take_request() }
+    pub fn finish(self, answer: Option<crate::metadata::AltStandInAnswer>, gate: &plx_machine::landgate::Gate) -> bool {
+        let changed = self.pass.finish(answer, gate);
+        if changed {
+            self.notice_dirty.store(true, Ordering::Relaxed);
+            self.notice_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        changed
+    }
+}
+
 impl<H: Host> Machine<H> for MetadataStore {
     type Ev = StoreEv<MetadataCmd>;
     fn step(&mut self, ev: &Self::Ev, _cx: &Cx<'_, H>, _fx: &mut Effects<'_, H>) -> Handled {
@@ -457,7 +507,9 @@ impl<H: Host> Machine<H> for MetadataStore {
                 self.run(c.clone());
             }
             StoreEv::Pump { .. } => {
-                self.pump(&plx_machine::landgate::Gate::default());
+                // No keys/dev input exists on this compatibility event. Refuse BEFORE taking
+                // any landing; explicit pump callers supply both and own their same-call drain.
+                self.pump_without_input();
             }
         }
         Handled::Yes
@@ -468,6 +520,25 @@ impl<H: Host> Machine<H> for MetadataStore {
 #[cfg(test)]
 mod two_owner_tests {
     use super::*;
+
+    #[test]
+    fn a_no_input_machine_pump_refuses_before_consuming_a_ready_detail() {
+        use plx_machine::job::Port;
+        let _serial = plx_base::testlock::serial();
+        let mut store = MetadataStore::default();
+        let sid = plx_plex::plex::ServerId::UNSET;
+        let gen = crate::metadata::begin_detail_for_test(store.adapter_ref(), sid, "item");
+        store.detail_port().done(plx_machine::machine::Addr {
+            to: plx_machine::machine::MachineId::Store(super::super::StoreId::Metadata.ord()),
+            req: plx_machine::machine::RequestId(gen),
+        }, ((sid, "item".into()), Some(crate::metadata::Detail { sid, rk: "item".into(), ..Default::default() })));
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| store.pump_without_input()));
+        if cfg!(debug_assertions) { assert!(refused.is_err()); } else { assert_eq!(refused.unwrap(), false); }
+        assert!(store.view().current().is_none());
+        assert!(store.view().detail_loading(), "the unprovided-input path took no landing");
+        assert!(store.pump_detail(&plx_plex::plex::ClientKeys::default(), false));
+        assert_eq!(store.view().current().unwrap().rk, "item");
+    }
 
     /// **The two-owner regression (contract Required 3).** A worker captures the `Arc` of its
     /// owner's `MetadataAdapter` before it spawns (mirrors `HubsStore`'s own two-owner test,
@@ -509,11 +580,11 @@ mod two_owner_tests {
 
         {
             let (a_state, a_adapter) = a.split_for_test();
-            crate::metadata::land_detail_for_test(a_state, a_adapter, sid, a_rk, a_gen, Some(a_detail.clone()));
+            crate::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, a_state, a_adapter, sid, a_rk, a_gen, Some(a_detail.clone()));
         }
         {
             let (b_state, b_adapter) = b.split_for_test();
-            crate::metadata::land_detail_for_test(b_state, b_adapter, sid, b_rk, b_gen, Some(b_detail.clone()));
+            crate::metadata::land_detail_for_test(&plx_plex::plex::ClientKeys::default(), false, b_state, b_adapter, sid, b_rk, b_gen, Some(b_detail.clone()));
         }
 
         // POSITIVE: each owner's landing settled its own mailbox and installed its own item, and

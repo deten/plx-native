@@ -54,9 +54,10 @@ pub struct Shelf {
     /// By value ([`RowStyle`] is `Copy`): a strip's cards may be sized at runtime, by a HUD package.
     style: RowStyle,
     row: CardRow,
-    /// What the `FocusMoved`s since the last tick said: a deliberate move (`By::Dir` /
-    /// `By::Pointer`) grows its cell from rest, any other arrival is adopted at full pop, and none
-    /// at all means a changed focused index is a content landing. Cleared by the tick.
+    /// What the `FocusMoved`s since the last tick said: a deliberate move (a key, a hover or a by-id
+    /// jump: `By::Dir`, `By::Pointer`, `By::Script`; see `Seen::of`) grows its cell from rest, any
+    /// other arrival is adopted at full pop, and none at all means a changed focused index is a
+    /// content landing. Cleared by the tick.
     seen: Seen,
     /// The landing the last tick carried the focused pop through, if there was one.
     landed: Option<Landed>,
@@ -64,15 +65,8 @@ pub struct Shelf {
     /// out, which lets that tile go over frames. Without one, a focused card that is no longer in
     /// the source left it in a content landing (it joined another section), and nobody lets go.
     left: bool,
-    asked: Option<(usize, usize)>,
-    asked_before: Option<usize>,
-    /// The edge a page ask handed to the owner is out for, until it lands or is cancelled
-    /// ([`Shelf::page_cancel`]).
-    in_flight: Option<PageEdge>,
-    /// When the ask out is repeated if nothing answered it ([`Retry`]).
-    retry: Retry,
-    /// The source's landing count when the shelf last looked ([`CardSource::page_epoch`]).
-    epoch: u32,
+    /// Edge-paging sub-machine (`ShelfPaging`): window latches, flight edge, retry ladder, and epoch.
+    paging: ShelfPaging,
     /// Cards at the row's start that are not part of the window (a pinned head the window's offset
     /// does not count): the leading edge's zone starts after them ([`Shelf::set_head`]).
     head: usize,
@@ -81,6 +75,9 @@ pub struct Shelf {
     anchor: Option<(usize, u64)>,
     /// How far past the screen edge a card still paints and registers a stop (default 0).
     margin: f32,
+    /// Extra vertical cull reach (px) below unfocused cards whose callers paint persistent
+    /// below-tile labels outside [`RowStyle::under_tile`] (default 0.0).
+    unfocused_label_h: f32,
     /// The page is still dissolving in ([`dormant`](Shelf::dormant)): no card is lifted yet, unless
     /// the shelf is `returning` with the seat ([`asleep`](Shelf::asleep)).
     dormant: bool,
@@ -99,6 +96,88 @@ pub struct Shelf {
     /// The animated landing of inserted and removed cards (`landing.rs`); off unless the owner
     /// asks ([`animate_landings`](Shelf::animate_landings)).
     landing: Landing,
+}
+
+/// Cohesive edge-paging state for one [`Shelf`], keeping `CardEvent::Want` look-ahead
+/// deduplication separate from edge-ask latches so an early `Want` never blocks a later edge ask.
+struct ShelfPaging {
+    epoch: u32,
+    flight: Option<PageEdge>,
+    want_after: Option<(usize, usize)>,
+    asked_after: Option<usize>,
+    asked_before: Option<usize>,
+    retry: Retry,
+}
+
+impl ShelfPaging {
+    const fn new() -> Self {
+        Self { epoch: 0, flight: None, want_after: None, asked_after: None, asked_before: None, retry: Retry::new() }
+    }
+
+    fn observe_landing(&mut self, epoch: u32) {
+        if epoch != self.epoch {
+            self.epoch = epoch;
+            self.clear_flight();
+        }
+    }
+
+    fn rearm(&mut self) {
+        self.want_after = None;
+        self.asked_after = None;
+        self.asked_before = None;
+        self.retry.reset();
+    }
+
+    fn clear_flight(&mut self) {
+        self.flight = None;
+        self.want_after = None;
+        self.asked_after = None;
+        self.asked_before = None;
+        self.retry.reset();
+    }
+
+    fn has_request(&self) -> bool {
+        self.asked_after.is_some() || self.asked_before.is_some() || self.flight.is_some()
+    }
+
+    fn tick(&mut self, ms: u32) {
+        self.retry.tick(ms);
+    }
+
+    fn flight(&self) -> Option<PageEdge> {
+        self.flight
+    }
+
+    fn ask_edge(asked: &mut Option<usize>, flight: Option<PageEdge>, edge: PageEdge, key: usize, active: bool, retry: &mut Retry) -> bool {
+        if !active {
+            *asked = None;
+            return false;
+        }
+        if *asked == Some(key) {
+            return flight == Some(edge) && retry.due();
+        }
+        *asked = Some(key);
+        retry.mark_fresh();
+        true
+    }
+
+    fn ask_before(&mut self, offset: usize, active: bool) -> bool {
+        Self::ask_edge(&mut self.asked_before, self.flight, PageEdge::Before, offset, active, &mut self.retry)
+    }
+
+    fn ask_after(&mut self, len: usize, active: bool) -> bool {
+        Self::ask_edge(&mut self.asked_after, self.flight, PageEdge::After, len, active, &mut self.retry)
+    }
+
+    fn want_after(&mut self, len: usize, end: usize, more: bool) -> Option<std::ops::Range<usize>> {
+        let retry = self.flight == Some(PageEdge::After) && self.retry.due();
+        super::want(&mut self.want_after, len, end, more, retry)
+    }
+
+    fn mark_sent(&mut self, edge: PageEdge) {
+        self.flight = Some(edge);
+        self.retry.sent();
+    }
 }
 
 /// Render history of the shelf's artwork warm-ahead: never canonised, restored or compared.
@@ -125,8 +204,8 @@ struct WalkKey {
 
 impl Shelf {
     pub const fn new(entry: EntryId, style: RowStyle) -> Self {
-        Self { entry, style, row: CardRow::new(), seen: Seen::Nothing, landed: None, left: false, asked: None, asked_before: None, in_flight: None, retry: Retry::new(), epoch: 0, head: 0, anchor: None,
-            margin: 0.0, dormant: false, slept: false, returning: false, pool: RowPool::new(),
+        Self { entry, style, row: CardRow::new(), seen: Seen::Nothing, landed: None, left: false, paging: ShelfPaging::new(), head: 0, anchor: None,
+            margin: 0.0, unfocused_label_h: 0.0, dormant: false, slept: false, returning: false, pool: RowPool::new(),
             warm: Warm { last: None, forward: true, walk: None }, landing: Landing::new() }
     }
 
@@ -198,6 +277,13 @@ impl Shelf {
         self
     }
 
+    /// Extra vertical cull reach (px) below unfocused cards whose callers paint persistent
+    /// below-tile labels outside `RowStyle::under_tile` (e.g. Detail's Cast & Crew credits).
+    pub fn label_cull(mut self, h: f32) -> Self {
+        self.unfocused_label_h = h.max(0.0);
+        self
+    }
+
     /// Hold every card at rest while the owner's page is still dissolving in: a lifted tile under
     /// a fade plays its selection where nobody can see it. The shelf keeps no pop meanwhile; the
     /// first awake tick starts the focused card's pop from rest, as a deliberate move does (a restore
@@ -208,7 +294,7 @@ impl Shelf {
     /// view (Home's shelves while its dive has not reached them, the Recommended page's while its
     /// shelves dissolve in) the springs EASE to rest like an unfocused shelf's and park once they
     /// settle. While the page is a held transition image
-    /// ([`page_image_held`](crate::containers::transition::page_image_held): a dip's Out and In
+    /// (`Cx::page_image`: a dip's Out and In
     /// halves and the hold after it) nothing on screen can show the ease, and stepping it would hold
     /// the image past its dissolve (a page that is covered freezes its shelves mid-ease and resumes
     /// them under the BACK dip's image), so the springs and the caption band jump to rest on the
@@ -297,10 +383,10 @@ impl Shelf {
     ) -> Option<CardEvent<H::Elem>> {
         match ev {
             ScreenEvent::Tick(t) => {
-                self.retry.tick(t.ms);
-                self.observe_landing(src);
+                self.paging.observe_landing(src.page_epoch());
+                self.paging.tick(t.ms);
                 self.tick(t.dt(), cx, src, held);
-                if self.landing.held() {
+                if self.landing.held(cx.page_image) {
                     // a landing waits under a held page image: a frame must follow its release
                     fx.invalidate(Provenance::Lifecycle);
                 }
@@ -312,7 +398,7 @@ impl Shelf {
                 let arrived = (to.entry == self.entry).then(|| here(&to.elem)).flatten();
                 // the reader has moved on from what the page returned with: a deliberate move, or
                 // focus gone from this shelf's cards (a header control, another shelf)
-                if arrived.is_none() || matches!(by, By::Dir | By::Pointer) {
+                if arrived.is_none() || matches!(by, By::Dir | By::Script | By::Pointer) {
                     self.returning = false;
                 }
                 if let Some(a) = arrived {
@@ -391,7 +477,7 @@ impl Shelf {
             self.anchor = None;
             self.landing.snap(src);
             if !self.row.at_exact_rest() {
-                if crate::containers::transition::page_image_held() {
+                if cx.page_image.is_held() {
                     // an image hides the page: nothing may step under it (it would hold the image
                     // past its dissolve), so what was lifted is at rest now
                     self.row.snap_to_rest();
@@ -475,7 +561,7 @@ impl Shelf {
             self.landing.snap(src);
         } else {
             self.landing.observe(src, &Scene { shift: (scroll - sx0, 0.0), slot: &slot, was: &slot, on: &on, lifted });
-            self.landing.step(dt, (self.style.k_scroll, self.style.k_scale), None);
+            self.landing.step(dt, (self.style.k_scroll, self.style.k_scale), None, cx.modal, cx.page_image);
         }
         if focus.is_some() || !self.row.at_exact_rest() {
             self.row.update(src.len(), focus, &self.style, dt);
@@ -500,35 +586,20 @@ impl Shelf {
     }
 
     pub fn has_page_request(&self) -> bool {
-        self.asked.is_some() || self.asked_before.is_some() || self.in_flight.is_some()
+        self.paging.has_request()
     }
 
-    /// Release paging demand when the owner leaves this row.
+    /// Release paging demand so the next tick/move can re-ask immediately without withdrawing an
+    /// active store flight (`page_cancel` handles edge withdrawal; `drop_page_flight` clears both).
     pub fn reset_page_requests(&mut self) {
-        self.asked = None;
-        self.asked_before = None;
-        self.retry.reset();
-    }
-
-    /// A page landed for the row since the last look, whatever it changed: the ask that was out is
-    /// answered, so the next one goes out at once and the ladder starts over. Without this a landing
-    /// that moved nothing the shelf sees (a rescan of known keys) would wait out a rung of the ladder
-    /// as if the store had ignored it. Each landing admits one ask, so the pace is the store's own.
-    fn observe_landing<H: Host, S: CardSource<H>>(&mut self, src: &S) {
-        let epoch = src.page_epoch();
-        if epoch != self.epoch {
-            self.epoch = epoch;
-            self.asked = None;
-            self.asked_before = None;
-        }
+        self.paging.rearm();
     }
 
     /// The owner withdrew the ask itself (it left the row): there is nothing for
-    /// [`page_cancel`](Self::page_cancel) to withdraw. A landing does not call this: the ask it
-    /// answered is simply no longer in the store, and a late cancel for it is a no-op there.
+    /// [`page_cancel`](Self::page_cancel) to withdraw. A landing settles the flight automatically via
+    /// [`CardSource::page_epoch`].
     pub fn drop_page_flight(&mut self) {
-        self.in_flight = None;
-        self.retry.reset();
+        self.paging.clear_flight();
     }
 
     /// The row leads with `head` cards that no window slides over (Detail's Related head): the leading
@@ -537,51 +608,36 @@ impl Shelf {
         self.head = head;
     }
 
-    /// Request an earlier window while its leading edge remains active: once per window, and again
-    /// when the ask has stood unanswered for a rung of the [`Retry`] ladder (the store may have
-    /// refused it for a reason that has passed, or given the page up). Leaving the edge or landing
-    /// another offset admits a new request.
-    pub fn want_before(&mut self, offset: usize, active: bool) -> bool {
-        if !active {
-            self.asked_before = None;
-            return false;
-        }
-        if self.asked_before == Some(offset) {
-            return self.in_flight == Some(PageEdge::Before) && self.retry.due();
-        }
-        self.asked_before = Some(offset);
-        self.retry.mark_fresh();
-        true
-    }
-
     /// The page the owner should ask for this tick, if focus is near one edge of the row (or, with
     /// focus elsewhere, the row paints a pending cell in view, [`pending_in_view`](Self::pending_in_view)): one per
     /// window per edge, and the same one again each time it has stood unanswered for a rung of the
-    /// [`Retry`](super::Retry) ladder. `wanted` is whether this tick's [`on`](Self::on) returned a
-    /// [`CardEvent::Want`](super::CardEvent::Want) (the trailing edge's latch lives there), `offset`
-    /// is the window the source shows (`0` when it has nothing before it), and `active` is whether the
-    /// owner shows the row at all. The owner maps the edge to its own store command, and asks
-    /// [`reset_page_requests`](Self::reset_page_requests) when focus leaves the row.
+    /// [`Retry`](super::Retry) ladder. `_wanted` is retained for caller compatibility while the
+    /// leading and trailing edge latches both live in [`ShelfPaging`] so look-ahead `Want`
+    /// suppression cannot block a later edge ask. `offset` is the window the source shows (`0` when
+    /// it has nothing before it), and `active` is whether the owner shows the row at all. The owner
+    /// maps the edge to its own store command, and calls [`drop_page_flight`](Self::drop_page_flight)
+    /// when focus leaves the row (or [`reset_page_requests`](Self::reset_page_requests) to re-arm).
     pub fn page_ask<H: Host, S: CardSource<H>>(
         &mut self,
         cx: &Cx<'_, H>,
         src: &S,
-        wanted: bool,
+        _wanted: bool,
         offset: usize,
         active: bool,
     ) -> Option<PageEdge> {
-        self.observe_landing(src);
+        self.paging.observe_landing(src.page_epoch());
         let focus = self.engine_focus(cx, src);
         let before = self.near(PageEdge::Before, focus, src, offset);
-        let edge = if self.want_before(offset, active && before) {
+        let after = self.near(PageEdge::After, focus, src, offset);
+        let edge = if self.paging.ask_before(offset, active && before) {
             Some(PageEdge::Before)
+        } else if self.paging.ask_after(src.len(), active && after && !before) {
+            Some(PageEdge::After)
         } else {
-            let after = self.near(PageEdge::After, focus, src, offset);
-            (active && wanted && after && !before).then_some(PageEdge::After)
+            None
         };
-        if edge.is_some() {
-            self.in_flight = edge;
-            self.retry.sent();
+        if let Some(edge) = edge {
+            self.paging.mark_sent(edge);
         }
         edge
     }
@@ -598,7 +654,7 @@ impl Shelf {
     fn near<H: Host, S: CardSource<H>>(&self, edge: PageEdge, focus: Option<usize>, src: &S, offset: usize) -> bool {
         match edge {
             PageEdge::Before => offset > 0 && focus.is_some_and(|i| i < self.head.saturating_add(PAGE_EDGE_CARDS)),
-            PageEdge::After => match focus {
+            PageEdge::After => src.more() && match focus {
                 Some(i) => i.saturating_add(PAGE_EDGE_CARDS) >= src.len(),
                 None => self.pending_in_view(src),
             },
@@ -635,25 +691,22 @@ impl Shelf {
     /// end, and asked again as focus nears the end. The margin argument covers only the focused kind.
     pub fn page_cancel<H: Host, S: CardSource<H>>(&mut self, cx: &Cx<'_, H>, src: &S, offset: usize, active: bool)
         -> Option<PageEdge> {
-        let edge = self.in_flight?;
+        self.paging.observe_landing(src.page_epoch());
+        let edge = self.paging.flight()?;
         let focus = self.engine_focus(cx, src);
         if active && self.near(edge, focus, src, offset) { return None; }
-        self.reset_page_requests();
-        self.in_flight = None;
+        self.paging.clear_flight();
         Some(edge)
     }
 
     /// The paging rule: the window's last card plus look-ahead (or the focused card's, if further).
     fn want<H: Host, S: CardSource<H>>(&mut self, cx: &Cx<'_, H>, src: &S) -> Option<CardEvent<H::Elem>> {
+        self.paging.observe_landing(src.page_epoch());
         let pitch = self.style.w + self.style.gap;
         let window = ((self.row.scroll_x() + SCR_W - self.style.margin_x) / pitch).ceil().max(0.0) as usize;
         let focus = super::focused_index(&cx.focus, self.entry, src).map_or(0, |i| i + 1);
         let end = window.max(focus).saturating_add(LOOK_AHEAD);
-        let retry = self.in_flight == Some(PageEdge::After) && self.retry.due();
-        let was = self.asked;
-        let ask = super::want(&mut self.asked, src.len(), end, src.more(), retry);
-        if ask.is_some() && self.asked != was { self.retry.mark_fresh(); }
-        ask.map(CardEvent::Want)
+        self.paging.want_after(src.len(), end, src.more()).map(CardEvent::Want)
     }
 
     /// Request the artwork of the cards the focus is travelling toward, before they scroll in.
@@ -712,8 +765,8 @@ impl Shelf {
             if !src.loaded(i) {
                 continue;
             }
-            let Some((srv, path, w, h)) = crate::widgets::card_art_request(&src.art(i)) else { continue };
-            if crate::tex::warm_ahead_on(srv, path, w, h, false) != crate::tex::Warm::Known {
+            let Some(q) = crate::widgets::card_art_request_fitted(&src.art(i), self.style.fit) else { continue };
+            if crate::tex::warm_ahead_on(q.srv, q.path, q.w, q.h, q.png, q.derive) != crate::tex::Warm::Known {
                 // claimed (the next tick finds it held and goes on) or refused (try again there)
                 self.warm.walk = Some((key, at));
                 return;
@@ -858,7 +911,7 @@ impl Shelf {
         let visible = |i: usize| crate::on_axis(self.slot(i, n, at, sx).x, self.style.w, SCR_W, self.margin);
         for i in (0..n).filter(|&i| focus != Some(i) && visible(i)) {
             let s = super::press_scale(self.pop(src, i, focus), i, pressed, f.cx);
-            self.draw_card(f, pr, src, i, at, s, false);
+            self.draw_card(f, pr, src, i, at, s, false, pressed);
         }
         self.paint_pending(pr, src, at, sx);
     }
@@ -880,7 +933,9 @@ impl Shelf {
         let y = at.y - pr.dy();
         let cell = |index: f32| {
             let rect = Rect::new(self.style.margin_x + index * pitch, y, self.style.w, self.style.h);
-            if crate::on_axis(rect.x - sx, rect.w, SCR_W, self.margin) {
+            if crate::on_axis(rect.x - sx, rect.w, SCR_W, self.margin)
+                && crate::card_row::paint_visible_with_label_h(pr, rect, 1.0, self.style.under_tile)
+            {
                 card_row::draw_tile(pr, Art::Poster(None), rect, 1.0, &self.style, None);
             }
         };
@@ -915,13 +970,18 @@ impl Shelf {
             let s = g.lift.pos;
             let pr = pr.alpha(a);
             let rect = Rect::new(x, at.y - pr.dy(), self.style.w, self.style.h).scaled(s);
+            if !crate::card_row::paint_visible_with_label_h(pr, rect, s, self.style.under_tile) {
+                continue;
+            }
             card_row::draw_tile(pr, ghosts.art(j), rect, s, &self.style, ghosts.progress(j));
-            let tile = Tile { rect, scale: s, radius: self.style.tile_radius(rect, s), focused: g.focused };
+            let tile = Tile { rect, scale: s, radius: self.style.tile_radius(rect, s), focused: g.focused, pop: crate::widgets::pop_factor(s, self.style.focus_scale) };
             ghosts.overlay(pr, j, &tile, f.measure);
         }
     }
 
-    /// The focused card, painted whether or not it is on-axis.
+    /// The focused card, painted without the horizontal `on_axis` filter while still culled via
+    /// [`paint_visible_with_label_h`](crate::card_row::paint_visible_with_label_h) against the
+    /// viewport and `CULL_RECT`.
     pub fn paint_focused<H: Host, S: CardSource<H>>(&self, f: &DrawFrame<'_, '_, H>, p: Painter, src: &S, at: SectionFrame) {
         let focus = super::focused_index(&f.focus, self.entry, src);
         self.paint_focused_at(f, p, src, at, focus);
@@ -932,13 +992,14 @@ impl Shelf {
         let pr = p.translate(-self.row.scroll_x(), 0.0);
         if let Some(i) = focus.filter(|&i| i < src.len()) {
             let s = super::press_scale(self.pop(src, i, focus), i, pressed, f.cx);
-            self.draw_card(f, pr, src, i, at, s, true);
+            self.draw_card(f, pr, src, i, at, s, true, pressed);
         }
     }
 
     /// Register the stops of the on-axis cards: each is the rect [`draw`](Self::draw) paints. Unlike
-    /// [`paint`](Self::paint), which always paints the focused card (even past the cull), there is no
-    /// focused exception here: a focused card off the axis registers no stop.
+    /// [`paint_focused`](Self::paint_focused), which omits the horizontal `on_axis` filter (while
+    /// still culling against the viewport and `CULL_RECT`), `record_stops` remains strictly on-axis:
+    /// a focused card off the axis registers no stop.
     pub fn record_stops<H: Host, S: CardSource<H>>(&self, f: &mut DrawFrame<'_, '_, H>, p: Painter, src: &S, at: SectionFrame) {
         if !f.records_stops() {
             return;
@@ -974,7 +1035,7 @@ impl Shelf {
         let Some(i) = focus.filter(|k| k.entry == self.entry).and_then(|k| src.index_of(&k.elem)) else { return };
         let pressed = super::pressed_index(f.cx, self.entry, src);
         let s = super::press_scale(self.pop(src, i, Some(i)), i, pressed, f.cx);
-        self.draw_card(f, p.translate(-self.row.scroll_x(), 0.0), src, i, at, s, true);
+        self.draw_card(f, p.translate(-self.row.scroll_x(), 0.0), src, i, at, s, true, pressed);
     }
 
     /// One card at scale `s` in the scrolled painter `pr`. The rect and the treatment derive from
@@ -989,6 +1050,7 @@ impl Shelf {
         at: SectionFrame,
         s: f32,
         focused: bool,
+        pressed: Option<usize>,
     ) {
         if !src.loaded(i) {
             return;
@@ -998,6 +1060,17 @@ impl Shelf {
         }
         let unscrolled = self.slot(i, src.len(), SectionFrame { y: at.y - pr.dy(), ..at }, 0.0);
         let rect = unscrolled.scaled(s);
+        let label_h = if focused {
+            crate::card_row::UNDER_LABEL_H
+                .max(self.band_h())
+                .max(self.style.under_tile)
+                .max(self.unfocused_label_h)
+        } else {
+            self.style.under_tile.max(self.unfocused_label_h)
+        };
+        if !crate::card_row::paint_visible_with_label_h(pr, rect, s, label_h) {
+            return;
+        }
         // an arriving card fades in
         let pr = match self.landing.alpha(src.len(), i) {
             a if a < 1.0 => pr.alpha(a),
@@ -1015,7 +1088,7 @@ impl Shelf {
         } else {
             card_row::draw_tile(pr, src.art(i), rect, s, &self.style, src.progress(i));
         }
-        let tile = Tile { rect, scale: s, radius: self.style.tile_radius(rect, s), focused };
+        let tile = Tile { rect, scale: s, radius: self.style.tile_radius(rect, s), focused, pop: super::pop_progress_with_pressed(s, i, pressed, f.cx, self.style.focus_scale) };
         src.compose(pr, i, &tile, f.measure, label.as_ref(), |paint, label| {
             if focused { card_row::draw_label(paint, rect, s, &self.style, label, f.measure); }
         });
@@ -1126,9 +1199,11 @@ impl Shelf {
         self.row.restore_scroll(scroll, n, &self.style);
     }
 
-    /// How far the shelf's heading must rise, live, to clear the focused tile.
+    /// How far the shelf's heading stands above its resting place: the live rise that clears the
+    /// focused tile, or the style's fixed [`RowStyle::heading_rise`] when that is larger
+    /// ([`heading_lift_of`](crate::card_row::heading_lift_of)).
     pub fn heading_lift(&self) -> f32 {
-        self.row.lift()
+        crate::card_row::heading_lift_of(&self.style, self.row.lift())
     }
 
     /// The caption band the shelf reserves under its tiles right now, for the caller's layout.

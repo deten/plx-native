@@ -1,6 +1,7 @@
 # Trademarks, brand assets, and non-affiliation
 
-The [GPL-3.0-or-later grant](LICENSE) covers this project's own source code. This file covers the things a
+The [GPL-3.0-or-later grant](LICENSE) covers this project's own source code, except the `plx_owp` crate,
+which is Apache-2.0 ([`LICENSING.md`](LICENSING.md)). This file covers the things a
 licence grant does not: the marks that identify the project, and whose software this interoperates
 with.
 
@@ -9,7 +10,7 @@ is stated in `LICENSING.md`; this trademark guidance remains separate.
 
 ## Trademarks and brand assets
 
-The name **PlxNative** and the PLX logo and splash artwork — `assets/logo-master.png`,
+The names **Płyń**, **Plyn**, and **PlxNative** and the PŁYŃ logo and splash artwork — `assets/logo-master.png`,
 `assets/splash-master.png`, and the `pkg/icon*.png` / `pkg/largeIcon.png` / `pkg/splash.png` cut
 from them — identify this project. They are **not** licensed for use as the identity of a derived
 or redistributed work.

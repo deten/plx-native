@@ -25,6 +25,9 @@ pub struct SearchResult {
 /// list (`Directory`), an items/detail list (`Metadata`), or a hub list (`Hub`).
 #[derive(Deserialize, Default)]
 pub struct MediaContainer {
+    /// GET /: whether this server permits its owner to delete media. Missing stays unknown.
+    #[serde(rename = "allowMediaDeletion", default, deserialize_with = "de_opt_i64")]
+    pub allow_media_deletion: Option<i64>,
     /// The item's own SETTINGS, on `/library/metadata/{id}/tree` (`docs/plex-openapi.json`'s
     /// `show` example): `episodeSort`, `audioLanguage`, `subtitleLanguage`, … — see [`Setting`].
     #[serde(rename = "Setting", default)]
@@ -69,6 +72,8 @@ pub struct MediaContainer {
         deserialize_with = "de_i64"
     )]
     pub play_queue_selected_item_id: i64,
+    #[serde(rename = "playQueueVersion", default, deserialize_with = "de_i64")]
+    pub play_queue_version: i64,
     /// How many items the whole queue holds (the returned `Metadata[]` may be a window of it) —
     /// the resolve logs how many remain, derived from this and the offset below.
     #[serde(rename = "playQueueTotalCount", default, deserialize_with = "de_i64")]
@@ -109,6 +114,14 @@ pub struct MediaContainer {
     pub transcode_decision_text: String,
     #[serde(rename = "generalDecisionText", default, deserialize_with = "de_str")]
     pub general_decision_text: String,
+    #[serde(
+        rename = "directPlayDecisionCode",
+        default,
+        deserialize_with = "de_opt_i64"
+    )]
+    pub direct_play_decision_code: Option<i64>,
+    #[serde(rename = "directPlayDecisionText", default, deserialize_with = "de_str")]
+    pub direct_play_decision_text: String,
     /// `?includeMeta=1` on a section listing — the server-driven Sort/Filter menus.
     #[serde(rename = "Meta", default)]
     pub meta: Option<Meta>,
@@ -127,6 +140,72 @@ pub struct MediaContainer {
     /// (`serverinfo.rs`); every other endpoint simply omits it.
     #[serde(default)]
     pub version: String,
+    /// `GET /livetv/dvrs` only — the server's DVRs (`docs/pms-api.md` §10, `livetv.rs`).
+    #[serde(rename = "Dvr", default, deserialize_with = "de_vec")]
+    pub dvr: Vec<Dvr>,
+    /// `GET /{epg}/lineups/dvr/channels` only — a DVR's guide lineup (`livetv.rs`).
+    #[serde(rename = "Channel", default, deserialize_with = "de_vec")]
+    pub channel: Vec<EpgChannel>,
+    /// `GET /media/providers` only — the media providers this token may use, Live TV's among them
+    /// (`livetv.rs`).
+    #[serde(rename = "MediaProvider", default, deserialize_with = "de_vec")]
+    pub media_provider: Vec<MediaProvider>,
+}
+
+/// One row of `/media/providers`: what this token may read, not what the server holds. A Live TV
+/// provider names itself in `protocols` and its `identifier` is the guide path prefix
+/// (`tv.plex.providers.epg.xmltv:5`), the same string `/livetv/dvrs` calls `epgIdentifier`
+/// (`docs/pms-api.md` §10). This read is what a non-admin user CAN see: `/livetv/dvrs` answers that
+/// token with 403.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct MediaProvider {
+    #[serde(default, deserialize_with = "de_str")]
+    pub identifier: String,
+    /// The protocols the provider serves for this token; `livetv` is the one Live TV is found by.
+    #[serde(default, deserialize_with = "de_str")]
+    pub protocols: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub title: String,
+}
+
+/// One DVR on `/livetv/dvrs`: a tuner the server owns plus the EPG provider that names its
+/// channels (`docs/pms-api.md` §10).
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct Dvr {
+    #[serde(default, deserialize_with = "de_str")]
+    pub key: String,
+    /// The guide's provider id, `tv.plex.providers.epg.xmltv:7` — the path prefix of its lineup
+    /// and grid reads.
+    #[serde(rename = "epgIdentifier", default, deserialize_with = "de_str")]
+    pub epg_identifier: String,
+    #[serde(rename = "Device", default, deserialize_with = "de_vec")]
+    pub device: Vec<DvrDevice>,
+}
+
+/// A tuner behind a [`Dvr`]. `status` is `"alive"` or `"dead"` as the server last saw it on a
+/// device discovery, which runs at server start: a tuner that was not answering then reads
+/// `dead` until the next discovery, however healthy it is now.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct DvrDevice {
+    #[serde(default, deserialize_with = "de_str")]
+    pub key: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub status: String,
+}
+
+/// One channel of a DVR's guide lineup. `title` carries the number in front
+/// (`"101 Family Channel"`); `thumb` is a URL on the TUNER's host, which only the server is
+/// sure to reach.
+#[derive(Deserialize, Default, Clone, Debug)]
+pub struct EpgChannel {
+    #[serde(rename = "gridKey", default, deserialize_with = "de_str")]
+    pub grid_key: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub vcn: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub thumb: String,
 }
 
 /// Doubles as the generic `Directory[]` row: a library section ({key,type,title}), a secondary
@@ -287,6 +366,21 @@ pub struct Preferences {
     pub setting: Vec<Setting>,
 }
 
+/// An entry in a library item's artwork list.
+#[derive(Deserialize)]
+pub struct MetadataImage {
+    #[serde(rename = "type", default, deserialize_with = "de_str")]
+    kind: String,
+    #[serde(default, deserialize_with = "de_str")]
+    url: String,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ExternalGuid {
+    #[serde(default, deserialize_with = "de_str")]
+    pub id: String,
+}
+
 /// The movie/show/season/episode item. Missing fields default (Plex omits optionals).
 #[derive(Deserialize, Default)]
 pub struct Metadata {
@@ -326,6 +420,8 @@ pub struct Metadata {
     /// Plex's own client matches these two, which is the behaviour "Also available" reproduces.
     #[serde(default, deserialize_with = "de_str")]
     pub guid: String,
+    #[serde(rename = "Guid", default, deserialize_with = "de_vec")]
+    pub guids: Vec<ExternalGuid>,
     #[serde(default)]
     pub title: String,
     /// PMS's edition label, kept separate from the title (e.g. Director's Cut).
@@ -417,6 +513,14 @@ pub struct Metadata {
     pub parent_thumb: String,
     #[serde(default)]
     pub art: String,
+    #[serde(default, deserialize_with = "de_str")]
+    pub theme: String,
+    #[serde(rename = "parentTheme", default, deserialize_with = "de_str")]
+    pub parent_theme: String,
+    #[serde(rename = "grandparentTheme", default, deserialize_with = "de_str")]
+    pub grandparent_theme: String,
+    #[serde(rename = "Image", default)]
+    pub images: Option<Vec<MetadataImage>>,
     #[serde(rename = "grandparentThumb", default)]
     pub grandparent_thumb: String,
     #[serde(rename = "Media", default)]
@@ -492,7 +596,7 @@ pub fn catalog_hex_of_guid(guid: &str) -> Option<[u8; 12]> {
 }
 
 /// WORKER. The catalog id to write to: the one the row already carries, else the one the item's own
-/// server record names. `fetch` is `|| client.metadata(rk).map(|m| m.guid)` (or `grandparent`'s
+/// server record names. `fetch` is `|| client.metadata_background(rk).map(|m| m.guid)` (or `grandparent`'s
 /// `show_rk` read for an episode's show); it is not called when `known` is set, so a press from a
 /// row that was decoded with its guid costs no round trip. `None` is a server that did not answer
 /// or an item with no `plex://movie|show` identity.
@@ -513,6 +617,8 @@ pub struct ListingFacts {
     pub video_resolution: Option<String>,
     /// A video stream of `Media[0]` is HDR ([`Stream::is_hdr`]).
     pub hdr: bool,
+    /// A video stream of `Media[0]` carries Dolby Vision (`DOVIPresent`); such a row is `hdr` too.
+    pub dolby_vision: bool,
     pub content_rating: Option<String>,
     /// 0..10.
     pub audience_rating: Option<f32>,
@@ -525,21 +631,59 @@ pub struct ListingFacts {
     pub season_count: Option<u32>,
 }
 
+/// Validate a server-relative theme music path (`/library/metadata/<digits>/theme/<alnum>`).
+/// Rejects path traversal, queries, fragments, control characters, and arbitrary URLs.
+pub fn is_valid_theme_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/library/metadata/") else { return false; };
+    let Some((id, ts)) = rest.split_once("/theme/") else { return false; };
+    !id.is_empty()
+        && id.len() <= 20
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && !ts.is_empty()
+        && ts.len() <= 24
+        && ts.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 impl Metadata {
+    /// Theme music path matching Plex Web (`grandparentTheme || parentTheme || theme`),
+    /// validated as `/library/metadata/<id>/theme/<ts>`, or empty when absent/invalid.
+    pub fn effective_theme(&self) -> &str {
+        [&self.grandparent_theme, &self.parent_theme, &self.theme]
+            .into_iter()
+            .find(|p| is_valid_theme_path(p))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// The versioned clearLogo URL for this title, or its show for a season or episode.
+    /// An image list without a usable logo answers `Some("")`. A response without an image list
+    /// answers `None` so callers can still try the legacy clearLogo endpoint.
+    pub fn clear_logo(&self) -> Option<&str> {
+        let images = self.images.as_ref()?;
+        let title_rk = match self.kind.as_str() {
+            "episode" => &self.grandparent_rating_key,
+            "season" => &self.parent_rating_key,
+            _ => &self.rating_key,
+        };
+        Some(images.iter().find_map(|image| {
+            (image.kind == "clearLogo"
+                && super::artwork::stamped_logo_rk(&image.url) == Some(title_rk.as_str()))
+                .then_some(image.url.as_str())
+        }).unwrap_or_default())
+    }
+
     /// The caption facts of this item ([`ListingFacts`]).
     pub fn listing_facts(&self) -> ListingFacts {
         let some = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_owned());
         let count = |n: i64| (n > 0).then(|| n.min(i64::from(u32::MAX)) as u32);
         let media = self.media_version(None).map(|(_, m)| m);
         let leaf_count = count(self.leaf_count);
+        let video = || media.into_iter().flat_map(|x| &x.part).flat_map(|p| &p.stream).filter(|s| s.stream_type == 1);
         ListingFacts {
             genre: self.genre.first().and_then(|g| some(&g.tag)),
             video_resolution: media.and_then(|x| some(&x.video_resolution)),
-            hdr: media
-                .into_iter()
-                .flat_map(|x| x.part.iter())
-                .flat_map(|p| p.stream.iter())
-                .any(|s| s.stream_type == 1 && s.is_hdr()),
+            hdr: video().any(Stream::is_hdr),
+            dolby_vision: video().any(|s| s.dovi_present != 0),
             content_rating: some(&self.content_rating),
             audience_rating: (self.audience_rating > 0.0).then_some(self.audience_rating as f32),
             duration_ms: (self.duration > 0).then_some(self.duration),
@@ -647,12 +791,38 @@ pub struct Media {
     pub video_profile: String,
     #[serde(rename = "Part", default)]
     pub part: Vec<MediaPart>,
+    /// Live TV guide airings only (`/{epg}/grid`): the channel this airing is on and its slot in
+    /// Unix seconds. Empty / 0 on every library item.
+    #[serde(rename = "channelVcn", default, deserialize_with = "de_str")]
+    pub channel_vcn: String,
+    #[serde(rename = "channelIdentifier", default, deserialize_with = "de_str")]
+    pub channel_identifier: String,
+    #[serde(rename = "beginsAt", default, deserialize_with = "de_i64")]
+    pub begins_at: i64,
+    #[serde(rename = "endsAt", default, deserialize_with = "de_i64")]
+    pub ends_at: i64,
+}
+
+/// Extract the numeric Part id from a Plex part key (/library/parts/{id}/…/file.mkv); `0` when the key
+/// names none. The one reading of a part key into the id every file-addressed record is keyed by (the
+/// selection PUT, a pre-play pick, a plan's `part_id`).
+pub fn part_id_of(part_key: &str) -> i64 {
+    let mut it = part_key.split('/');
+    while let Some(seg) = it.next() {
+        if seg == "parts" {
+            return it.next().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        }
+    }
+    0
 }
 
 #[derive(Deserialize, Default)]
 pub struct MediaPart {
     #[serde(default, deserialize_with = "de_i64")]
     pub id: i64,
+    /// This version's Part duration in milliseconds; an item may have a different cut.
+    #[serde(default, deserialize_with = "de_i64")]
+    pub duration: i64,
     #[serde(default)]
     pub key: String, // /library/parts/{id}/{changestamp}/file.mkv
     /// /decision only: the MDE verdict for this part — "directplay" | "transcode" | "copy"
@@ -1841,5 +2011,41 @@ mod tests {
                 "input {raw}"
             );
         }
+    }
+
+    #[test]
+    fn metadata_effective_theme_follows_grandparent_parent_self_and_validates_paths() {
+        let ep: super::Metadata = serde_json::from_str(
+            r#"{
+                "type":"episode",
+                "theme":"/library/metadata/99/theme/1",
+                "parentTheme":"/library/metadata/50/theme/2",
+                "grandparentTheme":"/library/metadata/10/theme/1700000000"
+            }"#,
+        ).unwrap();
+        assert_eq!(ep.effective_theme(), "/library/metadata/10/theme/1700000000");
+
+        let season: super::Metadata = serde_json::from_str(
+            r#"{
+                "type":"season",
+                "theme":"/library/metadata/99/theme/1",
+                "parentTheme":"/library/metadata/10/theme/1700000000"
+            }"#,
+        ).unwrap();
+        assert_eq!(season.effective_theme(), "/library/metadata/10/theme/1700000000");
+
+        let movie: super::Metadata = serde_json::from_str(
+            r#"{"type":"movie","theme":"/library/metadata/77/theme/1700000123"}"#,
+        ).unwrap();
+        assert_eq!(movie.effective_theme(), "/library/metadata/77/theme/1700000123");
+
+        let bad: super::Metadata = serde_json::from_str(
+            r#"{
+                "grandparentTheme":"/library/metadata/10/theme/../../identity",
+                "parentTheme":"/library/metadata/10/theme/123?X-Plex-Token=leak",
+                "theme":"/library/metadata/abc/theme/123"
+            }"#,
+        ).unwrap();
+        assert_eq!(bad.effective_theme(), "");
     }
 }

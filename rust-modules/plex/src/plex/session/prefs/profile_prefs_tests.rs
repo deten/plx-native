@@ -3,10 +3,10 @@
 //! seats. The live half (cells, the door, the restore) is `media::route::prefs_tests`; the seat
 //! trigger is the app's `restore_characterisation_tests`.
 use super::super::{
-    DolbyVisionMode, InstantDpadSeeking, current_seat, AudioEnhancementsPref, CurrentProfile, DeckPress, DeckPressPref, UnderPosters, UnderPostersDetails, DirectPlayMode, DirectPlayModePref,
+    DetailAutoplay, DetailAutoplayPref, DolbyVisionMode, InstantDpadSeeking, RemoteControl, RemoteControlPref, UriEngine, current_seat, AudioEnhancementsPref, CurrentProfile, DeckPress, DeckPressPref, UnderPosters, DetailPart, DetailParts, DirectPlayMode, DirectPlayModePref,
     HdrOverlayBrightness, HdrOverlayBrightnessPref, NextEpisodeMode, NextEpisodeModePref, PlaybackQuality, QualityPref, Seat, Session, SkipInterval, SkipIntervalPref,
     SubtitlePosition, SubtitlePositionPref, SubtitleSize, SubtitleSizePref, SubtitleTone, SubtitleTonePref, TempSession,
-    TrailerAutoplayPref, UserRef,
+    TrailerAutoplayPref, HudEndTimePref, UserRef,
 };
 use super::profile_prefs::*;
 use super::{Fallback, Parse, Preferences, Scope, Setting, DESCRIPTORS};
@@ -52,19 +52,29 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         direct_play_mode: Some(DirectPlayMode::Forced),
         subtitle_tone: Some(SubtitleTone::Silver),
         subtitle_size: Some(SubtitleSize::Large),
-        subtitle_position: Some(SubtitlePosition::High),
+        subtitle_position: Some(SubtitlePosition::HIGH),
+        subtitle_font: Some(crate::plex::session::SubtitleFont::Arimo),
         hdr_overlay_brightness: Some(HdrOverlayBrightness::Half),
         next_episode_mode: Some(NextEpisodeMode::AfterCredits),
         skip_interval: Some(SkipInterval::Seconds30),
         instant_dpad_seeking: Some(InstantDpadSeeking::On),
+        uri_engine: Some(UriEngine::On),
         dolby_vision_mode: Some(DolbyVisionMode::Off),
         intro_skip: Some(crate::plex::session::MarkerSkipMode::Automatic),
         credits_skip: Some(crate::plex::session::MarkerSkipMode::Disabled),
+        remote_control: Some(RemoteControl::Off),
         deck_press: Some(DeckPress::Play),
-        under_posters: Some(UnderPosters { title: true, details: UnderPostersDetails::Video, sort_value: false }),
+        under_posters: Some(UnderPosters { title: true, details: DetailParts::of(&[DetailPart::VideoQuality]), show_details: DetailParts::SHOW_DEFAULT, sort_value: false }),
         audio_enhancements: Some(AudioEnhancements { boost_dialog: true, normalize_loudness: true }),
         trailer_autoplay: Some(false),
+        detail_autoplay: Some(DetailAutoplay::ThemeMusic),
+        hud_end_time: Some(false),
         hud_selection: Some("com.example.hud".into()),
+        // A capability plex.tv granted, not a setting: it has no row and no legacy fallback, so it stays absent here.
+        marker_grants: None,
+        watch_party_notice: None,
+        // Per-profile server catalog hint: capability/structure seed, not a setting with a legacy fallback.
+        server_catalog: Vec::new(),
     };
     let fields: BTreeSet<String> = serde_json::to_value(&full).unwrap().as_object().unwrap().keys().cloned().collect();
     let rows: BTreeSet<String> = DESCRIPTORS
@@ -72,8 +82,10 @@ fn the_record_has_one_field_for_each_setting_with_a_legacy_fallback() {
         .filter(|d| d.fallback == Fallback::LegacyInstallKey)
         .map(|d| d.key.to_string())
         .collect();
-    assert_eq!(rows.len(), 17, "every per-profile setting has a legacy fallback");
+    assert_eq!(rows.len(), 22, "every per-profile setting has a legacy fallback");
     assert_eq!(fields, rows, "ProfilePrefs and the rows with a legacy fallback drifted");
+    assert!(effective::<HudEndTimePref>(&Preferences::default(), None), "a profile with no pick defaults the end-time label on");
+    assert!(!effective::<HudEndTimePref>(&Preferences::default(), Some(&full)), "a profile's explicit OFF overrides the default");
     assert!(DESCRIPTORS.iter().filter(|d| d.fallback == Fallback::LegacyInstallKey).all(|d| d.scope == Scope::Profile));
 }
 
@@ -121,7 +133,7 @@ fn garbage_own_value_reads_the_legacy_value() {
     assert_eq!(effective::<AudioEnhancementsPref>(&legacy, own),
         AudioEnhancements { boost_dialog: true, normalize_loudness: false });
     assert_eq!(effective::<SkipIntervalPref>(&legacy, own), SkipInterval::Seconds10, "null reads legacy, which is the default");
-    assert_eq!(effective::<SubtitlePositionPref>(&legacy, own), SubtitlePosition::High, "a good neighbour survives");
+    assert_eq!(effective::<SubtitlePositionPref>(&legacy, own), SubtitlePosition::HIGH, "a good neighbour survives");
 }
 
 /// **A size spelling this build does not know is read like a build before `Huge` reads `"huge"`**:
@@ -168,14 +180,23 @@ fn own_value_then_legacy_then_default() {
     let seat = Seat::Seated { user: "kid".into(), stamp: STAMP.into() };
     assert_eq!(stored_effective::<SubtitleSizePref>(&fresh, &seat), SubtitleSize::Medium, "a fresh install reads the default");
     assert_eq!(stored_effective::<QualityPref>(&fresh, &seat), PlaybackQuality::Original, "an absent quality is Original");
+    assert!(stored_effective::<HudEndTimePref>(&fresh, &seat), "a fresh profile shows the end-time estimate by default");
 
     let mut tv = Session::default();
     SubtitleSizePref::put(&mut tv.prefs, SubtitleSize::Large);
+    tv.prefs.hud_end_time = Some(false);
     assert_eq!(stored_effective::<SubtitleSizePref>(&tv, &seat), SubtitleSize::Large, "a profile with no record reads the TV's value");
+    assert!(!stored_effective::<HudEndTimePref>(&tv, &seat), "a profile with no own pick reads the legacy OFF value");
 
-    tv.prefs.profile_prefs = prefs_with(json!([record("kid", STAMP, json!({ "subtitle_size": "small" }))])).profile_prefs;
+    tv.prefs.profile_prefs = prefs_with(json!([
+        record("kid", STAMP, json!({ "subtitle_size": "small", "hud_end_time": true })),
+        record("sibling", STAMP, json!({ "hud_end_time": false })),
+    ])).profile_prefs;
     assert_eq!(stored_effective::<SubtitleSizePref>(&tv, &seat), SubtitleSize::Small, "its own value wins");
-    assert_eq!(stored_effective::<SubtitlePositionPref>(&tv, &seat), SubtitlePosition::Low, "an unpicked setting still falls back");
+    assert!(stored_effective::<HudEndTimePref>(&tv, &seat), "kid's own ON overrides the legacy OFF");
+    let sibling = Seat::Seated { user: "sibling".into(), stamp: STAMP.into() };
+    assert!(!stored_effective::<HudEndTimePref>(&tv, &sibling), "sibling's independent OFF is not shared");
+    assert_eq!(stored_effective::<SubtitlePositionPref>(&tv, &seat), SubtitlePosition::LOW, "an unpicked setting still falls back");
     let other = Seat::Seated { user: "sibling".into(), stamp: STAMP.into() };
     assert_eq!(stored_effective::<SubtitleSizePref>(&tv, &other), SubtitleSize::Large, "another profile's pick is not seen");
     assert_eq!(stored_effective::<SubtitleSizePref>(&tv, &Seat::Unseated), SubtitleSize::Large,
@@ -216,7 +237,7 @@ fn put_own_records_prunes_and_skips() {
         "the first pick records an own value even when it equals the default");
     assert_eq!(records.len(), 1);
     assert!(!put_own::<SubtitleSizePref>(&mut records, "kid", STAMP, SubtitleSize::Medium), "equal: unchanged");
-    assert!(put_own::<SubtitlePositionPref>(&mut records, "kid", STAMP, SubtitlePosition::High), "another setting of the same record");
+    assert!(put_own::<SubtitlePositionPref>(&mut records, "kid", STAMP, SubtitlePosition::HIGH), "another setting of the same record");
     assert!(put_own::<SubtitleSizePref>(&mut records, "sibling", STAMP, SubtitleSize::Small));
     assert_eq!(records.len(), 2, "two profiles, two records");
 
@@ -225,7 +246,7 @@ fn put_own_records_prunes_and_skips() {
     assert!(put_own::<SubtitleSizePref>(&mut records, "kid", STAMP, SubtitleSize::Large));
     assert!(records.iter().all(|r| r.account == STAMP), "the write pruned the previous sign-in's record");
     assert_eq!(records.len(), 2);
-    assert_eq!(own_prefs(&records, "kid", STAMP).unwrap().subtitle_position, Some(SubtitlePosition::High), "and kept the rest of its own");
+    assert_eq!(own_prefs(&records, "kid", STAMP).unwrap().subtitle_position, Some(SubtitlePosition::HIGH), "and kept the rest of its own");
 }
 
 // ---- the seat ---------------------------------------------------------------------------------
@@ -244,7 +265,7 @@ fn a_publication_seats_only_a_stamped_profile() {
     assert_eq!(profile(Some(""), "").seat(), Seat::Unseated, "the owner of an unstamped sign-in is unseated too");
     assert_eq!(profile(Some("kid"), STAMP).seat(), Seat::Seated { user: "kid".into(), stamp: STAMP.into() });
     assert_eq!(profile(Some(""), STAMP).seat(), Seat::Seated { user: String::new(), stamp: STAMP.into() });
-    assert_ne!(profile(Some("kid"), STAMP).seat(), profile(Some("kid"), OTHER_STAMP).seat(), "a re-login is a new seat");
+    assert_ne!(profile(Some("kid"), STAMP).seat(), profile(Some("kid"), OTHER_STAMP).seat(), "a different account stamp is a different seat");
     assert_eq!(profile(Some("kid"), STAMP).seat().user(), Some("kid"));
     assert_eq!(Seat::Unseated.user(), None);
 }
@@ -354,7 +375,7 @@ fn profile_choose_never_writes_the_legacy_key() {
     assert!(persist_profile_pref::<SkipIntervalPref>(&w, SkipInterval::Seconds30));
     assert!(persist_profile_pref::<DeckPressPref>(&w, DeckPress::Play));
     assert!(persist_profile_pref::<SubtitleTonePref>(&w, SubtitleTone::Silver));
-    assert!(persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::High));
+    assert!(persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::HIGH));
     assert!(persist_profile_pref::<AudioEnhancementsPref>(&w, AudioEnhancements { boost_dialog: true, normalize_loudness: false }));
     assert!(persist_profile_pref::<TrailerAutoplayPref>(&w, false), "turning trailers off records an own value");
 
@@ -438,18 +459,18 @@ fn a_pick_is_refused_across_a_credential_or_client_change() {
 
     // The client id moved.
     assert!(crate::plex::session::update(|cur| Some(Session { client_id: "another-client".into(), ..cur.clone() })));
-    assert!(!persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::High), "the client id moved");
+    assert!(!persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::HIGH), "the client id moved");
     assert!(crate::plex::session::update(|cur| Some(Session { client_id: "cid-test".into(), ..cur.clone() })));
 
     assert_eq!(own_prefs(&stored().prefs.profile_prefs, "kid", &stamp).and_then(|o| o.subtitle_position), None,
         "neither refused pick left a trace");
 }
 
-/// **P-d9: a re-login without `ClearTenure` leaves the previous sign-in's picks unreachable, and the
-/// next write prunes them.** The boot path that replaces the account token over a stored record
-/// without a sign-out keeps the file's `profile_prefs`, which are stamped with the OLD token. Under
-/// the new stamp the old records are invisible (the profile reads the fallback, not a stranger's
-/// pick), and the first write under the new stamp drops them, so they cannot linger forever.
+/// **P-d9, for a sign-in that cannot name its owner.** The stamp is then still the token
+/// fingerprint, so a re-login without `ClearTenure` leaves the previous sign-in's picks
+/// unreachable, and the next write prunes them. A roster that names the same owner is not this
+/// case: that stamp does not change with the token
+/// (`memory_tests::a_same_owner_sign_in_keeps_track_memory_offsets_profile_prefs_and_consent`).
 #[test]
 fn relogin_without_clear_hides_and_prunes_profile_data() {
     let _g = plx_base::testlock::serial();
@@ -470,7 +491,7 @@ fn relogin_without_clear_hides_and_prunes_profile_data() {
 
     // The first write under the new stamp prunes it.
     let w = ProfileWrite::capture().expect("seated under the new stamp");
-    assert!(persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::High));
+    assert!(persist_profile_pref::<SubtitlePositionPref>(&w, SubtitlePosition::HIGH));
     let after = stored().prefs.profile_prefs;
     assert_eq!(after.len(), 1, "{after:?}");
     assert_eq!(after[0].account, new_stamp, "only the new sign-in's record is left");
@@ -621,4 +642,295 @@ fn two_profiles_each_keep_their_own_hud_pick() {
     assert!(put_own_hud(&mut records, "b", STAMP, "y"));
     assert_eq!(own_prefs(&records, "a", STAMP).and_then(|p| p.hud_selection.as_deref()), Some("x"));
     assert_eq!(own_prefs(&records, "b", STAMP).and_then(|p| p.hud_selection.as_deref()), Some("y"));
+}
+
+#[test]
+fn detail_autoplay_migrates_legacy_trailer_autoplay_per_profile_and_install() {
+    let kid = Seat::Seated { user: "kid".into(), stamp: STAMP.into() };
+    let sibling = Seat::Seated { user: "sibling".into(), stamp: STAMP.into() };
+
+    let fresh: Session = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&fresh, &kid), DetailAutoplay::Trailers);
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&fresh, &Seat::Unseated), DetailAutoplay::Trailers);
+
+    let legacy_off: Session = serde_json::from_value(json!({"trailer_autoplay": false})).unwrap();
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&legacy_off, &kid), DetailAutoplay::Off);
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&legacy_off, &Seat::Unseated), DetailAutoplay::Off);
+
+    let mut mixed = serde_json::from_value::<Session>(json!({})).unwrap();
+    mixed.prefs.profile_prefs = prefs_with(json!([
+        record("kid", STAMP, json!({ "trailer_autoplay": false })),
+        record("music", STAMP, json!({ "detail_autoplay": "theme_music", "trailer_autoplay": false })),
+    ])).profile_prefs;
+    let music = Seat::Seated { user: "music".into(), stamp: STAMP.into() };
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&mixed, &kid), DetailAutoplay::Off);
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&mixed, &music), DetailAutoplay::ThemeMusic);
+    assert_eq!(stored_effective::<DetailAutoplayPref>(&mixed, &sibling), DetailAutoplay::Trailers);
+    assert!(put_own::<DetailAutoplayPref>(&mut mixed.prefs.profile_prefs, "kid", STAMP, DetailAutoplay::ThemeMusic));
+    assert_eq!(own_prefs(&mixed.prefs.profile_prefs, "kid", STAMP).and_then(|p| p.trailer_autoplay), Some(false));
+}
+
+// ---- the plex.tv grants a profile was last given ----------------------------------------------
+
+/// What plex.tv granted is kept per profile under the account stamp, so the first frame of Settings > Playback after a
+/// restart lists the skip rows without waiting for a read.
+#[test]
+fn marker_grants_are_kept_per_profile_and_per_account() {
+    use crate::plex::account::MarkerAccess;
+    let both = MarkerAccess { intro: true, credits: true };
+    let intro = MarkerAccess { intro: true, credits: false };
+    let mut records = Vec::new();
+    assert!(!put_own_grants(&mut records, "kid", "", both), "an empty stamp can be read back by nothing");
+    assert!(put_own_grants(&mut records, "kid", "acct", both));
+    assert!(!put_own_grants(&mut records, "kid", "acct", both), "the same answer is not a change");
+    assert!(put_own_grants(&mut records, "", "acct", intro), "the owner's record is its own");
+    assert_eq!(own_prefs(&records, "kid", "acct").and_then(|p| p.marker_grants), Some(both));
+    assert_eq!(own_prefs(&records, "", "acct").and_then(|p| p.marker_grants), Some(intro));
+    assert_eq!(own_prefs(&records, "kid", "other").and_then(|p| p.marker_grants), None, "another account reads nothing");
+    assert!(put_own_grants(&mut records, "kid", "acct", MarkerAccess::default()), "a definitive 'no' is a value, and replaces a 'yes'");
+    assert_eq!(own_prefs(&records, "kid", "acct").and_then(|p| p.marker_grants), Some(MarkerAccess::default()));
+    assert!(put_own_grants(&mut records, "kid", "next", both));
+    assert!(records.iter().all(|r| r.account == "next"), "a sign-in under another account prunes the previous one's records");
+}
+
+#[test]
+fn a_garbage_marker_grants_value_reads_as_never_answered() {
+    let record: ProfilePrefs = serde_json::from_str(r#"{"marker_grants":"yes","subtitle_size":"large"}"#).unwrap();
+    assert_eq!(record.marker_grants, None);
+    assert_eq!(record.subtitle_size, Some(SubtitleSize::Large));
+}
+
+#[test]
+fn the_watch_party_notice_is_kept_per_profile_and_only_a_newer_version_rewrites_it() {
+    let mut records = Vec::new();
+    assert!(!put_own_watch_party_notice(&mut records, "kid", "", 1), "an empty stamp can be read back by nothing");
+    assert!(put_own_watch_party_notice(&mut records, "kid", "acct", 1));
+    assert!(!put_own_watch_party_notice(&mut records, "kid", "acct", 1), "the same version is not a change");
+    assert_eq!(own_prefs(&records, "kid", "acct").and_then(|p| p.watch_party_notice), Some(1));
+    assert_eq!(own_prefs(&records, "", "acct").and_then(|p| p.watch_party_notice), None, "the owner has not read it");
+    assert!(put_own_watch_party_notice(&mut records, "kid", "acct", 2));
+    assert!(!put_own_watch_party_notice(&mut records, "kid", "acct", 1), "an older notice never lowers the answer");
+    assert_eq!(own_prefs(&records, "kid", "acct").and_then(|p| p.watch_party_notice), Some(2));
+    assert!(put_own_watch_party_notice(&mut records, "kid", "next", 2));
+    assert!(records.iter().all(|r| r.account == "next"), "a sign-in under another account prunes the earlier records");
+}
+
+#[test]
+fn a_record_without_the_notice_or_with_garbage_reads_as_never_answered() {
+    let older: ProfilePrefs = serde_json::from_str(r#"{"subtitle_size":"large"}"#).unwrap();
+    assert_eq!(older.watch_party_notice, None);
+    let garbage: ProfilePrefs = serde_json::from_str(r#"{"watch_party_notice":"yes","subtitle_size":"large"}"#).unwrap();
+    assert_eq!(garbage.watch_party_notice, None);
+    assert_eq!(garbage.subtitle_size, Some(SubtitleSize::Large));
+    let kept: ProfilePrefs = serde_json::from_str(r#"{"watch_party_notice":1}"#).unwrap();
+    assert_eq!(kept.watch_party_notice, Some(1));
+    assert!(!kept.is_empty());
+    assert_eq!(serde_json::to_string(&ProfilePrefs::default()).unwrap(), "{}", "an unanswered notice writes nothing");
+}
+
+// ---- the per-profile cached server catalog (Frame-0 structure & Live TV presence seed) --------
+
+#[test]
+fn server_catalog_is_kept_per_profile_and_per_account_and_cleared_on_sign_out() {
+    let _g = plx_base::testlock::serial();
+    let _session = TempSession::new("server-catalog");
+    let stamp = _session.seated("", "account-token");
+
+    let cat_owner = vec![CachedServerCatalog {
+        machine_id: "m1".into(),
+        sections: vec![
+            CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() },
+            CachedSection { key: 2, title: "TV Shows".into(), kind: "show".into() },
+        ],
+        live_tv_channels: Some(12),
+    }];
+    let cat_kid = vec![CachedServerCatalog {
+        machine_id: "m1".into(),
+        sections: vec![CachedSection { key: 3, title: "Kids".into(), kind: "movie".into() }],
+        live_tv_channels: Some(0),
+    }];
+
+    // Pure helpers: empty stamp refused, identical write is a no-op, distinct profiles stay apart, account change prunes.
+    let mut records = Vec::new();
+    assert!(!put_own_server_catalog(&mut records, "", "", cat_owner.clone()));
+    assert!(put_own_server_catalog(&mut records, "", "acct", cat_owner.clone()));
+    assert!(!put_own_server_catalog(&mut records, "", "acct", cat_owner.clone()), "identical catalog is no-op");
+    assert!(put_own_server_catalog(&mut records, "kid", "acct", cat_kid.clone()));
+    assert_eq!(own_prefs(&records, "", "acct").map(|p| p.server_catalog.as_slice()), Some(cat_owner.as_slice()));
+    assert_eq!(own_prefs(&records, "kid", "acct").map(|p| p.server_catalog.as_slice()), Some(cat_kid.as_slice()));
+    assert_eq!(own_prefs(&records, "", "other"), None);
+
+    // Updating channel count or removing a server replaces the previous catalog cleanly.
+    let updated = vec![CachedServerCatalog {
+        machine_id: "m1".into(),
+        sections: vec![CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() }],
+        live_tv_channels: Some(0),
+    }];
+    assert!(put_own_server_catalog(&mut records, "", "acct", updated.clone()));
+    assert_eq!(own_prefs(&records, "", "acct").map(|p| p.server_catalog.as_slice()), Some(updated.as_slice()));
+    assert!(put_own_server_catalog(&mut records, "", "next", cat_owner.clone()));
+    assert!(records.iter().all(|r| r.account == "next"), "new account stamp prunes previous account records");
+
+    // Durable persistence through ProfileWrite + stored_server_catalog + sign-out clear.
+    let w_owner = ProfileWrite::capture().expect("owner seated");
+    assert!(persist_profile_server_catalog(&w_owner, cat_owner.clone()));
+    _session.seated("kid", "account-token");
+    let w_kid = ProfileWrite::capture().expect("kid seated");
+    assert!(persist_profile_server_catalog(&w_kid, cat_kid.clone()));
+
+    let session = crate::plex::session::load();
+    let owner_seat = Seat::Seated { user: String::new(), stamp: stamp.clone() };
+    let kid_seat = Seat::Seated { user: "kid".into(), stamp: stamp.clone() };
+    let other_seat = Seat::Seated { user: String::new(), stamp: OTHER_STAMP.into() };
+    assert_eq!(stored_server_catalog(&session, &owner_seat), cat_owner.as_slice());
+    assert_eq!(stored_server_catalog(&session, &kid_seat), cat_kid.as_slice());
+    assert_eq!(stored_server_catalog(&session, &other_seat), &[]);
+    assert_eq!(stored_server_catalog(&session, &Seat::Unseated), &[]);
+
+    let _ = crate::plex::session::clear();
+    let cleared = crate::plex::session::load();
+    assert!(cleared.prefs.profile_prefs.is_empty(), "sign-out wipes profile_prefs including server_catalog");
+    assert_eq!(stored_server_catalog(&cleared, &owner_seat), &[]);
+}
+
+#[test]
+fn corrupt_server_catalog_falls_back_to_empty_without_losing_other_prefs() {
+    let record: ProfilePrefs = serde_json::from_str(r#"{"server_catalog":"garbage","subtitle_size":"large"}"#).unwrap();
+    assert!(record.server_catalog.is_empty());
+    assert_eq!(record.subtitle_size, Some(SubtitleSize::Large));
+
+    let partial: ProfilePrefs = serde_json::from_str(
+        r#"{"server_catalog":[
+            {"machine_id":"m1","sections":[
+                {"key":1,"title":"Movies","kind":"movie"},
+                {"key":2,"title":"","kind":"movie"},
+                {"key":3,"title":"Bad","kind":"photo"},
+                {"key":1,"title":"Dup","kind":"movie"}
+            ],"live_tv_channels":12},
+            {"machine_id":"","sections":[{"key":4,"title":"Orphan","kind":"show"}]},
+            {"machine_id":"m1","sections":[{"key":5,"title":"DupServer","kind":"show"}]},
+            "bad_item"
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        partial.server_catalog,
+        vec![CachedServerCatalog {
+            machine_id: "m1".into(),
+            sections: vec![CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() }],
+            live_tv_channels: Some(12),
+        }]
+    );
+}
+
+#[test]
+fn server_catalog_enforces_bounds_truncates_utf8_and_sheds_first_under_db8_cap() {
+    use crate::plex::account::MarkerAccess;
+
+    // Exceeds SERVER_CATALOG_MAX_SERVERS, SERVER_CATALOG_MAX_SECTIONS, string bounds, and SERVER_CATALOG_MAX_BYTES.
+    let long_title = format!("🎬 {}", "Ж".repeat(70));
+    let long_machine = format!("srv-{}", "ä".repeat(90));
+    let huge: Vec<CachedServerCatalog> = (0..(SERVER_CATALOG_MAX_SERVERS + 4))
+        .map(|srv| CachedServerCatalog {
+            machine_id: if srv == 0 { long_machine.clone() } else { format!("m-{srv:02}-{}", "x".repeat(40)) },
+            sections: (1..=(SERVER_CATALOG_MAX_SECTIONS + 6) as i64)
+                .map(|key| CachedSection {
+                    key,
+                    title: if srv == 0 && key == 1 {
+                        long_title.clone()
+                    } else {
+                        format!("Library {srv}-{key} {}", "Z".repeat(40))
+                    },
+                    kind: "movie".into(),
+                })
+                .collect(),
+            live_tv_channels: Some(25),
+        })
+        .collect();
+
+    let mut records = Vec::new();
+    assert!(put_own_server_catalog(&mut records, "kid", STAMP, huge));
+    let stored = own_prefs(&records, "kid", STAMP).expect("stored record");
+    assert!(stored.server_catalog.len() <= SERVER_CATALOG_MAX_SERVERS);
+    assert!(stored.server_catalog.iter().all(|s| s.sections.len() <= SERVER_CATALOG_MAX_SECTIONS));
+    assert!(stored.server_catalog[0].machine_id.len() <= SERVER_CATALOG_MACHINE_MAX_BYTES);
+    assert!(stored.server_catalog[0].sections[0].title.len() <= SERVER_CATALOG_TITLE_MAX_BYTES);
+    let logical_bytes = super::logical(&stored.server_catalog);
+    assert!(
+        logical_bytes <= SERVER_CATALOG_MAX_BYTES,
+        "normalized server_catalog must stay within byte budget ({logical_bytes} <= {SERVER_CATALOG_MAX_BYTES})"
+    );
+
+    // Build preferences containing both `profile_prefs` (user picks + grants + server_catalog)
+    // and `track_memory`, then verify `shed_memory` sheds `server_catalog` first without touching
+    // `track_memory`, user settings, or `marker_grants`, and prunes records left empty.
+    let small_cat = |name: &str| CachedServerCatalog {
+        machine_id: name.into(),
+        sections: vec![CachedSection { key: 1, title: "Movies".into(), kind: "movie".into() }],
+        live_tv_channels: Some(12),
+    };
+    let mut shed_records = Vec::new();
+    assert!(put_own::<SubtitleSizePref>(&mut shed_records, "owner", STAMP, SubtitleSize::Large));
+    assert!(put_own_grants(&mut shed_records, "owner", STAMP, MarkerAccess { intro: true, credits: true }));
+    assert!(put_own_server_catalog(&mut shed_records, "owner", STAMP, vec![small_cat("m1")]));
+    assert!(put_own_server_catalog(
+        &mut shed_records,
+        "cache_only",
+        STAMP,
+        vec![small_cat("m1"), small_cat("m2")],
+    ));
+    let mut prefs_val = json!({
+        "profile_prefs": shed_records,
+        "track_memory": [{
+            "user": "owner",
+            "account": STAMP,
+            "items": [{ "rating_key": "1", "updated_at_s": 1, "audio": { "lang": "eng" } }]
+        }]
+    });
+    let shed = super::shed_memory(&mut prefs_val, |freed| freed < 280);
+    assert!(
+        shed.iter().any(|(name, count)| *name == "server_catalog" && *count == 3),
+        "all three server_catalog entries must shed first before touching track_memory: {shed:?}"
+    );
+    assert!(
+        !shed.iter().any(|(name, _)| *name == "track_memory"),
+        "track_memory must remain untouched while server_catalog satisfies eviction: {shed:?}"
+    );
+    let remaining: Vec<ProfilePrefsRecord> =
+        serde_json::from_value(prefs_val["profile_prefs"].clone()).unwrap();
+    let owner = own_prefs(&remaining, "owner", STAMP).expect("owner record kept");
+    assert_eq!(owner.subtitle_size, Some(SubtitleSize::Large));
+    assert_eq!(owner.marker_grants, Some(MarkerAccess { intro: true, credits: true }));
+    assert!(
+        own_prefs(&remaining, "cache_only", STAMP).is_none(),
+        "record with only evicted server_catalog entries must be pruned"
+    );
+
+    let mut unreadable = json!({ "profile_prefs": "corrupt" });
+    assert!(super::shed_memory(&mut unreadable, |freed| freed < 100).is_empty());
+    assert_eq!(unreadable["profile_prefs"], json!("corrupt"));
+}
+
+#[test]
+fn remote_control_profile_pref_preserves_off_and_isolates_per_profile() {
+    let mut records = Vec::new();
+    assert!(put_own::<RemoteControlPref>(&mut records, "kid", STAMP, RemoteControl::Off));
+    let own = own_prefs(&records, "kid", STAMP).expect("kid record exists");
+    assert_eq!(own.remote_control, Some(RemoteControl::Off));
+    assert!(!own.is_empty(), "Some(RemoteControl::Off) must not be treated as empty");
+
+    let mut tv = Session::default();
+    tv.prefs.profile_prefs = records;
+    let kid = Seat::Seated { user: "kid".into(), stamp: STAMP.into() };
+    let sibling = Seat::Seated { user: "sibling".into(), stamp: STAMP.into() };
+    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &kid), RemoteControl::Off);
+    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &sibling), RemoteControl::On);
+    assert_eq!(stored_effective::<RemoteControlPref>(&tv, &Seat::Unseated), RemoteControl::On);
+
+    let serialized = serde_json::to_value(&tv.prefs).unwrap();
+    let round_tripped: Preferences = serde_json::from_value(serialized).unwrap();
+    assert_eq!(
+        own_prefs(&round_tripped.profile_prefs, "kid", STAMP).and_then(|p| p.remote_control),
+        Some(RemoteControl::Off)
+    );
 }

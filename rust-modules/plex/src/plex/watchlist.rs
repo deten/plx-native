@@ -83,6 +83,10 @@ pub struct CatalogItem {
     pub genres: Vec<String>,
     pub content_rating: Option<String>,
     pub duration_ms: Option<i64>,
+    /// The `coverArt` entry of `Image[]`: Plex's own 16:9 cover of the title (its name baked into the
+    /// picture), an ABSOLUTE https URL the PMS photo transcoder renders. `None` when the answer has
+    /// no usable one; the catalog page does not read it.
+    pub cover_art: Option<String>,
 }
 
 /// Why a watchlist call did not produce its answer. HTTP statuses map to the named variants.
@@ -99,8 +103,9 @@ pub enum WatchlistError {
     NotFound,
     /// No answer: offline, TLS, timeout.
     Transport,
-    /// A `devtriggers` build refused the request: a WRITE while neither the discover stand-in nor
-    /// the owner's live switch is armed, or a READ on a dev-token boot with no stand-in armed.
+    /// The request was refused before hitting the wire: either a `devtriggers` build blocked a
+    /// WRITE (neither discover stand-in nor live switch armed) or a READ on a dev-token boot (no
+    /// stand-in armed), or `AccountClient::headers_for` rejected an unapproved request origin.
     Refused,
     /// A 2xx whose body this module could not read.
     Unreadable,
@@ -242,14 +247,13 @@ fn call_if_none_match(req: WatchTransport, method: &'static str, url: String, if
     }
 }
 
-/// The headers the live transport hands to `net` for `req`: the account's identity headers and
-/// token, plus the page-0 validator when the request carries one.
-fn request_headers(client: &AccountClient, req: &WatchRequest) -> Vec<String> {
-    let mut headers = client.headers();
+/// Account identity and destination-scoped token, plus the page-0 validator when present.
+fn request_headers(client: &AccountClient, req: &WatchRequest) -> Option<Vec<String>> {
+    let mut headers = client.headers_for(&req.url)?;
     if let Some(tag) = &req.if_none_match {
         headers.push(format!("If-None-Match: {tag}"));
     }
-    headers
+    Some(headers)
 }
 
 fn parse(response: &WatchResponse) -> Result<Value, WatchlistError> {
@@ -279,6 +283,17 @@ fn float(v: &Value, key: &str) -> Option<f32> {
         Value::String(s) => s.trim().parse().ok(),
         _ => None,
     }
+}
+
+/// The first usable `coverArt` of an entry's `Image[]`: an entry whose `type` is exactly `coverArt`
+/// and whose `url` is an absolute `http(s)` URL (Discover spells these absolute; a server-relative
+/// path would name no host the transcoder could fetch it from). Anything else (no `Image`, not an
+/// array, an unusable entry) is `None`: the cover is an extra, so drift costs it and nothing more.
+fn cover_art_of(entry: &Value) -> Option<String> {
+    entry.get("Image")?.as_array()?.iter()
+        .filter(|image| image.get("type").and_then(Value::as_str) == Some("coverArt"))
+        .filter_map(|image| text(image, "url"))
+        .find(|url| url.starts_with("https://") || url.starts_with("http://"))
 }
 
 /// One `Metadata` entry as a [`WatchItem`]. Shape drift costs the field; an entry whose id cannot
@@ -348,7 +363,9 @@ impl AccountClient {
                 LAST_WRITE_REFUSED.store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(e);
             }
-            let headers = request_headers(self, req);
+            let Some(headers) = request_headers(self, req) else {
+                return Err(WatchlistError::Refused);
+            };
             let write = req.method == "PUT";
             let body = write.then_some(b"".as_slice());
             let response = plx_net::net::request_evidence(&req.url, &headers, req.method, body,
@@ -433,7 +450,13 @@ impl AccountClient {
         let item = item_from(entry, Some(hex)).ok_or(WatchlistError::Unreadable)?;
         let genres = entry.get("Genre").and_then(Value::as_array)
             .map(|g| g.iter().filter_map(|t| text(t, "tag")).collect()).unwrap_or_default();
-        Ok(CatalogItem { item, genres, content_rating: text(entry, "contentRating"), duration_ms: int(entry, "duration") })
+        Ok(CatalogItem {
+            item,
+            genres,
+            content_rating: text(entry, "contentRating"),
+            duration_ms: int(entry, "duration"),
+            cover_art: cover_art_of(entry),
+        })
     }
 
     /// `PUT /actions/addToWatchlist?ratingKey=<hex>`.
@@ -552,10 +575,14 @@ mod tests {
     #[test]
     fn the_live_transport_puts_the_validator_in_the_headers_it_hands_to_net() {
         let c = client();
-        let req = WatchRequest { method: "GET", url: "u".into(), if_none_match: Some("W/\"v1\"".into()) };
-        assert!(request_headers(&c, &req).contains(&"If-None-Match: W/\"v1\"".to_string()));
+        let url = format!("{DISCOVER}/library/sections/watchlist/all");
+        let req = WatchRequest { method: "GET", url, if_none_match: Some("W/\"v1\"".into()) };
+        assert!(request_headers(&c, &req).expect("approved origin").contains(&"If-None-Match: W/\"v1\"".to_string()));
         let req = WatchRequest { if_none_match: None, ..req };
-        assert!(!request_headers(&c, &req).iter().any(|h| h.to_ascii_lowercase().starts_with("if-none-match")));
+        assert!(!request_headers(&c, &req).expect("approved origin").iter().any(|h| h.to_ascii_lowercase().starts_with("if-none-match")));
+        let bad = WatchRequest { method: "GET", url: "https://evil.example/watchlist".into(), if_none_match: None };
+        assert_eq!(request_headers(&c, &bad), None);
+        assert_eq!(c.watchlist_transport()(&bad), Err(WatchlistError::Refused));
     }
 
     #[test]
@@ -728,6 +755,58 @@ mod tests {
         assert_eq!(out, Err(WatchlistError::Unreadable));
     }
 
+    const COVER: &str = "https://metadata-static.plex.tv/a/plex/ab4a4e0e-798b-42dc-bc10-65219fdc54d7.jpg";
+
+    fn catalog_body(extra: &str) -> String {
+        format!(r#"{{"MediaContainer":{{"Metadata":[{{"ratingKey":"{HEX}","guid":"plex://movie/{HEX}","type":"movie",
+            "title":"A","contentRating":"PG","duration":5400000,"Genre":[{{"tag":"Drama"}}]{extra}}}]}}}}"#)
+    }
+
+    /// The cover is the `coverArt` entry of `Image[]` and nothing else: its neighbours (a poster,
+    /// a square, the title-less background) are different pictures.
+    #[test]
+    fn catalog_item_reads_the_cover_art_from_the_image_array() {
+        let image = format!(r#","Image":[
+            {{"type":"background","url":"https://metadata-static.plex.tv/b.jpg","alt":"A"}},
+            {{"type":"clearLogo","url":"https://metadata-static.plex.tv/l.png","alt":"A"}},
+            {{"type":"coverPoster","url":"https://metadata-static.plex.tv/p.jpg","alt":"A"}},
+            {{"type":"coverArt","url":"{COVER}","alt":"A"}},
+            {{"type":"coverSquare","url":"https://metadata-static.plex.tv/s.jpg","alt":"A"}}]"#);
+        let (out, _) = run(vec![ok(&catalog_body(&image))], |c, t| c.catalog_item(HEX, t));
+        assert_eq!(out.unwrap().cover_art.as_deref(), Some(COVER));
+    }
+
+    /// A drifted `Image` is "no cover", never a failure: the catalog page's own rules (it needs
+    /// the title and the id) are the only ones that fail a read.
+    #[test]
+    fn a_missing_or_drifted_image_array_is_no_cover_and_not_a_failure() {
+        let plain = run(vec![ok(&catalog_body(""))], |c, t| c.catalog_item(HEX, t)).0.unwrap();
+        assert_eq!(plain.cover_art, None, "no Image key");
+        let reference = CatalogItem { cover_art: None, ..plain.clone() };
+        for extra in [
+            r#","Image":[]"#,
+            r#","Image":null"#,
+            r#","Image":"coverArt""#,
+            r#","Image":{"type":"coverArt","url":"https://metadata-static.plex.tv/x.jpg"}"#,
+            r#","Image":[{"type":"coverPoster","url":"https://metadata-static.plex.tv/p.jpg"}]"#,
+            r#","Image":[{"type":"coverArt"}]"#,
+            r#","Image":[{"type":"coverArt","url":""}]"#,
+            r#","Image":[{"type":"coverArt","url":7}]"#,
+            r#","Image":[{"type":"coverArt","url":"/library/metadata/1/art/9"}]"#,
+            r#","Image":[{"type":"coverArt","url":"javascript:alert(1)"}]"#,
+            r#","Image":[7,null,"x"]"#,
+        ] {
+            let got = run(vec![ok(&catalog_body(extra))], |c, t| c.catalog_item(HEX, t)).0
+                .unwrap_or_else(|e| panic!("{extra}: {e:?}"));
+            assert_eq!(got.cover_art, None, "{extra}");
+            assert_eq!(got, reference, "{extra}: every other field is unchanged");
+        }
+        // An unusable first entry does not hide a good one after it.
+        let image = format!(r#","Image":[{{"type":"coverArt","url":""}},{{"type":"coverArt","url":"{COVER}"}}]"#);
+        let got = run(vec![ok(&catalog_body(&image))], |c, t| c.catalog_item(HEX, t)).0.unwrap();
+        assert_eq!(got.cover_art.as_deref(), Some(COVER));
+    }
+
     #[test]
     fn add_and_remove_are_puts_to_their_action_urls() {
         let (out, seen) = run(vec![ok(r#"{"MediaContainer":{"size":0}}"#)], |c, t| c.watchlist_add(HEX, t));
@@ -787,7 +866,7 @@ mod tests {
             return;
         }
         plx_base::devtrig::with_private_triggers(|| {
-            std::fs::write(plx_base::devtrig::path("discover"), "http://127.0.0.1:41999/").unwrap();
+            plx_base::devtrig::write_test_file("discover", "http://127.0.0.1:41999/");
             assert_eq!(discover(), "http://127.0.0.1:41999");
             assert!(stand_in_armed());
             let (_, seen) = run(vec![ok(&list_body(&[], 0))], |c, t| c.watchlist_page(0, 100, None, t));
@@ -795,7 +874,7 @@ mod tests {
         });
         // A redirected plex.tv carries its Discover along (the mock serves both on one listener).
         plx_base::devtrig::with_private_triggers(|| {
-            std::fs::write(plx_base::devtrig::path("plextv"), "http://127.0.0.1:41998").unwrap();
+            plx_base::devtrig::write_test_file("plextv", "http://127.0.0.1:41998");
             assert_eq!(discover(), "http://127.0.0.1:41998");
             assert!(stand_in_armed());
         });
@@ -813,7 +892,7 @@ mod tests {
         const BASE: &str = "http://127.0.0.1:41999";
         let page = || ok(&list_body(&[], 0));
         plx_base::devtrig::with_private_triggers(|| {
-            std::fs::write(plx_base::devtrig::path("discover"), BASE).unwrap();
+            plx_base::devtrig::write_test_file("discover", BASE);
             let sites: Vec<(&str, Vec<WatchRequest>)> = vec![
                 ("watchlist_page", run(vec![page()], |c, t| { let _ = c.watchlist_page(0, 100, None, t); }).1),
                 ("watchlist_released", run(vec![page(), page(), page()], |c, t| { let _ = c.watchlist_released(t); }).1),
@@ -829,6 +908,27 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[cfg(feature = "devtriggers")]
+    #[test]
+    fn account_override_uses_only_a_synthetic_token() {
+        let client = client();
+        for base in ["http://127.0.0.1:41999", "http://localhost:41999", DISCOVER] {
+            let req = WatchRequest { method: "GET", url: format!("{base}/library/sections/watchlist/all"),
+                if_none_match: Some("validator".to_string()) };
+            let headers = request_headers(&client, &req).expect("approved or loopback base");
+            let expected = if base == DISCOVER { "TOKEN-SECRET-123" } else { "mock-account-token" };
+            assert!(headers.contains(&format!("X-Plex-Token: {expected}")));
+            assert_eq!(headers.iter().filter(|h| h.starts_with("X-Plex-Token:")).count(), 1);
+            assert!(headers.iter().any(|h| h == "If-None-Match: validator"));
+        }
+        let disallowed = WatchRequest {
+            method: "GET",
+            url: "https://evil.example/library/sections/watchlist/all".into(),
+            if_none_match: None,
+        };
+        assert_eq!(request_headers(&client, &disallowed), None);
     }
 
     #[test]
@@ -851,7 +951,7 @@ mod tests {
             if_none_match: None };
         assert!(!format!("{req:?}").contains("TOKEN-SECRET-123"));
         // The token lives in the client's headers, which the log lines never format.
-        assert!(client.headers().iter().any(|h| h.contains("TOKEN-SECRET-123")));
+        assert!(client.headers_for(&req.url).expect("approved origin").iter().any(|h| h.contains("TOKEN-SECRET-123")));
         for line in [failure_line(req.method, &req.url, Ok(401)), failure_line(req.method, &req.url, Err(()))] {
             assert!(!line.contains("TOKEN-SECRET-123"), "{line}");
             assert!(!line.contains(HEX), "{line}");
