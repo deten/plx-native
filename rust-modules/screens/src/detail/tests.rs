@@ -5975,7 +5975,7 @@ fn pdf_proposal_on_deck_watched_action_targets_one_episode() {
 }
 
 /// The hero row's elements as `(id, subject)`, in the row's order.
-fn hero_subjects(screen: &DetailScreen) -> Vec<(String, Option<String>)> {
+pub(super) fn hero_subjects(screen: &DetailScreen) -> Vec<(String, Option<String>)> {
     let measure = plx_ui::fixture::FixtureMeasure;
     let context = cx(&measure, None);
     let mut keys = Vec::new();
@@ -5988,7 +5988,7 @@ fn hero_subjects(screen: &DetailScreen) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-fn named<'a>(row: &'a [(String, Option<String>)], id: &str) -> Option<&'a str> {
+pub(super) fn named<'a>(row: &'a [(String, Option<String>)], id: &str) -> Option<&'a str> {
     row.iter().find(|(path, _)| path == id).and_then(|(_, subject)| subject.as_deref())
 }
 

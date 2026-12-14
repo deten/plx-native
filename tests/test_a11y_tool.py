@@ -612,6 +612,7 @@ class SubjectBearing(unittest.TestCase):
         "screens/src/catalog.rs": ("catalog.primary",),
         "screens/src/detail/extras.rs": ("*.card.*",),   # an extra is a card: its subject is the clip's key
         "screens/src/detail/hero.rs": ("detail.hero.watchlist",),
+        "screens/src/detail/shield/show.rs": ("detail.hero.mark_watched", "detail.hero.mark_unwatched"),   # the season view's disc
         "screens/src/detail/mod.rs": ("detail.hero.play", "detail.hero.restart", "detail.hero.trailer",
                                       "detail.hero.mark_watched", "detail.hero.mark_unwatched", "detail.episodes.*",
                                       "versions.row.*"),   # receives AppMsg::PlayVersion; the panel names the title

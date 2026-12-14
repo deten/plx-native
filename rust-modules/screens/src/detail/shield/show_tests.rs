@@ -162,6 +162,36 @@ fn the_season_views_row_acts_on_the_described_episode() {
     clear();
 }
 
+/// **On the season view the row's acting controls name the episode they act on**: Play, Play from Start and
+/// the watched disc carry the described episode's key as their subject (the season's next one, then the one
+/// focus rested on), not the show page's own next episode, and the press marks that same episode.
+#[test]
+fn the_season_views_acting_controls_name_the_described_episode() {
+    use crate::detail::tests::{hero_subjects, named};
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let mut page = dressed(&guard);
+    page.select_tab(1, test_store().view());
+    for id in ["hero.play", "hero.restart", "hero.mark_watched", "hero.mark_unwatched"] {
+        if let Some(rk) = named(&hero_subjects(&page), id) {
+            assert_eq!(rk, "e2", "{id} names the season's next episode");
+        }
+    }
+    let third = key(&page, Located::Episode(2, episodes::Row::Still));
+    page.tick_show(&cx(&measure, Some(third)), 0.016);
+    let row = hero_subjects(&page);
+    assert_eq!(named(&row, "hero.play"), Some("e3"));
+    let disc = ["hero.mark_watched", "hero.mark_unwatched"].into_iter().find_map(|id| named(&row, id).map(|rk| (id, rk)));
+    assert_eq!(disc.map(|(_, rk)| rk), Some("e3"), "the watched disc follows the described episode");
+    let (_, effects) = step(&mut page, &ScreenEvent::Activate(hero::ELEM_MARK_WATCHED), Some(hero::ELEM_MARK_WATCHED));
+    let target = effects.iter().find_map(|e| match &e.fx {
+        Fx::App(AppFx::Store(StoreId::ViewState, StoreCmd::ViewState(ViewStateCmd::Request { rk, .. }))) => Some(rk.clone()),
+        _ => None,
+    });
+    assert_eq!(target.as_deref(), Some("e3"), "the press marks the episode its subject names");
+    clear();
+}
+
 /// **Every stop the show page draws is where it places it**, on the Show tab and on the season view,
 /// through the wrapper's own draw: the tabs, the posters, the season's card and the stills.
 #[test]

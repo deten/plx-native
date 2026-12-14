@@ -2141,7 +2141,15 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             Located::Tab(i) => A11y::new(named("tabs").index(i), A11yRole::Tab).with_label(shield::show::tab_label(d?, i)?),
             Located::Hero(ctl) => {
                 let a = A11y::new(named("hero").name(ctl.a11y_name()), A11yRole::Button);
-                match d.and_then(|d| hero_control_subject(ctl, d, self.selected())) {
+                // on the Shield season view Play, Play from Start and the watched disc act on the episode the
+                // view describes (`season_activate_hero`), so that episode is their subject
+                let season_view = d.filter(|d| self.season_view(d) && matches!(ctl, hero::HeroCtl::Play | hero::HeroCtl::Restart
+                    | hero::HeroCtl::MarkWatched | hero::HeroCtl::MarkUnwatched));
+                let subject = match season_view {
+                    Some(d) => self.subject_episode(d).map(|ep| ep.rk.as_str()),
+                    None => d.and_then(|d| hero_control_subject(ctl, d, self.selected())),
+                };
+                match subject {
                     Some(rk) => with_subject(a, rk),
                     None => a,
                 }
