@@ -30,6 +30,7 @@ mod live_tests;
 pub mod zap;
 pub mod input;
 pub mod overlay;
+pub mod post_play;
 #[cfg(test)]
 pub(crate) mod overlay_tests;
 #[cfg(test)]
@@ -231,6 +232,9 @@ pub struct PlayerScreen {
     /// **A manual Skip offer standing alone over the picture** (`layout.skip_alone`, HUD format 1.3): the deadline
     /// and the offer's marker, set when a fresh offer finds the transport down and the package asks for it.
     skip_alone: Option<(u32, plx_data::metadata::Marker)>,
+    /// **The post-play page** (`layout.post_play`, `post_play`): Just Played, Up Next and On Deck in place of the
+    /// transport over the credits and the ended stream. Idle under a package without it.
+    pub post: post_play::PostState,
 }
 
 impl PlayerScreen {
@@ -271,6 +275,7 @@ impl PlayerScreen {
             compiled,
             live: zap::Live::default(),
             skip_alone: None,
+            post: Default::default(),
         }
     }
 
@@ -354,6 +359,7 @@ impl PlayerScreen {
             self.hud.sections = Sections::NONE;
             self.row.cut_sections();
             self.up_next.reset();
+            self.post = Default::default();
         }
         self.publish();
     }
@@ -628,6 +634,9 @@ impl PlayerScreen {
         mix(pos.and_then(plx_media::player::active_bitmap_key).unwrap_or(0) as u64);
         mix(u64::from(hud_up));
         mix(u64::from(self.skip_alone_shown(hud_up, now).is_some()));
+        if self.compiled.post_play() {
+            mix(self.post_fingerprint(now));
+        }
         mix(u64::from(
             self.row
                 .since_play_ms(now)
@@ -882,6 +891,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 self.hud = HudState::IDLE;
                 self.scrub = Scrub::IDLE;
                 self.up_next.reset();
+                self.post = Default::default();
                 self.row.drop_strip();
                 self.hud.extend(*now, *hud_ms);
                 Self::repair_focus(fx, self.rest_group());
@@ -946,6 +956,11 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             }
             ScreenEvent::App(AppMsg::PlayerCancelNext { decline }) => {
                 if *decline { self.decline_pair(); } else { self.up_next.cancel(); }
+                Handled::Yes
+            }
+            ScreenEvent::App(AppMsg::PlayerHoldPostPlay) => {
+                self.hold_post_play();
+                fx.invalidate(plx_machine::present::Provenance::Input);
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::PlayerHudCommand { command, now }) => {
@@ -1128,10 +1143,20 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // …and the Up Next countdown, which arms on APPEARANCE and is dropped with the
                 // segment. Stepped for the whole route, not per-overlay: the countdown must keep
                 // running whichever panel is up (`up_next::tick`).
-                self.up_next.tick(self.slot, tick.ms);
+                // The post-play page (`layout.post_play`) stands first, so the countdown below reads this frame's page:
+                // held over the ended stream it keeps the countdown's offer, and while it is up its focus, not the
+                // row's, decides whether the countdown runs.
+                self.post_tick(cx);
+                if self.post.held {
+                    self.up_next.tick_offered(true, tick.ms);
+                } else {
+                    self.up_next.tick(self.slot, tick.ms);
+                }
                 if self.pair_declined() { self.up_next.cancel(); }
                 if self.up_next.armed() {
-                    if plx_appkit::up_next::countdown_may_run(!self.model.covered && !self.hud.sections.any(),
+                    if self.post.shown {
+                        if !self.post_countdown_may_run() { self.post_decline(); }
+                    } else if plx_appkit::up_next::countdown_may_run(!self.model.covered && !self.hud.sections.any(),
                         self.hud.nav.focus == GROUP_ROW,
                         self.hud.nav.btn == plx_appkit::up_next::BTN_NEXT) {
                         self.hud.dismissed = false;
@@ -1203,6 +1228,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         )
                     }
                     InputKind::Click { hit, x, y } => {
+                        // the post-play page has no pointer stops: a click over it is not the picture's play/pause
+                        if self.post.shown {
+                            return Handled::Yes;
+                        }
                         self.back_motion.position = Some((*x, *y));
                         // The front hit map may still be from before a Back in this batch.
                         let hit = if self.back_motion.anchor.is_some() && self.hud.dismissed { None } else { *hit };
@@ -1719,6 +1748,10 @@ impl PlayerScreen {
         }
         if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
             return Handled::Yes;
+        }
+        // **The post-play page owns its directions, OK and BACK** (`post_play`) while it stands.
+        if let Some(handled) = self.post_key(key, edge, now, fx) {
+            return handled;
         }
         // **The Skip offer standing alone** (`layout.skip_alone`): over the bare picture OK takes it and BACK puts it
         // away; any other key raises the transport as ever, whose row holds the same offer.
@@ -2644,6 +2677,12 @@ impl PlayerScreen {
     /// its segment's outer edge), else the first control of the state that does, else the replaced row's
     /// region (the failure read-out's quality entry has no disc). `None` where the package has no state for
     /// the frame, and for a panel that is not a menu: the mount then uses the menu's own default.
+    /// **Do this page's menus stand as the right-side panel?** (`layout.menus: "side"`, the Shield HUD's.) The app seeds
+    /// it with the anchor at every press that opens one (`AppMounter::player_side_menus`).
+    pub fn side_menus(&self) -> bool {
+        self.compiled.side_menus()
+    }
+
     pub fn menu_anchor(&self, kind: overlay::OverlayKind, chapters: bool) -> Option<Rect> {
         let command = match kind {
             overlay::OverlayKind::Tracks { .. } => "open_tracks",
@@ -3226,6 +3265,9 @@ impl LogicalState for PlayerScreen {
         c.u32(match self.live.zap { zap::Zap::Idle => 0, zap::Zap::Pending { .. } => 1, zap::Zap::Tuning { .. } => 2 })
             .u32(match self.live.art { zap::Art::Waiting => 0, zap::Art::Covering => 1, zap::Art::Fading { .. } => 2, zap::Art::Settled => 3 });
         c.option(match self.live.banner { zap::Banner::Entering => None, zap::Banner::Shown { until } => Some(until) }.as_ref(), |c, until| { c.u32(*until); });
+        if self.compiled.post_play() {
+            self.write_post(c);
+        }
     }
     fn probe(&self, out: &mut String) {
         out.push_str(WORD);
@@ -3319,9 +3361,13 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
         // delivery, and the screen decides what the element means — including the scrubber, whose
         // meaning needs the click's `x` and so cannot be carried by a bare `ScreenEvent::Activate`
         // at all, and the tabs, which ask their section's toggle at once with no dip to wait for.
-        let hud_drawn = self.hud_drawn(ps, now);
+        // The post-play page stands in place of the transport, opaque over the picture and the captions under it.
+        let post = !live && self.draw_post_play(now, f.measure);
+        let hud_drawn = !post && self.hud_drawn(ps, now);
         if live {
             self.draw_live_banner(ps, H::lineup(f.cx), now, f);
+        } else if post {
+            self.row.reset_title();
         } else if hud_drawn {
             self.draw_hud(ps, now, f, H::metadata(f.cx));
         } else {
@@ -4455,6 +4501,106 @@ pub(crate) mod step_ladder_tests {
         rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot: offer, now: 1_000 }));
         assert!(!page.hud.dismissed, "classic raises the transport for the offer");
         assert!(page.skip_alone.is_none());
+    }
+
+    /// **The end of the stream under the post-play page** (`post_play::eos_hold`): classic, *Off* and no successor end as
+    /// ever; a held page stays; a running countdown advances; a cancelled one, and *After credits*, hold the page.
+    #[test]
+    fn the_end_of_the_stream_under_the_post_play_page() {
+        use plx_media::route::NextEpisodeMode::{AfterCredits, Countdown, Off};
+        use post_play::{eos_hold, EosHold};
+        // (post_play, mode, has_next, shown, held, armed)
+        assert_eq!(eos_hold(false, AfterCredits, true, true, false, false), EosHold::Finish, "classic");
+        assert_eq!(eos_hold(true, Off, true, true, false, false), EosHold::Finish, "Off");
+        assert_eq!(eos_hold(true, Countdown, false, true, false, false), EosHold::Finish, "no successor");
+        assert_eq!(eos_hold(true, Countdown, true, true, true, false), EosHold::Hold);
+        assert_eq!(eos_hold(true, Countdown, true, true, false, true), EosHold::Finish, "a running countdown advances");
+        assert_eq!(eos_hold(true, Countdown, true, true, false, false), EosHold::Open, "a cancelled one holds the page");
+        assert_eq!(eos_hold(true, AfterCredits, true, false, false, false), EosHold::Open);
+        assert_eq!(eos_hold(true, Countdown, true, false, false, false), EosHold::Finish);
+    }
+
+    /// **The post-play page's focus walk**: LEFT and RIGHT between the two leading cards, DOWN to the On Deck card under
+    /// the focused one, along the row, and UP back to the card above.
+    #[test]
+    fn the_post_play_focus_walks_the_cards_and_the_deck() {
+        use plx_ui::consts::Key;
+        use plx_ui::shield_postplay::PostFocus::{Deck, JustPlayed, UpNext};
+        use post_play::post_move;
+        let (left, right) = (Key::Left { alt: false }, Key::Right { alt: false });
+        assert_eq!(post_move(UpNext, left, 3), JustPlayed);
+        assert_eq!(post_move(JustPlayed, left, 3), JustPlayed);
+        assert_eq!(post_move(JustPlayed, right, 3), UpNext);
+        assert_eq!(post_move(UpNext, right, 3), UpNext);
+        assert_eq!(post_move(JustPlayed, Key::Down, 3), Deck(0));
+        assert_eq!(post_move(UpNext, Key::Down, 3), Deck(1));
+        assert_eq!(post_move(UpNext, Key::Down, 1), Deck(0));
+        assert_eq!(post_move(UpNext, Key::Down, 0), UpNext, "no row, nowhere down");
+        assert_eq!(post_move(Deck(1), right, 3), Deck(2));
+        assert_eq!(post_move(Deck(2), right, 3), Deck(2));
+        assert_eq!(post_move(Deck(1), left, 3), Deck(0));
+        assert_eq!(post_move(Deck(0), Key::Up, 3), JustPlayed);
+        assert_eq!(post_move(Deck(2), Key::Up, 3), UpNext);
+    }
+
+    /// **The post-play page stands over the credits** in a package that asks for it (`layout.post_play`), on *Up Next*
+    /// with its countdown running; moving to *Just Played* cancels the countdown, OK asks for what the focused card
+    /// names, and BACK dismisses the offer (the credits play on). Classic keeps its Up Next pair in the row.
+    #[test]
+    fn the_post_play_page_stands_over_the_credits_and_answers_its_keys() {
+        use plx_ui::shield_postplay::PostFocus;
+        use crate::registry::PostPlayReq;
+        let _g = plx_base::testlock::serial();
+        let credits = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Credits, start_ms: 1_000, end_ms: 2_000, final_seg: true };
+        let mut ps = plx_media::route::PlaybackSession::default();
+        plx_media::route::seed_queue_for_test(&mut ps, "100", Vec::new(), Some(plx_media::route::UpNext {
+            rk: "101".into(), ep_title: "Next".into(), season: 1, index: 2, summary: "What happens next.".into(), ..Default::default()
+        }));
+        let slot = player_hud::slot_for(Some(credits), true, plx_media::route::NextEpisodeMode::Countdown);
+        let tick = |rig: &mut Rig, page: &mut PlayerScreen, ms: u32| {
+            rig.deliver(page, ScreenEvent::Tick(Tick { ms, dt_us: 16_000 }));
+        };
+        let classic = {
+            let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::classic_for_test());
+            fresh(&mut page);
+            page.slot = slot;
+            let mut rig = Rig::on_session(&page, ENTRY, &ps);
+            tick(&mut rig, &mut page, 1_000);
+            page
+        };
+        assert!(!classic.post.shown && !classic.post_play_up(&ps), "classic keeps the pair in the row");
+        assert_eq!(classic.post, post_play::PostState::default());
+
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        fresh(&mut page);
+        page.slot = slot;
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
+        tick(&mut rig, &mut page, 1_000);
+        assert!(page.post.shown, "the page stands over the credits");
+        assert_eq!(page.post.focus, PostFocus::UpNext);
+        assert!(page.up_next.armed(), "its countdown runs on Up Next");
+        assert_eq!(page.up_next.seconds_left(1_000), Some(10));
+        let model = page.post.model.as_ref().expect("the page's content");
+        assert_eq!((model.up_next.rk.as_str(), model.up_next.title.as_str(), model.next_summary.as_str()), ("101", "Next", "What happens next."));
+        tick(&mut rig, &mut page, 2_000);
+        assert!(page.up_next.armed(), "and keeps running there");
+
+        let (handled, reqs) = rig.key(&mut page, plx_ui::consts::SDLK_LEFT, 0, Edge::Down, 2_100);
+        assert_eq!((handled, reqs.len()), (Handled::Yes, 0), "the page takes the direction");
+        assert_eq!(page.post.focus, PostFocus::JustPlayed);
+        assert!(!page.up_next.armed(), "leaving Up Next cancels the countdown");
+        tick(&mut rig, &mut page, 2_200);
+        assert!(!page.up_next.armed(), "for good");
+        let (_, reqs) = rig.key(&mut page, SDLK_RETURN, 0, Edge::Down, 2_300);
+        assert_eq!(reqs, vec![PlayerReq::PostPlay(PostPlayReq::Replay)]);
+        rig.key(&mut page, plx_ui::consts::SDLK_RIGHT, 0, Edge::Down, 2_400);
+        let (_, reqs) = rig.key(&mut page, SDLK_RETURN, 0, Edge::Down, 2_500);
+        assert_eq!(reqs, vec![PlayerReq::PostPlay(PostPlayReq::PlayNext)]);
+
+        let (handled, reqs) = rig.key(&mut page, 0, WCODE_BACK, Edge::Down, 2_600);
+        assert_eq!(handled, Handled::Yes);
+        assert!(reqs.contains(&PlayerReq::DismissOffer(credits)), "BACK dismisses the offer: {reqs:?}");
+        assert!(!page.post.shown, "and the page goes with it");
     }
 
     /// The page's local swap and the FocusEngine must agree. The engine is what OK presses, so a

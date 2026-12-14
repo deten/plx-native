@@ -16,5 +16,12 @@
   "shield.search.hint": "Pesquise filmes, séries, episódios, pessoas e coleções",
   "shield.search.key_space": "Espaço",
   "shield.search.key_backspace": "Apagar",
-  "shield.search.key_clear": "Limpar"
+  "shield.search.key_clear": "Limpar",
+  "shield.player.playback_options": "Opções de reprodução",
+  "shield.player.boost_detail": "Diálogos mais fáceis de ouvir",
+  "shield.player.loudness_detail": "Equilibra cenas altas e baixas",
+  "shield.postplay.just_played": "Acabou de ver",
+  "shield.postplay.up_next": "A seguir",
+  "shield.postplay.up_next_count": "A seguir · {seconds}",
+  "shield.postplay.on_deck": "Em curso"
 }

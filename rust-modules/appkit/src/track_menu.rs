@@ -522,6 +522,8 @@ pub struct TrackMenuState {
     /// through its fade-out (`ModalStack`'s `Closing`), and a Tracks menu reopened inside that
     /// fade has parked its own queue by the time the old one drops.
     background_owner: Option<u64>,
+    /// **Presented as the right-side panel** (`layout.menus: "side"`, [`Self::present_side`]), titled with its tab.
+    side: bool,
 }
 
 impl std::ops::Deref for TrackMenuState {
@@ -1544,6 +1546,19 @@ impl TrackCore {
         sub_layout::sub_sections(subs, &offered, &names, &self.yours, show_timing)
     }
 
+    /// **The Audio tab's pair as the Settings panel's Playback Options lists it** ([`enhancement_offer`]).
+    fn settings_offer(ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> crate::more_menu::EnhanceOffer {
+        use crate::more_menu::EnhanceOffer;
+        if tracks(meta).is_none() {
+            return EnhanceOffer::Hidden;
+        }
+        match Self::enh_state(ps) {
+            (Some(shown), route, _, effect) => EnhanceOffer::Offered { shown, note: route.and_then(|route| Self::enh_note_text(route, effect)) },
+            (None, _, Some(reason), _) => EnhanceOffer::Disabled { reason: Self::enh_reason_text(reason) },
+            _ => EnhanceOffer::Hidden,
+        }
+    }
+
     /// The [`TrackRow::Boost`]/[`TrackRow::Loudness`] pair's three inputs, read fresh
     /// off the live route in one place — [`Self::rebuild`] and [`Self::update`] both need exactly
     /// this triple, and computing it once here keeps them from independently re-deriving it (and
@@ -1562,6 +1577,13 @@ impl TrackCore {
             EnhancementAvailability::Disabled(reason) => (None, None, Some(reason), subtitle_effect),
         }
     }
+}
+
+/// **The Audio tab's enhancement pair as the route offers it now** (issue #266), in the words its rows carry: what the
+/// Shield Settings panel's Playback Options page lists (`crate::more_menu::new_settings`). An item with no tracks lists no
+/// pair, as the Audio tab does not.
+pub fn enhancement_offer(ps: &plx_media::route::PlaybackSession, meta: metadata::MetadataView<'_>) -> crate::more_menu::EnhanceOffer {
+    TrackCore::settings_offer(ps, meta)
 }
 
 impl TrackMenuState {
@@ -1639,7 +1661,7 @@ impl TrackMenuState {
         };
         // both tabs' pages are choices with sub-lines: a picker (HEADLINE rows)
         let menu = Menu::new(host(anchor), Class::Picker, BAND_BASE);
-        let mut s = TrackMenuState { core, menu, background_owner: None };
+        let mut s = TrackMenuState { core, menu, background_owner: None, side: false };
         s.sync_item(ps, meta);
         s.rebuild(ps, meta, tab);
         s
@@ -2089,6 +2111,22 @@ impl TrackMenuState {
         } else {
             // the root lands on the checked row ([`TrackCore::build_root`])
             self.step_full(ps, meta, Event::ReplaceRoot { slide: None }, RootCtx::default());
+        }
+        self.sync_side();
+    }
+
+    /// **Present the menu as the right-side panel** (`layout.menus: "side"`), titled Subtitles or Audio after the tab
+    /// showing; a tab switch retitles it. The rows, pages and commits are the anchored menu's.
+    pub fn present_side(&mut self) {
+        self.side = true;
+        self.sync_side();
+    }
+
+    /// The side panel's title follows the tab ([`Self::present_side`]); nothing while the menu hangs from its control.
+    fn sync_side(&mut self) {
+        if self.side {
+            let title = if self.core.tab == 0 { plx_os::i18n::msg::widgets_tracks_audio() } else { plx_os::i18n::msg::widgets_tracks_subtitles() };
+            self.menu.present_side(Some(title.to_owned()));
         }
     }
 
@@ -4201,6 +4239,31 @@ mod enhancement_menu_tests {
     /// This test now grades every row at the shared menu cap (`MENU_MAX_W`) and at the width the
     /// hugged popover actually gets. Re-check with this test before changing the Belarusian
     /// string back; do not assume either phrase's width from the source text alone.
+    /// **The track list as the side panel** (`layout.menus: "side"`): it hangs from its control until asked, then
+    /// wears its tab's name as the panel's title, and its words (Boost dialog and Normalize loudness with their
+    /// switches included) fit the side panel in every shipped language.
+    #[test]
+    fn the_track_list_as_the_side_panel_wears_its_tab_and_fits() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _g = plx_base::testlock::serial();
+            let _guard = language_on_this_thread_for_test(language);
+            let (mut menu, ps) = audio_tab(EnhTestFixture {
+                applied: plx_plex::plex::AudioEnhancements { boost_dialog: true, normalize_loudness: true },
+                ..Default::default()
+            });
+            assert!(menu.menu.side_title().is_none(), "anchored until asked");
+            menu.present_side();
+            assert_eq!(menu.menu.side_title(), Some(plx_os::i18n::msg::widgets_tracks_audio()));
+            let title = menu.menu.side_title().unwrap_or_default().to_owned();
+            out.extend(plx_ui::side_panel::fit_failures(&menu.menu.form().table, &title,
+                &plx_base::fontcov::advances::ShippedMeasure, language.tag()));
+            teardown(&ps);
+        }
+        assert!(out.is_empty(), "{}", out.join("\n"));
+    }
+
     #[test]
     fn enh_rows_fit_menu_cap_es_be() {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
@@ -5420,7 +5483,7 @@ mod focus_tests {
         };
         let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect()), Class::Picker, BAND_BASE);
         *menu.form_mut() = form;
-        TrackMenuState { core, menu, background_owner: None }
+        TrackMenuState { core, menu, background_owner: None, side: false }
     }
 
     /// **The rows of the Audio tab are `audio.<i>`** and the menu conforms (every row projects,

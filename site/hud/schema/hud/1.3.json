@@ -2758,6 +2758,18 @@
           "$ref": "#/$defs/live",
           "description": "Where the live-channel banner stands. Absent: classic's placement. Its inside (LIVE badge, number, station, title, time line, progress, next, clock) is app-owned."
         },
+        "menus": {
+          "description": "How the player's menus present: `anchored` hangs each from its control, classic's; `side` stands each as the app's right-side panel, and `open_more` opens the Settings panel (Quality, Subtitles, Audio, Playback Options) in place of the More menu. Absent: anchored.",
+          "enum": [
+            "anchored",
+            "side"
+          ],
+          "type": "string"
+        },
+        "post_play": {
+          "description": "When an episode with a successor reaches its final credits (or ends under After credits), the app's post-play page (Just Played, Up Next with its countdown, On Deck) replaces the transport's Up Next offer. Absent: false, the offer stays in the transport.",
+          "type": "boolean"
+        },
         "scrim": {
           "$ref": "#/$defs/scrim",
           "description": "The darkening behind the HUD. Absent: none."
@@ -2775,6 +2787,14 @@
           "maximum": 60,
           "minimum": 1,
           "type": "integer"
+        },
+        "subtitle_edge": {
+          "description": "The edge of the text subtitles the app draws: `outline` a thin dark outline, classic's; `shadow` a soft dark shadow below the words and no outline. Absent: outline.",
+          "enum": [
+            "outline",
+            "shadow"
+          ],
+          "type": "string"
         },
         "top_scrim": {
           "description": "A darkening at the top of the screen behind a band that stands there (a title, a clock): its height in px, from the app's scrim ink at the top edge to transparent at its foot. Absent: none.",

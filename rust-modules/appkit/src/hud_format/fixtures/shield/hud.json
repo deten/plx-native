@@ -4,6 +4,9 @@
     "scrim": { "cover": "fixed", "height": 300 },
     "top_scrim": 160,
     "skip_alone": 15,
+    "menus": "side",
+    "post_play": true,
+    "subtitle_edge": "shadow",
     "block": [
       { "id": "top", "when": "!sections", "cells": [
         { "align": "start", "valign": "top", "vstack": { "gap": 0, "w": "fill", "cells": [

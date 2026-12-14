@@ -344,6 +344,9 @@ pub enum BackCursorChange {
 /// So the panel decides and the loop performs, exactly as `LibraryReq` does for the Library.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerReq {
+    /// A card of the post-play page was pressed (`player::post_play`): the loop starts what it names through the
+    /// ordinary start paths.
+    PostPlay(PostPlayReq),
     BackCursor {
         owner: MachineId,
         playback: u32,
@@ -1746,6 +1749,17 @@ pub trait LiveTvLike: AppLike<Memory = PageMemory> + Sized {
 /// read the Player machine's decisions through it; a change is asked for as an effect
 /// (`AppFx::Player`, `ContentReq::Play`), because the publication is a copy and there is no `&mut`
 /// on this path by construction.
+/// What a card of the post-play page asks for (`player::post_play`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostPlayReq {
+    /// *Up Next*: the queued successor, as the Next Episode button starts it.
+    PlayNext,
+    /// *Just Played*: the ended episode again from its start.
+    Replay,
+    /// An *On Deck* card: that item, resumed where it was left, as Continue Watching starts it.
+    Play { sid: plx_plex::plex::ServerId, rk: String },
+}
+
 pub trait PlayerLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     fn session<'a>(cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession;
     /// Viewer pause intent sampled by the host at this frame's Tick boundary.
@@ -1757,6 +1771,11 @@ pub trait PlayerLike: AppLike<Memory = PageMemory> + ScreenInputsLike + Sized {
     /// it with the store's view.
     fn lineup<'a>(_cx: &Cx<'a, Self>) -> &'a [plx_data::livetv::Channel] {
         &[]
+    }
+    /// **The hubs the post-play page reads its On Deck row from** (Home's Continue Watching shelf). Provided, `None`
+    /// where a host has none (the page then shows without the row); `AppHost` answers it with the store's view.
+    fn on_deck_hubs<'a>(_cx: &Cx<'a, Self>) -> Option<plx_data::pms::HubsView<'a>> {
+        None
     }
 }
 
@@ -1948,6 +1967,8 @@ pub enum AppMsg {
     LiveChannelPicked { sid: plx_plex::plex::ServerId, dvr: String, channel: String },
     PlayerFollowRow { slot: plx_appkit::player_hud::ControlSlot, now: u32 },
     PlayerCancelNext { decline: bool },
+    /// **Hold the post-play page over the ended stream** (`player::post_play::EosHold::Open`), sent by the loop at the end.
+    PlayerHoldPostPlay,
     PlayerHudCommand { command: plx_appkit::player_hud::command::HudCommand, now: u32 },
     PlayerModel(plx_appkit::player_hud::model::HudModel),
     PlayerCompiled(std::sync::Arc<plx_appkit::hud_format::compile::Compiled>),
@@ -2908,6 +2929,10 @@ pub struct AppMounter {
     /// the same mount and for the same reason. Empty for classic, for a menu opened without a player HUD under it
     /// (the failure read-out's recovery) and for every other overlay.
     pub player_more_folds: Vec<plx_appkit::more_menu::FoldedRow>,
+    /// **The NEXT player menu stands as the right-side panel** (`layout.menus: "side"`, `PlayerScreen::side_menus`): a seed
+    /// beside the anchor, consumed by the same mount and for the same reason. `false` for classic and for every menu
+    /// opened without a player HUD under it.
+    pub player_side_menus: bool,
     /// **The compiled HUD the NEXT player instance is constructed with** (`PlayerScreen::new`'s argument): the last
     /// compile `adopt_hud` took into use (the classic at boot, a dev package, or a chosen package the driver handed
     /// over), and handed to the mount the way the seeds above are.
@@ -2951,9 +2976,9 @@ where
             AppArg::WatchlistMenu(arg) => Box::new(crate::watchlist::menu::WatchlistMenuScreen::new(entry, *arg)),
             AppArg::PlayerOverlay(arg) => {
                 let offer_search = H::subtitle_search(cx).is_some();
-                Box::new(crate::player::overlay::PlayerOverlayScreen::new_captured(
+                Box::new(crate::player::overlay::PlayerOverlayScreen::new_presented(
                     H::session(cx), H::metadata(cx), entry, arg.kind, offer_search,
-                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds), H::screen_inputs(cx)))
+                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds), std::mem::take(&mut self.player_side_menus), H::screen_inputs(cx)))
             }
             AppArg::AltSources(arg) => Box::new(
                 crate::alt_sources::AltSourcesScreen::new(entry, arg.clone(), H::metadata(cx)),

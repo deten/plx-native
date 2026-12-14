@@ -110,6 +110,13 @@ pub enum Action {
     /// `app::playback::perform_hud_command`) after closing the menu, so a row can never mean something a
     /// control does not. Never produced by [`rows_for`]: [`FoldedRow`]s carry it.
     Hud(HudCommand),
+    /// **The Settings panel's Subtitles and Audio rows** (`layout.menus: "side"`, [`MoreMenuState::new_settings`]): the
+    /// track list on that tab, presented OVER the panel, which stays, so BACK out of the list returns to it. Never
+    /// produced by [`rows_for`].
+    Tracks(crate::player_hud::command::TrackTab),
+    /// **The Playback Options page's Boost dialog (`boost`) and Normalize loudness switches**: the Audio tab's pair
+    /// (issue #266), flipped from what the page shows ([`MoreMenuState::flip_enhancement`]). Never produced by [`rows_for`].
+    Enhance { boost: bool },
 }
 
 /// **One row of More's root for a folded command**, with the label it reads: the label is chosen in
@@ -161,6 +168,9 @@ pub enum MorePage {
     /// The playback speeds, slowest first, Normal checked by default ([`MoreRow::Act`] of a
     /// [`Action::SetSpeed`]).
     Speed,
+    /// **The Settings panel's Playback Options** ([`MoreMenuState::new_settings`]): the enhancement pair and the
+    /// statistics switch.
+    Options,
 }
 
 impl MorePage {
@@ -169,6 +179,7 @@ impl MorePage {
         match self {
             Self::Quality => plx_os::i18n::msg::widgets_menu_quality().to_string(),
             Self::Speed => plx_os::i18n::msg::widgets_menu_speed().to_string(),
+            Self::Options => plx_os::i18n::msg::shield_player_playback_options().to_string(),
         }
     }
 
@@ -177,6 +188,7 @@ impl MorePage {
         match self {
             Self::Quality => 1,
             Self::Speed => 2,
+            Self::Options => 3,
         }
     }
 }
@@ -189,6 +201,8 @@ pub enum MoreRow {
     OpenQuality,
     /// The root's Playback speed row ([`MorePage::Speed`]): reads out the current speed.
     OpenSpeed,
+    /// The Settings panel's Playback Options row ([`MorePage::Options`]).
+    OpenOptions,
     Act(Action),
 }
 
@@ -230,6 +244,133 @@ struct MoreCore {
     /// command's predicate holds for the item playing, which does not change under an open menu.
     folded: Vec<FoldedRow>,
     room: Option<String>,
+    /// **The Settings panel's read-outs**, `Some` for the Settings variant ([`MoreMenuState::new_settings`]): its root
+    /// lists Quality, Subtitles, Audio and Playback Options in place of the More root.
+    settings: Option<SettingsReadout>,
+}
+
+/// **What the Settings panel's rows read** (`layout.menus: "side"`): the current subtitle and audio track as their rows
+/// name them, the Audio tab's enhancement pair as the route offers it, and the statistics switch. A change rebuilds the
+/// page showing in place ([`MoreMenuState::poll_settings`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsReadout {
+    pub subtitles: String,
+    pub audio: String,
+    pub enhance: EnhanceOffer,
+    pub stats: bool,
+}
+
+/// **The Audio tab's enhancement pair as the route offers it** (issue #266), in the words its rows carry
+/// ([`crate::track_menu::enhancement_offer`]): absent without Plex Pass, drawn dim with the reason when disabled, else the
+/// two switches as they read with the consequence note, when there is one.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EnhanceOffer {
+    Hidden,
+    Offered { shown: plx_plex::plex::AudioEnhancements, note: Option<String> },
+    Disabled { reason: String },
+}
+
+impl SettingsReadout {
+    /// The read-outs as the playback stands now.
+    pub fn read(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> Self {
+        SettingsReadout {
+            subtitles: subtitle_readout(ps, meta),
+            audio: audio_readout(ps, meta),
+            enhance: crate::track_menu::enhancement_offer(ps, meta),
+            stats: stats_on(),
+        }
+    }
+}
+
+/// The current subtitle as the Settings panel's row reads it ("English (SRT)"), else Off.
+pub fn subtitle_readout(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> String {
+    let sid = plx_media::route::cur_sub_sid(ps);
+    meta.playing()
+        .and_then(|item| item.subs.iter().find(|s| sid > 0 && s.id == sid))
+        .map(|s| {
+            let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown() } else { s.lang.as_str() };
+            if s.codec.is_empty() { lang.to_string() } else { format!("{lang} ({})", s.codec.to_ascii_uppercase()) }
+        })
+        .unwrap_or_else(|| plx_os::i18n::msg::widgets_tracks_off().to_string())
+}
+
+/// The current audio track as the Settings panel's row reads it ("English (AC3 Stereo)"); empty with no track.
+pub fn audio_readout(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> String {
+    let sid = plx_media::route::cur_audio_sid(ps);
+    let Some(item) = meta.playing() else { return String::new() };
+    let Some(s) = item.audio.iter().find(|s| s.id == sid).or(item.audio.first()) else { return String::new() };
+    let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown() } else { s.lang.as_str() };
+    let desc = crate::track_rows::audio_descriptor(s);
+    if desc.is_empty() { lang.to_string() } else { format!("{lang} ({desc})") }
+}
+
+/// **The Settings panel's root** (`layout.menus: "side"`): Quality (the rung page, when a rung can change what plays),
+/// Subtitles and Audio (each reading out its track; OK lists the tab over the panel) and Playback Options, then the
+/// folded commands and the watch party's room, as the More root lists them.
+fn settings_root(ps: &plx_media::route::PlaybackSession, core: &MoreCore, s: &SettingsReadout) -> MoreForm {
+    use crate::player_hud::command::TrackTab;
+    use plx_os::i18n::msg;
+    let subs = Action::Tracks(TrackTab::Subtitles);
+    let audio = Action::Tracks(TrackTab::Audio);
+    let main = FormSection::new("")
+        .item_if(
+            quality_offered(&core.rows, core.forced),
+            MoreRow::OpenQuality,
+            RowKind::Nav(MorePage::Quality),
+            Action::None,
+            Row::new(msg::widgets_menu_quality()).value(quality_readout(ps, core.current)),
+        )
+        .item(MoreRow::Act(subs), RowKind::Button, subs, Row::new(label(subs)).value(s.subtitles.clone()))
+        .item_if(!s.audio.is_empty(), MoreRow::Act(audio), RowKind::Button, audio, Row::new(label(audio)).value(s.audio.clone()))
+        .item(MoreRow::OpenOptions, RowKind::Nav(MorePage::Options), Action::None, Row::new(msg::shield_player_playback_options()));
+    let mut form = Form::new().section(main);
+    let room = core.room.as_deref().filter(|_| room_fits(core.folded.len()));
+    if !core.folded.is_empty() || room.is_some() {
+        let section = core.folded.iter().fold(FormSection::new(""), |section, row| {
+            let act = Action::Hud(row.command);
+            section.item(MoreRow::Act(act), RowKind::Button, act, Row::new(row.label))
+        });
+        let section = section.item_if(
+            room.is_some(),
+            MoreRow::Act(Action::OpenWatchParty),
+            RowKind::Button,
+            Action::OpenWatchParty,
+            Row::new(msg::watch_party_title()).value(room.unwrap_or_default().to_owned()).chevron(true),
+        );
+        form = form.section(section);
+    }
+    form
+}
+
+/// **The Playback Options page**: Boost dialog and Normalize loudness (each with its second line: the consequence
+/// note when the route has one, else what the switch does; drawn dim with the reason when the route cannot take them,
+/// absent without Plex Pass), Stats for nerds and, in a lab build, Send diagnostics.
+fn options_form(rows: &[Action], s: &SettingsReadout) -> MoreForm {
+    use plx_os::i18n::msg;
+    let mut sec = FormSection::new("");
+    let pair = [(true, msg::shield_player_boost_detail()), (false, msg::shield_player_loudness_detail())];
+    match &s.enhance {
+        EnhanceOffer::Hidden => {}
+        EnhanceOffer::Offered { shown, note } => {
+            for (boost, own) in pair {
+                let a = Action::Enhance { boost };
+                let on = if boost { shown.boost_dialog } else { shown.normalize_loudness };
+                let line = note.clone().unwrap_or_else(|| own.to_string());
+                sec = sec.item(MoreRow::Act(a), RowKind::Toggle, a, Row::new(label(a)).toggle(on).detail(line));
+            }
+        }
+        EnhanceOffer::Disabled { reason } => {
+            for (boost, _) in pair {
+                let a = Action::Enhance { boost };
+                sec = sec.item(MoreRow::Act(a), RowKind::Toggle, a, Row::new(label(a)).toggle(false).detail(reason.clone())).disabled(true);
+            }
+        }
+    }
+    sec = sec.item(MoreRow::Act(Action::ToggleStats), RowKind::Toggle, Action::ToggleStats, Row::new(label(Action::ToggleStats)).toggle(s.stats));
+    if rows.contains(&Action::SendDiagnostics) {
+        sec = sec.item(MoreRow::Act(Action::SendDiagnostics), RowKind::Button, Action::SendDiagnostics, Row::new(label(Action::SendDiagnostics)));
+    }
+    Form::new().section(sec)
 }
 
 /// **The tallest page this menu shows with app-owned rows** — the Quality page, its title band,
@@ -279,6 +420,11 @@ impl FormId for Action {
             Action::ToggleStats => 1,
             Action::SendDiagnostics => 2,
             Action::OpenWatchParty => 5,
+            // 7 and 8: the Settings panel's track rows; 50 and 51: its Playback Options switches
+            Action::Tracks(crate::player_hud::command::TrackTab::Subtitles) => 7,
+            Action::Tracks(crate::player_hud::command::TrackTab::Audio) => 8,
+            Action::Enhance { boost: true } => 50,
+            Action::Enhance { boost: false } => 51,
             // 30..=43: the folded commands, one key each (the four a package can never fold are listed so a
             // new command cannot compile without claiming one)
             Action::Hud(command) => match command {
@@ -315,6 +461,7 @@ impl FormId for MoreRow {
             // free in `Action`'s key space (0..=2, 10..=16 and 20..=29)
             MoreRow::OpenQuality => RowKey(3),
             MoreRow::OpenSpeed => RowKey(4),
+            MoreRow::OpenOptions => RowKey(6),
             MoreRow::Act(a) => a.key(),
         }
     }
@@ -334,8 +481,13 @@ impl MoreRow {
         match self {
             MoreRow::OpenQuality => path.name("quality"),
             MoreRow::OpenSpeed => path.name("speed"),
+            MoreRow::OpenOptions => path.name("options"),
             MoreRow::Act(action) => match action {
                 Action::None => path.name("none"),
+                Action::Tracks(crate::player_hud::command::TrackTab::Subtitles) => path.name("subtitles"),
+                Action::Tracks(crate::player_hud::command::TrackTab::Audio) => path.name("audio"),
+                Action::Enhance { boost: true } => path.name("boost"),
+                Action::Enhance { boost: false } => path.name("loudness"),
                 Action::ToggleStats => path.name("stats"),
                 Action::SendDiagnostics => path.name("diagnostics"),
                 Action::OpenWatchParty => path.name("watch_party"),
@@ -511,7 +663,11 @@ impl MoreCore {
     /// it back to the root ([`Event::Refresh`]).
     fn build(&self, ps: &plx_media::route::PlaybackSession, page: Option<MorePage>) -> Option<Page<MoreRow, Action, MorePage>> {
         match page {
-            None => Some(Page::root(root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, self.room.as_deref()))),
+            None => Some(Page::root(match &self.settings {
+                Some(s) => settings_root(ps, self, s),
+                None => root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, self.room.as_deref()),
+            })),
+            Some(MorePage::Options) => self.settings.as_ref().map(|s| Page::new(options_form(&self.rows, s), MorePage::Options.title())),
             Some(MorePage::Quality) => quality_offered(&self.rows, self.forced).then(|| {
                 Page::new(quality_form(ps, &self.rows, self.current), MorePage::Quality.title())
                     .initial(Some(MoreRow::Act(Action::SetQuality(self.current))))
@@ -555,7 +711,7 @@ impl MoreMenuState {
         let speeds = plx_media::player::speed_offer(ps);
         // a short action list: BODY labels, like the profile menu
         let mut menu = Menu::new(host(anchor, folded.len()), Class::Action, plx_ui::table_screen::BAND_BASE);
-        let core = MoreCore { rows, forced, current, speed, speeds, folded, room: None };
+        let core = MoreCore { rows, forced, current, speed, speeds, folded, room: None, settings: None };
         menu.step(Event::ReplaceRoot { slide: None }, &mut |p| core.build(ps, p));
         let mut st = MoreMenuState { core, menu };
         // A page entry opens straight on that page, no slide. Quality (the failure screen's OK)
@@ -567,9 +723,71 @@ impl MoreMenuState {
             st.step(ps, Event::Enter(match page {
                 MorePage::Quality => MoreRow::OpenQuality,
                 MorePage::Speed => MoreRow::OpenSpeed,
+                MorePage::Options => MoreRow::OpenOptions,
             }));
         }
         st
+    }
+
+    /// **The Settings panel** (`layout.menus: "side"`): the gear's menu in place of More, the same component on the
+    /// same pages (Quality's rungs commit as More's do), with the Settings root and the Playback Options page, presented
+    /// as the right-side panel titled Settings. `page` opens it on a page as [`Self::new_folded_with_quality`] does.
+    pub fn new_settings(
+        ps: &plx_media::route::PlaybackSession,
+        meta: plx_data::metadata::MetadataView<'_>,
+        page: Option<MorePage>,
+        folded: Vec<FoldedRow>,
+        current: plx_media::route::Quality,
+        anchor: Rect,
+    ) -> Self {
+        let mut st = Self::open_focused(ps, None, folded, current, anchor);
+        st.core.settings = Some(SettingsReadout::read(ps, meta));
+        st.menu.present_side(Some(plx_os::i18n::msg::settings_title().to_owned()));
+        st.step(ps, Event::ReplaceRoot { slide: None });
+        if let Some(page) = page {
+            st.step(ps, Event::Enter(match page {
+                MorePage::Quality => MoreRow::OpenQuality,
+                MorePage::Speed => MoreRow::OpenSpeed,
+                MorePage::Options => MoreRow::OpenOptions,
+            }));
+        }
+        st
+    }
+
+    /// Is this the Settings panel ([`Self::new_settings`])?
+    pub fn is_settings(&self) -> bool {
+        self.core.settings.is_some()
+    }
+
+    /// **Follow the Settings panel's read-outs**: the tracks a stacked track list picked, the enhancement pair as the
+    /// route settles it and the statistics switch. A change rebuilds the page showing in place, focus kept by identity.
+    /// Returns whether it rebuilt; a no-op for the More menu.
+    pub fn poll_settings(&mut self, ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+        if self.core.settings.is_none() {
+            return false;
+        }
+        let now = SettingsReadout::read(ps, meta);
+        if self.core.settings.as_ref() == Some(&now) {
+            return false;
+        }
+        self.core.settings = Some(now);
+        self.step(ps, Event::Refresh { keep: None });
+        true
+    }
+
+    /// **OK on a Playback Options switch**: the pair as it reads with `boost` (Boost dialog) or Normalize loudness
+    /// flipped, which the switch shows at once (the poll then settles it to the route's answer), for the host to commit
+    /// as the Audio tab's rows do. `None` when the route offers no pair to flip.
+    pub fn flip_enhancement(&mut self, ps: &plx_media::route::PlaybackSession, boost: bool) -> Option<plx_plex::plex::AudioEnhancements> {
+        let Some(SettingsReadout { enhance: EnhanceOffer::Offered { shown, .. }, .. }) = self.core.settings.as_mut() else { return None };
+        if boost {
+            shown.boost_dialog = !shown.boost_dialog;
+        } else {
+            shown.normalize_loudness = !shown.normalize_loudness;
+        }
+        let flipped = *shown;
+        self.step(ps, Event::Refresh { keep: None });
+        Some(flipped)
     }
 
     /// **The one entry of a key, a click or a focus move** ([`Event`]): the screen feeds the panel what the viewer did and
@@ -741,7 +959,7 @@ impl MoreMenuState {
         let form = self.menu.form();
         match form.binding_at(form.index_of_key(RowKey(key.index()?))?)?.id {
             MoreRow::Act(action) => Some(action),
-            MoreRow::OpenQuality | MoreRow::OpenSpeed => None,
+            MoreRow::OpenQuality | MoreRow::OpenSpeed | MoreRow::OpenOptions => None,
         }
     }
 
@@ -798,6 +1016,10 @@ fn label(a: Action) -> std::borrow::Cow<'static, str> {
         // a folded row is labelled by its `FoldedRow`, which knows the content
         Action::Hud(_) => "".into(),
         Action::OpenWatchParty => plx_os::i18n::msg::watch_party_title().into(),
+        Action::Tracks(crate::player_hud::command::TrackTab::Subtitles) => plx_os::i18n::msg::widgets_tracks_subtitles().into(),
+        Action::Tracks(crate::player_hud::command::TrackTab::Audio) => plx_os::i18n::msg::widgets_tracks_audio().into(),
+        Action::Enhance { boost: true } => plx_os::i18n::msg::widgets_tracks_boost_dialog().into(),
+        Action::Enhance { boost: false } => plx_os::i18n::msg::widgets_tracks_normalize_loudness().into(),
     }
 }
 
@@ -829,6 +1051,8 @@ fn is_on(a: Action) -> bool {
         Action::ToggleStats => stats_on(),
         // a rung is not a switch — see `row_for`, which gives it the leading mark instead
         Action::SetQuality(_) | Action::SetSpeed(_) | Action::SendDiagnostics | Action::Hud(_) | Action::None | Action::OpenWatchParty => false,
+        // the Settings panel builds these rows itself ([`settings_root`], [`options_form`])
+        Action::Tracks(_) | Action::Enhance { .. } => false,
     }
 }
 
@@ -1000,6 +1224,7 @@ mod tests {
             self.step(ps, Event::Enter(match page {
                 MorePage::Quality => MoreRow::OpenQuality,
                 MorePage::Speed => MoreRow::OpenSpeed,
+                MorePage::Options => MoreRow::OpenOptions,
             }));
         }
 
@@ -1031,7 +1256,7 @@ mod tests {
     fn menu(forced: bool, current: plx_media::route::Quality) -> MoreMenuState {
         let ps = plx_media::route::PlaybackSession::default();
         let rows = rows_for(forced);
-        let core = MoreCore { room: None, rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new() };
+        let core = MoreCore { room: None, rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new(), settings: None };
         let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
         menu.form_mut().set_or_open(root_form(&ps, &core.rows, forced, current, plx_media::player::RATE_NORMAL, &plx_media::player::PLAY_RATES, &[], None), None);
         MoreMenuState { core, menu }
@@ -1329,6 +1554,7 @@ mod tests {
             speed: plx_media::player::RATE_NORMAL,
             speeds: plx_media::player::PLAY_RATES.to_vec(),
             folded: Vec::new(),
+            settings: None,
         };
         let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
         menu.form_mut().set(quality_form(&ps, &rows, Quality::Auto), None);
@@ -1700,6 +1926,7 @@ mod focus_tests {
             speed: plx_media::player::RATE_NORMAL,
             speeds: plx_media::player::PLAY_RATES.to_vec(),
             folded: Vec::new(),
+            settings: None,
         };
         let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
         *menu.form_mut() = form;
@@ -2040,6 +2267,114 @@ mod focus_tests {
     }
 
     /// The converted read-out and note fit the panel in every shipped language.
+    /// A Settings panel over `s`, at its root, presented as the side panel, with nothing else asked of a playback.
+    fn settings_of(ps: &plx_media::route::PlaybackSession, s: SettingsReadout) -> MoreMenuState {
+        use plx_media::route::Quality;
+        let mut st = menu_of(FormTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action));
+        st.core.rows = vec![Action::SetQuality(Quality::Auto), Action::SetQuality(Quality::P720), Action::ToggleStats];
+        st.core.settings = Some(s);
+        st.menu.present_side(Some(plx_os::i18n::msg::settings_title().to_owned()));
+        st.step(ps, Event::ReplaceRoot { slide: None });
+        st
+    }
+
+    /// The read-outs a Settings test draws: long track names, the enhancement pair offered.
+    fn readout(enhance: EnhanceOffer) -> SettingsReadout {
+        SettingsReadout {
+            subtitles: "English SDH (PGS)".into(),
+            audio: "English (TrueHD 7.1 Atmos)".into(),
+            enhance,
+            stats: true,
+        }
+    }
+
+    /// The rows of the page showing, by a11y id.
+    fn ids_of(st: &MoreMenuState) -> Vec<String> {
+        let e = EntryId(4);
+        let part = MoreMenuPart { state: st, entry: e, group: GroupId(0) };
+        with_cx(e, |cx| {
+            let mut keys = Vec::new();
+            <MoreMenuPart as Focusable<HostFixture>>::a11y_elems(&part, GroupId(0), cx, &mut keys);
+            keys.iter()
+                .filter_map(|k| <MoreMenuPart as Focusable<HostFixture>>::a11y(&part, k, cx).map(|a| a.path.to_string()))
+                .collect()
+        })
+    }
+
+    /// **The Settings panel stacks Quality, Subtitles, Audio and Playback Options** (`layout.menus: "side"`), as the
+    /// right-side panel titled Settings: Subtitles and Audio read out their track and ask for the track list on their
+    /// tab; Playback Options holds Boost dialog and Normalize loudness (dim with the reason when the route cannot take
+    /// them, absent without Plex Pass) and the statistics switch. The More menu is unchanged.
+    #[test]
+    fn the_settings_panel_stacks_quality_subtitles_audio_and_playback_options() {
+        use crate::player_hud::command::TrackTab;
+        plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
+        let ps = plx_media::route::PlaybackSession::default();
+        let offered = EnhanceOffer::Offered { shown: plx_plex::plex::AudioEnhancements::default(), note: None };
+        let mut st = settings_of(&ps, readout(offered.clone()));
+        assert!(st.is_settings());
+        assert_eq!(st.menu.side_title(), Some(plx_os::i18n::msg::settings_title()), "presented as the side panel");
+        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"]);
+        let row = |st: &MoreMenuState, i: usize| st.menu.form().table.sections[0].rows[i].value.clone();
+        assert_eq!(row(&st, 1).as_deref(), Some("English SDH (PGS)"));
+        assert_eq!(row(&st, 2).as_deref(), Some("English (TrueHD 7.1 Atmos)"));
+        let subtitles = elem(&st, 1);
+        assert!(matches!(st.step(&ps, Event::Ok(subtitles)), Out::Picked(Action::Tracks(TrackTab::Subtitles))));
+        // Playback Options
+        assert!(st.focus_key(MoreRow::OpenOptions.key().0));
+        st.push_page(&ps, MorePage::Options);
+        assert_eq!(ids_of(&st), ["boost", "loudness", "stats"]);
+        let boost = elem(&st, 0);
+        assert!(matches!(st.step(&ps, Event::Ok(boost)), Out::Picked(Action::Enhance { boost: true })));
+        let flipped = st.flip_enhancement(&ps, true).expect("an offered pair flips");
+        assert!(flipped.boost_dialog && !flipped.normalize_loudness);
+        // without audio, without the pair
+        let st = settings_of(&ps, SettingsReadout { audio: String::new(), ..readout(EnhanceOffer::Hidden) });
+        assert_eq!(ids_of(&st), ["quality", "subtitles", "options"]);
+        let mut st = settings_of(&ps, readout(EnhanceOffer::Hidden));
+        assert!(st.focus_key(MoreRow::OpenOptions.key().0));
+        st.push_page(&ps, MorePage::Options);
+        assert_eq!(ids_of(&st), ["stats"]);
+        assert!(st.flip_enhancement(&ps, true).is_none());
+        // the More menu is not the Settings panel
+        let more = three_row_menu();
+        assert!(!more.is_settings() && more.menu.side_title().is_none());
+    }
+
+    /// **The Settings panel's words fit the side panel in every shipped language**: its title, Quality, Subtitles,
+    /// Audio and Playback Options beside their read-outs, and the Playback Options page's switches with their second
+    /// lines (offered, and dim with the route's reason).
+    #[test]
+    fn the_settings_panel_fits_the_side_panel_in_every_language() {
+        use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};
+        plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
+        let ps = plx_media::route::PlaybackSession::default();
+        let measure = plx_base::fontcov::advances::ShippedMeasure;
+        let mut out = Vec::new();
+        for language in SHIPPED {
+            let _guard = language_on_this_thread_for_test(language);
+            let tag = language.tag();
+            let offers = [
+                EnhanceOffer::Offered { shown: plx_plex::plex::AudioEnhancements::default(), note: None },
+                EnhanceOffer::Disabled { reason: plx_os::i18n::msg::widgets_tracks_enh_reason_not_copyable().to_string() },
+            ];
+            for offer in offers {
+                // a disabled switch's second line is the route's reason, a sentence: it glides when the row is focused
+                // (focus lands on a disabled row so the viewer can read why), so only its other words must fit
+                let reason = matches!(offer, EnhanceOffer::Disabled { .. });
+                let mut st = settings_of(&ps, readout(offer));
+                out.extend(plx_ui::side_panel::fit_failures(&st.menu.form().table, st.menu.side_title().unwrap_or_default(), &measure, &format!("{tag} settings")));
+                assert!(st.focus_key(MoreRow::OpenOptions.key().0));
+                st.push_page(&ps, MorePage::Options);
+                assert_eq!(st.menu.side_title(), Some(plx_os::i18n::msg::shield_player_playback_options()));
+                out.extend(plx_ui::side_panel::fit_failures(&st.menu.form().table, st.menu.side_title().unwrap_or_default(), &measure, &format!("{tag} options"))
+                    .into_iter()
+                    .filter(|finding| !(reason && finding.contains(": second line "))));
+            }
+        }
+        assert!(out.is_empty(), "{}", out.join("\n"));
+    }
+
     #[test]
     fn the_converted_marks_fit_in_every_language() {
         use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};

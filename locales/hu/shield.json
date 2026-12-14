@@ -16,5 +16,12 @@
   "shield.search.hint": "Filmek, sorozatok, epizódok, személyek és gyűjtemények keresése",
   "shield.search.key_space": "Szóköz",
   "shield.search.key_backspace": "Visszatörlés",
-  "shield.search.key_clear": "Törlés"
+  "shield.search.key_clear": "Törlés",
+  "shield.player.playback_options": "Lejátszási beállítások",
+  "shield.player.boost_detail": "Érthetőbb beszéd",
+  "shield.player.loudness_detail": "Kiegyenlíti a hangos és halk részeket",
+  "shield.postplay.just_played": "Most nézted",
+  "shield.postplay.up_next": "Következik",
+  "shield.postplay.up_next_count": "Következik · {seconds}",
+  "shield.postplay.on_deck": "Folyamatban"
 }

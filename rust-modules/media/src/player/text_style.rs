@@ -493,6 +493,30 @@ pub fn drawn_font(font: SubtitleFont, system: Option<Drawn>) -> SubtitleFont {
     }
 }
 
+/// **How a caption's letters stand off the picture**: the outline every package has drawn, or the soft drop shadow
+/// the built-in Shield HUD asks for (`layout.subtitle_edge`, the Plex app on Android TV's look). Not a viewer pick:
+/// the HUD in use decides it, and the app hands it over with [`set_subtitle_edge`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SubtitleEdge {
+    #[default]
+    Outline,
+    Shadow,
+}
+
+/// The edge the HUD in use asks for ([`set_subtitle_edge`]); outline until one asks otherwise.
+static SHADOW_EDGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// **The HUD in use's caption edge**, set by the app from the compiled package each frame; a change restyles the
+/// text tracks through [`TextStyle::generation`] as a viewer pick does.
+pub fn set_subtitle_edge(edge: SubtitleEdge) {
+    SHADOW_EDGE.store(edge == SubtitleEdge::Shadow, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The edge [`set_subtitle_edge`] last set.
+pub fn subtitle_edge() -> SubtitleEdge {
+    if SHADOW_EDGE.load(std::sync::atomic::Ordering::Relaxed) { SubtitleEdge::Shadow } else { SubtitleEdge::Outline }
+}
+
 /// The viewer picks the synthesized header is a function of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextStyle {
@@ -505,11 +529,13 @@ pub struct TextStyle {
     /// The viewer's typeface pick as it draws ([`drawn_font`]): the family the header's styles name
     /// ([`FontFace::of`]).
     pub font: SubtitleFont,
+    /// The HUD in use's edge ([`subtitle_edge`]).
+    pub edge: SubtitleEdge,
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self { size: SubtitleSize::Medium, position: SubtitlePosition::LOW, tone: SubtitleTone::White, font: SubtitleFont::Inter }
+        Self { size: SubtitleSize::Medium, position: SubtitlePosition::LOW, tone: SubtitleTone::White, font: SubtitleFont::Inter, edge: SubtitleEdge::Outline }
     }
 }
 
@@ -534,6 +560,7 @@ impl TextStyle {
             position: crate::route::subtitle_position(),
             tone: header_tone(crate::player::subtitle_tone()),
             font: drawn_font(crate::route::subtitle_font(), system_face_letters()),
+            edge: subtitle_edge(),
         }
     }
 
@@ -544,11 +571,13 @@ impl TextStyle {
     /// A number that differs for every distinct set of picks, so a stored copy is stale exactly
     /// when the header it was built for no longer matches.
     pub fn generation(&self) -> u32 {
-        ((self.size.px() as u32 * SubtitlePosition::LADDER.len() as u32 + self.position.index() as u32)
+        let picks = ((self.size.px() as u32 * SubtitlePosition::LADDER.len() as u32 + self.position.index() as u32)
             * SubtitleTone::LADDER.len() as u32
             + self.tone.index() as u32)
             * SubtitleFont::LADDER.len() as u32
-            + self.font.index() as u32
+            + self.font.index() as u32;
+        // the shadow edge in the top bit, so the outline's numbers are the ones they always were
+        if self.edge == SubtitleEdge::Shadow { picks | 1 << 31 } else { picks }
     }
 }
 

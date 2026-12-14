@@ -206,6 +206,7 @@ impl LogicalState for PlayerOverlayArg {
                     None => 0,
                     Some(plx_appkit::more_menu::MorePage::Quality) => 1,
                     Some(plx_appkit::more_menu::MorePage::Speed) => 2,
+                    Some(plx_appkit::more_menu::MorePage::Options) => 3,
                 });
             }
             OverlayKind::Timing | OverlayKind::WatchParty => {}
@@ -331,18 +332,45 @@ impl PlayerOverlayScreen {
         folded: Vec<plx_appkit::more_menu::FoldedRow>,
         inputs: &crate::registry::ScreenInputs,
     ) -> Self {
+        Self::new_presented(ps, meta, entry, kind, offer_search, anchor, folded, false, inputs)
+    }
+
+    /// [`Self::new_captured`] for a package whose menus stand as the right-side panel (`side`, `layout.menus: "side"`,
+    /// seeded by the app at the press): the track list wears its tab's title there, and `More` is the Settings panel
+    /// ([`plx_appkit::more_menu::MoreMenuState::new_settings`]). `false` is exactly [`Self::new_captured`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_presented(
+        ps: &plx_media::route::PlaybackSession,
+        meta: plx_data::metadata::MetadataView<'_>,
+        entry: EntryId,
+        kind: OverlayKind,
+        offer_search: bool,
+        anchor: Option<Rect>,
+        folded: Vec<plx_appkit::more_menu::FoldedRow>,
+        side: bool,
+        inputs: &crate::registry::ScreenInputs,
+    ) -> Self {
         let anchor = anchor.unwrap_or_else(menu_anchor);
         let panel = match kind {
             OverlayKind::Tracks { tab } => Panel::Tracks(plx_base::diag::spans::span("tmnew", || {
-                plx_appkit::track_menu::TrackMenuState::new_with_preferences(ps, meta, tab, subtitle_yours_langs(ps, meta), offer_search,
+                let mut tracks = plx_appkit::track_menu::TrackMenuState::new_with_preferences(ps, meta, tab, subtitle_yours_langs(ps, meta), offer_search,
                                     inputs.preference::<plx_plex::plex::session::SubtitleSizePref>(), inputs.preference::<plx_plex::plex::session::SubtitlePositionPref>(),
-                                    inputs.preference::<plx_plex::plex::session::SubtitleFontPref>(), inputs.system_face, anchor)
+                                    inputs.preference::<plx_plex::plex::session::SubtitleFontPref>(), inputs.system_face, anchor);
+                if side {
+                    tracks.present_side();
+                }
+                tracks
             })),
             // A quality entry is the ordinary menu under Force Direct Play, which offers no
             // Quality section so there is no rung to land on, and so is a Speed entry when the
             // playback takes one speed only: `MoreMenuState::new_on` falls back to the root.
             OverlayKind::More { page } => {
-                let mut more = plx_appkit::more_menu::MoreMenuState::new_folded_with_quality(ps, page, folded, inputs.preference::<plx_plex::plex::session::QualityPref>(), anchor);
+                let quality = inputs.preference::<plx_plex::plex::session::QualityPref>();
+                let mut more = if side {
+                    plx_appkit::more_menu::MoreMenuState::new_settings(ps, meta, page, folded, quality, anchor)
+                } else {
+                    plx_appkit::more_menu::MoreMenuState::new_folded_with_quality(ps, page, folded, quality, anchor)
+                };
                 more.offer_room(ps, room_row(&inputs.watch_party, ps));
                 Panel::More(more)
             }
@@ -606,6 +634,27 @@ impl PlayerOverlayScreen {
                     self.dismiss(fx);
                     Self::ask(fx, PlayerReq::OpenOverlay(OverlayKind::WatchParty));
                     self.closing(fx);
+                }
+                // The Settings panel's Subtitles and Audio rows: the track list on that tab, presented OVER this panel,
+                // which stays, so BACK out of the list (or a pick, which closes it) lands back here.
+                Out::Picked(MoreAction::Tracks(tab)) => {
+                    Self::ask(fx, PlayerReq::OpenOverlay(OverlayKind::Tracks { tab: tab.index() }));
+                    self.moved(fx);
+                }
+                // A Playback Options switch: the Audio tab's pair, committed as its rows commit it; the page stays.
+                Out::Picked(MoreAction::Enhance { boost }) => {
+                    if let Some(pair) = p.flip_enhancement(ps, boost) {
+                        plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
+                            feature: plx_telemetry::diag::schema::Feature::AudioEnhancement,
+                        });
+                        Self::ask(fx, PlayerReq::CommitTrack(plx_appkit::track_menu::TrackCommit::AudioEnhancement(pair)));
+                    }
+                    self.moved(fx);
+                }
+                // The Settings panel's statistics switch flips where it stands; the More menu's closes as it always has.
+                Out::Picked(MoreAction::ToggleStats) if p.is_settings() => {
+                    Self::ask(fx, PlayerReq::More(MoreAction::ToggleStats));
+                    self.moved(fx);
                 }
                 Out::Picked(action) => {
                     self.dismiss(fx);
@@ -942,6 +991,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Machine<H> 
                     }
                     Panel::More(p) => {
                         p.offer_room(ps, room_row(&H::screen_inputs(cx).watch_party, ps));
+                        p.poll_settings(ps, H::metadata(cx));
                         p.update_with_quality(dt, cx.measure, ps, H::screen_inputs(cx).preference::<plx_plex::plex::session::QualityPref>())
                     }
                     Panel::Room(p) => p.update(dt, cx.measure, &H::screen_inputs(cx).watch_party),
@@ -1072,7 +1122,7 @@ impl<H: crate::registry::PlayerLike + crate::registry::MetadataLike> Focusable<H
                     Some(Action::Hud(command)) => command.plays_rk(ps),
                     Some(Action::SetQuality(_)) => super::quality_pick_subject(ps),
                     // exhaustive, so a new action cannot reach here without deciding whether it acts on a title
-                    Some(Action::None | Action::ToggleStats | Action::SetSpeed(_) | Action::SendDiagnostics | Action::OpenWatchParty) | None => None,
+                    Some(Action::None | Action::ToggleStats | Action::SetSpeed(_) | Action::SendDiagnostics | Action::OpenWatchParty | Action::Tracks(_) | Action::Enhance { .. }) | None => None,
                 };
                 Some(match subject {
                     Some(rk) => row.with_subject(rk),

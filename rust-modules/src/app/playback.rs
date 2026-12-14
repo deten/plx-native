@@ -142,6 +142,9 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         // A folded row is a HUD command, and the overlay asks for it as `PlayerReq::Command` (the one performer,
         // `perform_hud_command`), never as `PlayerReq::More`.
         plx_appkit::more_menu::Action::Hud(_) | plx_appkit::more_menu::Action::None | plx_appkit::more_menu::Action::OpenWatchParty => {}
+        // The Settings panel's own rows: the overlay opens the track list and commits the enhancement pair itself
+        // (`PlayerReq::OpenOverlay`, `PlayerReq::CommitTrack`), never as `PlayerReq::More`.
+        plx_appkit::more_menu::Action::Tracks(_) | plx_appkit::more_menu::Action::Enhance { .. } => {}
     }
 }
 
@@ -1312,9 +1315,94 @@ pub(crate) fn player_requests(
                 performed.exiting = true;
                 exit_player(player, pa, repause_at, refresh_hubs, pages);
             }
+            PlayerReq::PostPlay(req) => {
+                if apply_post_play(player, pa, repause_at, refresh_hubs, req, pages, bridge) {
+                    performed.exiting = true;
+                }
+            }
         }
     }
     performed
+}
+
+/// **May the player advance on its own now?** The one gate every AUTOMATIC advance passes: the Up Next countdown
+/// running out (the row's, or the post-play page's) and the end of the stream handing off to the successor. A press
+/// (*Next Episode*, a post-play card) never asks it. Always yes on this branch; it is the seam Passout protection
+/// hooks into (an automatic advance after a long stretch with no input is held back and the player left), so that
+/// combine touches this function and nothing at its callers.
+pub(crate) fn auto_advance_allowed(_ps: &plx_media::route::PlaybackSession) -> bool {
+    true
+}
+
+/// **Perform a post-play card** (`screens::player::post_play`); every arm is an existing start. Returns whether the
+/// player was left.
+///
+/// - *Up Next* is the Next Episode button's own start ([`play_up_next`]); with nothing queued after all the player is
+///   left as at the end.
+/// - *Just Played* starts the ended episode over: a seek to its start while the stream still plays (the credits),
+///   else the item resolved again from 0 under the request it played with.
+/// - An *On Deck* card is the Continue Watching start of that catalog row ([`play_item_now`]), resumed where it was
+///   left, after the outgoing session is stopped as an Up Next advance stops it.
+fn apply_post_play(
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    req: plx_screens::registry::PostPlayReq,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+) -> bool {
+    use plx_screens::registry::PostPlayReq;
+    match req {
+        PostPlayReq::PlayNext => {
+            if !play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge) {
+                exit_player(player, pa, repause_at, refresh_hubs, pages);
+                return true;
+            }
+        }
+        PostPlayReq::Replay => {
+            let ps = &mut player.session;
+            if plx_media::player::ended(ps) != Some(true) {
+                from_beginning(ps, pa);
+            } else if !plx_media::player::server_stop_applies(ps) && plx_media::route::can_retry_current_play(ps) {
+                close_player_overlays(pages);
+                if plx_media::player::stop_for_replacement(ps, pa) {
+                    let overrides = plx_media::player::RetryOverrides {
+                        direct_play: None,
+                        version: None,
+                        origin: plx_media::player::report::AttemptOrigin::Fresh,
+                    };
+                    if !plx_media::route::retry_current_play(ps, bridge.metadata_mut(), 0, overrides) {
+                        log("postplay: the ended item cannot be resolved again");
+                    }
+                }
+            }
+        }
+        PostPlayReq::Play { sid, rk } => {
+            let Some(mm) = bridge.hubs_snapshot().view().find(sid, &rk).cloned() else {
+                log(&format!("postplay: on-deck rk={rk} is no longer in the hubs"));
+                return false;
+            };
+            let ps = &mut player.session;
+            if plx_media::player::server_stop_applies(ps) {
+                return false;
+            }
+            close_player_overlays(pages);
+            let prior = snapshot_session_sids(ps);
+            ps.finished = true;
+            if !plx_media::player::stop_for_replacement(ps, pa) {
+                retire_outgoing_ephemerals(prior, None);
+                return false;
+            }
+            retire_outgoing_ephemerals(prior, Some(mm.sid));
+            bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::RetirePlaying);
+            // SAFETY: the frame thread's start ritual, as Home's Continue Watching press reaches it.
+            unsafe {
+                play_item_now(ps, pa, &mm, false, Origin::Unchanged, HUD_LINGER_MS, None, pages, bridge);
+            }
+        }
+    }
+    false
 }
 
 // (`reveal_played_episode` stood here. It answered one question — "is the page this session was
@@ -1838,6 +1926,9 @@ fn seed_menu_anchor(
         .flatten()
         .unwrap_or_default();
     bridge.seed_player_more_folds(folded);
+    // …and so does the package's menu presentation (`layout.menus: "side"`), cleared the same way
+    let side = !readdress && super::bridge::player(pages).is_some_and(|screen| screen.side_menus());
+    bridge.seed_player_side_menus(side);
 }
 
 /// **THE performer of a [`HudCommand`](plx_appkit::player_hud::command::HudCommand)**: one `match` over the closed vocabulary, which every route to
@@ -3047,6 +3138,7 @@ mod request_loaded_hero_with_tests {
                 index: 0,
                 thumb: String::new(),
                 poster: String::new(),
+                summary: String::new(),
                 dur_ms: 0,
                 resume_ms: 0,
                 part: String::new(),

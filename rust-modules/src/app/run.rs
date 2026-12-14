@@ -891,6 +891,12 @@ fn publish_player_model(app: &mut App) {
         bridge.wall());
     model.marker_prefs = bridge.marker_preferences();
     model.wall_clock = app.hud.as_ref().is_some_and(|hud| hud.compiled.draws_wall_clock());
+    // the caption edge the package asks for (`layout.subtitle_edge`): a change restyles the text tracks
+    plx_media::player::text_style::set_subtitle_edge(if app.hud.as_ref().is_some_and(|hud| hud.compiled.subtitle_shadow()) {
+        plx_media::player::text_style::SubtitleEdge::Shadow
+    } else {
+        plx_media::player::text_style::SubtitleEdge::Outline
+    });
     model.covered = app.pages.surface_up();
     super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
     let policy = super::bridge::player_hud_policy(&app.pages);
@@ -2538,7 +2544,19 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // show has another episode queued and the Next episode preference is not Off, else leave
         // the player (back to the detail page or home, whichever is behind), instead of freezing
         // on the last frame.
-        if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && plx_media::player::ended(&app.player.session) == Some(true) {
+        // The post-play page (`layout.post_play`, `screens::player::post_play::eos_hold`) may hold the end instead: held
+        // already, nothing more; opened, the page is held over the ended stream with the choice the viewer's.
+        let eos_hold = super::bridge::player(&app.pages)
+            .filter(|_| playback_may_run(app) && plx_media::player::ended(&app.player.session) == Some(true))
+            .map(|p| p.eos_hold(&app.player.session));
+        if eos_hold == Some(plx_screens::player::post_play::EosHold::Open) {
+            log("EOS: post-play page held");
+            super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHoldPostPlay);
+        } else if eos_hold == Some(plx_screens::player::post_play::EosHold::Hold) {
+        } else if eos_hold.is_some() && !super::playback::auto_advance_allowed(&app.player.session) {
+            super::playback::exit_player(&mut app.player, &mut app.adapters.player, &mut app.repause_at,
+                &mut app.refresh_hubs, &mut app.pages);
+        } else if eos_hold.is_some() {
             let handed_off_to_up_next = finish_playback(&mut app.player,
                 &mut app.adapters.player,
                 &mut app.repause_at,
@@ -2577,10 +2595,13 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // Up Next countdown elapsed → start the queued episode on its own. Beside the EOS
         // handoff so the whole auto-advance chain reads in one place.
         if playback_may_run(app)
-            && matches!(fr.ctrl, plx_appkit::player_hud::ControlSlot::UpNext(_))
-            && super::bridge::player(&app.pages).is_some_and(|p| p.up_next.expired(fr.now))
+            && super::bridge::player(&app.pages).is_some_and(|p| p.up_next.expired(fr.now)
+                && (matches!(fr.ctrl, plx_appkit::player_hud::ControlSlot::UpNext(_)) || p.post_held()))
         {
-            if !play_up_next(&mut app.player.session,
+            if !super::playback::auto_advance_allowed(&app.player.session) {
+                super::playback::exit_player(&mut app.player, &mut app.adapters.player, &mut app.repause_at,
+                    &mut app.refresh_hubs, &mut app.pages);
+            } else if !play_up_next(&mut app.player.session,
                 &mut app.adapters.player,
                 HUD_LINGER_MS,
                 &mut app.pages,

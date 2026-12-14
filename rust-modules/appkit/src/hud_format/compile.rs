@@ -940,6 +940,12 @@ pub struct Compiled {
     wall_clock: bool,
     /// how long a manual Skip offer stands alone over the picture (`layout.skip_alone`, HUD format 1.3), in ms
     skip_alone_ms: Option<u32>,
+    /// the player's menus stand as the right-side panel (`layout.menus: "side"`, HUD format 1.3)
+    side_menus: bool,
+    /// the post-play page replaces the transport's Up Next offer (`layout.post_play`, HUD format 1.3)
+    post_play: bool,
+    /// the text subtitles' edge is a soft shadow (`layout.subtitle_edge: "shadow"`, HUD format 1.3)
+    subtitle_shadow: bool,
 }
 
 /// Which dimensions of a compile the package names.
@@ -970,6 +976,9 @@ impl Default for Compiled {
             live: crate::player_hud::live::LiveLayout::CLASSIC,
             wall_clock: false,
             skip_alone_ms: None,
+            side_menus: false,
+            post_play: false,
+            subtitle_shadow: false,
         }
     }
 }
@@ -1007,6 +1016,23 @@ impl Compiled {
     /// package asks for the pill over the bare picture instead of a raised transport, `None` (classic's) when not.
     pub fn skip_alone_ms(&self) -> Option<u32> {
         self.skip_alone_ms
+    }
+
+    /// **Do the player's menus stand as the right-side panel?** (`layout.menus: "side"`, HUD format 1.3.) The
+    /// track menu and the gear's Settings panel are then `plx_ui::side_panel`'s; classic's hang from their controls.
+    pub fn side_menus(&self) -> bool {
+        self.side_menus
+    }
+
+    /// **Does the post-play page replace the transport's Up Next offer?** (`layout.post_play`, HUD format 1.3.)
+    pub fn post_play(&self) -> bool {
+        self.post_play
+    }
+
+    /// **Do the text subtitles wear a soft shadow instead of an outline?** (`layout.subtitle_edge: "shadow"`, HUD
+    /// format 1.3.) The app's synthesized subtitle header reads it (`plx_media::player::text_style`).
+    pub fn subtitle_shadow(&self) -> bool {
+        self.subtitle_shadow
     }
 
     /// **Does the package declare the finish-time lane?** `playbar.end_time_width` is the capability: the
@@ -1151,6 +1177,9 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
         end_time,
         wall_clock,
         skip_alone_ms: package.layout.get("skip_alone").and_then(Val::as_f64).map(|s| (s.clamp(1.0, 60.0) * 1000.0) as u32),
+        side_menus: package.layout.get("menus").and_then(Val::as_str) == Some("side"),
+        post_play: package.layout.get("post_play").and_then(Val::as_bool) == Some(true),
+        subtitle_shadow: package.layout.get("subtitle_edge").and_then(Val::as_str) == Some("shadow"),
         live: crate::player_hud::live::LiveLayout::read(package.layout.get("live").and_then(Val::as_object)),
     };
     let band = compiled

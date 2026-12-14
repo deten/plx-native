@@ -69,6 +69,9 @@ pub const DIM_ALPHA: f32 = 0.5;
 thread_local! {
     /// The focused row's marquee clock: one panel, and one focused row in it, at a time.
     static ROW_CLOCK: marquee::Clock = const { marquee::Clock::new() };
+    /// ...and its second line's, which glides on its own clock when it is the one that does not fit (a disabled
+    /// switch's reason: focus lands there so the viewer can read why).
+    static DETAIL_CLOCK: marquee::Clock = const { marquee::Clock::new() };
 }
 
 /// What one line of the laid-out list is.
@@ -208,7 +211,63 @@ pub fn draw(p: Painter, table: &TableView, title: &str, measure: &dyn Measure) {
     }
     if focused.is_none() {
         ROW_CLOCK.with(|c| c.release());
+        DETAIL_CLOCK.with(|c| c.release());
     }
+}
+
+/// **The app-owned words of a panel that would not fit as [`draw`] lays them out**, measured by `measure` with the
+/// fit tests' [`crate::fit::HEADROOM`]: the title, a section's title, and each row's label (beside its value, which
+/// takes what it measures up to half the room, as the paint gives it), its second line and a switch's On/Off word. A
+/// value the row reads out (a track's name) is the row's data and may elide; the words around it may not. A second
+/// line that is a long reason (it glides when its row is focused) is reported like any other: a caller that accepts
+/// the glide for it leaves out the `second line` findings. Each finding is prefixed with `tag`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn fit_failures(table: &TableView, title: &str, measure: &dyn Measure, tag: &str) -> Vec<String> {
+    let head = crate::fit::HEADROOM;
+    let mut out = Vec::new();
+    let mut over = |what: &str, text: &str, size: c_int, bold: bool, room: f32| {
+        let w = measure.width_str(text, size, bold);
+        if w > room * head {
+            out.push(format!("{tag}: {what} {text:?} is {w:.0} in {room:.0}"));
+        }
+    };
+    if !title.is_empty() {
+        over("title", title, TITLE_SIZE, true, TITLE.w);
+    }
+    for section in &table.sections {
+        if !section.header.is_empty() && section.header != title {
+            over("section", &section.header, GROUP_SIZE, false, ITEM_W - LABEL_INSET);
+        }
+        for row in &section.rows {
+            if row.sep && !row.is_note() {
+                continue;
+            }
+            if row.is_note() {
+                over("note", &row.label, DETAIL_SIZE, false, ITEM_W - 2.0 * LABEL_INSET);
+                continue;
+            }
+            let mut right = ITEM_W - TRAIL_INSET;
+            if row.ticon.is_some() || row.checked {
+                right -= TRAIL_GLYPH + TRAIL_GAP;
+            }
+            let mut x = LABEL_INSET;
+            if row.licon.is_some() && !row.checked {
+                x += GLYPH + GLYPH_LABEL_GAP;
+            }
+            if let Some(value) = row.readout() {
+                let room = ((right - x) * 0.5).max(0.0);
+                if row.value.is_none() {
+                    over("switch word", value, VALUE_SIZE, false, room);
+                }
+                right -= measure.width_str(value, VALUE_SIZE, false).min(room) + TRAIL_GAP;
+            }
+            over("label", &row.label, LABEL_SIZE, false, (right - x).max(0.0));
+            if !row.detail.is_empty() {
+                over("second line", &row.detail, DETAIL_SIZE, false, (ITEM_W - TRAIL_INSET - x).max(0.0));
+            }
+        }
+    }
+    out
 }
 
 /// One row in its plate `r`.
@@ -269,9 +328,25 @@ fn draw_row(p: Painter, r: Rect, row: &Row, focused: bool, measure: &dyn Measure
         p.text(label.as_ptr(), x, ty, LABEL_SIZE, ink, 0, 0);
     }
     if !row.detail.is_empty() {
-        let detail = measure.fit_line(&row.detail, (r.x + r.w - TRAIL_INSET - x).max(0.0), DETAIL_SIZE, false);
+        let room = (r.x + r.w - TRAIL_INSET - x).max(0.0);
         let dy = plx_gfx::text::text_vcenter_y(DETAIL_SIZE, 0, r.y + ITEM_H + (r.h - ITEM_H) * 0.25);
-        p.text(detail.as_ptr(), x, dy, DETAIL_SIZE, value_ink, 0, 0);
+        let detail_w = measure.width_str(&row.detail, DETAIL_SIZE, false);
+        if focused && detail_w > room {
+            // the focused row's second line glides as its label does, so a long reason reads whole
+            let detail = std::ffi::CString::new(row.detail.as_str()).unwrap_or_default();
+            let window = Rect::new(x, r.y + ITEM_H - GROUP_AIR, room, r.h - ITEM_H + GROUP_AIR);
+            DETAIL_CLOCK.with(|clock| {
+                marquee::ROW.glide(clock, p, &row.detail, detail_w, window, false, |dx| {
+                    p.text(detail.as_ptr(), x + dx, dy, DETAIL_SIZE, value_ink, 0, 0);
+                });
+            });
+        } else {
+            if focused {
+                DETAIL_CLOCK.with(|c| c.release());
+            }
+            let detail = measure.fit_line(&row.detail, room, DETAIL_SIZE, false);
+            p.text(detail.as_ptr(), x, dy, DETAIL_SIZE, value_ink, 0, 0);
+        }
     }
 }
 

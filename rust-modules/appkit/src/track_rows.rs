@@ -418,7 +418,7 @@ pub(crate) fn audio_line(sub: String, mark: AudioMark) -> String {
 }
 
 /// "AC-3 5.1", "Dolby TrueHD 7.1", "DTS 5.1" — a compact codec + channel-layout descriptor.
-fn audio_descriptor(s: &Stream) -> String {
+pub(crate) fn audio_descriptor(s: &Stream) -> String {
     let codec = friendly_codec(&s.codec);
     let ch = if !s.layout.is_empty() {
         channel_short(&s.layout)

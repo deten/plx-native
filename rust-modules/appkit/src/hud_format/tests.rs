@@ -2048,12 +2048,13 @@ mod mutation {
         tally.codes.extend(parsed.findings.iter().map(|f| f.code));
         assert_eq!(parsed, crate::hud_format::fixtures::parse(input), "{label}: parsing is pure");
 
-        // The second door: the same walker over the root node, text in, no version gate.
+        // The second door: the same walker over the root node, text in, no version gate, at the format the first door
+        // judges by (`fixtures::parse` declares the current one), so a key newer than 1.0 is judged alike by both.
         let Ok(text) = std::str::from_utf8(input) else {
             return;
         };
         let (object, findings) =
-            catch_unwind(AssertUnwindSafe(|| parse::validate_json(&schema::ROOT, text, "", &Ctx { assets: super::super::fixtures::parse(REFERENCE.as_bytes()).package.unwrap().assets.into_iter().map(|(id, _)| id).collect(), ..Ctx::v1() })))
+            catch_unwind(AssertUnwindSafe(|| parse::validate_json(&schema::ROOT, text, "", &Ctx { assets: super::super::fixtures::parse(REFERENCE.as_bytes()).package.unwrap().assets.into_iter().map(|(id, _)| id).collect(), format: schema::CURRENT, ..Ctx::v1() })))
                 .unwrap_or_else(|_| panic!("{label}: validate_json panicked on {}", show(input)));
         assert_eq!(
             object.is_some(),

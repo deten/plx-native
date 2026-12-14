@@ -16,5 +16,12 @@
   "shield.search.hint": "Шукайце фільмы, серыялы, серыі, людзей і калекцыі",
   "shield.search.key_space": "Прабел",
   "shield.search.key_backspace": "Сцерці",
-  "shield.search.key_clear": "Ачысціць"
+  "shield.search.key_clear": "Ачысціць",
+  "shield.player.playback_options": "Параметры прайгравання",
+  "shield.player.boost_detail": "Мову чуваць лепш",
+  "shield.player.loudness_detail": "Выраўноўвае гучныя і ціхія сцэны",
+  "shield.postplay.just_played": "Толькі што",
+  "shield.postplay.up_next": "Далей",
+  "shield.postplay.up_next_count": "Далей · {seconds}",
+  "shield.postplay.on_deck": "У працэсе"
 }

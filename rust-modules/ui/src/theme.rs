@@ -1572,6 +1572,18 @@ pub const SHIELD_TILE_INK: [f32; 4] = WHITE;
 pub const SHIELD_DETAIL_CHIP_FILL: [f32; 4] = with_a(BLACK, 0.70);
 /// ...and its white label.
 pub const SHIELD_DETAIL_CHIP_INK: [f32; 4] = with_a(WHITE, 0.85);
+// The post-play page (`shield_postplay`), measured off the Plex app on Android TV: a near-black top, warm on the
+// left and grey on the right, settling into a navy foot.
+const POSTPLAY_TL: [f32; 4] = rgb8(0x14, 0x12, 0x10);
+const POSTPLAY_TR: [f32; 4] = rgb8(0x29, 0x28, 0x28);
+const POSTPLAY_BL: [f32; 4] = rgb8(0x2a, 0x45, 0x79);
+const POSTPLAY_BR: [f32; 4] = rgb8(0x2e, 0x38, 0x72);
+/// The post-play page's ground, corner-major TL, TR, BR, BL like every wash.
+pub const SHIELD_POSTPLAY_GROUND: [[f32; 4]; 4] = [POSTPLAY_TL, POSTPLAY_TR, POSTPLAY_BR, POSTPLAY_BL];
+/// The post-play page's headings, the next episode's title and the glyphs on its cards.
+pub const SHIELD_POSTPLAY_HEADING: [f32; 4] = WHITE;
+/// The disc under a leading card's replay or play glyph: black about 50% over the still.
+pub const SHIELD_POSTPLAY_GLYPH_DISC: [f32; 4] = scrim_black(0.50);
 // Genre washes: muted mid-dark hues with exactly one job, the Categories tiles, where each genre
 // wears a solid wash of its own in place of artwork. Every stop carries the tile's white bold name
 // above the 3:1 large-text floor (`shield_browse`'s `every_category_tint_carries_white_type`).

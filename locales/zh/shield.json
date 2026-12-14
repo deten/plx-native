@@ -16,5 +16,12 @@
   "shield.search.hint": "搜索电影、剧集、单集、人物和合集",
   "shield.search.key_space": "空格",
   "shield.search.key_backspace": "退格",
-  "shield.search.key_clear": "清除"
+  "shield.search.key_clear": "清除",
+  "shield.player.playback_options": "播放选项",
+  "shield.player.boost_detail": "让对白更清晰",
+  "shield.player.loudness_detail": "平衡响亮和安静的场景",
+  "shield.postplay.just_played": "刚刚播放",
+  "shield.postplay.up_next": "接下来",
+  "shield.postplay.up_next_count": "接下来 · {seconds}",
+  "shield.postplay.on_deck": "继续观看"
 }

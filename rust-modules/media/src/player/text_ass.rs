@@ -597,10 +597,16 @@ pub fn header(style: &TextStyle) -> String {
          BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, \
          BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
     );
+    // the outline every package has drawn (2 px, no shadow), or the Shield HUD's soft drop shadow: no outline, a 2 px
+    // shadow of black at about 55% (`layout.subtitle_edge`)
+    let (back, outline, shadow) = match style.edge {
+        text_style::SubtitleEdge::Outline => ("&HFF000000", 2, 0),
+        text_style::SubtitleEdge::Shadow => ("&H73000000", 0, 2),
+    };
     for (align, margin_v) in style_margins(style) {
         h.push_str(&format!(
-            "Style: {name},{family},{fs},{primary},{primary},&H26000000,&HFF000000,\
-             {bold},0,0,0,100,100,0,0,1,2,0,{align},{margin},{margin},{margin_v},-1\n",
+            "Style: {name},{family},{fs},{primary},{primary},&H26000000,{back},\
+             {bold},0,0,0,100,100,0,0,1,{outline},{shadow},{align},{margin},{margin},{margin_v},-1\n",
             name = style_name(align),
             family = face.family,
             bold = if face.bold { -1 } else { 0 },

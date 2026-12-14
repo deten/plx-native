@@ -16,5 +16,12 @@
   "shield.search.hint": "Szukaj filmów, seriali, odcinków, osób i kolekcji",
   "shield.search.key_space": "Spacja",
   "shield.search.key_backspace": "Cofnij",
-  "shield.search.key_clear": "Wyczyść"
+  "shield.search.key_clear": "Wyczyść",
+  "shield.player.playback_options": "Opcje odtwarzania",
+  "shield.player.boost_detail": "Wyraźniejsza mowa",
+  "shield.player.loudness_detail": "Wyrównuje głośne i ciche sceny",
+  "shield.postplay.just_played": "Właśnie obejrzane",
+  "shield.postplay.up_next": "Następny",
+  "shield.postplay.up_next_count": "Następny · {seconds}",
+  "shield.postplay.on_deck": "W trakcie"
 }

@@ -531,6 +531,24 @@ fn header_primary_colour_follows_the_colour_pick_and_keeps_the_outline() {
     assert_eq!(yellow.replace("&H001AE6FF", "&H00FFFFFF"), white, "the colour is the only difference");
 }
 
+/// **The Shield HUD's soft drop shadow** (`layout.subtitle_edge: "shadow"`): every style drops its 2 px outline for a 2 px
+/// shadow of black at about 55%, and nothing else in the header moves; the outline (every other package) is the header
+/// it always was, and the two are told apart by the style generation, whose outline numbers are unchanged.
+#[test]
+fn header_shadow_edge_trades_the_outline_for_a_drop_shadow() {
+    let outline = header(&TextStyle::default());
+    let shadow = header(&TextStyle { edge: text_style::SubtitleEdge::Shadow, ..TextStyle::default() });
+    assert_eq!(style_lines(&shadow).len(), 9);
+    for line in style_lines(&shadow) {
+        assert!(line.contains(",&H26000000,&H73000000,"), "a translucent black shadow: {line}");
+        assert!(line.contains(",0,0,1,0,2,"), "no outline, a 2 px shadow: {line}");
+    }
+    assert_eq!(shadow.replace("&H73000000", "&HFF000000").replace(",0,0,1,0,2,", ",0,0,1,2,0,"), outline, "the edge is the only difference");
+    let picks = TextStyle::default().generation();
+    assert_ne!(TextStyle { edge: text_style::SubtitleEdge::Shadow, ..TextStyle::default() }.generation(), picks);
+    assert_eq!(picks & (1 << 31), 0, "the outline's generation is the one it always was");
+}
+
 #[test]
 fn header_numbers_have_no_trailing_zeros() {
     assert_eq!(number(40.0), "40");

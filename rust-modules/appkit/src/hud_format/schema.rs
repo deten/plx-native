@@ -975,6 +975,24 @@ pub static LAYOUT: Node = Node {
             "Seconds a manual Skip offer that begins with the transport down stands alone over the picture, as the app's white pill at the bottom right, instead of raising the transport: OK takes it and BACK puts it away. Absent: the offer raises the transport, classic's.",
         )
         .at((1, 3)),
+        Field::opt(
+            "menus",
+            Ty::Enum(&["anchored", "side"]),
+            "How the player's menus present: `anchored` hangs each from its control, classic's; `side` stands each as the app's right-side panel, and `open_more` opens the Settings panel (Quality, Subtitles, Audio, Playback Options) in place of the More menu. Absent: anchored.",
+        )
+        .at((1, 3)),
+        Field::opt(
+            "post_play",
+            Ty::Bool,
+            "When an episode with a successor reaches its final credits (or ends under After credits), the app's post-play page (Just Played, Up Next with its countdown, On Deck) replaces the transport's Up Next offer. Absent: false, the offer stays in the transport.",
+        )
+        .at((1, 3)),
+        Field::opt(
+            "subtitle_edge",
+            Ty::Enum(&["outline", "shadow"]),
+            "The edge of the text subtitles the app draws: `outline` a thin dark outline, classic's; `shadow` a soft dark shadow below the words and no outline. Absent: outline.",
+        )
+        .at((1, 3)),
         Field::req(
             "block",
             Ty::List { of: &Ty::Object("band"), max_len: 16 },
@@ -2072,7 +2090,7 @@ mod tests {
                 ("playbar", "end_time_width") => f.since == (1, 1),
                 ("layout", "live") => f.since == (1, 2),
                 ("live", _) => f.since == (1, 2),
-                ("layout", "top_scrim" | "skip_alone") | ("playbar", "inline_clocks" | "tick" | "clock_ink" | "knob_ink") => f.since == (1, 3),
+                ("layout", "top_scrim" | "skip_alone" | "menus" | "post_play" | "subtitle_edge") | ("playbar", "inline_clocks" | "tick" | "clock_ink" | "knob_ink") => f.since == (1, 3),
                 _ => false,
             }),
             "the end-time lane is the only 1.1 addition; the live banner's placement (`layout.live` and its node) the only 1.2; the top scrim and the playbar's inline clocks and inks the 1.3 fields"
@@ -2522,7 +2540,7 @@ mod tests {
         };
         assert_eq!(
             keys(&LAYOUT),
-            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "top_scrim", "skip_alone", "block", "up_next", "live"]
+            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "top_scrim", "skip_alone", "menus", "post_play", "subtitle_edge", "block", "up_next", "live"]
         );
         assert_eq!(
             field(&LAYOUT, "anchor").unwrap().ty,

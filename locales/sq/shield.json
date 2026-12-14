@@ -16,5 +16,12 @@
   "shield.search.hint": "Kërko filma, seriale, episode, persona dhe koleksione",
   "shield.search.key_space": "Hapësirë",
   "shield.search.key_backspace": "Fshi",
-  "shield.search.key_clear": "Pastro"
+  "shield.search.key_clear": "Pastro",
+  "shield.player.playback_options": "Opsionet e luajtjes",
+  "shield.player.boost_detail": "Të folurit dëgjohet më mirë",
+  "shield.player.loudness_detail": "Barazon skenat e forta dhe të qeta",
+  "shield.postplay.just_played": "Sapo u pa",
+  "shield.postplay.up_next": "Në vijim",
+  "shield.postplay.up_next_count": "Në vijim · {seconds}",
+  "shield.postplay.on_deck": "Në vazhdim"
 }

@@ -375,6 +375,7 @@ impl plx_screens::registry::PlayerLike for AppHost {
     fn session<'a>(cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession { cx.views.session }
     fn transport_paused(cx: &Cx<'_, Self>) -> bool { cx.views.transport_paused }
     fn lineup<'a>(cx: &Cx<'a, Self>) -> &'a [plx_data::livetv::Channel] { cx.views.livetv.channels }
+    fn on_deck_hubs<'a>(cx: &Cx<'a, Self>) -> Option<plx_data::pms::HubsView<'a>> { Some(cx.views.hubs) }
 }
 
 impl plx_screens::registry::SearchLike for AppHost {
@@ -1729,6 +1730,12 @@ impl Bridge<'_> {
     /// reason [`Self::seed_player_menu_anchor`] clears its rect.
     pub(crate) fn seed_player_more_folds(&mut self, folded: Vec<plx_appkit::more_menu::FoldedRow>) {
         self.mounter.player_more_folds = folded;
+    }
+
+    /// Whether the next player menu stands as the right-side panel — see [`AppMounter::player_side_menus`]. `false`
+    /// clears it, for the reason [`Self::seed_player_menu_anchor`] clears its rect.
+    pub(crate) fn seed_player_side_menus(&mut self, side: bool) {
+        self.mounter.player_side_menus = side;
     }
 
     fn home_focus(d: &Dispatcher<AppHost>) -> Option<FocusKey<u32>> {

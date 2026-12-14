@@ -16,5 +16,12 @@
   "shield.search.hint": "Zoek naar films, series, afleveringen, personen en collecties",
   "shield.search.key_space": "Spatie",
   "shield.search.key_backspace": "Backspace",
-  "shield.search.key_clear": "Wissen"
+  "shield.search.key_clear": "Wissen",
+  "shield.player.playback_options": "Afspeelopties",
+  "shield.player.boost_detail": "Spraak beter verstaanbaar",
+  "shield.player.loudness_detail": "Luide en stille scènes gelijktrekken",
+  "shield.postplay.just_played": "Net bekeken",
+  "shield.postplay.up_next": "Hierna",
+  "shield.postplay.up_next_count": "Hierna · {seconds}",
+  "shield.postplay.on_deck": "Verder kijken"
 }

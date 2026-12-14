@@ -16,5 +16,12 @@
   "shield.search.hint": "Pretražite filmove, serije, epizode, osobe i kolekcije",
   "shield.search.key_space": "Razmak",
   "shield.search.key_backspace": "Briši",
-  "shield.search.key_clear": "Očisti"
+  "shield.search.key_clear": "Očisti",
+  "shield.player.playback_options": "Mogućnosti reprodukcije",
+  "shield.player.boost_detail": "Govor se bolje čuje",
+  "shield.player.loudness_detail": "Ujednačuje glasne i tihe scene",
+  "shield.postplay.just_played": "Upravo pogledano",
+  "shield.postplay.up_next": "Sljedeće",
+  "shield.postplay.up_next_count": "Sljedeće · {seconds}",
+  "shield.postplay.on_deck": "U tijeku"
 }

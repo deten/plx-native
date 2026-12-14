@@ -92,6 +92,7 @@ pub mod vstack; // the same stack top to bottom (VStack/VFlow over hstack's engi
 pub mod shield_nav; // the optional Shield layout's navigation chrome: the icon rail, the clock pill and the side panel's geometry and paint
 pub mod shield_rows; // the optional Shield layout's poster rows: their fixed slot, the ring card and the row geometry
 pub mod shield_header; // the optional Shield layout's focused-item header: its column, its facts and the tinted ground under it
+pub mod shield_postplay; // the optional Shield layout's post-play page: its cards, headings and the On Deck row
 pub mod side_panel; // the optional Shield layout's right-side menu panel: its fixed frame, its rows and their paint
 pub mod shield_browse; // the optional Shield layout's library pages: the page tabs, the Browse controls, the captioned grid and the genre tiles
 pub mod shield_detail; // the optional Shield layout's Detail page: its hero column, the action row, the media chips and where the sections start

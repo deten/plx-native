@@ -42,5 +42,6 @@ pub mod track_rows; // the one place an item's tracks become menu rows: the play
 pub mod watch_party;
 pub mod watchlist_disc; // the Watchlist bookmark disc's faces, glyphs and flip (Detail's hero and Home's)
 pub mod up_next; // end-of-episode Up Next card + auto-advance countdown
+pub mod post_play; // the Shield HUD's post-play page: Just Played, Up Next and On Deck
 pub mod version_list; // the Play Version rows, shared by the item menu and the Detail hero's panel
 

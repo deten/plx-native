@@ -16,5 +16,12 @@
   "shield.search.hint": "Nach Filmen, Serien, Folgen, Personen und Sammlungen suchen",
   "shield.search.key_space": "Leerzeichen",
   "shield.search.key_backspace": "Rücktaste",
-  "shield.search.key_clear": "Leeren"
+  "shield.search.key_clear": "Leeren",
+  "shield.player.playback_options": "Wiedergabeoptionen",
+  "shield.player.boost_detail": "Sprache besser verstehen",
+  "shield.player.loudness_detail": "Laute und leise Szenen angleichen",
+  "shield.postplay.just_played": "Gerade gesehen",
+  "shield.postplay.up_next": "Als Nächstes",
+  "shield.postplay.up_next_count": "Als Nächstes · {seconds}",
+  "shield.postplay.on_deck": "Angefangen"
 }
