@@ -67,7 +67,9 @@ fn t_fields_every_field_is_described_by_exactly_one_setting() {
     let described: Vec<&str> = DESCRIPTORS.iter().map(|d| d.key).collect();
     assert_eq!(keys().len(), described.len(), "two settings share a key: {described:?}");
     let described_set = keys();
-    let missing: Vec<_> = field_set.difference(&described_set).collect();
+    // `layout_mode` is read-only: the earlier Shield build's spelling of the layout, which `LayoutPref`
+    // reads while `layout` is absent and nothing ever writes (`Preferences::legacy_layout_mode`).
+    let missing: Vec<_> = field_set.difference(&described_set).filter(|f| **f != "layout_mode").collect();
     let orphan: Vec<_> = described_set.difference(&field_set).collect();
     assert!(missing.is_empty(), "Preferences fields with no Setting row: {missing:?}");
     assert!(orphan.is_empty(), "Setting rows with no Preferences field: {orphan:?}");
@@ -140,6 +142,24 @@ fn every_marker_names_its_own_field() {
     // (`ProfilePrefsPref`, `profile_prefs_tests::nothing_picked_serializes_to_no_key`): a row needs
     // its line in one of the four places.
     assert_eq!(DESCRIPTORS.len(), 28 + 6 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
+}
+
+/// **The earlier Shield build's `layout_mode`**: a session record holding only `"layout_mode":"shield"`
+/// reads the Shield layout install-wide and for a profile that has not picked one, a spelling it does
+/// not know reads Standard, `layout` wins once present, and the old name is never written back.
+#[test]
+fn the_earlier_builds_layout_mode_is_read_as_the_legacy_layout() {
+    use crate::plex::session::{Layout, LayoutPref, Session};
+    let session: Session = serde_json::from_str(r#"{"layout_mode":"shield"}"#).unwrap();
+    assert_eq!(LayoutPref::get(&session.prefs), Layout::Shield);
+    assert_eq!(crate::plex::session::effective::<LayoutPref>(&session.prefs, None), Layout::Shield, "a profile with no pick reads it");
+    let json = serde_json::to_string(&session).unwrap();
+    assert!(!json.contains("layout_mode") && !json.contains("\"layout\""), "nothing written back: {json}");
+    let odd: Session = serde_json::from_str(r#"{"layout_mode":"tiles"}"#).unwrap();
+    assert_eq!(LayoutPref::get(&odd.prefs), Layout::Standard, "soft: an unknown spelling is Standard");
+    let both: Session = serde_json::from_str(r#"{"layout_mode":"standard","layout":"shield"}"#).unwrap();
+    assert_eq!(LayoutPref::get(&both.prefs), Layout::Shield, "the new key wins");
+    assert_eq!(LayoutPref::get(&Session::default().prefs), Layout::Standard);
 }
 
 /// The list rows do what `check_row` proves for the `Copy` ones: the marker names its own field

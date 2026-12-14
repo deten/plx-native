@@ -197,6 +197,12 @@ pub struct Preferences {
     /// fixtures included — serializes exactly as it did before.
     #[serde(default, deserialize_with = "de_soft_layout", skip_serializing_if = "Layout::is_default")]
     pub layout: Layout,
+    /// **The earlier Shield build's install-wide layout**, which it stored as `layout_mode`
+    /// (`"standard"` / `"shield"`): [`LayoutPref`]'s legacy value while `layout` is absent, so an
+    /// install upgraded from that build keeps its layout. Read softly, and never written back under
+    /// that name (the key is consumed here, not carried as an unknown extension).
+    #[serde(default, rename = "layout_mode", deserialize_with = "de_soft_layout", skip_serializing)]
+    pub legacy_layout_mode: Layout,
 
     // ---- A5: the rest of the preference keys, in the order the legacy file always wrote them ----
     //
@@ -627,8 +633,26 @@ setting!(DeckPressPref: DeckPress = deck_press, "deck_press", Profile fallback L
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(UnderPostersPref: UnderPosters = under_posters, "under_posters", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
-setting!(LayoutPref: Layout = layout, "layout", Profile fallback LegacyInstallKey,
-    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
+/// The layout. Hand-written for its legacy read: an install-wide `layout` that is absent (Standard,
+/// never serialized) reads the earlier build's `layout_mode` ([`Preferences::legacy_layout_mode`]).
+pub struct LayoutPref;
+impl Row for LayoutPref {
+    const KEY: &'static str = "layout";
+    const SCOPE: Scope = Scope::Profile;
+    const ACCOUNT_BOUND: bool = false;
+    const LIVE: bool = true;
+    const SETTINGS: Option<SettingsWrite> = Some(SettingsWrite::Confirm);
+    const PARSE: Parse = Parse::Soft;
+    const FALLBACK: Fallback = Fallback::LegacyInstallKey;
+}
+impl Setting for LayoutPref {
+    type Stored = Layout;
+    type Value = Layout;
+    fn stored(p: &Preferences) -> &Layout { &p.layout }
+    fn stored_mut(p: &mut Preferences) -> &mut Layout { &mut p.layout }
+    fn get(p: &Preferences) -> Layout { if p.layout.is_default() { p.legacy_layout_mode } else { p.layout } }
+    fn to_stored(v: Layout) -> Layout { v }
+}
 setting!(SubtitleSizePref: SubtitleSize = subtitle_size, "subtitle_size", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Optimistic), parse Soft);
 setting!(SubtitlePositionPref: SubtitlePosition = subtitle_position, "subtitle_position", Profile fallback LegacyInstallKey,
