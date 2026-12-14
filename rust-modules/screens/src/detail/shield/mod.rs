@@ -25,6 +25,9 @@
 //!   poster shelves wear the layout's shelves (`shield_detail::{CAST, POSTER}`: 240 circles, 240x360
 //!   posters, a 272 pitch, the white ring), each card captioned under it.
 //!
+//! A trailer the Trailers setting autoplays shows through the head: the ground fades out over its
+//! picture as the Standard backdrop does ([`DetailScreen::draw_shield_ground`]).
+//!
 //! The rail beside the page and the side panel behind LEFT are the application's
 //! (`Rig::page_chrome`, `Rig::edge_surface`).
 //!
@@ -371,7 +374,7 @@ impl DetailScreen {
     ) {
         let meta = H::metadata(f.cx);
         let measure = f.cx.measure;
-        dress.ground.draw(f.painter);
+        self.draw_shield_ground(f.painter, dress);
         let row_y = self.btn_y(measure, meta);
         if self.scroll.pos >= row_y + geo::ROW_H {
             return;
@@ -442,6 +445,30 @@ impl DetailScreen {
             .filter(|k| f.leaves_out(self.entry, k.elem))
             .map(|k| k.elem);
         self.draw_buttons(page.alpha(self.preview_chrome), f.cx, column.row_y, f.nav_page_alpha, ButtonPass::Page { lifted });
+    }
+
+    /// **The head's ground, or the trailer's picture through it.** The ground is opaque, so over a
+    /// preview's plane (the page clears through to it, `preview_punch_through`) it fades out as the
+    /// Standard backdrop's still does (`preview_art`), the hero's shade keeps the row legible over
+    /// the picture, and a scrolled page covers the plane as the Standard page does: the Trailers
+    /// setting plays its preview where it can be seen.
+    pub(super) fn draw_shield_ground(&self, p: Painter, dress: &Dress) {
+        if !plx_media::player::preview::view().picture {
+            dress.ground.draw(p);
+            return;
+        }
+        if self.preview_art > 0.01 {
+            dress.ground.draw(p.alpha(self.preview_art));
+        }
+        let visible = hero_alpha(self.scroll.pos, HERO_FADE);
+        if visible > 0.01 {
+            plx_ui::widgets::scrim_layer(p, self.hero_shade(visible));
+        }
+        if self.scroll.pos > 0.0 {
+            let a = (self.scroll.pos / plx_media::player::preview::COVER_SCROLL).clamp(0.0, 1.0);
+            let cover = theme::with_a(theme::PLANE_COVER, a);
+            p.rect(Rect::FULL, 0.0, cover, cover, 0.0);
+        }
     }
 
     /// Key the ground from the page's item and step it.

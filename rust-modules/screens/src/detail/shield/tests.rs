@@ -277,3 +277,24 @@ fn the_track_chips_follow_the_pre_play_pick() {
     assert_eq!(tracks(test_store().view()), vec!["French (AC3 2.0)".to_owned()], "the pick's tracks");
     clear();
 }
+
+/// **A trailer's picture shows through the Shield head**: without a picture the head lays its opaque
+/// ground over the whole screen; with the preview's picture up and the backdrop's still faded
+/// (`preview_art` 0) it lays none over the plane, only the hero's shade.
+#[test]
+fn a_trailer_picture_shows_through_the_shield_ground() {
+    let guard = install(film());
+    let mut page = dressed(&guard, "film");
+    let dress = Dress::new();
+    let census = |page: &DetailScreen| plx_ui::draw_census::capture(|| page.draw_shield_ground(plx_ui::Painter::recording(), &dress));
+    // the census tags the keyed wash's ground 16 and a scrim layer's tiles 26
+    let ground = |drawn: &[(u64, Rect)]| drawn.iter().any(|(tag, r)| *tag == 16 && *r == Rect::FULL);
+    assert!(ground(&census(&page)), "no picture: the ground covers the screen");
+    plx_media::player::preview::force_playing_for_test();
+    page.preview_art = 0.0;
+    let drawn = census(&page);
+    plx_media::player::preview::reset_for_test();
+    assert!(!ground(&drawn), "no opaque ground over the plane: {drawn:?}");
+    assert!(drawn.iter().any(|(tag, _)| *tag == 26), "the hero's shade keeps the row legible: {drawn:?}");
+    clear();
+}
