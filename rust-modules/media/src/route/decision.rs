@@ -38,6 +38,7 @@ pub use memory::{
     commit_audio_pick, commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_auto_sync, commit_subtitle_pick,
     on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
 };
+pub use memory::{brightness_title, persist_brightness, remembered_brightness, BrightnessTitle};
 pub use memory::{confirm_uri_audio_pick, confirm_uri_subtitle_pick,
     remember_accepted_source_audio, remember_accepted_source_subtitle};
 pub use memory::{choose_version, chosen_version};

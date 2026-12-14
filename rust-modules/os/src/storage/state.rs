@@ -184,12 +184,14 @@ pub struct AuthContext {
 /// of its favourite libraries); the last three name a server and a section.
 ///
 /// `recent_channels` (Live TV's Recent row, per profile) names a server's machine identifier and a
-/// channel, and goes with the account the same way.
+/// channel, and goes with the account the same way, as does `brightness_nudges` (the player's
+/// brightness level per title, naming a server and a ratingKey).
 pub const ACCOUNT_BOUND_PREFERENCES: &[&str] = &[
     "server_key_pins",
     "plaintext_consent",
     "track_memory",
     "recent_channels",
+    "brightness_nudges",
     "profile_prefs",
     "subtitle_offsets",
     "version_choices",

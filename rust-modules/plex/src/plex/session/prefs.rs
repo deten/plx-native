@@ -44,6 +44,9 @@ use super::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+mod brightness;
+#[cfg(test)]
+mod brightness_tests;
 mod profile_prefs;
 #[cfg(test)]
 mod profile_prefs_tests;
@@ -62,6 +65,7 @@ pub use profile_prefs::{
     stored_marker_grants, stored_server_catalog, stored_watch_party_notice, CachedSection, CachedServerCatalog, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, SERVER_CATALOG_TITLE_MAX_BYTES,
 };
+pub use brightness::{BrightnessEntry, BrightnessNudgesPref, PictureRestore, PictureRestorePref, LEVELS as BRIGHTNESS_LEVELS, MAX_NUDGES};
 pub use recent_channels::{RecentChannelEntry, RecentChannelsPref, MAX_RECENT};
 pub use track_memory::{
     AudioMemo, SubtitleMemo, SubtitleTrackMemo, TrackMemoryEntry, TrackMemoryPref, CAP as TRACK_MEMORY_CAP,
@@ -269,6 +273,13 @@ pub struct Preferences {
     /// section like [`Session::home_pins`].
     #[serde(default, deserialize_with = "super::de_soft_hero_blur")]
     pub last_hero_blur: Option<[[f32; 3]; 4]>,
+    /// **The picture value the app owes the television** while the player's brightness nudge is
+    /// applied ([`PictureRestore`]): written before the first change reaches the set, cleared once the
+    /// value is put back, read at the next start to repair a crash in between. Install-wide and kept
+    /// across sign-out (it is about this television). Absent while nothing is owed, which is always
+    /// outside playback, so a session that never nudged serializes exactly as before. Soft-parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_soft_opt")]
+    pub picture_restore: Option<PictureRestore>,
     /// **The person's answer to "Connect without encryption?"**, one entry per server
     /// (`machineIdentifier`) they were asked about. The account half of the key is this file: it
     /// is the signed-in account's, and it is cleared with the credentials on sign-out, so an
@@ -455,6 +466,12 @@ pub struct Preferences {
     /// exactly as it did before the field existed.
     #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
     pub version_choices: Vec<VersionChoices>,
+    /// **The player's brightness level a profile set per title** ([`BrightnessEntry`]): keyed by
+    /// (machine id, ratingKey), the show's ratingKey for an episode. A tenant of the memory door
+    /// like `subtitle_offsets` (account-bound, soft-parsed per element, skipped while empty, capped
+    /// per profile at [`MAX_NUDGES`]); Normal (0) is no record.
+    #[serde(default, deserialize_with = "super::de_soft_vec", skip_serializing_if = "Vec::is_empty")]
+    pub brightness_nudges: Vec<ProfileList<BrightnessEntry>>,
     // ---- per-profile player settings ----
     /// **Each profile's own playback and display settings** — see [`ProfilePrefsRecord`] and the
     /// module doc of `profile_prefs`. A record per (profile, account stamp), soft-parsed per element so one junk
@@ -848,6 +865,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<HudEndTimePref>(),
     Descriptor::of::<DetailAutoplayPref>(),
     Descriptor::of::<LastHeroBlurPref>(),
+    Descriptor::of::<PictureRestorePref>(),
     Descriptor::of::<UiResolutionPref>(),
     Descriptor::of::<HoldHintTaughtPref>(),
     Descriptor::of::<PlaintextConsentRow>(),
@@ -863,6 +881,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<RecentChannelsPref>(),
     Descriptor::of::<SubtitleOffsetsPref>(),
     Descriptor::of::<VersionChoicesPref>(),
+    Descriptor::of::<BrightnessNudgesPref>(),
 ];
 
 impl Session {
@@ -1238,11 +1257,12 @@ impl StampedAccount for Vec<PlaintextConsent> {
 }
 
 /// Every list a sign-in stamps with the owner. Order is not significant.
-fn stamped_accounts(session: &mut super::Session) -> [&mut dyn StampedAccount; 6] {
+fn stamped_accounts(session: &mut super::Session) -> [&mut dyn StampedAccount; 7] {
     let prefs = &mut session.prefs;
     [
         &mut prefs.track_memory,
         &mut prefs.subtitle_offsets,
+        &mut prefs.brightness_nudges,
         &mut prefs.version_choices,
         &mut prefs.recent_channels,
         &mut prefs.profile_prefs,
@@ -1406,8 +1426,8 @@ pub(super) fn evict_by_rule<R: EvictionRecord>(
 /// `still_over(freed)` is asked before every step with the logical bytes this call has taken out of
 /// `preferences` so far, and the call stops as soon as it says no. Returns the lists that lost
 /// entries and how many each lost. The lists it sheds are `server_catalog` (inside `profile_prefs`,
-/// a regenerable Frame-0 hint cache), `track_memory`, `subtitle_offsets`, `version_choices` and
-/// `library_sorts`, in that order; `recent_channels` is NOT shed (its own cap, [`MAX_RECENT`] per
+/// a regenerable Frame-0 hint cache), `track_memory`, `subtitle_offsets`, `version_choices`,
+/// `brightness_nudges` and `library_sorts`, in that order; `recent_channels` is NOT shed (its own cap, [`MAX_RECENT`] per
 /// profile, bounds it). A list that empties leaves the payload (each skips itself while empty), and
 /// a payload that does not hold a list as its typed form leaves it alone: shedding is for data this
 /// build wrote, never a reason to rewrite what it cannot read.
@@ -1433,6 +1453,10 @@ pub(super) fn shed_memory(
     note(
         "version_choices",
         shed_list::<ProfileList<VersionChoiceEntry>>(object, "version_choices", freed_total.get(), &mut still_over),
+    );
+    note(
+        "brightness_nudges",
+        shed_list::<ProfileList<BrightnessEntry>>(object, "brightness_nudges", freed_total.get(), &mut still_over),
     );
     note("library_sorts", shed_list::<super::LibraryViews>(object, "library_sorts", freed_total.get(), &mut still_over));
     shed

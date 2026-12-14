@@ -18,6 +18,7 @@
 
 use super::*;
 use plx_plex::plex::session::prefs::{AudioMemo, SubtitleMemo, TrackMemoryEntry};
+use plx_plex::plex::session::prefs::BrightnessEntry;
 use plx_plex::plex::session::{SubtitleOffsetEntry, VersionChoiceEntry};
 use super::super::track_memory::{forced_only_shown, memory_show, rematch_with_names, subtitle_pick_changed};
 
@@ -55,6 +56,53 @@ pub(super) fn recalled_track_memory(sid: ServerId) -> Vec<TrackMemoryEntry> {
 pub(super) fn remembered_subtitle_offset(sid: ServerId, rk: &str) -> Option<i64> {
     let (profile, machine_id) = memory_scope(sid)?;
     recall::<SubtitleOffsetEntry>(&profile, &(machine_id, rk.to_string())).map(|e| e.offset_ms)
+}
+
+/// **Which title the player's brightness level belongs to**: the playing item's server (by its
+/// machine identifier) and its ratingKey, or for an episode its SHOW's, so a dark show keeps its
+/// level from one episode to the next. `None` with nothing playing, before the server has said its
+/// machine id, or for an item with no ratingKey. MAIN THREAD.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrightnessTitle {
+    pub machine_id: String,
+    pub rating_key: String,
+}
+
+/// The title the playing item's brightness level is kept under ([`BrightnessTitle`]).
+pub fn brightness_title(ps: &PlaybackSession) -> Option<BrightnessTitle> {
+    let show = cur_show_rk(ps);
+    let rating_key = if cur_kind(ps) == "episode" && !show.is_empty() { show.to_owned() } else { cur_rk(ps) };
+    if rating_key.is_empty() {
+        return None;
+    }
+    let machine_id = plx_plex::plex::client_for(cur_sid(ps))?.machine_id().to_string();
+    (!machine_id.is_empty()).then_some(BrightnessTitle { machine_id, rating_key })
+}
+
+/// **The brightness level the seated profile set for `title`**, 0 (Normal) when it set none or no
+/// profile is seated: the read half of [`persist_brightness`], through the memory door's mirror, so a
+/// level set a moment ago is found whether or not its file write has landed.
+pub fn remembered_brightness(title: &BrightnessTitle) -> i8 {
+    let profile = plx_plex::plex::session::current_profile_key();
+    recall::<BrightnessEntry>(&profile, &(title.machine_id.clone(), title.rating_key.clone()))
+        .map_or(0, |e| e.level.clamp(*plx_plex::plex::session::prefs::BRIGHTNESS_LEVELS.start(), *plx_plex::plex::session::prefs::BRIGHTNESS_LEVELS.end()))
+}
+
+/// **Remember `level` as the seated profile's brightness for `title`** (0 forgets it), through the
+/// memory door: the mirror takes it now and the file write is queued like every other memory write.
+/// Nothing is written without a seated profile.
+pub fn persist_brightness(title: &BrightnessTitle, level: i8) {
+    let user = plx_plex::plex::session::current_profile_key();
+    let key = (title.machine_id.clone(), title.rating_key.clone());
+    let (machine_id, rating_key) = key.clone();
+    remember::<BrightnessEntry>(&user, key, move |current| {
+        (level != 0).then(|| BrightnessEntry {
+            machine_id: machine_id.clone(),
+            rating_key: rating_key.clone(),
+            level,
+            extensions: current.map(|e| e.extensions.clone()).unwrap_or_default(),
+        })
+    });
 }
 
 /// **The version this profile selected, or last played, for `rk` on `sid`'s server** (the

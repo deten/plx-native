@@ -140,8 +140,10 @@ fn every_marker_names_its_own_field() {
     // `the_subtitle_offsets_row_names_its_own_field`, and `VersionChoicesPref`, checked by
     // `the_version_choices_row_names_its_own_field`) and the per-profile record list
     // (`ProfilePrefsPref`, `profile_prefs_tests::nothing_picked_serializes_to_no_key`): a row needs
-    // its line in one of the four places.
-    assert_eq!(DESCRIPTORS.len(), 28 + 6 + 4 + 1 + 1, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
+    // its line in one of the four places. The brightness nudge's two rows (`BrightnessNudgesPref`, a
+    // memory-door tenant, and `PictureRestorePref`, an Install record) are checked by
+    // `brightness_tests`.
+    assert_eq!(DESCRIPTORS.len(), 28 + 6 + 4 + 1 + 1 + 2, "plus `HudSelectionPref`, a `String` row checked by `profile_prefs_tests`");
 }
 
 /// **The earlier Shield build's `layout_mode`**: a session record holding only `"layout_mode":"shield"`
@@ -424,6 +426,8 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("detail_autoplay", generic()),
         ("hud_end_time", not_a_bool()),
         ("last_hero_blur", vec![Value::Null, json!("zzz"), json!(17), json!([1, "x"]), json!([[1, 2, 3]]), json!({"unexpected": 1})]),
+        ("picture_restore", vec![Value::Null, json!("zzz"), json!(17), json!(true), json!([1, "x"]), json!({"unexpected": 1}),
+            json!({"key": "contrast", "original": 50, "applied": 60}), json!({"key": "brightness", "original": 300, "applied": 60})]),
         // A list's garbage is anything that is not an array; a mixed array is driven separately.
         ("plaintext_consent", not_a_list()),
         ("server_key_pins", not_a_list()),
@@ -435,6 +439,7 @@ fn garbage_fixtures() -> Vec<(&'static str, Vec<Value>)> {
         ("recent_channels", not_a_list()),
         ("subtitle_offsets", not_a_list()),
         ("version_choices", not_a_list()),
+        ("brightness_nudges", not_a_list()),
         ("profile_prefs", not_a_list()),
     ]
 }
@@ -458,6 +463,7 @@ fn good_element(key: &str) -> Value {
         "library_order" => json!({"user":"u1","libs":[{"machine_id":"m","key":1}]}),
         "subtitle_offsets" => json!({"user":"u1","items":[{"machine_id":"m","rating_key":"42","offset_ms":1500}]}),
         "version_choices" => json!({"user":"u1","account":"a","items":[{"machine_id":"m","rating_key":"42","media_id":3086}]}),
+        "brightness_nudges" => json!({"user":"u1","account":"a","items":[{"machine_id":"m","rating_key":"42","level":-2}]}),
         "track_memory" => json!({"user":"u1","account":"a","items":[{"machine_id":"m","show_rk":"42",
             "audio":{"lang":"eng","tag":"","commentary":false,"ad":false,"codec":"eac3","channels":6,"title":""}}]}),
         "recent_channels" => json!({"user":"u1","account":"a","items":[{"machine_id":"m","dvr":"7","channel":"C1"}]}),
@@ -501,6 +507,7 @@ fn t_parse_each_row_keeps_its_declared_policy() {
                         assert_eq!(parsed.playback_quality, None, "{host}: {value}");
                         assert_eq!(parsed.detail_autoplay, None, "{host}: {value}");
                         assert_eq!(parsed.last_hero_blur, None, "{host}: {value}");
+                        assert_eq!(parsed.picture_restore, None, "{host}: {value}");
                     }
                     Parse::BoolOn => assert!(parsed.trailer_autoplay, "{host}: garbage reads ON: {value}"),
                     Parse::BoolOff => assert!(!parsed.auto_sign_in, "{host}: garbage reads OFF: {value}"),

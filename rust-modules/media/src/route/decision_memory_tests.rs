@@ -479,3 +479,42 @@ fn an_auto_sync_flip_clears_the_offset_tuned_against_the_other_copy() {
     crate::player::restore_subtitle_auto_sync(SubtitleAutoSync::Off);
     tidy();
 }
+
+/// **The brightness level's title.** A movie keeps its level under its own ratingKey and an episode
+/// under its show's, so the next episode of a dark show recalls what the last one was set to; a
+/// level written for the seated profile is recalled at once, and Normal forgets it.
+#[test]
+fn brightness_is_kept_per_movie_and_per_show() {
+    use plx_plex::plex::session::prefs::BrightnessEntry;
+    let mut ps = crate::route::PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let _session = session::TempSession::new("memory-brightness");
+    session::save(&signed_in("acct"));
+    _session.seated("", "acct");
+    seed_memory_for_test::<BrightnessEntry>(&session::peek());
+    let _sid = playing(&mut ps, "machine-bright", "movie-1");
+    let movie = brightness_title(&ps).expect("a registered movie has a title");
+    assert_eq!(movie, BrightnessTitle { machine_id: "machine-bright".into(), rating_key: "movie-1".into() });
+    assert_eq!(remembered_brightness(&movie), 0, "nothing set reads Normal");
+    persist_brightness(&movie, -3);
+    assert_eq!(remembered_brightness(&movie), -3);
+
+    ps.cur_kind = "episode".into();
+    ps.cur_show_rk = "show-9".into();
+    let show = brightness_title(&ps).expect("an episode has its show's title");
+    assert_eq!(show.rating_key, "show-9");
+    persist_brightness(&show, 2);
+    ps.cur_rk = "episode-2".into();
+    assert_eq!(brightness_title(&ps).as_ref(), Some(&show), "the next episode is the same title");
+    assert_eq!(remembered_brightness(&show), 2);
+    plx_base::storage_worker::drain_for_test();
+    assert_eq!(session::peek().brightness_level_for("", "machine-bright", "show-9"), 2, "and it reaches the file");
+
+    persist_brightness(&show, 0);
+    assert_eq!(remembered_brightness(&show), 0, "Normal forgets it");
+    assert_eq!(remembered_brightness(&movie), -3, "and only it");
+    plx_base::storage_worker::drain_for_test();
+    assert_eq!(session::peek().brightness_level_for("", "machine-bright", "show-9"), 0);
+    unseed_memory_for_test::<BrightnessEntry>();
+    tidy();
+}

@@ -43,7 +43,7 @@ use plx_plex::plex::session::{
     UnderPostersPref, Layout, LayoutPref,
 };
 use plx_plex::plex::session::prefs::{
-    MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, RecentChannelEntry, SettingsWrite, TrackMemoryEntry,
+    BrightnessEntry, MemoryEntry, ProfileKeyed, ProfileList, ProfileMemory, ProfileRecords, RecentChannelEntry, SettingsWrite, TrackMemoryEntry,
 };
 use plx_plex::plex::session::{self, Seat, Session, SubtitleOffsetEntry, VersionChoiceEntry};
 use plx_plex::plex::AudioEnhancements;
@@ -697,12 +697,14 @@ pub const MEMORY_ROWS: &[MemoryRow] =
         MemoryRow::of::<TrackMemoryEntry>(),
         MemoryRow::of::<VersionChoiceEntry>(),
         MemoryRow::of::<RecentChannelEntry>(),
+        MemoryRow::of::<BrightnessEntry>(),
     ];
 
 static SUBTITLE_OFFSETS: MemoryMirror<SubtitleOffsetEntry> = MemoryMirror::new();
 static TRACK_MEMORY: MemoryMirror<TrackMemoryEntry> = MemoryMirror::new();
 static VERSION_CHOICES: MemoryMirror<VersionChoiceEntry> = MemoryMirror::new();
 static RECENT_CHANNELS: MemoryMirror<RecentChannelEntry> = MemoryMirror::new();
+static BRIGHTNESS_NUDGES: MemoryMirror<BrightnessEntry> = MemoryMirror::new();
 
 impl MemoryTenant for VersionChoiceEntry {
     fn mirror() -> &'static MemoryMirror<Self> {
@@ -805,6 +807,15 @@ impl MemoryTenant for RecentChannelEntry {
     }
     fn log_label() -> &'static str {
         "recent channels"
+    }
+}
+
+impl MemoryTenant for BrightnessEntry {
+    fn mirror() -> &'static MemoryMirror<Self> {
+        &BRIGHTNESS_NUDGES
+    }
+    fn log_label() -> &'static str {
+        "brightness levels"
     }
 }
 
