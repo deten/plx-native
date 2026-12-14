@@ -981,7 +981,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::PlayerCompiled(compiled)) => {
-                self.compiled = std::sync::Arc::clone(compiled);
+                // The loop sends the package every frame: only a swap to another one is a change.
+                if !std::sync::Arc::ptr_eq(&self.compiled, compiled) {
+                    self.compiled = std::sync::Arc::clone(compiled);
+                    // What the outgoing package stood up is its own: a page or a lone pill the new one may not
+                    // have goes with it, and the new package's Tick stands its own up again where it has them.
+                    self.post = post_play::PostState::default();
+                    self.skip_alone = None;
+                }
                 Handled::Yes
             }
             ScreenEvent::App(AppMsg::PlayerHudPolicy(policy)) => {
@@ -4594,6 +4601,39 @@ pub(crate) mod step_ladder_tests {
         assert_eq!(handled, Handled::Yes);
         assert!(reqs.contains(&PlayerReq::DismissOffer(credits)), "BACK dismisses the offer: {reqs:?}");
         assert!(!page.post.shown, "and the page goes with it");
+    }
+
+    /// A session with a successor queued and the Up Next offer over its final credits, for the post-play page's cases.
+    fn post_play_session() -> (plx_media::route::PlaybackSession, ControlSlot) {
+        let credits = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Credits, start_ms: 1_000, end_ms: 2_000, final_seg: true };
+        let mut ps = plx_media::route::PlaybackSession::default();
+        plx_media::route::seed_queue_for_test(&mut ps, "100", Vec::new(), Some(plx_media::route::UpNext {
+            rk: "101".into(), ep_title: "Next".into(), season: 1, index: 2, ..Default::default()
+        }));
+        (ps, player_hud::slot_for(Some(credits), true, plx_media::route::NextEpisodeMode::Countdown))
+    }
+
+    /// **A HUD package swap drops what the outgoing package stood up**: the post-play page's state and a lone Skip pill
+    /// do not outlive the package that drew them.
+    #[test]
+    fn a_hud_package_swap_resets_the_post_play_page_and_the_lone_skip_pill() {
+        let _g = plx_base::testlock::serial();
+        let (ps, slot) = post_play_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        fresh(&mut page);
+        page.slot = slot;
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
+        rig.deliver(&mut page, ScreenEvent::Tick(Tick { ms: 1_000, dt_us: 16_000 }));
+        assert!(page.post.shown && page.post.model.is_some(), "premise: the page stands");
+        let marker = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Intro, start_ms: 35_000, end_ms: 90_000, final_seg: false };
+        page.skip_alone = Some((16_000, marker));
+        // the loop's every-frame send of the package in place is no swap
+        let same = std::sync::Arc::clone(&page.compiled);
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerCompiled(same)));
+        assert!(page.post.shown && page.skip_alone.is_some(), "the same package again keeps both");
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerCompiled(plx_appkit::player_hud::loaded::classic_for_test())));
+        assert_eq!(page.post, post_play::PostState::default(), "the page's state went with the package");
+        assert!(page.skip_alone.is_none(), "and so did the lone pill");
     }
 
     /// The page's local swap and the FocusEngine must agree. The engine is what OK presses, so a
