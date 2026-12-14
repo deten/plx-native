@@ -207,6 +207,12 @@ impl Header {
         self.ground.draw(p);
     }
 
+    /// The rail's capsule filled with this ground: a row's last layer, so the cards it has slid off
+    /// the left edge pass under the rail (`shield_nav::draw_rail_ground`).
+    pub fn draw_rail_ground(&self, p: Painter) {
+        plx_ui::shield_nav::draw_rail_ground(p, |x, y| self.ground.sample(x, y));
+    }
+
     /// The header's column, at the subject cross-fade.
     pub fn draw_text(&self, p: Painter, measure: &dyn Measure) {
         if self.subject.is_some() {

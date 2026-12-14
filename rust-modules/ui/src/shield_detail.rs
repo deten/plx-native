@@ -311,6 +311,11 @@ pub const EP_GAP: f32 = 32.0;
 pub const EP_PITCH: f32 = EP_W + EP_GAP;
 pub const EP_FOCUS_SCALE: f32 = 526.0 / EP_W;
 pub const STRIP_RIGHT: f32 = 1824.0;
+/// The described episode's chips over the strip's right end, their tops at 512 (17-show-detail),
+/// kept right of the summary's column.
+pub const STRIP_CHIP_Y: f32 = 512.0;
+pub const STRIP_CHIPS_ROW_Y: f32 = STRIP_CHIP_Y - CHIP_DY;
+pub const STRIP_CHIPS_MIN_X: f32 = crate::shield_rows::CONTENT_X + SUMMARY_W + CHIP_GAP;
 /// The action row 40 under the strip, the first section's heading 16 under the row.
 pub const STRIP_ROW_Y: f32 = STRIP_Y + EP_H + 40.0;
 pub const STRIP_SECTION_GAP: f32 = 16.0;

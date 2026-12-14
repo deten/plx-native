@@ -283,6 +283,7 @@ impl HomeScreen {
             let heading = self.focused_heading(visible_focus);
             self.draw_shield_rows(f, view, p, heading)
         });
+        self.header.draw_rail_ground(p);
         plx_ui::profile::phase("hm.status", || self.draw_status(view, &env, p, focus));
         plx_ui::testpat::underlay(p);
         plx_ui::testpat::draw(p);

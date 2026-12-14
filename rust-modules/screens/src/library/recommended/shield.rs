@@ -202,6 +202,7 @@ impl RecommendedScreen {
                 row.cards.paint(f, pr, &self.hub_src(index, f.cx), self.shelf_frame(index));
             }
         });
+        self.dress.header.draw_rail_ground(p);
         let env = Env::inert();
         match self.readout {
             Readout::Loading => {

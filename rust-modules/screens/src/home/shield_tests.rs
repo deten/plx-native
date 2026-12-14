@@ -148,6 +148,36 @@ fn the_focused_card_rests_in_the_slot_and_the_next_row_peeks() {
     });
 }
 
+/// **A row passes under the rail**: the card before the slot is drawn under the rail's capsule, and
+/// the page's last fill there is the capsule in the ground's colour, so the card never shows
+/// through the rail the chrome lays over the page.
+#[test]
+fn the_card_before_the_slot_passes_under_the_rail() {
+    use plx_ui::shield_nav::RAIL_CAPSULE;
+    let _guard = plx_base::testlock::serial();
+    shielded(|| {
+        let mut state = plx_data::pms::PmsState::default();
+        let snapshot = grid(&mut state, 3, 8);
+        let view = snapshot.view();
+        let mut s = screen(view);
+        let first = first_card(&s);
+        ticks(&mut s, view, Some(first), 0, 2);
+        let focus = key(&s, 1, 2);
+        pop_card(&mut s, view, focus, 240);
+        let before = drawn_rect(&s, view, Some(focus), 1, 1);
+        let under = |r: &Rect| r.intersect(RAIL_CAPSULE).w * r.intersect(RAIL_CAPSULE).h > 0.0;
+        assert!(under(&before), "the card before the slot is under the rail: {before:?}");
+        let context = cx(view, Some(focus));
+        let drawn = plx_ui::draw_census::capture(|| {
+            let mut f = DrawFrame::new(&context, Painter::recording());
+            plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut s, &mut f));
+        });
+        let last = drawn.iter().rposition(|(_, r)| under(r)).expect("something under the rail");
+        assert_eq!(drawn[last], (1, RAIL_CAPSULE), "the capsule is the page's last fill there");
+        assert!(drawn[..last].iter().any(|(_, r)| under(r) && *r != RAIL_CAPSULE), "the card was drawn there first");
+    });
+}
+
 /// DOWN into a row lands on the card in ITS slot, wherever that row was left.
 #[test]
 fn a_vertical_move_lands_on_the_card_in_the_rows_slot() {

@@ -57,6 +57,18 @@ pub fn draw_rail(p: Painter, profile: ProfileChipRead<'_>) {
     }
 }
 
+/// **The page under the rail**: the capsule filled with the ground the page stands on (`ground`
+/// read at the capsule's head and foot), drawn by a page as its LAST layer. The rail's own plate is
+/// a faint wash the chrome lays over the page, so without this a card a row has slid off the left
+/// edge shows through it under the glyphs; with it, content passes under the rail, as it does in the
+/// Android TV app, and the plate and glyphs land on the ground as they do over an empty band.
+pub fn draw_rail_ground(p: Painter, ground: impl Fn(f32, f32) -> [f32; 3]) {
+    let r = RAIL_CAPSULE;
+    let [tr, tg, tb] = ground(RAIL_CX, r.y);
+    let [br, bg, bb] = ground(RAIL_CX, r.y + r.h);
+    p.rect(r, r.w * 0.5, [tr, tg, tb, 1.0], [br, bg, bb, 1.0], 0.0);
+}
+
 // ---- the clock pill -----------------------------------------------------------------------------
 
 /// The pill's right edge: on the right margin.
@@ -295,6 +307,16 @@ mod tests {
             assert!(r.y >= RAIL_CAPSULE.y && r.y + r.h <= RAIL_CAPSULE.y + RAIL_CAPSULE.h);
         }
         assert!(RAIL_CAPSULE.x + RAIL_CAPSULE.w <= RAIL_BAND.w);
+    }
+
+    /// The page's cover under the rail is the capsule itself, opaque, shaded from the ground at its
+    /// head to the ground at its foot.
+    #[test]
+    fn the_rail_ground_fills_the_capsule_with_the_ground() {
+        let drawn = crate::draw_census::capture(|| {
+            draw_rail_ground(Painter::recording(), |_, y| [y / 1000.0, 0.0, 0.0]);
+        });
+        assert_eq!(drawn, vec![(1, RAIL_CAPSULE)]);
     }
 
     /// The clock pill: 48 tall at y 40, its right edge on the margin, 16 of padding; a narrower

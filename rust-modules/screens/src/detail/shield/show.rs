@@ -156,7 +156,7 @@ impl DetailScreen {
     }
 
     /// Whether the strip's episodes are another season's (the view's is still on its way).
-    fn strip_stale(&self, d: &Detail, meta: plx_data::metadata::MetadataView<'_>) -> bool {
+    pub(in crate::detail) fn strip_stale(&self, d: &Detail, meta: plx_data::metadata::MetadataView<'_>) -> bool {
         meta.season_loading() || self.view_season(d) != d.cur_season
     }
 
@@ -174,7 +174,7 @@ impl DetailScreen {
     }
 
     /// The episode the view describes (focus last rested on it), when it is in the loaded season.
-    fn described(&self, d: &Detail) -> Option<usize> {
+    pub(in crate::detail) fn described(&self, d: &Detail) -> Option<usize> {
         self.show.subject.as_deref().and_then(|rk| d.episodes.position(rk))
     }
 
@@ -683,7 +683,8 @@ impl DetailScreen {
             _ => None,
         };
         let n = Self::strip_len(d);
-        let first = (self.show.strip.pos / geo::EP_PITCH).floor().max(0.0) as usize;
+        // the first card whose right edge is still on screen: one a pitch along has slid under the rail
+        let first = ((self.show.strip.pos - plx_ui::shield_rows::CONTENT_X - geo::EP_W * geo::EP_FOCUS_SCALE) / geo::EP_PITCH).floor().max(0.0) as usize;
         let last = (((self.show.strip.pos + plx_ui::consts::SCR_W) / geo::EP_PITCH).ceil() as usize + 1).min(n);
         for k in (first..last).filter(|k| Some(*k) != focus) {
             self.draw_strip_card(p, d, k, false, stale, measure);

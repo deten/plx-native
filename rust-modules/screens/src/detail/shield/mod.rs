@@ -57,6 +57,12 @@ impl Dress {
     fn new() -> Self {
         Self { ground: shield_header::Ground::new(), open: Spring::at(1.0) }
     }
+
+    /// The page's last layer: the rail's capsule filled with this page's ground, so a card the strip
+    /// or a shelf has slid off the left edge passes under the rail.
+    pub(super) fn draw_rail_ground(&self, p: plx_ui::Painter) {
+        plx_ui::shield_nav::draw_rail_ground(p, |x, y| self.ground.sample(x, y));
+    }
 }
 
 /// A Shield poster shelf's settled block: the heading's band, the poster, its caption and the
@@ -160,26 +166,53 @@ pub(super) fn pill_label(d: Option<&Detail>, set: hero::HeroSet) -> CString {
 /// led by their glyphs.
 fn chips(d: &Detail) -> Vec<(Option<Icon>, String)> {
     let played = plx_media::route::detail_played_video(d);
-    let track = |s: &plx_data::metadata::Stream, extra: Option<&str>| {
-        // the language by its name, as the player's Settings panel names it
-        let lang = plx_appkit::more_menu::readout_language(s);
-        let codec = [Some(s.codec.to_uppercase()).filter(|c| !c.is_empty()), extra.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        if codec.is_empty() { lang } else { format!("{lang} ({codec})") }
-    };
-    let audio = d.audio.iter().find(|s| s.selected).or_else(|| d.audio.iter().find(|s| s.default)).or(d.audio.first());
-    let sub = d.subs.iter().find(|s| s.selected);
-    let picture = played.as_ref().and_then(|f| {
-        let res = plx_ui::fmt::resolution(f.resolution, f.width, f.height)?;
-        Some(match video_codec(f.vcodec) {
-            Some(codec) => format!("{res} ({codec})"),
-            None => res.to_string(),
-        })
-    });
+    let picture = played.as_ref().and_then(|f| picture_chip(f.resolution, f.width, f.height, f.vcodec));
     picture
         .into_iter()
         .chain(played.as_ref().and_then(|f| plx_ui::fmt::dynamic_range(f.range())).map(str::to_owned))
         .map(|chip| (None, chip))
-        .chain(audio.map(|s| (Some(Icon::Speaker), track(s, channels(s.channels)))))
+        .chain(track_chips(&d.audio, &d.subs))
+        .collect()
+}
+
+/// **The season view's chips**, for the episode the head describes: the page's own when it is the
+/// episode whose tracks the page carries (the one Play starts, the only episode a page holds tracks
+/// for); for another, what its listing says of its file: the picture, and the audio by codec and
+/// layout (a listing names no track, so no language and no subtitle chip).
+pub(super) fn episode_chips(d: &Detail, ep: &plx_data::metadata::Episode) -> Vec<(Option<Icon>, String)> {
+    if d.play_episode_streaming(&ep.rk).is_some() {
+        return chips(d);
+    }
+    let picture = picture_chip(&ep.resolution, ep.width, ep.height, &ep.vcodec);
+    let audio = [Some(ep.acodec.to_uppercase()).filter(|c| !c.is_empty()), channels(ep.channels).map(str::to_owned)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    picture.map(|chip| (None, chip)).into_iter().chain((!audio.is_empty()).then_some((Some(Icon::Speaker), audio))).collect()
+}
+
+/// A picture chip: the resolution, and the codec after it when it has a name.
+fn picture_chip(resolution: &str, width: i64, height: i64, vcodec: &str) -> Option<String> {
+    let res = plx_ui::fmt::resolution(resolution, width, height)?;
+    Some(match video_codec(vcodec) {
+        Some(codec) => format!("{res} ({codec})"),
+        None => res.to_string(),
+    })
+}
+
+/// The audio chip (the chosen track, else the default, else the first) and the subtitle chip (the
+/// chosen track only), each naming its language as the player's Settings panel does.
+fn track_chips(audio: &[plx_data::metadata::Stream], subs: &[plx_data::metadata::Stream]) -> Vec<(Option<Icon>, String)> {
+    let track = |s: &plx_data::metadata::Stream, extra: Option<&str>| {
+        let lang = plx_appkit::more_menu::readout_language(s);
+        let codec = [Some(s.codec.to_uppercase()).filter(|c| !c.is_empty()), extra.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        if codec.is_empty() { lang } else { format!("{lang} ({codec})") }
+    };
+    let pick = audio.iter().find(|s| s.selected).or_else(|| audio.iter().find(|s| s.default)).or(audio.first());
+    let sub = subs.iter().find(|s| s.selected);
+    pick.map(|s| (Some(Icon::Speaker), track(s, channels(s.channels))))
+        .into_iter()
         .chain(sub.map(|s| (Some(Icon::Cc), track(s, None))))
         .collect()
 }
@@ -331,6 +364,9 @@ impl DetailScreen {
         }
         if let Some(d) = d.filter(|d| self.season_view(d)) {
             self.draw_season_head(prose, d, meta, measure);
+            if let Some(ep) = self.described(d).and_then(|i| d.episodes.get(i)).filter(|_| !self.strip_stale(d, meta)) {
+                geo::draw_chips(prose, &episode_chips(d, ep), geo::STRIP_CHIPS_ROW_Y, geo::STRIP_CHIPS_MIN_X, measure);
+            }
             self.draw_strip(f.painter.alpha(self.preview_chrome), d, focused, meta, self.spin_ms, measure);
             let lifted = f
                 .lifted

@@ -1080,6 +1080,16 @@ pub struct Episode {
     /// Every version, when the episode has more than one (`pms::versions_of`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<crate::pms::MediaVersion>,
+    /// Media[0]'s picture and audio layout (`videoResolution`, `width`, `height`, `audioChannels`):
+    /// what the Shield season view's chips say of an episode whose tracks the page does not hold.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolution: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub channels: i64,
 }
 
 /// One slot per [`Spot`] section id. Section 6 is extras, 7 the collection shelf. Do not shrink
@@ -3988,6 +3998,10 @@ fn convert_episode(x: &plx_plex::plex::Metadata) -> Episode {
         vcodec: media0.map(|m| m.video_codec.clone()).unwrap_or_default(),
         acodec: media0.map(|m| m.audio_codec.clone()).unwrap_or_default(),
         versions: crate::pms::versions_of(x),
+        resolution: media0.map(|m| m.video_resolution.clone()).unwrap_or_default(),
+        width: media0.map_or(0, |m| m.width),
+        height: media0.map_or(0, |m| m.height),
+        channels: media0.map_or(0, |m| m.audio_channels),
     }
 }
 

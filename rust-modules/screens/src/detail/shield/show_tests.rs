@@ -192,6 +192,47 @@ fn the_show_page_draws_its_stops_where_it_places_them() {
     clear();
 }
 
+/// **The rail stands over the strip**: with the strip one still along, the season's card and its
+/// plate have slid under the rail's capsule, and the page's last word there is the capsule filled
+/// with its ground, so nothing the strip drew shows through the rail the chrome lays over it.
+#[test]
+fn the_strip_passes_under_the_rail() {
+    use plx_ui::shield_nav::RAIL_CAPSULE;
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let mut page = ShieldDetail { inner: dressed(&guard), dress: Dress::new() };
+    page.inner.select_tab(1, test_store().view());
+    page.inner.show.strip = Spring::at(geo::EP_PITCH);
+    let drawn = plx_ui::draw_census::capture(|| {
+        let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
+        plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut page, &mut f));
+    });
+    let under = |r: &Rect| r.intersect(RAIL_CAPSULE).w * r.intersect(RAIL_CAPSULE).h > 0.0;
+    let last = drawn.iter().rposition(|(_, r)| under(r)).expect("something under the rail");
+    assert_eq!(drawn[last], (1, RAIL_CAPSULE), "the capsule is the page's last fill there");
+    let card = Rect::new(CONTENT_X - geo::EP_PITCH, geo::STRIP_Y, geo::EP_W, geo::EP_H);
+    assert!(under(&card), "the season's card has slid under the rail");
+    assert!(drawn[..last].iter().any(|(tag, r)| *tag == 2 && under(r)), "the plate was drawn there, before the capsule");
+    clear();
+}
+
+/// **The season view's chips describe the episode the head does**: for an episode whose tracks the
+/// page does not hold, its listing's picture and its audio by codec and layout, no subtitle chip;
+/// above the strip, clear of the summary's column.
+#[test]
+fn the_season_views_chips_describe_the_episode() {
+    let ep = Episode { resolution: "1080".into(), width: 1920, height: 1080, vcodec: "h264".into(), acodec: "ac3".into(), channels: 6, ..episode("e2", 2) };
+    let d = show();
+    let words = |chips: Vec<(Option<plx_ui::icons::Icon>, String)>| chips.into_iter().map(|(g, l)| (g.is_some(), l)).collect::<Vec<_>>();
+    assert_eq!(words(super::super::episode_chips(&d, &ep)), vec![(false, "1080p (H.264)".to_owned()), (true, "AC3 5.1".to_owned())]);
+    let bare = Episode { acodec: "aac".into(), ..episode("e3", 3) };
+    assert_eq!(words(super::super::episode_chips(&d, &bare)), vec![(true, "AAC".to_owned())]);
+    assert_eq!(geo::STRIP_CHIPS_ROW_Y + geo::CHIP_DY, 512.0, "17-show-detail");
+    assert!(geo::STRIP_CHIP_Y + geo::CHIP_H < geo::STRIP_Y, "the chips stand clear above the strip");
+    assert!(geo::STRIP_CHIPS_MIN_X >= CONTENT_X + geo::SUMMARY_W);
+}
+
 /// **The Standard show page is the page it was**: the season tabs and the episode strip in the flow,
 /// no Shield tabs, the text blocks stops; and the Shield mode is no part of the page's state.
 #[test]

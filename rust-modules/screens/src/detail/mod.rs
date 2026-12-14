@@ -3050,7 +3050,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Screen<H> for 
 
 impl DetailScreen {
     /// The page's one draw: the Standard hero, or the Shield dress's (`dress`), then the sections.
-    pub(crate) fn draw_page<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&mut self, f: &mut DrawFrame<'_, '_, H>, dress: Option<&mut shield::Dress>) {
+    pub(crate) fn draw_page<H: ContentLike + crate::registry::MetadataLike + PlayerLike>(&mut self, f: &mut DrawFrame<'_, '_, H>, mut dress: Option<&mut shield::Dress>) {
         let meta = H::metadata(f.cx);
         self.refresh_spot_facts(meta);
         let measure = f.cx.measure;
@@ -3069,7 +3069,7 @@ impl DetailScreen {
         }
         let d = self.detail(meta);
         let hero_vis = hero_alpha(self.scroll.pos, HERO_FADE);
-        if let Some(dress) = dress {
+        if let Some(dress) = dress.as_deref_mut() {
             self.draw_shield_head(f, dress, d);
         } else {
             self.draw_backdrop(p, d, f.measure, preview, meta);
@@ -3226,6 +3226,10 @@ impl DetailScreen {
             .phase(self.spin_ms as u32)
             .tint(theme::TEXT_SECONDARY)
             .draw(&Env::inert(), p);
+        }
+        // Shield: the rail's capsule over everything the page has slid under it (`shield_nav`).
+        if let Some(dress) = dress.as_deref() {
+            dress.draw_rail_ground(p.alpha(self.preview_chrome));
         }
 
         // Full-trailer mode's transport, last and unscrolled: it is the page's topmost layer in
