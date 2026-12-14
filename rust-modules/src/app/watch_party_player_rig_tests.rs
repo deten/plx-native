@@ -257,6 +257,53 @@ fn a_guest_s_post_play_page_starts_nothing_and_leaves_nothing() {
     }
 }
 
+/// **An On Deck card answers the Continue Watching press setting** as Home's card does: *Details* (the default) leaves
+/// the player for the item's own page, *Play* starts the item.
+#[test]
+fn an_on_deck_card_follows_the_continue_watching_press() {
+    use plx_plex::plex::session::DeckPress;
+    struct Restore(DeckPress);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            plx_media::route::restore_deck_press(self.0);
+        }
+    }
+    for press in [DeckPress::Details, DeckPress::Play] {
+        let _serial = plx_base::testlock::serial();
+        let _restore = Restore(plx_media::route::deck_press());
+        let _paused = TransportPaused::keep();
+        let Some(mut rig) = film(true) else {
+            eprintln!("SKIPPED an_on_deck_card_follows_the_continue_watching_press: fixture worker refused");
+            return;
+        };
+        plx_media::route::restore_deck_press(press);
+        let (sid, rk) = a_shelf_card(&mut rig);
+        let mut out = None;
+        let lines = logged_lines(|| out = Some(post_play(&mut rig, plx_screens::registry::PostPlayReq::Play { sid, rk: rk.clone() })));
+        let out = out.expect("the request ran");
+        match press {
+            DeckPress::Details => {
+                assert!(out.exiting, "Details leaves the player");
+                assert!(!plx_media::route::play_pending(), "and starts nothing");
+                for ms in [16, 32, 48, 64, 80, 96, 112, 128] {
+                    crate::app::bridge::app_frame(&mut rig.app, plx_machine::machine::Tick { ms, dt_us: 16_000 }, vec![]);
+                }
+                let top = rig.app.pages.nav.top_page().expect("a page is on top");
+                assert!(
+                    matches!(&top.arg, AppArg::Content(plx_screens::registry::ContentArg::Detail { rk: on, .. }) if *on == rk),
+                    "the card's own page is on top",
+                );
+            }
+            DeckPress::Play => {
+                // the start itself: the film is stopped for the card's item, on the player (the fixture's shelf card has
+                // no part to resolve, so the route then declines it: what is graded is that Play takes the start)
+                assert!(!out.exiting, "Play stays on the player");
+                assert!(lines.contains("teardown spans: stop"), "and stops the film to start the card's item: {lines}");
+            }
+        }
+    }
+}
+
 /// **Just Played over the credits asks the room**, as the Info card's From beginning does: the room's seek, not this
 /// player's alone, takes everyone back to the start.
 #[test]

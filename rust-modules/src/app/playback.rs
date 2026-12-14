@@ -1355,8 +1355,9 @@ pub(crate) fn auto_advance_allowed(ps: &plx_media::route::PlaybackSession, advan
 /// - *Just Played* starts the ended episode over: a seek to its start while the stream still plays (the credits),
 ///   which a watch party's room takes as it takes *From beginning*, else the item resolved again from 0 under the
 ///   request it played with.
-/// - An *On Deck* card is the Continue Watching start of that catalog row ([`play_item_now`]), resumed where it was
-///   left, after the outgoing session is stopped as an Up Next advance stops it.
+/// - An *On Deck* card is Home's Continue Watching press on that catalog row (`DeckPress`): under *Details*, the
+///   default, it leaves the player for the item's page; under *Play* it starts the item ([`play_item_now`]), resumed
+///   where it was left, after the outgoing session is stopped as an Up Next advance stops it.
 ///
 /// A watch party's guest, whose room chooses what plays ([`room_allows`]), starts nothing here: *Up Next* and an
 /// *On Deck* card are refused as the transport's Next is, and the player stays.
@@ -1408,6 +1409,13 @@ fn apply_post_play(
                 log(&format!("postplay: on-deck rk={rk} is no longer in the hubs"));
                 return false;
             };
+            if !plx_media::route::deck_press().press_plays() {
+                exit_player(player, pa, repause_at, refresh_hubs, pages);
+                super::bridge::show_page(pages, AppArg::Content(
+                    plx_screens::registry::ContentArg::Detail { sid: mm.sid, rk: mm.rk.clone() },
+                ));
+                return true;
+            }
             let ps = &mut player.session;
             if plx_media::player::server_stop_applies(ps) {
                 return false;
