@@ -8,7 +8,7 @@
   "appDescription": "Unofficial native client for Plex - not affiliated with Plex",
   "icon": "icon.png",
   "largeIcon": "largeIcon.png",
-  "iconColor": "#000000",
+  "iconColor": "#060606",
   "splashBackground": "splash.png",
   "nativeLifeCycleInterfaceVersion": 2,
   "handlesRelaunch": false,
