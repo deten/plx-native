@@ -141,6 +141,22 @@ fn the_rows_list_the_favourites_and_land_on_the_measured_layout() {
     }
 }
 
+/// The libraries follow the profile's Library order, not the table's, and a reorder while the
+/// panel is up rebuilds it on the next tick.
+#[test]
+fn the_libraries_follow_the_library_order() {
+    let d = directory().with_presentation_order(vec![3, 2, 1, 0]);
+    let mut screen = panel(Current::Home, &d);
+    let lib = |key, kind| Go::Library { sid: sid(1), key, kind };
+    let libs = |screen: &ShieldNavScreen| -> Vec<_> {
+        (0..screen.row_rects().len()).filter_map(|i| screen.go_at(i)).filter(|go| matches!(go, Go::Library { .. })).collect()
+    };
+    assert_eq!(libs(&screen), vec![lib(4, SecKind::Movie), lib(2, SecKind::Show), lib(1, SecKind::Movie)]);
+    let moved = directory().with_presentation_order(vec![1, 0, 2, 3]);
+    let _ = step(&mut screen, ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx(&moved, None));
+    assert_eq!(libs(&screen), vec![lib(2, SecKind::Show), lib(1, SecKind::Movie), lib(4, SecKind::Movie)]);
+}
+
 /// No favourite library, no header: the panel still offers every destination the bar did.
 #[test]
 fn a_profile_with_no_libraries_has_no_header() {
