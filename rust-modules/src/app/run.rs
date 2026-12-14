@@ -2553,10 +2553,8 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             log("EOS: post-play page held");
             super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHoldPostPlay);
         } else if eos_hold == Some(plx_screens::player::post_play::EosHold::Hold) {
-        } else if eos_hold.is_some() && !super::playback::auto_advance_allowed(&app.player.session) {
-            super::playback::exit_player(&mut app.player, &mut app.adapters.player, &mut app.repause_at,
-                &mut app.refresh_hubs, &mut app.pages);
         } else if eos_hold.is_some() {
+            // the hand-off asks `playback::auto_advance_allowed` (Passout protection) itself
             let handed_off_to_up_next = finish_playback(&mut app.player,
                 &mut app.adapters.player,
                 &mut app.repause_at,
@@ -14074,6 +14072,117 @@ pub(in crate::app) mod lifecycle_regression_tests {
         fr.now = t + 16;
         unsafe { playback_tick(&mut rig.app, &mut fr); }
         assert!(plx_media::route::play_pending(), "the end of the stream plays the next episode");
+    }
+
+    // ---- Passout protection through the Shield post-play page (`playback::auto_advance_allowed`) --
+
+    /// The rig of `playing_inside_final_credits` with the Shield post-play page held over the end
+    /// (`hold_post_play`, the loop's answer to `EosHold::Open`) and its countdown run out, the HUD's
+    /// own slot no longer Up Next: the frame on which only the page's countdown asks to advance.
+    fn post_play_countdown_frame(rig: &mut Rig, t: u32) -> Frame {
+        let marker = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Credits, start_ms: 0, end_ms: 60_000, final_seg: true };
+        let player = super::super::bridge::player_mut(&mut rig.app.pages).expect("the player is mounted");
+        player.hold_post_play();
+        player.up_next.tick(plx_appkit::player_hud::ControlSlot::UpNext(marker), t);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        fr.ctrl = plx_appkit::player_hud::ControlSlot::Discs(plx_appkit::player_hud::Controls::NONE);
+        fr.now = t + plx_appkit::up_next::COUNTDOWN_MS + 1_000;
+        assert!(player.post_held() && player.up_next.expired(fr.now), "premise: the held page's countdown ran out");
+        fr
+    }
+
+    /// **The Shield post-play page's countdown is an automatic advance**: two hours without a press
+    /// under a one-hour limit, and its running out starts nothing; the page is left as at the end
+    /// under Next episode: Off, with the one passout line.
+    #[test]
+    fn passout_protection_holds_back_the_post_play_pages_countdown() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_holds_back_the_post_play_pages_countdown: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let t = playing_inside_final_credits(&mut rig);
+        rig.hold_answers();
+        let mut fr = post_play_countdown_frame(&mut rig, t);
+        rig.app.last_input = fr.now.wrapping_sub(2 * HOUR_MS);
+        let lines = logged_lines(|| unsafe { playback_tick(&mut rig.app, &mut fr) });
+        assert!(!plx_media::route::play_pending(), "the page's countdown must not start the successor");
+        assert!(lines.contains("up next: passout after 120m idle (limit 1h), not advancing"), "{lines}");
+    }
+
+    /// The same page and limit with the last press a minute ago: its countdown starts the successor.
+    #[test]
+    fn a_press_inside_the_passout_limit_lets_the_post_play_countdown_advance() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_press_inside_the_passout_limit_lets_the_post_play_countdown_advance: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let t = playing_inside_final_credits(&mut rig);
+        rig.hold_answers();
+        let mut fr = post_play_countdown_frame(&mut rig, t);
+        rig.app.last_input = fr.now.wrapping_sub(60_000);
+        unsafe { playback_tick(&mut rig.app, &mut fr) };
+        assert!(plx_media::route::play_pending(), "inside the limit the page's countdown requests the successor");
+    }
+
+    /// **A post-play card pressed always plays**: the page's *Up Next* card after five hours without
+    /// any other press, under a one-hour limit, starts the successor (`PostPlayReq::PlayNext`).
+    #[test]
+    fn a_post_play_up_next_press_advances_after_any_idle_time() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED a_post_play_up_next_press_advances_after_any_idle_time: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let t = playing_inside_final_credits(&mut rig);
+        rig.hold_answers();
+        let app = &mut rig.app;
+        super::super::playback::player_requests(
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            vec![plx_screens::registry::PlayerReq::PostPlay(plx_screens::registry::PostPlayReq::PlayNext)],
+            t,
+            t.wrapping_sub(5 * HOUR_MS),
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.runtime.bridge(&mut app.bridge),
+        );
+        assert!(plx_media::route::play_pending(), "the card starts the successor");
+    }
+
+    /// **The end of the stream while Up Next still counts down** (the post-play page's `EosHold::Finish`,
+    /// the ordinary hand-off): two hours without a press under a one-hour limit, and nothing is
+    /// requested.
+    #[test]
+    fn passout_protection_holds_back_the_end_of_the_stream_during_the_countdown() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED passout_protection_holds_back_the_end_of_the_stream_during_the_countdown: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        let _mode = NextEpisodeGuard::set(plx_media::route::NextEpisodeMode::Countdown);
+        let _passout = PassoutGuard::set(plx_plex::plex::session::PassoutProtection::Hours1);
+        let t = playing_inside_final_credits(&mut rig) + 1_000;
+        rig.hold_answers();
+        rig.app.last_input = t.wrapping_sub(2 * HOUR_MS);
+        deliver_stream_end(&mut rig.app.player.session);
+        let mut fr = Frame::begin(&rig.app.player.session, rig.app.runtime.metadata_view());
+        fr.now = t;
+        let lines = logged_lines(|| unsafe { playback_tick(&mut rig.app, &mut fr) });
+        assert!(!plx_media::route::play_pending(), "the end of the stream must not start the successor");
+        assert!(lines.contains("up next: passout"), "{lines}");
     }
 
     // ---- Passout protection's watch over a playing episode: stop a long stretch, finish a short one --

@@ -1334,12 +1334,12 @@ pub(crate) fn player_requests(
 }
 
 /// **May the player advance on its own now?** The one gate every AUTOMATIC advance passes: the Up Next countdown
-/// running out (the row's, or the post-play page's) and the end of the stream handing off to the successor. A press
-/// (*Next Episode*, a post-play card) never asks it. Always yes on this branch; it is the seam Passout protection
-/// hooks into (an automatic advance after a long stretch with no input is held back and the player left), so that
-/// combine touches this function and nothing at its callers.
-pub(crate) fn auto_advance_allowed(_ps: &plx_media::route::PlaybackSession) -> bool {
-    true
+/// running out (the row's, or the post-play page's, [`countdown_elapsed`]) and the end of the stream handing off to the
+/// successor ([`finish_playback`]). A press (*Next Episode*, a post-play card) never asks it. No exactly when Passout
+/// protection holds the advance back ([`passout_holds_back`]: idle past the chosen limit with an episode to go to); the
+/// caller then leaves the player as *Next episode: Off* does.
+pub(crate) fn auto_advance_allowed(ps: &plx_media::route::PlaybackSession, advance: Advance) -> bool {
+    !passout_holds_back(advance, ps)
 }
 
 /// **Perform a post-play card** (`screens::player::post_play`); every arm is an existing start. Returns whether the
@@ -1813,7 +1813,7 @@ pub(crate) fn countdown_elapsed(
     bridge: &mut super::bridge::Bridge,
     advance: Advance,
 ) {
-    if passout_holds_back(advance, &player.session) {
+    if !auto_advance_allowed(&player.session, advance) {
         // The exit only parks the pop: don't re-fire meanwhile.
         super::bridge::send_player_message(pages,
             plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
@@ -1851,7 +1851,7 @@ pub(crate) fn finish_playback(
         plx_media::player::attempt_metrics::RequestOutcome::Ended);
     pa.sync_request_metrics(&mut player.session);
     if plx_media::route::next_episode_mode() != plx_media::route::NextEpisodeMode::Off
-        && !passout_holds_back(advance, &player.session)
+        && auto_advance_allowed(&player.session, advance)
         && play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge)
     {
         return true;
