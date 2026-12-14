@@ -47,6 +47,33 @@ fn switching_libraries_restores_an_open_page_until_back_closes_it() {
     assert!(w.on(&AppArg::Library), "a closed page stays closed");
 }
 
+/// **The Shield side panel's library row reopens the page left open**, as the library's pill does:
+/// from Home it lands on the remembered Recommended page over the library's grid, and BACK reveals
+/// the grid; on that page itself the row goes to the grid.
+#[test]
+fn the_shield_panels_library_row_reopens_a_remembered_library_page() {
+    use plx_screens::registry::HomeTab;
+    use plx_screens::shield_nav::Go;
+
+    let mut w = World::movies_library("shield-panel-library-page", false);
+    let section = w.bridge.retained().directory.view().sections()[0].clone();
+    let recommended = AppArg::LibraryRecommended { section: u32::try_from(section.key).unwrap() };
+    w.open_from_header(9, recommended.clone());
+    super::nav_tab(&mut w.d, &mut w.bridge.bridge(), HomeTab::Home, None, None);
+    w.frames(90);
+    assert!(w.on(&AppArg::Home));
+
+    let row = Go::Library { sid: section.sid.unwrap(), key: section.key, kind: section.kind };
+    super::shield_nav_go(&mut w.d, &mut w.bridge.bridge(), row);
+    w.frames(90);
+    assert!(w.d.top_arg() == Some(&recommended), "the panel reopens the page the library was left on");
+    assert!(w.d.nav.tabs.stack.under_top().is_some_and(|entry| entry.arg == AppArg::Library), "over its grid");
+
+    super::shield_nav_go(&mut w.d, &mut w.bridge.bridge(), row);
+    w.frames(90);
+    assert!(w.on(&AppArg::Library), "on the remembered page itself the row goes to the grid");
+}
+
 #[test]
 fn collections_restores_from_saved_preferences_for_the_same_profile() {
     use plx_plex::plex::session::{self, LibraryPage};

@@ -1407,7 +1407,9 @@ impl Bridge<'_> {
     /// **Show library `(sid, key)`** for the side panel: on the Library already on screen, the
     /// header's own library switch (`AppMsg::LibrarySelect`, as the Sources menu delivers it);
     /// otherwise the store is aimed at that library now, a dip ahead of the page (`aim_library`'s
-    /// reason), and the page enters it.
+    /// reason), and the page enters it: on the page of it the profile left open (Collections or
+    /// Recommended, over its grid) as a library pill reopens it ([`nav_tab`]), unless that page is
+    /// the one on screen, where the row goes to the grid as reselecting the pill does.
     pub(crate) fn show_library(&mut self, d: &mut Dispatcher<AppHost>, sid: plx_plex::plex::ServerId, key: i64,
         kind: plx_data::browse::SecKind) {
         let Some(epoch) = self.retained.directory.view().epoch() else { return };
@@ -1418,10 +1420,22 @@ impl Bridge<'_> {
                 Delivery::Screen(ScreenEvent::App(AppMsg::LibrarySelect(target)))));
             return;
         }
+        let section = {
+            let directory = self.retained.directory.view();
+            directory.sections().iter().position(|section| section.sid == Some(sid) && section.key == key)
+        };
+        let remembered = section.and_then(|section| self.remembered_child_at(section)).filter(|(_, machine, key)| {
+            !self.retained.library_page_visit.as_ref().is_some_and(|visit|
+                d.nav.top_page().is_some_and(|entry| entry.id == visit.entry)
+                    && visit.machine == *machine && visit.key == *key)
+        });
         self.enter_library(kind);
         self.browse_run(plx_data::stores::browse::BrowseCmd::Addressed { target,
             work: plx_data::stores::browse::LibraryWork::Commit { select: true, choice: true, query: None } });
-        nav_peer(d, AppArg::Library, None);
+        match remembered {
+            Some((child, _, _)) => d.request(MachineId::Nav, NavOp::SelectTabWithChild { tab: AppArg::Library, child }),
+            None => nav_peer(d, AppArg::Library, None),
+        }
     }
 
     pub(crate) fn enter_library(&mut self, kind: plx_data::browse::SecKind) {
@@ -1497,8 +1511,15 @@ impl Bridge<'_> {
     }
 
     fn remembered_library_child(&mut self, kind: plx_data::browse::SecKind) -> Option<(AppArg, &'static str, i64)> {
+        let section = self.retained.directory.view().preferred(kind)?;
+        self.remembered_child_at(section)
+    }
+
+    /// The page the profile left open on the library at table index `section` (its Collections or
+    /// Recommended page), with the library's identity; `None` for its grid.
+    fn remembered_child_at(&mut self, section: usize) -> Option<(AppArg, &'static str, i64)> {
         let directory = self.retained.directory.view();
-        let (machine, key) = Self::library_identity(directory.sections().get(directory.preferred(kind)?)?)?;
+        let (machine, key) = Self::library_identity(directory.sections().get(section)?)?;
         let section = u32::try_from(key).ok()?;
         let child = match self.library_pages().get(machine, key)?.page {
             LibraryPage::Grid => return None,
