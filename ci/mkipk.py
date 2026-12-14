@@ -79,6 +79,10 @@ import flavor  # noqa: E402  — ci/flavor.py, which DECIDES a flavour's id and 
 # Any fixed epoch works; 2010-01-01 is safely inside the range old opkg builds accept.
 EPOCH = 1262304000
 STORAGE_PERMISSIONS = ["database.operation", "securitykey.operation"]
+# What the package declares: the storage helper's two groups and `settings`, the settings service's
+# group, for the player's brightness nudge (`setSystemSettings` on the `picture` category). The
+# application and its package declare the same list.
+APP_PERMISSIONS = STORAGE_PERMISSIONS + ["settings"]
 
 
 def stage_storage_service(repo: Path, data: Path, app: dict) -> Path:
@@ -134,7 +138,7 @@ def storage_archive_errors(blob: bytes, app_id: str) -> list[str]:
                     if metadata != {"id": service_id, "description": "Plyn private storage", "engine": "native", "executable": "plxnative-storage", "services": [{"name": service_id, "commands": []}]}:
                         errors.append("service identity/activation-only metadata differs")
                 else:
-                    if metadata.get("id") != app_id or metadata.get("requiredPermissions") != STORAGE_PERMISSIONS:
+                    if metadata.get("id") != app_id or metadata.get("requiredPermissions") != APP_PERMISSIONS:
                         errors.append("app/package identity or storage capability groups differ")
                     if name.endswith("packageinfo.json") and (metadata.get("app") != app_id or metadata.get("services") != [service_id]):
                         errors.append("package/app/service membership differs")
@@ -198,7 +202,7 @@ def write_packageinfo(data: Path, app: dict) -> Path:
     out.write_text(json.dumps({
         "app": app["id"],
         "services": [app["id"] + ".storage"],
-        "requiredPermissions": STORAGE_PERMISSIONS,
+        "requiredPermissions": APP_PERMISSIONS,
         "id": app["id"],
         "loc_name": app["title"],
         "package_format_version": 2,

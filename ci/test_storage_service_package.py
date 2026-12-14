@@ -16,7 +16,7 @@ class StorageServicePackage(unittest.TestCase):
     def stage_app(self, data, app):
         appdir = data / "usr/palm/applications" / app["id"]
         appdir.mkdir(parents=True)
-        (appdir / "appinfo.json").write_text(json.dumps({**app, "requiredPermissions": mkipk.STORAGE_PERMISSIONS}))
+        (appdir / "appinfo.json").write_text(json.dumps({**app, "requiredPermissions": mkipk.APP_PERMISSIONS}))
 
     def test_built_helper_packages_for_every_flavor_when_available(self):
         repo = Path(__file__).resolve().parent.parent
@@ -26,7 +26,7 @@ class StorageServicePackage(unittest.TestCase):
             with self.subTest(flavor=flav), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 app = mkipk.flavor.appinfo_for(flav, "20260919")
-                self.assertEqual(app["requiredPermissions"], ["database.operation", "securitykey.operation"])
+                self.assertEqual(app["requiredPermissions"], ["database.operation", "securitykey.operation", "settings"])
                 data = root / "data"
                 self.stage_app(data, app)
                 mkipk.stage_storage_service(repo, data, app)
@@ -57,7 +57,7 @@ class StorageServicePackage(unittest.TestCase):
                     self.assertEqual(service["services"], [{"name": app_id + ".storage", "commands": []}])
                     package = json.load(tf.extractfile(f"usr/palm/packages/{app_id}/packageinfo.json"))
                     self.assertEqual(package["services"], [app_id + ".storage"])
-                    self.assertEqual(package["requiredPermissions"], ["database.operation", "securitykey.operation"])
+                    self.assertEqual(package["requiredPermissions"], ["database.operation", "securitykey.operation", "settings"])
                     application = json.load(tf.extractfile(f"usr/palm/applications/{app_id}/appinfo.json"))
                     self.assertEqual(application["requiredPermissions"], package["requiredPermissions"])
                     self.assertFalse(any("/state" in m.name for m in tf.getmembers()))

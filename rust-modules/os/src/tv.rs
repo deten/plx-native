@@ -6,6 +6,7 @@ pub mod home;
 pub mod launch;
 pub mod native_video;
 pub mod packet_probe;
+pub mod picture;
 pub mod plane;
 pub mod secure;
 pub mod sink;
@@ -78,11 +79,15 @@ pub struct SecureHooks {
     pub mode: secure::StoreMode,
 }
 
-/// The platform's Home key and its system toast.
+/// The platform's Home key, its system toast and its picture settings.
 pub struct SystemHooks {
     pub go_home: fn(),
     pub poll_home: fn(),
     pub deliver_toast: fn(&str, toast::Identity) -> toast::Sent,
+    /// One round trip to the settings service's `picture` category ([`picture::read`],
+    /// [`picture::write`]), for a platform that has one. `None` is a platform without: the player
+    /// offers no brightness nudge there.
+    pub picture: Option<fn(picture::Method, &str) -> picture::Answer>,
 }
 
 /// The Starfish, ACB and `com.webos.media` verbs: webOS's own playback seam, named for what it is.
@@ -125,8 +130,9 @@ impl SecureHooks {
 }
 
 impl SystemHooks {
-    /// No Home key and no system bus: the toast says so in the log and reports it was not sent.
-    pub const NONE: Self = Self { go_home: nothing, poll_home: nothing, deliver_toast: toast::deliver_without_port };
+    /// No Home key and no system bus: the toast says so in the log and reports it was not sent, and
+    /// there are no picture settings to nudge.
+    pub const NONE: Self = Self { go_home: nothing, poll_home: nothing, deliver_toast: toast::deliver_without_port, picture: None };
 }
 
 impl LegacyWebosMedia {
@@ -187,7 +193,7 @@ mod tests {
         let Services {
             identity: IdentityHooks { probe_device, start_capability_probe, repair_native_video, packet_probe, device_files, system_locale, sound_output },
             secure: SecureHooks { seal, open, remove, mode },
-            system: SystemHooks { go_home, poll_home, deliver_toast },
+            system: SystemHooks { go_home, poll_home, deliver_toast, picture },
             storage: StorageHooks { authority },
             layout: Layout { payload_dir, state_root, fallback_dir },
             libraries: Libraries { curl, egl },
@@ -229,6 +235,8 @@ mod tests {
 
         go_home();
         poll_home();
+        assert!(picture.is_none(), "no picture settings to nudge");
+        assert!(!picture::offered());
         assert_eq!(
             deliver_toast("hello", toast::Identity::AsApp),
             toast::Sent { reply: None, outcome: toast::Outcome::NoBus }

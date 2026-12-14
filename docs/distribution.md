@@ -503,7 +503,10 @@ nothing we declare. On the device, `/var/palm/ls2-dev/roles/pub/com.beb.plxnativ
 one for it). Since the storage helper landed, `appinfo.json` DOES carry `requiredPermissions` —
 `database.operation` and `securitykey.operation`, both the storage service's, for the local DB8
 keystore and the platform key manager it wraps — so the field is no longer absent; it is just
-declared for a surface neither Kodi nor Moonlight has an equivalent of.
+declared for a surface neither Kodi nor Moonlight has an equivalent of. A third entry, `settings`,
+is the settings service's group, for the player's Brightness row (`setSystemSettings` on the
+`picture` category). When the installer does not grant it, the row says the television did not
+allow the change and playback is unaffected.
 
 Corroboration: Kodi's `MediaPipelineWebOS.cpp` drives `mediaTransportType: "BUFFERSTREAM"` and
 `AcbAPI_initialize(…, PLAYER_TYPE_MSE, getenv("APPID"), …)`, and its own docs say *"you do not need

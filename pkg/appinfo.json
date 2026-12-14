@@ -16,6 +16,7 @@
   "requiredMemory": 160,
   "requiredPermissions": [
     "database.operation",
-    "securitykey.operation"
+    "securitykey.operation",
+    "settings"
   ]
 }

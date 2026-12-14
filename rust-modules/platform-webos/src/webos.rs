@@ -44,6 +44,7 @@ use plx_os::tv::device::{Hardware, Info, NyxFile, Platform, WebosDetail};
 
 pub mod jail_repair;
 pub mod caps;
+pub mod picture;
 pub mod toast;
 #[cfg(not(test))]
 pub mod video_sink;

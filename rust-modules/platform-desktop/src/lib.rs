@@ -76,7 +76,7 @@ static SERVICES: Services = Services {
         sound_output: IdentityHooks::NONE.sound_output,
     },
     secure: SecureHooks::NONE,
-    system: SystemHooks { go_home, poll_home: SystemHooks::NONE.poll_home, deliver_toast },
+    system: SystemHooks { go_home, poll_home: SystemHooks::NONE.poll_home, deliver_toast, picture: Some(picture) },
     storage: StorageHooks::NONE,
     layout: Layout::DERIVED,
     // One crate serves the Mac (libcurl in the dyld shared cache: `libcurl.4.dylib`) and Linux/WSLg (`.so.4`),
@@ -129,6 +129,19 @@ fn go_home() {
 fn deliver_toast(_message: &str, identity: Identity) -> Sent {
     plx_base::eventlog::log(&format!("toast: no system notifications on this host — {identity:?} toast not sent"));
     Sent { reply: None, outcome: Outcome::NoBus }
+}
+
+/// The television the simulator stands in for, for the player's brightness nudge: an in-memory settings
+/// service (`plx_os::tv::picture::fake`) that keeps the picture key per dimension, so the nudge can be
+/// applied, restored and recovered end to end without a set. Process-wide like the set's own service.
+static PICTURE: std::sync::Mutex<Option<plx_os::tv::picture::fake::FakeTv>> = std::sync::Mutex::new(None);
+
+/// The picture hook: one simulated `getSystemSettings` or `setSystemSettings` round trip.
+fn picture(method: plx_os::tv::picture::Method, payload: &str) -> plx_os::tv::picture::Answer {
+    let mut tv = PICTURE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reply = tv.get_or_insert_with(plx_os::tv::picture::fake::FakeTv::new).answer(method, payload);
+    plx_base::eventlog::log(&format!("picture: simulated {} -> {reply}", method.uri()));
+    plx_os::tv::picture::Answer::Reply(reply)
 }
 
 /// What the desktop platform states about its SDL: the stock SDL2 a desktop links ([`SdlFlavor::Stock`]'s event
