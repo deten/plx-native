@@ -13,6 +13,11 @@
   "shield.detail.resume_left": "Hervatten • {left}",
   "shield.detail.watch_episode": "{episode} kijken",
   "shield.detail.resume_episode": "{episode} hervatten",
+  "shield.detail.tab_show": "Serie",
+  "shield.detail.seasons_heading": {
+    "one": "{count} seizoen",
+    "other": "{count} seizoenen"
+  },
   "shield.search.hint": "Zoek naar films, series, afleveringen, personen en collecties",
   "shield.search.key_space": "Spatie",
   "shield.search.key_backspace": "Backspace",

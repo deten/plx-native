@@ -158,6 +158,7 @@ fn bare(sid: ServerId, rk: &str) -> DetailScreen {
         hold_hint: plx_ui::hold_hint::HoldHint::new(),
         shield: false,
         shield_open: 1.0,
+        show: super::shield::show::ShowDress::new(EntryId(8)),
     };
     screen.sync_keys(test_store().view());
     screen

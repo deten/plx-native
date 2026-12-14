@@ -13,6 +13,10 @@
   "shield.detail.resume_left": "继续播放 • {left}",
   "shield.detail.watch_episode": "观看 {episode}",
   "shield.detail.resume_episode": "继续播放 {episode}",
+  "shield.detail.tab_show": "剧集",
+  "shield.detail.seasons_heading": {
+    "other": "{count} 季"
+  },
   "shield.search.hint": "搜索电影、剧集、单集、人物和合集",
   "shield.search.key_space": "空格",
   "shield.search.key_backspace": "退格",

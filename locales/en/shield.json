@@ -64,6 +64,20 @@
     },
     "description": "The play pill on a Shield layout show page when the next episode is already started: resume it, named by its short season and episode address (for example S1 E2)"
   },
+  "shield.detail.tab_show": {
+    "value": "Show",
+    "description": "The first tab at the top of a show's page in the Shield layout, before one tab per season: it puts the show's own page up (its summary, its seasons as posters, cast and more). A noun naming the series as a whole, as in \"the show\", not a verb; keep it short, it stands in a pill"
+  },
+  "shield.detail.seasons_heading": {
+    "value": {
+      "one": "{count} Season",
+      "other": "{count} Seasons"
+    },
+    "args": {
+      "count": "i64"
+    },
+    "description": "Heading above the row of season posters on a show's page in the Shield layout, counting the show's seasons (for example \"2 Seasons\"), written as a section heading"
+  },
   "shield.search.hint": {
     "value": "Search for movies, shows, episodes, people and collections",
     "description": "The quiet line at the top of the Shield layout's Search page, over the results column, saying what the search finds. One line about 1100 px wide at 26 px type"

@@ -13,6 +13,12 @@
   "shield.detail.resume_left": "Reprèn • {left}",
   "shield.detail.watch_episode": "Mira {episode}",
   "shield.detail.resume_episode": "Reprèn {episode}",
+  "shield.detail.tab_show": "Sèrie",
+  "shield.detail.seasons_heading": {
+    "one": "{count} temporada",
+    "many": "{count} temporades",
+    "other": "{count} temporades"
+  },
   "shield.search.hint": "Cerca pel·lícules, sèries, episodis, persones i col·leccions",
   "shield.search.key_space": "Espai",
   "shield.search.key_backspace": "Retrocés",

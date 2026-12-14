@@ -13,6 +13,12 @@
   "shield.detail.resume_left": "Retomar • {left}",
   "shield.detail.watch_episode": "Ver {episode}",
   "shield.detail.resume_episode": "Retomar {episode}",
+  "shield.detail.tab_show": "Série",
+  "shield.detail.seasons_heading": {
+    "one": "{count} temporada",
+    "many": "{count} de temporadas",
+    "other": "{count} temporadas"
+  },
   "shield.search.hint": "Pesquise filmes, séries, episódios, pessoas e coleções",
   "shield.search.key_space": "Espaço",
   "shield.search.key_backspace": "Apagar",

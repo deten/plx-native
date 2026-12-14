@@ -42,6 +42,8 @@ use plx_ui::Spring;
 
 use super::*;
 
+pub(super) mod show;
+
 pub use plx_ui::shield_detail::SECTION_DX;
 
 /// The dress's own paint state: the header's ground, keyed from the page's item, and how far the
@@ -159,7 +161,8 @@ pub(super) fn pill_label(d: Option<&Detail>, set: hero::HeroSet) -> CString {
 fn chips(d: &Detail) -> Vec<(Option<Icon>, String)> {
     let played = plx_media::route::detail_played_video(d);
     let track = |s: &plx_data::metadata::Stream, extra: Option<&str>| {
-        let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown().to_owned() } else { s.lang.clone() };
+        // the language by its name, as the player's Settings panel names it
+        let lang = plx_appkit::more_menu::readout_language(s);
         let codec = [Some(s.codec.to_uppercase()).filter(|c| !c.is_empty()), extra.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(" ");
         if codec.is_empty() { lang } else { format!("{lang} ({codec})") }
     };
@@ -225,7 +228,22 @@ impl DetailScreen {
             redress(&mut self.related, poster, poster_cull);
             redress(&mut self.collection, poster, poster_cull);
             redress(&mut self.cast, cast_style, cast_cull);
+            if !on {
+                self.show.reset();
+            }
         }
+    }
+
+    /// Where the first section's heading stands on this Shield page: under the column's row, or on
+    /// a season's view under the row beneath the strip.
+    pub(super) fn shield_content_top(&self, d: &Detail) -> f32 {
+        if self.season_view(d) { geo::strip_content_top() } else { content_top(Some(d)) }
+    }
+
+    /// The Shield pill's words: the episode a season's view describes, else [`pill_label`].
+    pub(super) fn shield_pill(&self, meta: plx_data::metadata::MetadataView<'_>, set: hero::HeroSet) -> CString {
+        let d = self.detail(meta);
+        d.and_then(|d| self.season_pill_label(d)).and_then(|l| CString::new(l).ok()).unwrap_or_else(|| pill_label(d, set))
     }
 
     /// How far right of the flow the sections are drawn.
@@ -236,7 +254,10 @@ impl DetailScreen {
     /// The hero row's top.
     pub(super) fn btn_y(&self, measure: &dyn plx_machine::machine::Measure, meta: plx_data::metadata::MetadataView<'_>) -> f32 {
         if self.shield {
-            column_of(self.detail(meta)).row_y
+            match self.detail(meta) {
+                Some(d) if self.season_view(d) => geo::STRIP_ROW_Y,
+                d => column_of(d).row_y,
+            }
         } else {
             self.hero_chain(measure, meta).btn_y
         }
@@ -249,7 +270,7 @@ impl DetailScreen {
         controls[..n]
             .iter()
             .map(|ctl| match ctl {
-                hero::HeroCtl::Play => geo::pill_w_at(geo::pill_w(measure.width(&pill_label(self.detail(meta), set), geo::PILL_SIZE, true)), self.shield_open),
+                hero::HeroCtl::Play => geo::pill_w_at(geo::pill_w(measure.width(&self.shield_pill(meta, set), geo::PILL_SIZE, true)), self.shield_open),
                 hero::HeroCtl::Alt => geo::pill_w(measure.width(hero::alt_label(), geo::PILL_SIZE, true)),
                 _ => geo::ROW_H,
             })
@@ -298,11 +319,28 @@ impl DetailScreen {
         let meta = H::metadata(f.cx);
         let measure = f.cx.measure;
         dress.ground.draw(f.painter);
-        if self.scroll.pos >= column_of(d).row_y + geo::ROW_H {
+        let row_y = self.btn_y(measure, meta);
+        if self.scroll.pos >= row_y + geo::ROW_H {
             return;
         }
         let page = f.painter.translate(0.0, -self.scroll.pos);
         let prose = page.alpha(self.preview_chrome * self.preview_prose);
+        let focused = f.focus.current.filter(|k| k.entry == self.entry).and_then(|k| self.locate(k.elem, meta));
+        if let Some(d) = d.filter(|d| self.shield_tabs(d)) {
+            self.draw_show_tabs(f, page.alpha(self.preview_chrome), d, focused);
+        }
+        if let Some(d) = d.filter(|d| self.season_view(d)) {
+            self.draw_season_head(prose, d, meta, measure);
+            self.draw_strip(f.painter.alpha(self.preview_chrome), d, focused, meta, self.spin_ms, measure);
+            let lifted = f
+                .lifted
+                .filter(|k| k.entry == self.entry)
+                .filter(|k| matches!(self.locate(k.elem, meta), Some(Located::Hero(_))))
+                .filter(|k| f.leaves_out(self.entry, k.elem))
+                .map(|k| k.elem);
+            self.draw_buttons(page.alpha(self.preview_chrome), f.cx, row_y, f.nav_page_alpha, ButtonPass::Page { lifted });
+            return;
+        }
         let (sid, logo) = match d {
             Some(d) => (d.sid, d.logo.as_deref().unwrap_or(&d.rk)),
             None => self.selected().map(|m| (m.sid, m.logo.as_deref().unwrap_or(&m.rk))).unwrap_or((self.sid, self.rk.as_str())),
@@ -382,6 +420,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
             fx.invalidate(Provenance::Nav);
         }
         let handled = self.inner.step(ev, cx, fx);
+        if self.inner.shield {
+            self.inner.step_show(ev, cx, fx);
+        }
         if let ScreenEvent::Tick(t) = ev {
             let meta = H::metadata(cx);
             self.inner.tick_shield_ground(&mut self.dress, meta, t.dt());

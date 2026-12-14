@@ -13,6 +13,11 @@
   "shield.detail.resume_left": "Fortsetzen • {left}",
   "shield.detail.watch_episode": "{episode} ansehen",
   "shield.detail.resume_episode": "{episode} fortsetzen",
+  "shield.detail.tab_show": "Serie",
+  "shield.detail.seasons_heading": {
+    "one": "{count} Staffel",
+    "other": "{count} Staffeln"
+  },
   "shield.search.hint": "Nach Filmen, Serien, Folgen, Personen und Sammlungen suchen",
   "shield.search.key_space": "Leerzeichen",
   "shield.search.key_backspace": "Rücktaste",

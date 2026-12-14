@@ -70,6 +70,7 @@ fn detail_of(which: Which, rks: &[String]) -> Detail {
                 tag_key: String::new(),
             }).collect();
         }
+        Which::Seasons => unreachable!("the card-conformance matrix mounts the Standard shelves only"),
     }
     d
 }
@@ -90,6 +91,7 @@ impl Harness {
             Which::Collection => 7,
             Which::Extras => 6,
             Which::Cast => 4,
+            Which::Seasons => 1,
         }
     }
 
@@ -99,6 +101,7 @@ impl Harness {
             Which::Collection => &self.screen.collection,
             Which::Extras => &self.screen.extras,
             Which::Cast => &self.screen.cast,
+            Which::Seasons => &self.screen.show.seasons,
         }
     }
 
@@ -118,6 +121,7 @@ impl Harness {
             Which::Collection => collection::elem(i),
             Which::Extras => extras::elem(i),
             Which::Cast => cast::elem(i),
+            Which::Seasons => season::elem(i),
         }
     }
 

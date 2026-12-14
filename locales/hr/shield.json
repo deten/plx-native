@@ -13,6 +13,12 @@
   "shield.detail.resume_left": "Nastavi • {left}",
   "shield.detail.watch_episode": "Gledaj {episode}",
   "shield.detail.resume_episode": "Nastavi {episode}",
+  "shield.detail.tab_show": "Serija",
+  "shield.detail.seasons_heading": {
+    "one": "{count} sezona",
+    "few": "{count} sezone",
+    "other": "{count} sezona"
+  },
   "shield.search.hint": "Pretražite filmove, serije, epizode, osobe i kolekcije",
   "shield.search.key_space": "Razmak",
   "shield.search.key_backspace": "Briši",

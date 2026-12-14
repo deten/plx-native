@@ -13,6 +13,13 @@
   "shield.detail.resume_left": "Wznów • {left}",
   "shield.detail.watch_episode": "Oglądaj {episode}",
   "shield.detail.resume_episode": "Wznów {episode}",
+  "shield.detail.tab_show": "Serial",
+  "shield.detail.seasons_heading": {
+    "one": "{count} sezon",
+    "few": "{count} sezony",
+    "many": "{count} sezonów",
+    "other": "{count} sezonu"
+  },
   "shield.search.hint": "Szukaj filmów, seriali, odcinków, osób i kolekcji",
   "shield.search.key_space": "Spacja",
   "shield.search.key_backspace": "Cofnij",

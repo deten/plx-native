@@ -13,6 +13,12 @@
   "shield.detail.resume_left": "Reanudar • {left}",
   "shield.detail.watch_episode": "Ver {episode}",
   "shield.detail.resume_episode": "Reanudar {episode}",
+  "shield.detail.tab_show": "Serie",
+  "shield.detail.seasons_heading": {
+    "one": "{count} temporada",
+    "many": "{count} temporadas",
+    "other": "{count} temporadas"
+  },
   "shield.search.hint": "Busca películas, series, episodios, personas y colecciones",
   "shield.search.key_space": "Espacio",
   "shield.search.key_backspace": "Retroceso",

@@ -1,0 +1,253 @@
+//! The Shield show page: its tabs, its season posters and the season view, measured against the
+//! captures, through the wrapper's own draw, and the Standard page left as it was.
+
+use super::*;
+use crate::detail::tests::{bare, clear, cx, episode, install, season, step, test_store, TestHost};
+use plx_machine::machine::Tick;
+use plx_ui::screen::{At, Focusable, Screen};
+use plx_ui::shield_rows::CONTENT_X;
+use super::super::{Dress, ShieldDetail};
+
+fn show() -> Detail {
+    Detail {
+        sid: ServerId::UNSET,
+        rk: "show".into(),
+        is_show: true,
+        kind: "show".into(),
+        title: "A show".into(),
+        summary: "A show about a show.".into(),
+        seasons: vec![season(1), season(2), season(3)],
+        episodes: vec![Episode { watched: true, ..episode("e1", 1) }, episode("e2", 2), episode("e3", 3)].into(),
+        cast: (0..4)
+            .map(|i| plx_data::metadata::Cast { tag: format!("Person {i}"), role: "Role".into(), id: i, tag_key: format!("p-{i}"), thumb: String::new() })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn dressed(guard: &plx_base::testlock::Serial) -> DetailScreen {
+    let mut page = bare(guard, ServerId::UNSET, "show");
+    page.set_shield(true);
+    page
+}
+
+fn key(page: &DetailScreen, located: Located) -> u32 {
+    page.key_of(located).expect("keyed")
+}
+
+fn rect(page: &DetailScreen, elem: u32, context: &Cx<'_, TestHost>) -> Option<Rect> {
+    Focusable::<TestHost>::place(page, &elem, context, At::SpringTarget).map(|p| p.rect)
+}
+
+const TICK: Tick = Tick { ms: 16, dt_us: 16_667 };
+
+/// **The Show tab**: *Show* and a tab per season in the Library's pills at the top (d03: the track
+/// at 128,32, pills 48 tall at 40), the seasons as captioned posters under their heading where the
+/// season tabs stood, no episode strip, and UP from the row reaching the tabs.
+#[test]
+fn the_show_tab_carries_the_tabs_and_the_season_posters() {
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let page = dressed(&guard);
+    let meta = test_store().view();
+    let d = page.detail(meta).expect("the show landed");
+    assert!(page.shield_tabs(d) && !page.season_view(d));
+    let tab = |i| rect(&page, tab_elem(i).unwrap(), &context).expect("a tab is placed");
+    assert_eq!((tab(0).x, tab(0).y, tab(0).h), (CONTENT_X + sb::TAB_INSET, 40.0, 48.0));
+    assert_eq!(tab(1).x, tab(0).x + tab(0).w + sb::TAB_GAP);
+    assert!(rect(&page, tab_elem(4).unwrap(), &context).is_none(), "three seasons, four tabs");
+    let (sections, n) = page.sections(Some(d));
+    assert!(sections[..n].contains(&1) && !sections[..n].contains(&2), "posters, no strip");
+    let heading = page.section_top_settled(1, d, &measure);
+    assert_eq!(heading, super::super::content_top(Some(d)));
+    let poster = rect(&page, key(&page, Located::Season(0)), &context).expect("a poster is placed");
+    assert_eq!((poster.x, poster.y, poster.w, poster.h), (CONTENT_X, heading + related::LABEL_H, 240.0, 360.0));
+    assert!(rect(&page, key(&page, Located::Episode(0, episodes::Row::Still)), &context).is_none(), "the Show tab has no episodes");
+    assert!(page.section_top_settled(section::SectionId::Cast.raw(), d, &measure) >= heading + super::super::poster_block_h());
+    let mut groups = Vec::new();
+    Focusable::<TestHost>::groups(&page, &context, &mut groups);
+    let tabs = groups.iter().find(|g| g.id == TABS_GROUP).expect("the tabs group");
+    assert_eq!((tabs.extent.x, tabs.extent.y, tabs.len), (CONTENT_X, 32.0, 4));
+    let row = groups.iter().find(|g| g.id == hero::HERO_GROUP).expect("the row");
+    assert!(row.edge[0] == EdgeRule::Geometric, "UP from the row reaches the tabs");
+    clear();
+}
+
+/// **OK opens**: a season's tab opens its view (asking for the season when it is not the one loaded,
+/// at once), *Show* puts the show page back, a poster opens its season as its tab does; a move onto
+/// a poster asks for nothing.
+#[test]
+fn ok_on_a_tab_or_a_poster_opens_the_season() {
+    let guard = install(show());
+    let mut page = dressed(&guard);
+    let tab = |i| tab_elem(i).unwrap();
+    step(&mut page, &ScreenEvent::Activate(tab(1)), Some(tab(1)));
+    assert!(page.show.season && page.pending_season.is_none(), "the loaded season opens without a load");
+    step(&mut page, &ScreenEvent::Activate(tab(2)), Some(tab(2)));
+    assert_eq!((page.pending_season, page.season_settle), (Some(1), season::SETTLE_S));
+    let (_, effects) = step(&mut page, &ScreenEvent::Tick(TICK), Some(tab(2)));
+    assert!(effects.iter().any(|e| matches!(&e.fx, Fx::App(AppFx::Store(StoreId::Metadata, StoreCmd::Metadata(MetadataCmd::LoadSeason(1)))))));
+    step(&mut page, &ScreenEvent::Activate(tab(0)), Some(tab(0)));
+    assert!(!page.show.season, "Show puts the show page up");
+    let poster = season::elem(2).unwrap();
+    let entry = page.entry;
+    step(&mut page, &ScreenEvent::FocusMoved { from: None, to: FocusKey { entry, elem: poster }, by: By::Dir }, Some(poster));
+    assert!(page.pending_season.is_none(), "a move onto a poster asks for nothing");
+    step(&mut page, &ScreenEvent::Activate(poster), Some(poster));
+    assert!(page.show.season);
+    assert_eq!(page.pending_season, Some(2));
+    clear();
+}
+
+/// **The season view** at the measured places (d04, 17-show-detail): the season's card first in the
+/// strip at 128,570 and the episodes' 512x288 stills on a 544 pitch after it, the row under the strip
+/// at 898, Cast & Crew at 978; the stills have no text blocks, and a focus on one goes to its still.
+#[test]
+fn the_season_view_stands_at_the_measured_geometry() {
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let mut page = dressed(&guard);
+    page.select_tab(1, test_store().view());
+    let meta = test_store().view();
+    let d = page.detail(meta).expect("landed");
+    assert!(page.season_view(d));
+    assert_eq!(rect(&page, key(&page, Located::Season(0)), &context), Some(Rect::new(CONTENT_X, 570.0, 512.0, 288.0)));
+    assert!(rect(&page, key(&page, Located::Season(1)), &context).is_none(), "the view shows one season's card");
+    let still = rect(&page, key(&page, Located::Episode(0, episodes::Row::Still)), &context).expect("placed");
+    assert_eq!((still.x, still.y, still.w), (CONTENT_X + 544.0, 570.0, 512.0));
+    let text = key(&page, Located::Episode(1, episodes::Row::Text));
+    assert!(rect(&page, text, &context).is_none(), "no text blocks");
+    let want = FocusKey { entry: page.entry, elem: text };
+    assert_eq!(Focusable::<TestHost>::reconcile(&page, want, &context).elem, key(&page, Located::Episode(1, episodes::Row::Still)));
+    let play = rect(&page, hero::ELEM_PLAY, &context).expect("Play is placed");
+    assert_eq!((play.x, play.y), (CONTENT_X, 898.0));
+    assert_eq!(page.section_top_settled(section::SectionId::Cast.raw(), d, &measure), 978.0);
+    assert_eq!(page.reveal_target(section::SectionId::Episode.raw(), d, &measure), 0.0, "the strip is read from the top");
+    // RIGHT off the card is the first episode, LEFT off it the card again
+    let card = FocusKey { entry: page.entry, elem: key(&page, Located::Season(0)) };
+    let first = FocusKey { entry: page.entry, elem: key(&page, Located::Episode(0, episodes::Row::Still)) };
+    assert!(matches!(Focusable::<TestHost>::neighbour(&page, card, Dir::Right, &context), Step::Move(k) if k == first));
+    assert!(matches!(Focusable::<TestHost>::neighbour(&page, first, Dir::Left, &context), Step::Move(k) if k == card));
+    clear();
+}
+
+/// **The row acts on the episode the view describes**: the season's next one until focus has rested
+/// on an episode (e1 watched, so e2), then the one focus rested on: the pill names it, Play from
+/// Start and the watched disc follow it, and the disc marks that episode alone.
+#[test]
+fn the_season_views_row_acts_on_the_described_episode() {
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let mut page = dressed(&guard);
+    page.select_tab(1, test_store().view());
+    let pill = |page: &DetailScreen| page.shield_pill(test_store().view(), page.hero_set(test_store().view())).into_string().unwrap();
+    assert_eq!(pill(&page), "Watch S1 E2");
+    let third = key(&page, Located::Episode(2, episodes::Row::Still));
+    page.tick_show(&cx(&measure, Some(third)), 0.016);
+    assert_eq!(page.show.subject.as_deref(), Some("e3"));
+    assert_eq!(pill(&page), "Watch S1 E3");
+    let card = key(&page, Located::Season(0));
+    page.tick_show(&cx(&measure, Some(card)), 0.016);
+    assert_eq!(pill(&page), "Watch S1 E2", "the season's card describes the season");
+    page.show.subject = Some("e1".into());
+    assert_eq!(page.hero_set(test_store().view()).mark, PosterMark::Watched, "the disc follows the watched e1");
+    let (_, effects) = step(&mut page, &ScreenEvent::Activate(hero::ELEM_MARK_UNWATCHED), Some(hero::ELEM_MARK_UNWATCHED));
+    let target = effects.iter().find_map(|e| match &e.fx {
+        Fx::App(AppFx::Store(StoreId::ViewState, StoreCmd::ViewState(ViewStateCmd::Request { rk, scope, write, .. }))) => Some((rk.clone(), scope.clone(), *write)),
+        _ => None,
+    });
+    assert!(matches!(target, Some((ref rk, plx_data::viewstate::Scope::Leaf, plx_data::viewstate::Write::Unwatched)) if rk == "e1"), "{:?}", target.map(|t| t.0));
+    clear();
+}
+
+/// **Every stop the show page draws is where it places it**, on the Show tab and on the season view,
+/// through the wrapper's own draw: the tabs, the posters, the season's card and the stills.
+#[test]
+fn the_show_page_draws_its_stops_where_it_places_them() {
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let mut page = ShieldDetail { inner: dressed(&guard), dress: Dress::new() };
+    for view in [false, true] {
+        if view {
+            page.inner.select_tab(1, test_store().view());
+        }
+        let mut f = DrawFrame::new(&context, plx_ui::Painter::recording());
+        plx_ui::screen::record_stops_while_recording(|| {
+            plx_gfx::gfx::without_frame_clear(|| Screen::<TestHost>::draw(&mut page, &mut f));
+        });
+        let stops = f.into_stops();
+        let has = |elem: u32| stops.iter().any(|s| s.key.elem == elem);
+        assert!(has(tab_elem(0).unwrap()) && has(tab_elem(3).unwrap()), "the tabs are stops (view {view})");
+        assert!(has(key(&page.inner, Located::Season(0))), "the first poster or the season's card (view {view})");
+        assert_eq!(has(key(&page.inner, Located::Episode(0, episodes::Row::Still))), view, "the stills on the season view only");
+        assert!(!has(key(&page.inner, Located::Episode(0, episodes::Row::Text))));
+        for stop in &stops {
+            let placed = Focusable::<TestHost>::place(&page, &stop.key.elem, &context, At::Drawn).expect("a drawn stop is placed");
+            assert_eq!(stop.rect, placed.rect, "elem {} view {view}", stop.key.elem);
+        }
+    }
+    clear();
+}
+
+/// **The Standard show page is the page it was**: the season tabs and the episode strip in the flow,
+/// no Shield tabs, the text blocks stops; and the Shield mode is no part of the page's state.
+#[test]
+fn the_standard_show_page_is_untouched() {
+    let guard = install(show());
+    let measure = plx_ui::fixture::FixtureMeasure;
+    let context = cx(&measure, None);
+    let standard = bare(&guard, ServerId::UNSET, "show");
+    let mut shield = dressed(&guard);
+    shield.select_tab(1, test_store().view());
+    assert_eq!(standard.hash(), shield.hash(), "the season view is not logical state");
+    let d = standard.detail(test_store().view()).expect("landed");
+    let (sections, n) = standard.sections(Some(d));
+    assert_eq!(&sections[..4], &[0, 1, 2, 4]);
+    assert_eq!(n, 5);
+    assert!(rect(&standard, tab_elem(0).unwrap(), &context).is_none());
+    assert!(rect(&standard, key(&standard, Located::Episode(0, episodes::Row::Text)), &context).is_some());
+    let mut groups = Vec::new();
+    Focusable::<TestHost>::groups(&standard, &context, &mut groups);
+    assert!(groups.iter().all(|g| g.id != TABS_GROUP));
+    assert!(groups.iter().find(|g| g.id == hero::HERO_GROUP).is_some_and(|g| g.edge[0] == EdgeRule::Stop));
+    assert_eq!(groups.iter().find(|g| g.id == season::SEASON_GROUP).map(|g| g.extent.h), Some(season::ROW_H));
+    clear();
+}
+
+/// **The show page's words fit, in every shipped language**: *Show* and a tenth season's tab inside
+/// the track, the heading over the posters, a season's and a tenth episode's plates no wider than half
+/// a still.
+#[test]
+fn the_show_pages_words_fit_in_every_language() {
+    use plx_base::fontcov::advances::ShippedMeasure;
+    use plx_machine::machine::Measure;
+    use plx_os::i18n::{language_on_this_thread_for_test, msg, SHIPPED};
+    let m = ShippedMeasure;
+    let mut out = Vec::new();
+    for language in SHIPPED {
+        let _guard = language_on_this_thread_for_test(language);
+        let tag = language.tag();
+        let season = plx_ui::fmt::season_identity(10, "");
+        let widths = [m.width_str(msg::shield_detail_tab_show(), sb::TAB_SIZE, false), m.width_str(&season, sb::TAB_SIZE, false)];
+        let track = geo::tab_track(&sb::tab_pills(&widths)).unwrap();
+        let pills = sb::tab_pills(&widths);
+        if pills[1].x + pills[1].w + sb::TAB_INSET > track.x + track.w {
+            out.push(format!("{tag}: the tabs {widths:?} overflow the track"));
+        }
+        for count in [1, 2, 5, 22] {
+            let heading = msg::shield_detail_seasons_heading(count);
+            if m.width_str(&heading, plx_ui::theme::size::HEADLINE, true) > geo::SUMMARY_W {
+                out.push(format!("{tag}: the heading {heading:?}"));
+            }
+        }
+        for (label, watched) in [(season.clone(), true), (msg::core_episode(10), true)] {
+            if geo::badge_w(m.width_str(&label, geo::BADGE_SIZE, false), watched) > geo::EP_W * 0.5 {
+                out.push(format!("{tag}: the plate {label:?}"));
+            }
+        }
+    }
+    assert!(out.is_empty(), "{out:#?}");
+}

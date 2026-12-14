@@ -13,6 +13,12 @@
   "shield.detail.resume_left": "Reprendre • {left}",
   "shield.detail.watch_episode": "Regarder {episode}",
   "shield.detail.resume_episode": "Reprendre {episode}",
+  "shield.detail.tab_show": "Série",
+  "shield.detail.seasons_heading": {
+    "one": "{count} saison",
+    "many": "{count} saisons",
+    "other": "{count} saisons"
+  },
   "shield.search.hint": "Recherchez des films, séries, épisodes, personnes et collections",
   "shield.search.key_space": "Espace",
   "shield.search.key_backspace": "Retour arrière",

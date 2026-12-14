@@ -13,6 +13,13 @@
   "shield.detail.resume_left": "Продолжить • {left}",
   "shield.detail.watch_episode": "Смотреть {episode}",
   "shield.detail.resume_episode": "Продолжить {episode}",
+  "shield.detail.tab_show": "Сериал",
+  "shield.detail.seasons_heading": {
+    "one": "{count} сезон",
+    "few": "{count} сезона",
+    "many": "{count} сезонов",
+    "other": "{count} сезона"
+  },
   "shield.search.hint": "Ищите фильмы, сериалы, эпизоды, людей и коллекции",
   "shield.search.key_space": "Пробел",
   "shield.search.key_backspace": "Удалить",

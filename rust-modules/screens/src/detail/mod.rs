@@ -395,6 +395,9 @@ pub struct DetailScreen {
     /// spring, copied in on every tick (`shield::ShieldDetail`). Paint and geometry only, never
     /// hashed; 1 everywhere the dress is not worn.
     shield_open: f32,
+    /// The Shield show page's tabs, season view and season posters ([`shield::show`]): Shield
+    /// only, never hashed.
+    show: shield::show::ShowDress,
 }
 
 /// Snapshot of every metadata-dependent read [`DetailScreen::spot`] needs, taken while a real
@@ -640,6 +643,7 @@ impl DetailScreen {
             hold_hint: plx_ui::hold_hint::HoldHint::new(),
             shield: false,
             shield_open: 1.0,
+            show: shield::show::ShowDress::new(entry),
         }
     }
 
@@ -857,6 +861,7 @@ impl DetailScreen {
                     // The heading shares its section with the cards; -1 is the slot no card has.
                     Located::CollectionHeading => -1,
                     Located::Related(i) => facts.related_col(i),
+                    Located::Tab(_) => 0,
                     _ => l.index() as i32,
                 };
                 (
@@ -981,6 +986,9 @@ impl DetailScreen {
         let meta = H::metadata(f.cx);
         let measure = f.cx.measure;
         let Some(d) = self.detail(meta) else { return };
+        if self.shield && self.shield_show_redraw(f, focus) {
+            return;
+        }
         // The sections stand right of the Standard margin in the Shield dress; the hero row is placed
         // where it is drawn.
         let pane = f.painter.translate(self.section_dx(), 0.0);
@@ -1210,7 +1218,7 @@ impl DetailScreen {
         stamp: LayoutStamp,
     ) -> LayoutCache {
         let chain = self.compute_hero_chain(Some(d), measure);
-        let content_top = if self.shield { shield::content_top(Some(d)) } else { chain.btn_y + hero::CD + theme::space::XL };
+        let content_top = if self.shield { self.shield_content_top(d) } else { chain.btn_y + hero::CD + theme::space::XL };
         let (sections, n) = self.sections(Some(d));
         let live = &sections[..n];
         let mut top = [0.0f32; section::SLOTS];
@@ -1223,11 +1231,11 @@ impl DetailScreen {
                 top[si] = y;
                 seen |= 1 << si;
             }
-            let h = Self::section_block_h(sec, d, measure, self.shield);
+            let h = self.flow_block_h(sec, d, measure);
             if si < section::SLOTS {
                 block[si] = h;
             }
-            y += h + Self::section_gap(sec, live.get(pos + 1).copied());
+            y += h + self.flow_gap(sec, d, live.get(pos + 1).copied());
         }
         LayoutCache {
             stamp,
@@ -1254,11 +1262,13 @@ impl DetailScreen {
         let mut out = [0; section::SLOTS];
         let mut n = 1;
         if let Some(d) = d {
-            if d.is_show && !d.seasons.is_empty() {
+            // The Shield show page carries its seasons as posters on the Show tab and its episodes on
+            // a season's view, above the flow (`shield::show`).
+            if d.is_show && !d.seasons.is_empty() && !self.season_view(d) {
                 out[n] = section::SectionId::Season.raw();
                 n += 1;
             }
-            if d.is_show && !d.episodes.is_empty() {
+            if d.is_show && !d.episodes.is_empty() && !self.shield_tabs(d) {
                 out[n] = section::SectionId::Episode.raw();
                 n += 1;
             }
@@ -1358,7 +1368,25 @@ impl DetailScreen {
         if (1..section::SLOTS).contains(&si) && c.seen & (1 << si) != 0 {
             return c.block[si] + self.band_open(section);
         }
-        Self::section_block_h(section, d, measure, self.shield) + self.band_open(section)
+        self.flow_block_h(section, d, measure) + self.band_open(section)
+    }
+
+    /// A section's settled block in this page's flow: the Shield show page's season posters stand
+    /// where the season tabs do ([`shield::show`]).
+    fn flow_block_h(&self, section: i32, d: &Detail, measure: &dyn plx_machine::machine::Measure) -> f32 {
+        if section == section::SectionId::Season.raw() && self.shield_tabs(d) {
+            return shield::poster_block_h();
+        }
+        Self::section_block_h(section, d, measure, self.shield)
+    }
+
+    /// The air under a section in this page's flow: the Shield show page's season posters are a
+    /// shelf like Related.
+    fn flow_gap(&self, section: i32, d: &Detail, next: Option<i32>) -> f32 {
+        if section == section::SectionId::Season.raw() && self.shield_tabs(d) {
+            return Self::section_gap(section::SectionId::Related.raw(), next);
+        }
+        Self::section_gap(section, next)
     }
 
     fn locate(&self, elem: u32, meta: plx_data::metadata::MetadataView<'_>) -> Option<Located> {
@@ -1388,6 +1416,9 @@ impl DetailScreen {
         }
         if let Some(c) = hero::HeroCtl::of_elem(elem) {
             return Some(Located::Hero(c));
+        }
+        if let Some(i) = shield::show::tab_locate(elem) {
+            return Some(Located::Tab(i));
         }
         if let Some(i) = season::locate(elem) {
             return Some(Located::Season(i));
@@ -1654,7 +1685,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
                         plx_ui::consts::MARGIN_X,
                         top,
                         plx_ui::consts::SCR_W - 2.0 * plx_ui::consts::MARGIN_X,
-                        season::ROW_H,
+                        self.block_h(1, d, measure),
                     ),
                     len: d.seasons.len(),
                     elem: ElemKind::Card,
@@ -1776,6 +1807,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         }
         if self.shield {
             out.iter_mut().skip(first_section).for_each(|g| g.extent.x += shield::SECTION_DX);
+            self.shield_show_groups(d, measure, out);
         }
     }
 
@@ -1791,6 +1823,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         let Some(located) = self.locate(key.elem, meta).filter(|l| self.valid(*l, meta, stops)) else {
             return Step::Edge;
         };
+        if self.shield {
+            if let Some(step) = self.shield_show_neighbour(located, key, dir, meta) {
+                return step;
+            }
+        }
         let moved = match located {
             Located::Hero(ctl) => {
                 let set = self.hero_set(meta);
@@ -1835,8 +1872,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             }),
             // A lone stop: UP leaves by the heading group's own edge, DOWN by the shelf link.
             Located::CollectionHeading => None,
-            // The failed page's one stop: nowhere to travel to.
-            Located::Retry => None,
+            // The failed page's one stop: nowhere to travel to. A Shield tab travels by its own rule
+            // (`shield::show`).
+            Located::Retry | Located::Tab(_) => None,
             Located::Cast(_) => return self.detail(meta).map_or(Step::Edge, |d| {
                 self.cast.neighbour::<H, _>(&self.cards(cards::Which::Cast, d), key, dir)
             }),
@@ -1858,6 +1896,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn place(&self, key: &u32, cx: &Cx<'_, H>, at: At) -> Option<Placed> {
+        if self.shield {
+            if let Some(placed) = self.shield_show_place(key, cx, at) {
+                return placed;
+            }
+        }
         let placed = self.place_flow(key, cx, at)?;
         Some(if self.shield { shield::shifted(self.locate(*key, H::metadata(cx)), placed) } else { placed })
     }
@@ -1965,6 +2008,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         {
             return want;
         }
+        if self.shield {
+            if let Some(elem) = self.shield_show_reconcile(want.elem, meta) {
+                return FocusKey { entry: want.entry, elem };
+            }
+        }
         // A Back onto a card deep in the Related row: the window the page was left at is open
         // again, and the card is in it or its nearest place is.
         if let Some(elem) = self.related_restore_elem(meta) {
@@ -1981,6 +2029,11 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
     }
 
     fn seat(&self, group: GroupId, from: Placed, cx: &Cx<'_, H>) -> FocusKey<u32> {
+        if self.shield {
+            if let Some(key) = self.shield_show_seat(group, from, cx) {
+                return key;
+            }
+        }
         // A Shield page's sections stand right of where the flow seats them.
         let from = if self.shield { shield::unshifted(group, from) } else { from };
         let measure = cx.measure;
@@ -2085,6 +2138,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
         let with_subject = |a: A11y<'static>, rk: &str| if rk.is_empty() { a } else { a.with_subject(rk.to_owned()) };
         Some(match located {
             Located::Retry => A11y::new(named("status").name("retry"), A11yRole::Button),
+            Located::Tab(i) => A11y::new(named("tabs").index(i), A11yRole::Tab).with_label(shield::show::tab_label(d?, i)?),
             Located::Hero(ctl) => {
                 let a = A11y::new(named("hero").name(ctl.a11y_name()), A11yRole::Button);
                 match d.and_then(|d| hero_control_subject(ctl, d, self.selected())) {
@@ -2135,6 +2189,10 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             return;
         }
         let Some(d) = self.detail(meta) else { return };
+        if g == shield::show::TABS_GROUP {
+            out.extend(self.shield_tab_keys(d));
+            return;
+        }
         let shelf = [
             (extras::EXTRAS_GROUP, cards::Which::Extras),
             (related::RELATED_GROUP, cards::Which::Related),
@@ -2173,6 +2231,7 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Focusable<H> f
             (Some(Seg::Name("hero")), Some(Seg::Name(word)), None, _) => Located::Hero(hero::HeroCtl::of_a11y_name(word)?),
             (Some(Seg::Name("status")), Some(Seg::Name("retry")), None, _) => Located::Retry,
             (Some(Seg::Name("season")), Some(Seg::Index(i)), None, _) => Located::Season(i),
+            (Some(Seg::Name("tabs")), Some(Seg::Index(i)), None, _) => Located::Tab(i),
             (Some(Seg::Name("episodes")), Some(Seg::Name("still")), Some(Seg::Index(i)), None) => {
                 Located::Episode(i, episodes::Row::Still)
             }
@@ -2217,6 +2276,8 @@ impl DetailScreen {
             self.scroll_target
         };
         let (rect, rest_rect, index) = match located {
+            // placed by the Shield show page itself (`shield::show`)
+            Located::Tab(_) => return None,
             Located::Retry => {
                 let rect = failed::retry_rect(measure);
                 (rect, rect, Some(0))
@@ -2329,8 +2390,13 @@ impl DetailScreen {
             return located == Located::Retry;
         }
         let d = self.detail(meta);
+        if self.shield {
+            if let Some(valid) = self.shield_show_valid(located, d) {
+                return valid;
+            }
+        }
         match located {
-            Located::Retry => false,
+            Located::Retry | Located::Tab(_) => false,
             // A control other than Play is never valid while full-trailer mode has narrowed the
             // row to its anchor, and a control that plays is never valid while no driver is
             // composed — `hero::focusable` is the same predicate `reconcile` and
@@ -2533,7 +2599,9 @@ impl<H: ContentLike + crate::registry::MetadataLike + PlayerLike> Machine<H> for
                     self.episode_free = false;
                     self.reveal_focus(Some(*to), cx.measure, meta);
                 }
-                if let Some(located) = self.locate(to.elem, meta) {
+                // The Shield show page opens a season on OK only (`shield::show`).
+                let tabs = self.detail(meta).is_some_and(|d| self.shield_tabs(d));
+                if let Some(located) = self.locate(to.elem, meta).filter(|_| !tabs) {
                     if let Located::Season(i) = located {
                         if matches!(by, By::Dir | By::Pointer | By::Script) {
                             self.pending_season = Some(i);
@@ -3041,6 +3109,7 @@ impl DetailScreen {
                     continue;
                 }
                 match section {
+                    1 if self.shield_tabs(d) => self.draw_season_posters(f, below_hero, d, top),
                     1 => season::draw(
                         below_hero.translate(0.0, top),
                         &self.season_metrics,
@@ -3484,7 +3553,7 @@ impl DetailScreen {
         let row = self.hero_row(set, n, y, cx.measure, meta);
         let row = [row.x, row.y - self.scroll.pos, row.w, row.h];
         // The Shield pill names what it plays ([`shield::pill_label`]); Standard's says Play or Resume.
-        let pill = if self.shield { shield::pill_label(self.detail(meta), set) } else { hero::hero_pill_label(set.restart).to_owned() };
+        let pill = if self.shield { self.shield_pill(meta, set) } else { hero::hero_pill_label(set.restart).to_owned() };
         let picture = plx_media::player::preview::view().picture;
         // A text-recording pass (the transition's prewarm, or a headless sweep) drew no pixels
         // under this row, so a read-back there would sample some other page's ground.
@@ -3652,7 +3721,10 @@ impl DetailScreen {
             let (controls, n) = hero::hero_ctls(set);
             elems.extend(controls[..n].iter().map(|c| (c.elem(), Activate::Press)));
         }
-        if let Some(d) = self.detail(meta) {
+        if let Some(d) = self.detail(meta).filter(|d| self.shield_tabs(d)) {
+            // The Shield show page's tabs and strip (its season posters register in their shelf's draw).
+            elems.extend(self.shield_show_stops(d));
+        } else if let Some(d) = self.detail(meta) {
             // Only the tabs on the axis register a stop, as the strip paints only those, so the
             // loop costs what the visible tabs cost and a long season list adds nothing per frame.
             elems.extend(
@@ -3671,6 +3743,8 @@ impl DetailScreen {
                     elems.push((e, Activate::Immediate));
                 }
             }
+        }
+        if let Some(d) = self.detail(meta) {
             // The shelf cards registered inside `draw`'s section loop, before every stop here, and
             // a later stop wins an overlap. For the hero, seasons, episodes and About that order
             // is immaterial: none of their stops shares a pixel with a card's (pinned from the
@@ -3879,6 +3953,8 @@ enum Located {
     CollectionHeading,
     /// *Try again* on the failed page ([`failed`]): the only stop it has.
     Retry,
+    /// A tab of the Shield show page ([`shield::show`]): 0 *Show*, `1 + i` season `i`'s.
+    Tab(usize),
 }
 
 impl Located {
@@ -3892,6 +3968,7 @@ impl Located {
             Self::Collection(index) => collection::elem(index),
             Self::CollectionHeading => Some(collection::HEADING_ELEM),
             Self::Retry => Some(failed::RETRY_ELEM),
+            Self::Tab(index) => shield::show::tab_elem(index),
             Self::Cast(index) => cast::elem(index),
             Self::About(0) => Some(about::CARD_ELEM),
             Self::About(_) => Some(about::LANGUAGES_ELEM),
@@ -3899,7 +3976,7 @@ impl Located {
     }
     fn section(self) -> i32 {
         match self {
-            Self::Hero(_) | Self::Retry => 0,
+            Self::Hero(_) | Self::Retry | Self::Tab(_) => 0,
             Self::Season(_) => 1,
             Self::Episode(_, _) => 2,
             Self::Related(_) => 3,
@@ -3920,6 +3997,7 @@ impl Located {
             Self::Collection(_) => collection::COLLECTION_GROUP,
             Self::CollectionHeading => collection::HEADING_GROUP,
             Self::Retry => failed::RETRY_GROUP,
+            Self::Tab(_) => shield::show::TABS_GROUP,
             Self::Cast(_) => cast::CAST_GROUP,
             Self::About(_) => about::ABOUT_GROUP,
         }
@@ -3929,7 +4007,7 @@ impl Located {
         match self {
             Self::Hero(c) => c.elem() as usize,
             Self::Season(i) | Self::Episode(i, _) | Self::Related(i) | Self::Extras(i) | Self::Cast(i)
-            | Self::Collection(i) => i,
+            | Self::Collection(i) | Self::Tab(i) => i,
             Self::CollectionHeading | Self::Retry => 0,
             Self::About(0) => 0,
             // Legacy Spot/focusprobe vocabulary keeps the four visual About columns numbered
@@ -4048,6 +4126,7 @@ impl DetailScreen {
                 cards::Which::Collection => &mut self.collection,
                 cards::Which::Extras => &mut self.extras,
                 cards::Which::Cast => &mut self.cast,
+                cards::Which::Seasons => &mut self.show.seasons,
             };
             shelf.glide(dx, len);
         } else if sec == SectionId::Episode.raw() {
@@ -4080,6 +4159,7 @@ impl DetailScreen {
     /// nothing.
     fn reveal_target(&self, section: i32, d: &Detail, measure: &dyn plx_machine::machine::Measure) -> f32 {
         if section == 0 { return 0.0 }
+        if let Some(rest) = self.shield_show_reveal(section, d) { return rest }
         let (sections, n) = self.sections(Some(d));
         let anchor = match sections[..n].iter().position(|&s| s == section) {
             Some(at) if section == section::SectionId::Episode.raw()
@@ -4833,7 +4913,7 @@ impl DetailScreen {
         // `a_movie_trailer_disc_plays_the_extra_from_the_start` et al., which explicitly assert
         // `!hero_set().trailer` and then drive `ELEM_TRAILER` directly to prove `activate_hero`'s
         // handling stays correct even though the disc itself is never shown.)
-        hero::HeroSet {
+        let set = hero::HeroSet {
             delete: self.delete_allowed && self.detail(meta).and_then(hero_delete_subject).is_some(),
             play_trailer: self.detail(meta).and_then(hero::trailer_play).is_some(),
             version: self.detail(meta).is_some_and(|d| hero_versions(d).len() >= 2),
@@ -4844,7 +4924,9 @@ impl DetailScreen {
             alt: self.alt_available(meta),
             mark,
             watchlist: self.detail(meta).is_some_and(|d| plx_plex::plex::catalog_hex_of_guid(&d.guid).is_some()),
-        }
+        };
+        // The Shield season view's row acts on the episode it describes (`shield::show`).
+        if self.shield { self.season_hero_set(set, meta) } else { set }
     }
 
     /// **Is a second pinned source holding THIS page's item?** — the *Also available* pill's gate,
@@ -4900,8 +4982,18 @@ impl DetailScreen {
             self.provisional = false;
         }
         let local = self.locate(elem, meta).and_then(Located::local_key).unwrap_or(elem);
+        let shield_tabs = self.shield && self.detail(meta).is_some_and(|d| self.shield_tabs(d));
         match self.locate(elem, meta) {
+            Some(Located::Tab(i)) => self.select_tab(i, meta),
+            Some(Located::Hero(ctl)) if shield_tabs && self.season_activate_hero(ctl, cx, fx, meta) => {}
             Some(Located::Hero(ctl)) => self.activate_hero(ctl, None, cx, fx, meta),
+            Some(Located::Season(i)) if shield_tabs => {
+                if self.detail(meta).is_some_and(|d| self.season_view(d)) {
+                    self.play_season(cx, fx, meta);
+                } else {
+                    self.open_season(i, meta);
+                }
+            }
             Some(Located::Season(i)) => {
                 // A direct press skips the dwell entirely — pre-loading `season_settle` past the
                 // threshold fires on the very NEXT `tick` rather than after a full `SETTLE_S`.

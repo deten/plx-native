@@ -20,6 +20,14 @@
 //!   content's left edge, [`SECTION_DX`] right of the Standard margin. Cast & Crew is a row of 240
 //!   circles on a 272 pitch ([`CAST`]) and the poster shelves are the layout's ringed posters
 //!   ([`POSTER`]), each card captioned under it ([`CAPTION_REACH`]).
+//! - **A show's tabs** ([`tab_track`], [`tab_scroll`]): *Show*, then a tab per season, in the
+//!   Library's pills (`shield_browse`) at the top of the page, the track no wider than the summary's
+//!   column, the pills scrolling inside it to keep focus in view.
+//! - **The season view** ([`strip_rect`], [`strip_scroll`], [`draw_badge`]): the season's card and its
+//!   episodes as a strip of 512x288 stills on a 544 pitch at y 570, the focused one held in the first
+//!   slot until the strip's end reaches the right edge, each wearing its number plate (the season's
+//!   name on its card) in the top-right corner; the action row 40 under the strip at 898 and the
+//!   first section 16 under the row.
 
 use std::ffi::CString;
 use std::os::raw::c_int;
@@ -262,6 +270,105 @@ pub fn draw_chips(p: Painter, chips: &[(Option<Icon>, String)], row_y: f32, min_
     }
 }
 
+// ---- a show's tabs and the season view ---------------------------------------------------------
+
+/// The widest a show's tab track grows before its pills scroll inside it: the summary's column
+/// (17-show-detail: 128 to 946).
+pub const TAB_TRACK_MAX_W: f32 = SUMMARY_W;
+
+/// The track around `pills` (laid out unscrolled by `shield_browse::tab_pills`), no wider than
+/// [`TAB_TRACK_MAX_W`].
+pub fn tab_track(pills: &[Rect]) -> Option<Rect> {
+    let mut track = crate::shield_browse::tab_track(pills)?;
+    track.w = track.w.min(TAB_TRACK_MAX_W);
+    Some(track)
+}
+
+/// The scroll (0 or more) that keeps pill `focus` of `pills` inside the track, moving as little as
+/// possible from `current`. A row that fits never scrolls.
+pub fn tab_scroll(pills: &[Rect], focus: usize, current: f32) -> f32 {
+    let (Some(first), Some(last), Some(pill)) = (pills.first(), pills.last(), pills.get(focus)) else { return 0.0 };
+    let inset = crate::shield_browse::TAB_INSET;
+    let window_l = first.x;
+    let window_r = first.x - inset + TAB_TRACK_MAX_W - inset;
+    let max = (last.x + last.w - window_r).max(0.0);
+    let mut s = current.clamp(0.0, max);
+    if pill.x + pill.w - s > window_r {
+        s = pill.x + pill.w - window_r;
+    }
+    if pill.x - s < window_l {
+        s = pill.x - window_l;
+    }
+    s.clamp(0.0, max)
+}
+
+/// The season view's strip: its top, a still's size and pitch, the focused still's pop (the ring
+/// measured 538 across around it), the right edge its last still comes to rest on.
+pub const STRIP_Y: f32 = 570.0;
+pub const EP_W: f32 = 512.0;
+pub const EP_H: f32 = 288.0;
+pub const EP_GAP: f32 = 32.0;
+pub const EP_PITCH: f32 = EP_W + EP_GAP;
+pub const EP_FOCUS_SCALE: f32 = 526.0 / EP_W;
+pub const STRIP_RIGHT: f32 = 1824.0;
+/// The action row 40 under the strip, the first section's heading 16 under the row.
+pub const STRIP_ROW_Y: f32 = STRIP_Y + EP_H + 40.0;
+pub const STRIP_SECTION_GAP: f32 = 16.0;
+/// A strip card's style: the layout's ring card in the still's size.
+pub const STILL: RowStyle = RowStyle { w: EP_W, h: EP_H, ..crate::shield_rows::POSTER };
+/// The number plate: 40 tall in the still's top-right corner, its words padded 8 a side (at least
+/// square), a check before them on a watched episode or season.
+pub const BADGE_H: f32 = 40.0;
+pub const BADGE_PAD: f32 = 8.0;
+pub const BADGE_GLYPH: f32 = 24.0;
+pub const BADGE_SIZE: c_int = theme::size::LABEL;
+
+/// Where the first section's heading stands on the season view.
+pub const fn strip_content_top() -> f32 {
+    STRIP_ROW_Y + ROW_H + STRIP_SECTION_GAP
+}
+
+/// Strip card `k` (the season's card is 0, episode `i` is `i + 1`) at rest, the strip's top at
+/// `top`, scrolled by `scroll`.
+pub fn strip_rect(k: usize, top: f32, scroll: f32) -> Rect {
+    Rect::new(CONTENT_X + k as f32 * EP_PITCH - scroll, top, EP_W, EP_H)
+}
+
+/// The strip's scroll with card `k` of `n` focused: the focused card in the first slot, until the
+/// last card has reached [`STRIP_RIGHT`] (17-show-detail: E10 of 10 rests at 1312).
+pub fn strip_scroll(k: usize, n: usize) -> f32 {
+    let run = (n as f32 * EP_PITCH - EP_GAP - (STRIP_RIGHT - CONTENT_X)).max(0.0);
+    (k as f32 * EP_PITCH).min(run)
+}
+
+/// The plate's width around words `text_w` wide.
+pub fn badge_w(text_w: f32, watched: bool) -> f32 {
+    let glyph = if watched { BADGE_GLYPH + BADGE_PAD } else { 0.0 };
+    (text_w + 2.0 * BADGE_PAD + glyph).max(BADGE_H)
+}
+
+/// The number plate on a card drawn at `card` (popped by `s`): the dark corner plate, its outer
+/// corner on the card's radius, a check on a watched one, then `label`.
+pub fn draw_badge(p: Painter, card: Rect, s: f32, label: &str, watched: bool, measure: &dyn Measure) {
+    let text_w = measure.width_str(label, BADGE_SIZE, false);
+    let w = badge_w(text_w, watched) * s;
+    let h = BADGE_H * s;
+    let r = Rect::new(card.x + card.w - w, card.y, w, h);
+    let rad = crate::shield_rows::CARD_RADIUS * s;
+    p.rrect(r, crate::shield_rows::BADGE_INNER_RADIUS * s, rad, theme::SHIELD_BADGE_FILL);
+    let lead = if watched { BADGE_GLYPH + BADGE_PAD } else { 0.0 };
+    let mut x = r.x + (r.w - (text_w + lead) * s) * 0.5;
+    if watched {
+        let g = ((BADGE_GLYPH * s) / 4.0).round() * 4.0;
+        icons::draw(p, Icon::Check, Rect::new(x, r.cy() - g * 0.5, g, g), theme::SHIELD_BADGE_INK);
+        x += lead * s;
+    }
+    if let Ok(c) = CString::new(label) {
+        let ty = plx_gfx::text::text_vcenter_y(BADGE_SIZE, 0, r.cy());
+        p.text(c.as_ptr(), x, ty, BADGE_SIZE, theme::SHIELD_BADGE_INK, 0, 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,5 +438,44 @@ mod tests {
         assert!(CAST.circular);
         assert_eq!((POSTER.w, POSTER.h, POSTER.w + POSTER.gap, POSTER.margin_x), (240.0, 360.0, 272.0, MARGIN_X));
         assert_eq!(CAPTION_REACH, 68.0, "the second line ends 68 under the card");
+    }
+
+    /// The season view: stills 512x288 on a 544 pitch at 570 from the content edge, the focused one
+    /// held in the first slot until the strip's end reaches 1824 (17-show-detail: E10 of 10 at 1312,
+    /// E9 at 768), the row 40 under the strip at 898 and the first heading 16 under the row.
+    #[test]
+    fn the_season_strip_holds_focus_left_until_its_end() {
+        assert_eq!(strip_rect(0, STRIP_Y, 0.0), Rect::new(CONTENT_X, 570.0, 512.0, 288.0));
+        assert_eq!(strip_rect(1, STRIP_Y, 0.0).x, CONTENT_X + 544.0);
+        assert_eq!(strip_scroll(2, 11), 2.0 * 544.0);
+        let s = strip_scroll(10, 11);
+        assert_eq!(strip_rect(10, STRIP_Y, s).x + EP_W, STRIP_RIGHT);
+        assert_eq!(strip_rect(9, STRIP_Y, s).x + EP_W + EP_GAP, strip_rect(10, STRIP_Y, s).x);
+        assert_eq!(strip_scroll(1, 3), 0.0, "a strip that fits never scrolls");
+        assert_eq!((STRIP_ROW_Y, strip_content_top()), (898.0, 978.0));
+    }
+
+    /// The plate is 40 tall, at least square, the check and its air before the words on a watched
+    /// card (d04: the watched E1's plate is 67 wide around 19 of figures).
+    #[test]
+    fn the_number_plate_fits_its_words() {
+        assert_eq!(badge_w(19.0, true), 67.0);
+        assert_eq!(badge_w(19.0, false), 40.0);
+        assert_eq!(badge_w(40.0, false), 56.0);
+    }
+
+    /// A long tab row scrolls inside a track no wider than the summary's column, just far enough to
+    /// keep focus inside it; a short one never scrolls.
+    #[test]
+    fn a_long_tab_row_scrolls_inside_its_track() {
+        let pills = crate::shield_browse::tab_pills(&[110.0; 12]);
+        let track = tab_track(&pills).unwrap();
+        assert_eq!((track.x, track.w), (CONTENT_X, TAB_TRACK_MAX_W));
+        assert_eq!(tab_scroll(&pills, 0, 0.0), 0.0);
+        let s = tab_scroll(&pills, 11, 0.0);
+        assert!(s > 0.0 && pills[11].x + pills[11].w - s <= track.x + track.w - 8.0 + 0.01);
+        assert_eq!(tab_scroll(&pills, 0, s), 0.0, "back to the first");
+        let short = crate::shield_browse::tab_pills(&[60.0, 95.0, 100.0]);
+        assert_eq!(tab_scroll(&short, 2, 0.0), 0.0, "a row that fits never scrolls");
     }
 }

@@ -1,6 +1,6 @@
 //! The four card shelves of [`super::DetailScreen`] (Related, the member collection, Extras and
-//! Cast), as content for `plx_ui::cards::Shelf`: each shelf's cards read over the published
-//! [`Detail`] and the page's element interning. The screen keeps what is not a card — the
+//! Cast), and in the Shield layout a show's season posters, as content for `plx_ui::cards::Shelf`:
+//! each shelf's cards read over the published [`Detail`] and the page's element interning. The screen keeps what is not a card — the
 //! headings, the vertical flow, the focus groups and the press actions.
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use plx_ui::cards::{CardSource, Tile};
 use plx_ui::widgets::Art;
 use plx_ui::Painter;
 
-use super::{cast, collection, extras, related};
+use super::{cast, collection, extras, related, season};
 use crate::registry::tile_facts;
 
 /// Which of the page's shelves a [`Cards`] reads.
@@ -24,6 +24,9 @@ pub(super) enum Which {
     Collection,
     Extras,
     Cast,
+    /// A show's seasons as captioned posters: the Shield layout's Show tab only
+    /// (`super::shield::show`), drawn from the catalog rows [`Cards::with_rows`] hands in.
+    Seasons,
 }
 
 impl Which {
@@ -34,6 +37,7 @@ impl Which {
             Which::Collection => "collection",
             Which::Extras => "extras",
             Which::Cast => "cast",
+            Which::Seasons => "seasons",
         }
     }
 
@@ -43,6 +47,7 @@ impl Which {
             Which::Related | Which::Collection => &RowStyle::HOME,
             Which::Extras => &RowStyle::EPISODE,
             Which::Cast => &RowStyle::CAST,
+            Which::Seasons => &plx_ui::shield_detail::POSTER,
         }
     }
 }
@@ -64,6 +69,8 @@ pub(super) struct Cards<'a> {
     /// The page wears the Shield dress: every poster and headshot is captioned under it
     /// ([`plx_ui::shield_detail::draw_caption`]) and no focused label block is drawn.
     shield: bool,
+    /// The season posters' catalog rows ([`Which::Seasons`]; empty for every other shelf).
+    rows: &'a [PmsMovie],
 }
 
 impl<'a> Cards<'a> {
@@ -94,12 +101,13 @@ impl<'a> Cards<'a> {
         key_by_local: &'a HashMap<u32, u32>,
         local_by_key: &'a HashMap<u32, u32>,
     ) -> Self {
-        let mut cards = Self { policy, which, d, key_by_local, local_by_key, len: 0, row_y: 0.0, entry: EntryId(0), press: PressRead::default(), shield: false };
+        let mut cards = Self { policy, which, d, key_by_local, local_by_key, len: 0, row_y: 0.0, entry: EntryId(0), press: PressRead::default(), shield: false, rows: &[] };
         let n = match which {
             Which::Related => d.related.len(),
             Which::Collection => collection::len(d),
             Which::Extras => extras::len(d),
             Which::Cast => d.credits_len(),
+            Which::Seasons => d.seasons.len(),
         };
         // The projections are rebuilt on every landing (`StoreChanged` -> `sync_keys`), but the app
         // pumps the Metadata store and then draws in the same loop turn, one frame before that
@@ -109,6 +117,13 @@ impl<'a> Cards<'a> {
         let keyed = |i: usize| cards.local(i).is_some_and(|local| key_by_local.contains_key(&local));
         cards.len = if n == 0 || keyed(n - 1) { n } else { (0..n).take_while(|&i| keyed(i)).count() };
         cards
+    }
+
+    /// The season posters' rows ([`Which::Seasons`]), one per season (a card whose row has not been
+    /// built yet draws the bare poster).
+    pub(super) fn with_rows(mut self, rows: &'a [PmsMovie]) -> Self {
+        self.rows = rows;
+        self
     }
 
     /// The cards as the Shield dress draws them ([`Cards::shield`]).
@@ -132,6 +147,7 @@ impl<'a> Cards<'a> {
             Which::Collection => collection::elem(i),
             Which::Extras => extras::elem(i),
             Which::Cast => cast::elem(i),
+            Which::Seasons => season::elem(i),
         }
     }
 
@@ -141,6 +157,7 @@ impl<'a> Cards<'a> {
             Which::Collection => collection::locate(local),
             Which::Extras => extras::locate(local),
             Which::Cast => cast::locate(local),
+            Which::Seasons => season::locate(local),
         }
     }
 
@@ -148,6 +165,7 @@ impl<'a> Cards<'a> {
         match self.which {
             Which::Related => &self.d.related,
             Which::Collection => collection::members(self.d),
+            Which::Seasons => self.rows,
             Which::Extras | Which::Cast => &[],
         }
     }
@@ -187,7 +205,7 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
 
     fn art(&self, i: usize) -> Art<'_> {
         match self.which {
-            Which::Related | Which::Collection => Art::Poster(self.movies().get(i).map(tile_facts::of)),
+            Which::Related | Which::Collection | Which::Seasons => Art::Poster(self.movies().get(i).map(tile_facts::of)),
             Which::Extras => extras::art(self.d, i),
             Which::Cast => cast::art(self.d, i),
         }
@@ -205,8 +223,9 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
                 None => TileLabel::default(),
             },
             Which::Extras => extras::label(self.d, i),
-            // the names are drawn under every headshot (`overlay`), not as the focused block
-            Which::Cast => TileLabel::default(),
+            // the names are drawn under every headshot (`overlay`), not as the focused block; a
+            // season poster is captioned the same way
+            Which::Cast | Which::Seasons => TileLabel::default(),
         }
     }
 
@@ -222,7 +241,7 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     fn progress(&self, i: usize) -> Option<f32> {
         match self.which {
             Which::Related | Which::Collection => self.movies().get(i).and_then(|m| m.resume_frac()),
-            Which::Extras | Which::Cast => None,
+            Which::Extras | Which::Cast | Which::Seasons => None,
         }
     }
 
@@ -231,6 +250,7 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     fn a11y_title(&self, i: usize) -> Option<Cow<'_, str>> {
         let title = match self.which {
             Which::Related | Which::Collection => self.movies().get(i).map(|m| m.title.as_str()),
+            Which::Seasons => self.d.seasons.get(i).map(|s| s.title.as_str()),
             Which::Extras => self.d.extras.get(i).map(|e| e.title.as_str()),
             Which::Cast => self.d.credit(i).map(|c| c.tag.as_str()),
         };
@@ -242,6 +262,7 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     fn subject(&self, i: usize) -> Option<Cow<'_, str>> {
         let rk = match self.which {
             Which::Related | Which::Collection => self.movies().get(i)?.rk.as_str(),
+            Which::Seasons => self.d.seasons.get(i)?.rk.as_str(),
             Which::Extras => self.d.extras.get(i)?.rk.as_str(),
             Which::Cast => return None,
         };
@@ -255,6 +276,11 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
                     (Cow::Borrowed(m.title.as_str()), if m.year > 0 { Cow::Owned(m.year.to_string()) } else { Cow::Borrowed("") })
                 }),
                 Which::Cast => self.d.credit(i).map(|c| (Cow::Borrowed(c.tag.as_str()), Cow::Borrowed(self.d.credit_role(i).unwrap_or("")))),
+                // the season's name over its episode count
+                Which::Seasons => self.d.seasons.get(i).map(|s| {
+                    let count = if s.leaf_count > 0 { plx_os::i18n::msg::browse_detail_episodes(s.leaf_count) } else { String::new() };
+                    (Cow::Borrowed(s.title.as_str()), Cow::Owned(count))
+                }),
                 Which::Extras => None,
             };
             if let Some((title, sub)) = caption {

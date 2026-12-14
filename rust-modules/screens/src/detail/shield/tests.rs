@@ -240,5 +240,7 @@ fn the_chips_name_the_tracks_with_their_glyphs() {
     let chips = chips(&d);
     assert!(chips.contains(&(Some(Icon::Speaker), "English (AAC 5.1)".to_owned())), "{chips:?}");
     assert!(chips.contains(&(Some(Icon::Cc), "English (SRT)".to_owned())), "{chips:?}");
+    let coded = Detail { audio: vec![stream("eng", "ac3", 6)], ..film() };
+    assert!(super::chips(&coded).contains(&(Some(Icon::Speaker), "English (AC3 5.1)".to_owned())), "a code is named, never shown");
     assert_eq!(video_codec("h264").as_deref(), Some("H.264"));
 }

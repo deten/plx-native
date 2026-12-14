@@ -13,6 +13,13 @@
   "shield.detail.resume_left": "Працягнуць • {left}",
   "shield.detail.watch_episode": "Глядзець {episode}",
   "shield.detail.resume_episode": "Працягнуць {episode}",
+  "shield.detail.tab_show": "Серыял",
+  "shield.detail.seasons_heading": {
+    "one": "{count} сезон",
+    "few": "{count} сезоны",
+    "many": "{count} сезонаў",
+    "other": "{count} сезона"
+  },
   "shield.search.hint": "Шукайце фільмы, серыялы, серыі, людзей і калекцыі",
   "shield.search.key_space": "Прабел",
   "shield.search.key_backspace": "Сцерці",

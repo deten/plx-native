@@ -13,6 +13,11 @@
   "shield.detail.resume_left": "Vazhdo • {left}",
   "shield.detail.watch_episode": "Shiko {episode}",
   "shield.detail.resume_episode": "Vazhdo {episode}",
+  "shield.detail.tab_show": "Seriali",
+  "shield.detail.seasons_heading": {
+    "one": "{count} sezon",
+    "other": "{count} sezone"
+  },
   "shield.search.hint": "Kërko filma, seriale, episode, persona dhe koleksione",
   "shield.search.key_space": "Hapësirë",
   "shield.search.key_backspace": "Fshi",
