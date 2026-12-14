@@ -3715,4 +3715,38 @@ pub(crate) mod tests {
         assert_eq!(more.menu.side_title(), Some(plx_os::i18n::msg::shield_detail_more_actions()),
             "a Detail page's More menu is titled More Actions");
     }
+
+    /// **Shuffle in the Shield layout**: a show card's menu and a season's (what a Shield season
+    /// poster or the season view's card opens, `ItemMenuKind::Season`) are the right-side panel with
+    /// their Shuffle rows in its row column, and a press reports the container as it does in
+    /// Standard.
+    #[test]
+    fn shuffle_rows_stand_in_the_shield_side_panel() {
+        use plx_plex::plex::session::Layout as PageLayout;
+        let _guard = plx_base::testlock::serial();
+        let show = item(1, PosterMark::None);
+        let open = |arg: ItemMenuArg| crate::registry::layout::with_layout(PageLayout::Shield, || {
+            let mut menu = ItemMenuScreen::new(EntryId(7), arg);
+            menu.build_rows(test_store().view(), DeckPress::Play);
+            menu
+        });
+        let mut season = card_arg(&show, false);
+        season.rk = "78".into();
+        season.kind = ItemMenuKind::Season { mark: PosterMark::None, show_rk: "7".into(), index: 1 };
+        for (arg, rows, key) in [
+            (card_arg(&show, false), vec![ItemRow::ShuffleShow], "42"),
+            (season, vec![ItemRow::ShuffleSeason, ItemRow::ShuffleShow], "78"),
+        ] {
+            let mut menu = open(arg);
+            with_cx(|cx| {
+                assert_eq!(menu.frame(cx.measure), plx_ui::side_panel::PANEL, "the side panel");
+                for row in &rows {
+                    let placed = <ItemMenuScreen as Focusable<HostFixture>>::place(&menu, &row.focus_key(), cx, At::Drawn)
+                        .unwrap_or_else(|| panic!("{row:?} is placed in the panel"));
+                    assert_eq!((placed.rect.x, placed.rect.w), (plx_ui::side_panel::ITEM_X, plx_ui::side_panel::ITEM_W), "{row:?}");
+                }
+            });
+            assert_eq!(commit(&mut menu, rows[0].focus_key()).act, Action::Shuffle(key.into()));
+        }
+    }
 }
