@@ -472,7 +472,8 @@ class SubjectBearing(unittest.TestCase):
                    "player.section.0", "player.section.1", "player.failure.try_again",
                    "player.failure.play_automatically", "more.fold.previous", "more.fold.next",
                    "more.fold.from_beginning", "more.rung.auto", "more.rung.p720", "menu.audio.0", "menu.sub.1", "menu.off",
-                   "menu.forced", "menu.hit.2"]
+                   "menu.forced", "menu.hit.2", "player.postplay.just_played", "player.postplay.up_next",
+                   "player.postplay.deck.3", "player.skip_alone"]
     # `detail.hero.go_to_show|alt|version|more` only navigate or open a menu or a panel: no title is acted on; the
     # player's panel openers, seeks, pause and the Up Next / Skip cancels start none (tests/player_shots.sh presses
     # `player.control.subtitles|audio|more` and `player.tab.*` bare)
@@ -539,9 +540,11 @@ class SubjectBearing(unittest.TestCase):
             "screens/src/home/mod.rs": (1, "home.hero.play|info|watchlist (not the failure read-out's action)"),
             "screens/src/item_menu.rs": (1, "itemmenu.<row>, itemmenu.version.<n> (not a Catalog menu's rows)"),
             "screens/src/versions_panel.rs": (1, "versions.row.<n>: the Play Version panel's rows (OK plays)"),
-            "screens/src/player/mod.rs": (4, "player.control.<word|i> (control_subject), player.section.<i>, "
+            "screens/src/player/mod.rs": (5, "player.control.<word|i> (control_subject), player.section.<i>, "
                                              "player.failure.try_again|play_automatically, "
-                                             "player.room.play_anyway (the room's copy of another length)"),
+                                             "player.room.play_anyway (the room's copy of another length), "
+                                             "player.postplay.<card> and player.skip_alone (with_rk: the post-play "
+                                             "page's cards and the lone Skip pill)"),
             "screens/src/watch_party.rs": (1, "watch-party.watch: Watch with the room plays the room's chosen copy"),
             "screens/src/player/overlay.rs": (2, "more.fold.previous|next|from_beginning (the More menu's folded rows), "
                                                  "more.rung.<name> (the quality rungs re-resolve the title); "
@@ -565,9 +568,10 @@ class SubjectBearing(unittest.TestCase):
                      "player.control.from_beginning", "player.control.skip", "player.control.[0-9]*",
                      "player.section.*", "player.failure.try_again", "player.failure.play_automatically",
                      "more.fold.previous", "more.fold.next", "more.fold.from_beginning", "more.rung.*", "menu.audio.*", "menu.sub.*", "menu.off",
-                     "menu.forced", "menu.hit.*", "watch-party.watch", "player.room.play_anyway"):
+                     "menu.forced", "menu.hit.*", "watch-party.watch", "player.room.play_anyway", "player.postplay.*",
+                     "player.skip_alone"):
             self.assertIn(glob, a11y.SUBJECT_BEARING)
-        self.assertEqual(len(a11y.SUBJECT_BEARING), 37)
+        self.assertEqual(len(a11y.SUBJECT_BEARING), 39)
         self.assertNotIn("menu.*", a11y.SUBJECT_BEARING)
         self.assertNotIn("home.hero.*", a11y.SUBJECT_BEARING)
         self.assertNotIn("detail.hero.*", a11y.SUBJECT_BEARING)

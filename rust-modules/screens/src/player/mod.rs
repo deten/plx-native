@@ -528,6 +528,9 @@ impl PlayerScreen {
             // an open section's page: its stops exist while it is drawn (a failure takes the frame outright)
             GROUP_STRIP => hud_drawn && !failed && self.hud.sections.contains(Section::Chapters),
             GROUP_SECTION => hud_drawn && !failed && self.hud.sections.contains(Section::Info),
+            // declared only while they are drawn (`groups_in`)
+            post_play::GROUP_POST => self.post.shown,
+            GROUP_SKIP_ALONE => !hud_drawn,
             _ => false,
         }
     }
@@ -541,6 +544,8 @@ impl PlayerScreen {
             GROUP_FAILURE => player_hud::ELEM_FAILURE_BASE + i,
             GROUP_SECTION => player_hud::geometry::section_elem(i),
             GROUP_STRIP => player_hud::ELEM_CHAPTER_BASE + i,
+            post_play::GROUP_POST => post_play::ELEM_POST_BASE + i,
+            GROUP_SKIP_ALONE => ELEM_SKIP_ALONE,
             _ => REPAIR_CANCEL + i,
         }
     }
@@ -712,6 +717,15 @@ impl PlayerScreen {
         }
     }
 
+    /// **The lone Skip pill this frame, as the draw paints it**: the offer standing alone ([`Self::skip_alone_shown`])
+    /// with neither the transport nor the post-play page drawn, on a stream that has a transport.
+    fn skip_alone_stands(&self, ps: &plx_media::route::PlaybackSession, now: u32) -> Option<plx_appkit::skip_pill::Prompt> {
+        if self.post.shown || plx_media::route::is_live(ps) || self.hud_drawn(ps, now) {
+            return None;
+        }
+        self.skip_alone_shown(false, now)
+    }
+
     /// Does the caption block lift clear of the transport this frame? While the transport is up,
     /// or while a panel is being read over it.
     fn subs_lift(&self, ps: &plx_media::route::PlaybackSession, now: u32) -> bool {
@@ -739,6 +753,11 @@ impl PlayerScreen {
 const GROUP_REPAIR: GroupId = GroupId(6);
 const REPAIR_CANCEL: u32 = 40_000;
 const REPAIR_CONFIRM: u32 = REPAIR_CANCEL + 1;
+/// The Skip offer standing alone over the bare picture (`layout.skip_alone`): its pill is a stop of its own where it is
+/// drawn, declared only while it stands ([`PlayerScreen::skip_alone_stands`]). The post-play page's group is
+/// `post_play::GROUP_POST`.
+const GROUP_SKIP_ALONE: GroupId = GroupId(8);
+const ELEM_SKIP_ALONE: u32 = 50_100;
 
 
 impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen {
@@ -981,6 +1000,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                     self.compiled = std::sync::Arc::clone(compiled);
                     // What the outgoing package stood up is its own: a page or a lone pill the new one may not
                     // have goes with it, and the new package's Tick stands its own up again where it has them.
+                    if self.post.shown {
+                        Self::repair_focus(fx, self.rest_group());
+                    }
                     self.post = post_play::PostState::default();
                     self.skip_alone = None;
                 }
@@ -1031,6 +1053,13 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
             // the user travelling, and carries its side effects: leaving the scrubber drops the
             // scrub target, and any travel is a fresh interaction that re-arms the linger.
             // A move inside a group (the row's Left/Right) keeps its own key handling's extend.
+            // a card of the post-play page: the page's focus follows the engine's
+            ScreenEvent::FocusMoved { to, by, .. } if let Some(focus) = post_play::post_focus_of(to.elem) => {
+                self.post_focus_moved(focus, *by, fx);
+                Handled::Yes
+            }
+            // the lone Skip pill: OK on it is `handle_key`'s, as over the bare picture
+            ScreenEvent::FocusMoved { to, .. } if to.elem == ELEM_SKIP_ALONE => Handled::Yes,
             ScreenEvent::FocusMoved { from, to, by } if let Some(group) = Self::hud_group_of(to.elem) => {
                 if let Some(btn) = player_hud::row_index(to.elem) {
                     if self.row_enabled(btn) {
@@ -1091,7 +1120,7 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 Handled::Yes
             }
             ScreenEvent::Tick(tick) => {
-                if self.hud.nav.focus == GROUP_ROW && !self.row_enabled(self.hud.nav.btn) {
+                if self.hud.nav.focus == GROUP_ROW && !self.row_enabled(self.hud.nav.btn) && !self.post.shown {
                     self.hud.nav.btn = self.row_primary();
                     Self::repair_focus(fx, GROUP_ROW);
                 }
@@ -1141,7 +1170,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // running whichever panel is up (`up_next::tick`).
                 // The post-play page (`layout.post_play`) stands first, so the countdown below reads this frame's page:
                 // while it is up its focus, not the row's, decides whether the countdown runs.
+                let post_was = self.post.shown;
                 self.post_tick(cx);
+                if self.post.shown != post_was {
+                    // the page's cards are the frame's stops while it stands, and the transport's again after it
+                    Self::repair_focus(fx, if self.post.shown { post_play::GROUP_POST } else { self.rest_group() });
+                }
                 self.up_next.tick(self.slot, tick.ms);
                 if self.pair_declined() { self.up_next.cancel(); }
                 if self.up_next.armed() {
@@ -1157,6 +1191,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 if !self.hud.visible(H::session(cx), tick.ms, self.model.paused)
                     && self.hud.nav.focus != HudNav::HOME.focus {
                     self.hud.nav = HudNav::HOME;
+                    if !self.post.shown {
+                        Self::repair_focus(fx, self.rest_group());
+                    }
+                }
+                // the lone Skip pill went (taken, put away, timed out, covered by the transport): focus left on it
+                // goes back to the transport
+                if cx.focus.current.is_some_and(|key| key.elem == ELEM_SKIP_ALONE)
+                    && self.skip_alone_stands(H::session(cx), tick.ms).is_none() {
                     Self::repair_focus(fx, self.rest_group());
                 }
                 if self.model.marker_prefs.needs_refresh {
@@ -1219,8 +1261,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                         )
                     }
                     InputKind::Click { hit, x, y } => {
-                        // the post-play page has no pointer stops: a click over it is not the picture's play/pause
+                        // over the post-play page a click is a card's (`post_click`), never the picture's play/pause
                         if self.post.shown {
+                            return self.post_click(*hit, fx);
+                        }
+                        // the lone Skip pill takes the skip, as OK over the bare picture does
+                        if *hit == Some(ELEM_SKIP_ALONE) && self.skip_alone_stands(ps, input.at.ms).is_some() {
+                            self.skip_alone = None;
+                            Self::ask(fx, PlayerReq::StandIn);
                             return Handled::Yes;
                         }
                         self.back_motion.position = Some((*x, *y));
@@ -1268,6 +1316,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
 fn playing_rk(ps: &plx_media::route::PlaybackSession) -> Option<String> {
     let rk = plx_media::route::cur_rk(ps);
     (!rk.is_empty()).then_some(rk)
+}
+
+/// `item` naming `rk` as its accessibility subject, when there is one: the title the element's OK starts.
+fn with_rk(item: A11y<'_>, rk: Option<String>) -> A11y<'_> {
+    match rk {
+        Some(rk) => item.with_subject(rk),
+        None => item,
+    }
 }
 
 /// What a pick of a rung of the More menu's quality ladder names as its accessibility subject: the title it
@@ -2768,6 +2824,11 @@ impl PlayerScreen {
                 reachable: AxisMask::BOTH, edge: [EdgeRule::Stop; 4], extent: self.repair_rect(false, cx.measure).union(self.repair_rect(true, cx.measure)), len, elem: plx_ui::screen::ElemKind::Control });
             return;
         }
+        // The post-play page stands in place of the transport: its cards are the frame's only stops.
+        if let Some(spec) = self.post_group() {
+            out.push(spec);
+            return;
+        }
         // A live channel has no transport: no stop of it is declared (its keys are `live_key`'s); the failure
         // read-out's group below still is.
         let transport = !plx_media::route::is_live(H::session(cx));
@@ -2865,6 +2926,19 @@ impl PlayerScreen {
                 elem: plx_ui::screen::ElemKind::Control,
             });
         }
+        // The lone Skip pill, where it is drawn: last, so it is on top of the (undrawn) transport's stops.
+        if let Some(pr) = self.skip_alone_stands(H::session(cx), cx.tick.ms) {
+            out.push(GroupSpec {
+                id: GROUP_SKIP_ALONE,
+                kind: GroupKind::Free,
+                seat: Seat::First,
+                reachable: AxisMask::BOTH,
+                edge: [EdgeRule::Screen; 4],
+                extent: plx_appkit::skip_pill::alone_rect(pr, cx.measure),
+                len: 1,
+                elem: plx_ui::screen::ElemKind::Control,
+            });
+        }
     }
 
     /// Where `key` sits, read off the frame's [`HudGeometry`] and so measuring nothing itself: the
@@ -2882,7 +2956,11 @@ impl PlayerScreen {
             let rect = self.repair_rect(*key == REPAIR_CONFIRM, cx.measure);
             return Some(Placed { rect, rest_rect: rect, clip: Rect::FULL, index: None });
         }
+        if self.post_group().is_some() {
+            return self.post_place(*key);
+        }
         let rect = match *key {
+            ELEM_SKIP_ALONE => plx_appkit::skip_pill::alone_rect(self.skip_alone_stands(H::session(cx), cx.tick.ms)?, cx.measure),
             e if e == ELEM_SCRUB => geo.grab,
             e if let Some(index) = player_hud::row_index(e) => {
                 if !self.row_enabled(index) { return None; }
@@ -3000,6 +3078,12 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
         if self.repair_alert.visible() {
             return matches!(*key, REPAIR_CANCEL | REPAIR_CONFIRM).then_some(GROUP_REPAIR);
         }
+        if post_play::post_focus_of(*key).is_some() {
+            return Some(post_play::GROUP_POST);
+        }
+        if *key == ELEM_SKIP_ALONE {
+            return Some(GROUP_SKIP_ALONE);
+        }
         Self::hud_group_of(*key).or_else(|| {
             (ELEM_FAILURE_BASE..ELEM_FAILURE_END).contains(key).then_some(GROUP_FAILURE)
         })
@@ -3084,6 +3168,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
             }),
             GROUP_FAILURE => player_hud::ELEM_FAILURE_BASE,
             GROUP_REPAIR => REPAIR_CANCEL,
+            // the card the page has focused (*Up Next* as it appears)
+            post_play::GROUP_POST => post_play::post_elem(self.post.focus),
+            GROUP_SKIP_ALONE => ELEM_SKIP_ALONE,
             _ => player_hud::ELEM_SCRUB,
         };
         FocusKey { entry: self.entry, elem }
@@ -3094,7 +3181,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
     /// `subtitles`, `skip`, `next_episode`); `tab.info` and `tab.chapters`; `section.<i>` for an open
     /// section's buttons; `chapter.<i>` for the strip's cards; `failure.<action word>` for the
     /// read-out's row; `repair.cancel` and `repair.confirm` for the confirmation, which hides
-    /// everything else while it is up. An element exists exactly when [`Self::groups_in`] declares
+    /// everything else while it is up; `postplay.just_played`, `postplay.up_next` and `postplay.deck.<i>` for the
+    /// post-play page's cards, which likewise stand alone while it is up (`post_play::post_a11y`); `skip_alone` for
+    /// the lone Skip pill over the bare picture, naming the item playing as `control.skip` does. An element exists exactly when [`Self::groups_in`] declares
     /// its group AND the frame places it (`place`): a disc the row cannot use (Previous on a film, or
     /// on the first episode) and a tab the layout does not draw are cells `GroupSpec::len` counts but
     /// no elements, like a form table's separator, so they have no id.
@@ -3108,6 +3197,14 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
                 Some(rating_key) => answer.with_subject(rating_key),
                 None => answer,
             });
+        }
+        if self.post_group().is_some() {
+            return self.post_a11y(key, H::session(cx));
+        }
+        if key == ELEM_SKIP_ALONE {
+            self.skip_alone_stands(H::session(cx), cx.tick.ms)?;
+            let item = A11y::new(A11yPath::new().name("skip_alone"), Role::Button).with_label("skip");
+            return Some(with_rk(item, playing_rk(H::session(cx))));
         }
         let chapters = plx_appkit::chapters_panel::has_chapters(H::metadata(cx));
         if key == ELEM_SCRUB {
@@ -3189,6 +3286,8 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Focusable<H> for PlayerScree
         let Some(len) = declared.iter().find(|spec| spec.id == g).map(|spec| spec.len) else { return };
         match g {
             GROUP_REPAIR => self.repair_answers().elems(g, out),
+            post_play::GROUP_POST => self.post_elems(out),
+            GROUP_SKIP_ALONE => out.push(ELEM_SKIP_ALONE),
             GROUP_SCRUB => out.push(player_hud::ELEM_SCRUB),
             GROUP_ROW => out.extend((0..len as i32).filter(|&i| self.row_enabled(i)).map(player_hud::control_elem)),
             GROUP_TABS => out.extend(
@@ -3291,6 +3390,10 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
     /// Up when the tabs are compiled under the page, as classic's are, Down when they stand above it), and the way
     /// out is the opposite key off the page's edge nearest the tabs (`answer_edge`) or BACK.
     fn links(&self, out: &mut Vec<Link>) {
+        // the post-play page walks its own cards (`post_key`) and has no other group to link
+        if self.post.shown {
+            return;
+        }
         let order = self.travel_order(self.model.chapters);
         if self.hud.sections.any() && self.modal() {
             if let Some(latest) = self.hud.sections.latest() {
@@ -4619,6 +4722,124 @@ pub(crate) mod step_ladder_tests {
         rig.key(&mut page, 0, plx_ui::consts::WCODE_REWIND, Edge::Down, late + 300);
         assert_eq!(page.post.focus, PostFocus::UpNext, "REWIND is the transport's, not the page's");
         super::overlay_tests::set_dpad_input(saved);
+    }
+
+    /// The page's declared groups, and each element of them as `(id, subject)`, as the dispatcher projects them.
+    fn declared(page: &PlayerScreen, rig: &Rig) -> (Vec<GroupId>, Vec<(u32, String, Option<String>)>) {
+        let cx = rig.cx();
+        let mut groups = Vec::new();
+        Focusable::<TestHost>::groups(page, &cx, &mut groups);
+        let mut elems = Vec::new();
+        for g in &groups {
+            let mut keys = Vec::new();
+            Focusable::<TestHost>::a11y_elems(page, g.id, &cx, &mut keys);
+            for key in keys {
+                let a = Focusable::<TestHost>::a11y(page, &key, &cx).unwrap_or_else(|| panic!("{key} is listed, so it has an id"));
+                elems.push((key, a.path.to_string(), a.subject.map(std::borrow::Cow::into_owned)));
+            }
+        }
+        (groups.iter().map(|g| g.id).collect(), elems)
+    }
+
+    /// **The post-play page's cards are the frame's stops while it stands**: its group is the only one declared (the
+    /// transport under it is not drawn, so its scrubber and row are not), each card has an id naming the title its OK
+    /// starts and a stop where it is drawn, the engine stands on the card the page has focused, a by-id focus moves the
+    /// page's focus (and off *Up Next* declines the countdown as a direction does), and a click on a card plays it.
+    #[test]
+    fn the_post_play_page_declares_its_cards_alone_and_a_click_plays_one() {
+        use crate::registry::PostPlayReq;
+        use plx_ui::shield_postplay::PostFocus;
+        use post_play::post_elem;
+        let _g = plx_base::testlock::serial();
+        let (ps, slot) = post_play_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        fresh(&mut page);
+        page.slot = slot;
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
+        rig.deliver(&mut page, ScreenEvent::Tick(Tick { ms: 1_000, dt_us: 16_000 }));
+        assert!(page.post.shown && page.up_next.armed(), "premise: the page stands with its countdown");
+        assert_eq!(rig.current(), Some(post_elem(PostFocus::UpNext)), "the engine stands on Up Next with the page");
+        let model = page.post.model.as_mut().expect("the page's content");
+        let mut card = model.just_played.clone();
+        card.rk = "300".into();
+        card.title = "Elsewhere".into();
+        model.deck.push(card.clone());
+
+        let (groups, elems) = declared(&page, &rig);
+        assert_eq!(groups, vec![post_play::GROUP_POST], "the page's cards are the only stops");
+        let ids: Vec<(&str, Option<&str>)> = elems.iter().map(|(_, id, subject)| (id.as_str(), subject.as_deref())).collect();
+        assert_eq!(ids, vec![("postplay.just_played", Some("100")), ("postplay.up_next", Some("101")), ("postplay.deck.0", Some("300"))]);
+        let cx = rig.cx();
+        for (key, rest) in [
+            (post_elem(PostFocus::JustPlayed), plx_ui::shield_postplay::just_played_rect()),
+            (post_elem(PostFocus::Deck(0)), plx_ui::shield_postplay::deck_rect(0, 0.0)),
+        ] {
+            let placed = Focusable::<TestHost>::place(&page, &key, &cx, At::Drawn).expect("a drawn card is placed");
+            assert_eq!(placed.rest_rect, rest, "{key}");
+        }
+        let up_next = Focusable::<TestHost>::place(&page, &post_elem(PostFocus::UpNext), &cx, At::Drawn).expect("Up Next is placed");
+        assert_eq!(up_next.rect, plx_ui::shield_postplay::drawn(plx_ui::shield_postplay::up_next_rect(), true), "focused, it is popped");
+        assert!(Focusable::<TestHost>::a11y(&page, &player_hud::ELEM_SCRUB, &cx).is_none(), "the scrubber is not the page's");
+
+        // a by-id focus: the page follows the engine, and leaving Up Next declines its countdown
+        let to = FocusKey { entry: ENTRY, elem: post_elem(PostFocus::JustPlayed) };
+        rig.deliver(&mut page, ScreenEvent::FocusMoved { from: None, to, by: By::Script });
+        assert_eq!(page.post.focus, PostFocus::JustPlayed);
+        assert!(!page.up_next.armed(), "the countdown is declined");
+        let (_, reqs) = rig.key(&mut page, SDLK_RETURN, 0, Edge::Down, 1_100);
+        assert_eq!(reqs, vec![PlayerReq::PostPlay(PostPlayReq::Replay)], "OK presses the card focus moved to");
+
+        // a click on a card: focus goes there and the card plays
+        let click = |hit| ScreenEvent::Input(InputEvent { at: Tick { ms: 1_200, dt_us: 0 }, source: Source::Sdl, kind: InputKind::Click { x: 300.0, y: 600.0, hit } });
+        let (handled, reqs) = rig.deliver(&mut page, click(Some(post_elem(PostFocus::Deck(0)))));
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(reqs, vec![PlayerReq::PostPlay(PostPlayReq::Play { sid: card.sid, rk: "300".into() })]);
+        assert_eq!(page.post.focus, PostFocus::Deck(0));
+        assert_eq!(rig.current(), Some(post_elem(PostFocus::Deck(0))), "and the engine with it");
+        let (handled, reqs) = rig.deliver(&mut page, click(None));
+        assert_eq!((handled, reqs), (Handled::Yes, vec![]), "a click beside the cards is nobody's, not the picture's pause");
+
+        // BACK puts the page away: the transport's groups are back, and the engine with them
+        rig.key(&mut page, 0, WCODE_BACK, Edge::Down, 1_300);
+        let (groups, _) = declared(&page, &rig);
+        assert!(groups.contains(&GROUP_SCRUB) && !groups.contains(&post_play::GROUP_POST), "{groups:?}");
+        assert_eq!(rig.current(), Some(player_hud::ELEM_SCRUB));
+    }
+
+    /// **The lone Skip pill is a stop where it is drawn**, with an id (`skip_alone`) the accessibility tool can press, and
+    /// a click on it takes the skip as OK does; it goes with the pill, and a raised transport has none.
+    #[test]
+    fn the_lone_skip_pill_is_a_stop_and_a_click_takes_the_skip() {
+        let _g = plx_base::testlock::serial();
+        let marker = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Intro, start_ms: 35_000, end_ms: 90_000, final_seg: false };
+        let prompt = plx_appkit::skip_pill::prompt_for(marker);
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        page.hud.dismissed = true;
+        page.hud.until = 0;
+        let mut rig = Rig::on(&page, ENTRY);
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot: ControlSlot::Skip(prompt), now: 1_000 }));
+        assert!(page.skip_alone_shown(false, 1_000).is_some(), "premise: the pill stands alone");
+        let (groups, elems) = declared(&page, &rig);
+        assert_eq!(groups.last(), Some(&GROUP_SKIP_ALONE), "on top of the undrawn transport's: {groups:?}");
+        assert!(elems.iter().any(|(key, id, _)| *key == ELEM_SKIP_ALONE && id == "skip_alone"), "{elems:?}");
+        let placed = Focusable::<TestHost>::place(&page, &ELEM_SKIP_ALONE, &rig.cx(), At::Drawn).expect("the pill is placed");
+        assert_eq!(placed.rect, plx_appkit::skip_pill::alone_rect(prompt, &FixtureMeasure), "where it is drawn");
+
+        let click = ScreenEvent::Input(InputEvent { at: Tick { ms: 1_100, dt_us: 0 }, source: Source::Sdl,
+            kind: InputKind::Click { x: placed.rect.cx(), y: placed.rect.cy(), hit: Some(ELEM_SKIP_ALONE) } });
+        let (handled, reqs) = rig.deliver(&mut page, click);
+        assert_eq!((handled, reqs), (Handled::Yes, vec![PlayerReq::StandIn]));
+        assert!(page.skip_alone.is_none(), "the pill is spent");
+        let (groups, _) = declared(&page, &rig);
+        assert!(!groups.contains(&GROUP_SKIP_ALONE), "and its stop with it");
+
+        let mut raised = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        fresh(&mut raised);
+        raised.skip_alone = Some((16_000, marker));
+        raised.slot = ControlSlot::Skip(prompt);
+        let rig = Rig::on(&raised, ENTRY);
+        let (groups, _) = declared(&raised, &rig);
+        assert!(!groups.contains(&GROUP_SKIP_ALONE), "a raised transport's row holds the offer: {groups:?}");
     }
 
     /// **A HUD package swap drops what the outgoing package stood up**: the post-play page's state and a lone Skip pill

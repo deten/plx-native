@@ -10,15 +10,21 @@
 //!   taking hold of *Watch Credits* does in the row.
 //! - OK plays what the focused card names ([`PostPlayReq`]); BACK dismisses the offer (the credits play on under the
 //!   ordinary transport).
+//! - While it stands its cards are the page's only stops ([`GROUP_POST`]): the transport's scrubber, row and tabs are
+//!   not drawn and are not declared, a pointer click on a card focuses it and plays it, and the accessibility ids are
+//!   `postplay.just_played`, `postplay.up_next` and `postplay.deck.<i>`, each naming the title its OK starts.
 //! - The end of the stream is the ordinary end under every package (`app::playback::finish_playback`): the successor
 //!   starts unless Next episode is *Off* or Passout protection holds the advance back, which leave the player. The page
 //!   never holds the ended stream, so nothing can leave a viewer on it once the episode is over.
 
 use plx_appkit::player_hud::{self, ControlSlot};
 use plx_appkit::post_play::PostPlayModel;
-use plx_machine::machine::{Canon, Cx, Edge, Effects, Handled};
+use plx_machine::machine::{By, Canon, Cx, Edge, Effects, GroupId, Handled};
+use plx_ui::a11y::{A11y, A11yPath, Role};
 use plx_ui::consts;
+use plx_ui::screen::{AxisMask, EdgeRule, GroupKind, GroupSpec, Placed, Seat};
 use plx_ui::shield_postplay::{deck_scroll_for, PostFocus};
+use plx_ui::Rect;
 
 use super::{input, PlayerScreen};
 use crate::registry::{AppLike, PlayerLike, PlayerReq, PostPlayReq};
@@ -34,6 +40,34 @@ pub struct PostState {
     /// What the page shows, re-read each Tick while it is up and replaced only when it changed (a card's artwork is
     /// admitted by the identity of its path).
     pub model: Option<PostPlayModel>,
+}
+
+/// **The page's focus group**, the only one declared while it stands: its cards, addressed [`post_elem`]. The page
+/// walks them itself (`post_key`), so the engine only holds the card the page has focused, for a by-id focus or press,
+/// a pointer click and the accessibility projection.
+pub(super) const GROUP_POST: GroupId = GroupId(7);
+/// The first card's address: *Just Played*, then *Up Next*, then the On Deck row's cards in order.
+pub(super) const ELEM_POST_BASE: u32 = 50_000;
+const ELEM_POST_END: u32 = ELEM_POST_BASE + 2 + plx_appkit::post_play::DECK_MAX as u32;
+
+/// The element that holds `focus`.
+pub(super) fn post_elem(focus: PostFocus) -> u32 {
+    ELEM_POST_BASE
+        + match focus {
+            PostFocus::JustPlayed => 0,
+            PostFocus::UpNext => 1,
+            PostFocus::Deck(i) => 2 + i as u32,
+        }
+}
+
+/// The card element `elem` addresses, `None` for an element that is not one of the page's.
+pub(super) fn post_focus_of(elem: u32) -> Option<PostFocus> {
+    match elem {
+        ELEM_POST_BASE => Some(PostFocus::JustPlayed),
+        e if e == ELEM_POST_BASE + 1 => Some(PostFocus::UpNext),
+        e if (ELEM_POST_BASE + 2..ELEM_POST_END).contains(&e) => Some(PostFocus::Deck((e - ELEM_POST_BASE - 2) as usize)),
+        _ => None,
+    }
 }
 
 /// PURE: where a direction moves the page's focus, the On Deck row `n` cards long.
@@ -97,6 +131,94 @@ impl PlayerScreen {
         self.post.model.as_ref().map_or(0, |m| m.deck.len())
     }
 
+    /// The page's content while it stands.
+    fn post_model(&self) -> Option<&PostPlayModel> {
+        self.post.model.as_ref().filter(|_| self.post.shown)
+    }
+
+    /// **The page's group**, while it stands: its two leading cards and the On Deck row.
+    pub(super) fn post_group(&self) -> Option<GroupSpec> {
+        let model = self.post_model()?;
+        let len = 2 + model.deck.len();
+        let extent = (0..len as u32).filter_map(|i| self.post_place(ELEM_POST_BASE + i)).map(|p| p.rect).reduce(|a, b| a.union(b))?;
+        Some(GroupSpec {
+            id: GROUP_POST,
+            kind: GroupKind::Free,
+            seat: Seat::First,
+            reachable: AxisMask::BOTH,
+            // every direction is the page's own (`post_key` answers it before the engine is asked)
+            edge: [EdgeRule::Screen; 4],
+            extent,
+            len,
+            elem: plx_ui::screen::ElemKind::Control,
+        })
+    }
+
+    /// Where card `elem` is drawn (`plx_ui::shield_postplay`'s rects, the focused one popped), while the page stands.
+    pub(super) fn post_place(&self, elem: u32) -> Option<Placed> {
+        let model = self.post_model()?;
+        let focus = post_focus_of(elem)?;
+        let rest = match focus {
+            PostFocus::JustPlayed => plx_ui::shield_postplay::just_played_rect(),
+            PostFocus::UpNext => plx_ui::shield_postplay::up_next_rect(),
+            PostFocus::Deck(i) if i < model.deck.len() => plx_ui::shield_postplay::deck_rect(i, self.post.scroll),
+            PostFocus::Deck(_) => return None,
+        };
+        let rect = plx_ui::shield_postplay::drawn(rest, focus == self.post.focus);
+        Some(Placed { rect, rest_rect: rest, clip: Rect::FULL, index: None })
+    }
+
+    /// The page's cards in index order, while it stands.
+    pub(super) fn post_elems(&self, out: &mut Vec<u32>) {
+        if let Some(model) = self.post_model() {
+            out.extend((0..2 + model.deck.len() as u32).map(|i| ELEM_POST_BASE + i));
+        }
+    }
+
+    /// **A card's accessibility projection**: `postplay.just_played`, `postplay.up_next`, `postplay.deck.<i>`, labelled
+    /// with the card's title and naming as its subject the title its OK starts (the ended episode again, which is the
+    /// item playing when its descriptor has not landed, its successor, the On Deck item).
+    pub(super) fn post_a11y(&self, elem: u32, ps: &plx_media::route::PlaybackSession) -> Option<A11y<'_>> {
+        let model = self.post_model()?;
+        let path = A11yPath::new().name("postplay");
+        let (path, card) = match post_focus_of(elem)? {
+            PostFocus::JustPlayed => (path.name("just_played"), &model.just_played),
+            PostFocus::UpNext => (path.name("up_next"), &model.up_next),
+            PostFocus::Deck(i) => (path.name("deck").index(i), model.deck.get(i)?),
+        };
+        let item = A11y::new(path, Role::Card).with_label(card.title.as_str());
+        let rk = Some(card.rk.clone()).filter(|rk| !rk.is_empty());
+        let rk = if post_focus_of(elem) == Some(PostFocus::JustPlayed) { rk.or_else(|| super::playing_rk(ps)) } else { rk };
+        Some(super::with_rk(item, rk))
+    }
+
+    /// The engine's focus arrived on card `focus` (a by-id focus or press, a pointer click, the page's own re-seat): the
+    /// page's focus follows it, and leaving *Up Next* declines the countdown as a direction does.
+    pub(super) fn post_focus_moved<H: AppLike>(&mut self, focus: PostFocus, by: By, fx: &mut Effects<'_, H>) {
+        if focus == self.post.focus || !self.post.shown {
+            return;
+        }
+        self.post.focus = focus;
+        if let PostFocus::Deck(i) = focus {
+            self.post.scroll = deck_scroll_for(i, self.post.scroll);
+        }
+        if focus != PostFocus::UpNext && self.up_next.armed() && matches!(by, By::Dir | By::Pointer | By::Script) {
+            self.post_decline();
+        }
+        fx.invalidate(plx_machine::present::Provenance::Input);
+    }
+
+    /// **A pointer click while the page stands**: on a card it focuses that card and plays it, as OK on it does;
+    /// anywhere else it is swallowed (not the picture's play/pause).
+    pub(super) fn post_click<H: AppLike>(&mut self, hit: Option<u32>, fx: &mut Effects<'_, H>) -> Handled {
+        if let Some(focus) = hit.and_then(post_focus_of).filter(|_| self.post_model().is_some()) {
+            self.post_focus_moved(focus, By::Pointer, fx);
+            self.seat_elem(fx, post_elem(focus));
+            self.post_ok(fx);
+        }
+        Handled::Yes
+    }
+
     /// May the countdown keep running with the page up? Only on *Up Next*, and not under a panel.
     pub(super) fn post_countdown_may_run(&self) -> bool {
         !self.model.covered && self.post.focus == PostFocus::UpNext
@@ -121,14 +243,8 @@ impl PlayerScreen {
                 if edge != Edge::Up {
                     let to = post_move(self.post.focus, key, self.deck_len());
                     if to != self.post.focus {
-                        self.post.focus = to;
-                        if let PostFocus::Deck(i) = to {
-                            self.post.scroll = deck_scroll_for(i, self.post.scroll);
-                        }
-                        if to != PostFocus::UpNext && self.up_next.armed() {
-                            self.post_decline();
-                        }
-                        fx.invalidate(plx_machine::present::Provenance::Input);
+                        self.post_focus_moved(to, By::Dir, fx);
+                        self.seat_elem(fx, post_elem(to));
                     }
                 }
                 Some(Handled::Yes)
@@ -145,6 +261,7 @@ impl PlayerScreen {
                         self.dismiss_offer(marker, now, fx);
                         self.post.shown = false;
                         self.post.model = None;
+                        Self::repair_focus(fx, self.rest_group());
                     }
                 }
                 Some(Handled::Yes)
