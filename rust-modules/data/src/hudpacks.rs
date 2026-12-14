@@ -95,7 +95,7 @@ pub const BUILTIN_CLASSIC: &str = "builtin:classic";
 
 /// The second built-in HUD, the Shield layout's player (`builtin:shield`): compiled in, listed after
 /// classic, selectable and never removable like it, and the default a profile that wears the Shield
-/// layout plays with when it has not picked a HUD ([`HudStore::set_default`]). The same literal as
+/// layout plays with when it has not picked a HUD ([`HudEvent::Layout`]). The same literal as
 /// `appkit::hud_format::schema::BUILTIN_SHIELD_ID`.
 pub const BUILTIN_SHIELD: &str = "builtin:shield";
 
@@ -435,6 +435,11 @@ pub enum HudEvent {
     Selected { id: String },
     /// The user removed a package.
     Removed { id: String },
+    /// **The layout the seated profile wears**, which names the built-in a profile that picked no HUD plays with:
+    /// classic, or Shield while `shield`. The profile's own pick (or the install-wide key it falls back to) always
+    /// wins; this only answers for an empty one, and for a pick that cannot run. Nothing is written: the default is
+    /// not a pick. Handled when the default changed.
+    Layout { shield: bool },
 }
 
 /// The work the store asks of the runner.
@@ -681,7 +686,7 @@ pub struct HudStore {
     packs: BTreeMap<Sha, Loaded>,
     drops: Vec<Dropped>,
     selected: String,
-    /// The built-in a profile with no pick plays with ([`HudStore::set_default`]).
+    /// The built-in a profile with no pick plays with ([`HudEvent::Layout`]).
     default: &'static str,
     op: Op,
     tags: u32,
@@ -834,6 +839,15 @@ let (mut listing,): (Listing,) = (Listing { todo, flight: None, stray },);
 
 };
                 Handled::Yes
+            }
+            HudEvent::Layout { shield } => {
+                let default = if shield { BUILTIN_SHIELD } else { BUILTIN_CLASSIC };
+                if default == self.default {
+                    Handled::No
+                } else {
+                    self.default = default;
+                    Handled::Yes
+                }
             }
             HudEvent::Selected { id } => 'select: {
 let (id,): (String,) = (id,);
@@ -1031,7 +1045,8 @@ let (mut listing, ev,): (Listing, HudEvent,) = (listing, result,);
             HudEvent::Catalog(_) | HudEvent::FetchRegistry { .. } | HudEvent::CancelRegistry { .. }
             | HudEvent::Refresh { .. } | HudEvent::Install { .. } | HudEvent::Fetch { .. }
             | HudEvent::Fetched { .. } | HudEvent::InstallOffer { .. } | HudEvent::DeclineOffer { .. }
-            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. } => false,
+            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. }
+            | HudEvent::Layout { .. } => false,
         };
         if !addressed {
             listing.flight = Some(Flight { tag, job, stage });
@@ -1161,7 +1176,8 @@ let (installing, ev,): (Installing, HudEvent,) = (installing, result,);
             HudEvent::Catalog(_) | HudEvent::FetchRegistry { .. } | HudEvent::CancelRegistry { .. }
             | HudEvent::Refresh { .. } | HudEvent::Install { .. } | HudEvent::Fetch { .. }
             | HudEvent::InstallOffer { .. } | HudEvent::DeclineOffer { .. }
-            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. } => false,
+            | HudEvent::InstallDrop { .. } | HudEvent::Selected { .. } | HudEvent::Removed { .. }
+            | HudEvent::Layout { .. } => false,
         };
         if !addressed {
             break 'installing_result (Op::Installing(Installing { tag, step }), Handled::No);
@@ -1444,7 +1460,7 @@ let (mut removing,): (Removing,) = (removing,);
         !matches!(self.op, Op::Idle)
     }
 
-    /// The selection as the profile holds it, or the default built-in ([`set_default`](Self::set_default)) when the
+    /// The selection as the profile holds it, or the default built-in ([`HudEvent::Layout`]) when the
     /// profile has picked none; it may name a package that is gone or cannot load.
     pub fn selected(&self) -> &str {
         if self.selected.is_empty() { self.default } else { &self.selected }
@@ -1462,20 +1478,6 @@ let (mut removing,): (Removing,) = (removing,);
             selected
         } else {
             self.default
-        }
-    }
-
-    /// **The built-in a profile that picked no HUD plays with**: classic, or Shield while the profile wears the
-    /// Shield layout. The profile's own pick (or the install-wide key it falls back to) always wins; this only
-    /// answers for an empty one, and for a pick that cannot run. Nothing is written: the default is not a pick.
-    /// Returns whether it changed. An id that is not a built-in is ignored.
-    pub fn set_default(&mut self, id: &str) -> bool {
-        match BUILTINS.iter().find(|builtin| **builtin == id) {
-            Some(builtin) if *builtin != self.default => {
-                self.default = builtin;
-                true
-            }
-            _ => false,
         }
     }
 

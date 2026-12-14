@@ -1603,9 +1603,9 @@ fn the_default_builtin_answers_for_an_empty_pick_only() {
     let mut r = Rig::new();
     r.refresh();
     assert_eq!((r.m.selected(), r.m.resolved()), (BUILTIN_CLASSIC, BUILTIN_CLASSIC));
-    assert!(r.m.set_default(BUILTIN_SHIELD));
-    assert!(!r.m.set_default(BUILTIN_SHIELD), "no change, no answer");
-    assert!(!r.m.set_default("org.example.hud"), "only a built-in");
+    assert_eq!(r.send(HudEvent::Layout { shield: false }), Handled::No, "classic is already the default");
+    assert_eq!(r.send(HudEvent::Layout { shield: true }), Handled::Yes);
+    assert_eq!(r.send(HudEvent::Layout { shield: true }), Handled::No, "no change, no answer");
     assert_eq!((r.m.selected(), r.m.resolved()), (BUILTIN_SHIELD, BUILTIN_SHIELD));
     assert!(r.entry(BUILTIN_SHIELD).selected && !r.entry(BUILTIN_CLASSIC).selected);
     assert!(r.selections.is_empty(), "the default is not a pick");

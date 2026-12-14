@@ -602,7 +602,7 @@ pub(crate) struct Env<'a> {
     /// A player page is mounted or a playback is starting: no compile runs now ([`HudDriver`]'s rule).
     pub player: bool,
     /// The seated profile wears the Shield layout: a profile with no HUD pick plays with `builtin:shield`
-    /// ([`HudStore::set_default`]).
+    /// ([`HudEvent::Layout`]).
     pub shield: bool,
 }
 
@@ -876,7 +876,9 @@ impl HudDriver {
             return None;
         }
         // The layout decides the built-in a profile with no pick plays with; the pick, when there is one, wins.
-        if self.store.set_default(if env.shield { BUILTIN_SHIELD } else { BUILTIN_CLASSIC }) {
+        let mut fx = Vec::new();
+        if self.store.step(HudEvent::Layout { shield: env.shield }, &mut fx) == plx_machine::machine::Handled::Yes {
+            debug_assert!(fx.is_empty(), "the layout asks no work of the runner");
             self.dirty = true;
             self.revision += 1;
         }
