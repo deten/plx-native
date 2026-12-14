@@ -7,17 +7,23 @@
 //! * `layout_mode` (`"standard"` / `"shield"`): the install-wide layout, read softly into
 //!   [`Preferences::legacy_layout_mode`] and never written back. It fills the top-level `layout`,
 //!   the frozen fallback [`LayoutPref`] reads for a profile that has not picked its own.
+//! * `skip_intro` / `skip_credits` (`"manual"` / `"automatic"` / `"off"`): the install-wide marker
+//!   skip modes, onto the top-level `intro_skip` / `credits_skip` (`"off"` is `Disabled`), the frozen
+//!   fallbacks of [`IntroSkipPref`] and [`CreditsSkipPref`]. The Plex Pass gate applies on top, as for
+//!   any value of them.
 //!
 //! A value is carried only onto a key this build has no value for (its default, which it never
 //! writes): a value this build wrote wins, and a second read finds nothing left to fill.
-use super::{LayoutPref, Preferences, Setting};
+use super::{CreditsSkipPref, IntroSkipPref, LayoutPref, MarkerSkipMode, Preferences, Setting};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Carry what an earlier build left in the record onto this build's keys. `unknown` is the record's
 /// keys this build does not model (the canonical preferences' `extensions`, the session file's).
-pub(in crate::plex::session) fn adopt_earlier_build(prefs: &mut Preferences, _unknown: &BTreeMap<String, Value>) {
+pub(in crate::plex::session) fn adopt_earlier_build(prefs: &mut Preferences, unknown: &BTreeMap<String, Value>) {
     adopt_layout(prefs);
+    adopt_marker_skip::<IntroSkipPref>(prefs, unknown.get("skip_intro"));
+    adopt_marker_skip::<CreditsSkipPref>(prefs, unknown.get("skip_credits"));
 }
 
 /// `layout_mode` onto `layout`: the same two spellings, so the value is the one `LayoutPref` already
@@ -26,4 +32,19 @@ fn adopt_layout(prefs: &mut Preferences) {
     if prefs.layout.is_default() && !prefs.legacy_layout_mode.is_default() {
         LayoutPref::put(prefs, prefs.legacy_layout_mode);
     }
+}
+
+/// The earlier build's marker skip mode onto `S`'s top-level key, while that key has no value of its
+/// own. A spelling the earlier build did not write costs this one setting (it stays Manual).
+fn adopt_marker_skip<S: Setting<Value = MarkerSkipMode>>(prefs: &mut Preferences, old: Option<&Value>) {
+    if !S::get(prefs).is_default() {
+        return;
+    }
+    let mode = match old.and_then(Value::as_str) {
+        Some("manual") => MarkerSkipMode::Manual,
+        Some("automatic") => MarkerSkipMode::Automatic,
+        Some("off") => MarkerSkipMode::Disabled,
+        _ => return,
+    };
+    S::put(prefs, mode);
 }

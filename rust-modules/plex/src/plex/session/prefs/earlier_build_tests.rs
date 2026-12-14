@@ -2,7 +2,9 @@
 //! this build's key while the record is parsed, so the record a save writes holds the new key; a
 //! record this build (or upstream) wrote is written back unchanged; and a garbage old value costs
 //! only its own field.
-use crate::plex::session::{join_canonical, public_session, split_canonical, Layout, LayoutPref, Session, Setting};
+use crate::plex::session::{
+    join_canonical, public_session, split_canonical, CreditsSkipPref, IntroSkipPref, Layout, LayoutPref, MarkerSkipMode, Session, Setting,
+};
 use plx_os::storage::state::PublicPayload;
 use serde_json::{json, Value};
 
@@ -41,10 +43,51 @@ fn layout_mode_is_written_as_layout_through_the_canonical_record() {
 
 #[test]
 fn an_upstream_record_is_written_back_unchanged() {
-    let mut session = Session::default().with_pref::<LayoutPref>(Layout::Shield);
-    session.prefs.subtitle_offsets.clear();
+    let session = Session::default()
+        .with_pref::<LayoutPref>(Layout::Shield)
+        .with_pref::<IntroSkipPref>(MarkerSkipMode::Disabled)
+        .with_pref::<CreditsSkipPref>(MarkerSkipMode::Automatic);
     for record in [upstream_record(&Session::default()), upstream_record(&session)] {
         let (_, written) = canonical(record.clone());
         assert_eq!(written, record);
+    }
+}
+
+#[test]
+fn skip_intro_and_skip_credits_are_written_as_the_marker_skip_modes() {
+    for (old, new) in [("automatic", MarkerSkipMode::Automatic), ("off", MarkerSkipMode::Disabled)] {
+        let (joined, written) = canonical(json!({"skip_intro": old, "skip_credits": old}));
+        assert_eq!((IntroSkipPref::get(&joined.prefs), CreditsSkipPref::get(&joined.prefs)), (new, new), "{old}");
+        let spelled = serde_json::to_value(new).unwrap();
+        assert_eq!((&written["intro_skip"], &written["credits_skip"]), (&spelled, &spelled), "{written}");
+        let file: Session = serde_json::from_value(json!({"skip_intro": old})).unwrap();
+        assert_eq!(IntroSkipPref::get(&file.prefs), new, "the session file too");
+        assert_eq!(serde_json::to_value(&file).unwrap()["intro_skip"], spelled);
+    }
+    let (joined, written) = canonical(json!({"skip_intro": "manual", "skip_credits": "automatic"}));
+    assert_eq!(IntroSkipPref::get(&joined.prefs), MarkerSkipMode::Manual);
+    assert!(written.get("intro_skip").is_none(), "Manual is the default, never written: {written}");
+    assert_eq!(written["credits_skip"], "automatic");
+}
+
+#[test]
+fn a_marker_skip_mode_this_build_wrote_wins_over_the_old_key() {
+    let (joined, _) = canonical(json!({"skip_intro": "off", "intro_skip": "automatic", "skip_credits": "automatic", "credits_skip": "disabled"}));
+    assert_eq!(IntroSkipPref::get(&joined.prefs), MarkerSkipMode::Automatic);
+    assert_eq!(CreditsSkipPref::get(&joined.prefs), MarkerSkipMode::Disabled);
+}
+
+#[test]
+fn a_garbage_old_value_costs_only_its_own_field() {
+    let (joined, written) = canonical(json!({
+        "skip_intro": "sometimes", "skip_credits": 7, "layout_mode": ["shield"],
+        "next_episode_mode": "off", "deck_press": "play",
+    }));
+    assert_eq!(IntroSkipPref::get(&joined.prefs), MarkerSkipMode::Manual);
+    assert_eq!(CreditsSkipPref::get(&joined.prefs), MarkerSkipMode::Manual);
+    assert_eq!(LayoutPref::get(&joined.prefs), Layout::Standard);
+    assert_eq!((&written["next_episode_mode"], &written["deck_press"]), (&json!("off"), &json!("play")), "{written}");
+    for key in ["intro_skip", "credits_skip", "layout"] {
+        assert!(written.get(key).is_none(), "{key}: {written}");
     }
 }
