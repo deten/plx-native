@@ -117,6 +117,11 @@ pub enum Action {
     /// **The Playback Options page's Boost dialog (`boost`) and Normalize loudness switches**: the Audio tab's pair
     /// (issue #266), flipped from what the page shows ([`MoreMenuState::flip_enhancement`]). Never produced by [`rows_for`].
     Enhance { boost: bool },
+    /// **The Brightness row** (the Settings panel's and the More menu's): opens the on-video slider
+    /// ([`crate::brightness_capsule`]) that nudges the television's picture brightness for the title playing.
+    /// Listed only while the app offers it ([`MoreMenuState::offer_brightness`]); drawn dim with the reason when the
+    /// television refused a change. Never produced by [`rows_for`].
+    Brightness,
 }
 
 /// **One row of More's root for a folded command**, with the label it reads: the label is chosen in
@@ -244,6 +249,8 @@ struct MoreCore {
     /// command's predicate holds for the item playing, which does not change under an open menu.
     folded: Vec<FoldedRow>,
     room: Option<String>,
+    /// The Brightness row as the app offers it ([`MoreMenuState::offer_brightness`]).
+    brightness: crate::brightness_capsule::Offer,
     /// **The Settings panel's read-outs**, `Some` for the Settings variant ([`MoreMenuState::new_settings`]): its root
     /// lists Quality, Subtitles, Audio and Playback Options in place of the More root.
     settings: Option<SettingsReadout>,
@@ -343,7 +350,8 @@ fn settings_root(ps: &plx_media::route::PlaybackSession, core: &MoreCore, s: &Se
             Row::new(msg::widgets_menu_quality()).value(quality_readout(ps, core.current)),
         )
         .item(MoreRow::Act(subs), RowKind::Button, subs, Row::new(label(subs)).value(s.subtitles.clone()))
-        .item_if(!s.audio.is_empty(), MoreRow::Act(audio), RowKind::Button, audio, Row::new(label(audio)).value(s.audio.clone()))
+        .item_if(!s.audio.is_empty(), MoreRow::Act(audio), RowKind::Button, audio, Row::new(label(audio)).value(s.audio.clone()));
+    let main = brightness_row(main, core.brightness)
         .item(MoreRow::OpenOptions, RowKind::Nav(MorePage::Options), Action::None, Row::new(msg::shield_player_playback_options()));
     let mut form = Form::new().section(main);
     let room = core.room.as_deref().filter(|_| room_fits(core.folded.len()));
@@ -422,7 +430,30 @@ fn room_fits(folded: usize) -> bool {
     root_h(folded) + ROOM_ROW_H <= need_h(folded)
 }
 
+/// Does the Brightness row fit the root's room beside `folded` rows and, when `room` is listed, the
+/// Watch Party row? It gives way to both, as the room row gives way to the folded rows, so the side the
+/// panel opens on never moves for it.
+fn brightness_fits(folded: usize, room: bool) -> bool {
+    root_h(folded) + if room { ROOM_ROW_H } else { 0.0 } + BRIGHTNESS_ROW_H <= need_h(folded)
+}
+
 const ROOM_ROW_H: f32 = 60.0;
+/// The Brightness row at its tallest: dim, with the reason on a second line.
+const BRIGHTNESS_ROW_H: f32 = 96.0;
+
+/// **The Brightness row as `offer` has it**, appended to `section`: none while hidden, the level as
+/// its value while available, dim with the one-line reason while the television refuses.
+fn brightness_row(section: FormSection<MoreRow, Action, MorePage>, offer: crate::brightness_capsule::Offer) -> FormSection<MoreRow, Action, MorePage> {
+    use crate::brightness_capsule::{level_readout, Offer};
+    let a = Action::Brightness;
+    match offer {
+        Offer::Hidden => section,
+        Offer::Available { level } => section.item(MoreRow::Act(a), RowKind::Button, a, Row::new(label(a)).value(level_readout(level))),
+        Offer::Unavailable => section
+            .item(MoreRow::Act(a), RowKind::Button, a, Row::new(label(a)).detail(plx_os::i18n::msg::widgets_brightness_refused()))
+            .disabled(true),
+    }
+}
 
 /// The root's height with Quality, Speed, Stats for nerds and Send diagnostics and no folded row.
 const ROOT_BASE_H: f32 = 322.0;
@@ -447,6 +478,7 @@ impl FormId for Action {
             Action::Tracks(crate::player_hud::command::TrackTab::Audio) => 8,
             Action::Enhance { boost: true } => 50,
             Action::Enhance { boost: false } => 51,
+            Action::Brightness => 52,
             // 30..=43: the folded commands, one key each (the four a package can never fold are listed so a
             // new command cannot compile without claiming one)
             Action::Hud(command) => match command {
@@ -513,6 +545,7 @@ impl MoreRow {
                 Action::ToggleStats => path.name("stats"),
                 Action::SendDiagnostics => path.name("diagnostics"),
                 Action::OpenWatchParty => path.name("watch_party"),
+                Action::Brightness => path.name("brightness"),
                 Action::SetQuality(quality) => path.name("rung").name(match quality {
                     Quality::Auto => "auto",
                     Quality::Original => "original",
@@ -569,6 +602,24 @@ fn root_form(
     folded: &[FoldedRow],
     room: Option<&str>,
 ) -> MoreForm {
+    root_form_with(ps, rows, forced, current, speed, speeds, folded, room, crate::brightness_capsule::Offer::Hidden)
+}
+
+/// [`root_form`] with the Brightness row as `brightness` offers it, after Playback speed and the Watch Party
+/// row, when it fits ([`brightness_fits`]).
+#[allow(clippy::too_many_arguments)]
+fn root_form_with(
+    ps: &plx_media::route::PlaybackSession,
+    rows: &[Action],
+    forced: bool,
+    current: plx_media::route::Quality,
+    speed: i32,
+    speeds: &[i32],
+    folded: &[FoldedRow],
+    room: Option<&str>,
+    brightness: crate::brightness_capsule::Offer,
+) -> MoreForm {
+    let room_shown = room.is_some() && room_fits(folded.len());
     let mut options = FormSection::new(plx_os::i18n::msg::widgets_menu_options());
     for a in rows.iter().copied().filter(|a| !matches!(a, Action::SetQuality(_))) {
         options = options.item(MoreRow::Act(a), RowKind::Button, a, row_for(ps, a));
@@ -591,12 +642,13 @@ fn root_form(
         Row::new(plx_os::i18n::msg::widgets_menu_speed()).value(speed_label(speed)),
     )
     .item_if(
-        room.is_some() && room_fits(folded.len()),
+        room_shown,
         MoreRow::Act(Action::OpenWatchParty),
         RowKind::Button,
         Action::OpenWatchParty,
         Row::new(plx_os::i18n::msg::watch_party_title()).value(room.unwrap_or_default().to_owned()).chevron(true),
     );
+    let quality = if brightness_fits(folded.len(), room_shown) { brightness_row(quality, brightness) } else { quality };
     let mut form = Form::new().section(quality);
     // The commands the package places nowhere: after Quality and Speed, before Options, in the compiler's order.
     // No section at all for none, so a package that folds nothing (classic) builds the root it always did.
@@ -687,7 +739,7 @@ impl MoreCore {
         match page {
             None => Some(Page::root(match &self.settings {
                 Some(s) => settings_root(ps, self, s),
-                None => root_form(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, self.room.as_deref()),
+                None => root_form_with(ps, &self.rows, self.forced, self.current, self.speed, &self.speeds, &self.folded, self.room.as_deref(), self.brightness),
             })),
             Some(MorePage::Options) => self.settings.as_ref().map(|s| Page::new(options_form(&self.rows, s), MorePage::Options.title())),
             Some(MorePage::Quality) => quality_offered(&self.rows, self.forced).then(|| {
@@ -733,7 +785,7 @@ impl MoreMenuState {
         let speeds = plx_media::player::speed_offer(ps);
         // a short action list: BODY labels, like the profile menu
         let mut menu = Menu::new(host(anchor, folded.len()), Class::Action, plx_ui::table_screen::BAND_BASE);
-        let core = MoreCore { rows, forced, current, speed, speeds, folded, room: None, settings: None };
+        let core = MoreCore { rows, forced, current, speed, speeds, folded, room: None, brightness: Default::default(), settings: None };
         menu.step(Event::ReplaceRoot { slide: None }, &mut |p| core.build(ps, p));
         let mut st = MoreMenuState { core, menu };
         // A page entry opens straight on that page, no slide. Quality (the failure screen's OK)
@@ -906,6 +958,17 @@ impl MoreMenuState {
         true
     }
 
+    /// **Follow the Brightness row's offer** (`ScreenInputs::brightness`): the row appears, reads the
+    /// level, or dims with the reason as the app publishes it. Returns whether the page rebuilt.
+    pub fn offer_brightness(&mut self, ps: &plx_media::route::PlaybackSession, offer: crate::brightness_capsule::Offer) -> bool {
+        if self.core.brightness == offer {
+            return false;
+        }
+        self.core.brightness = offer;
+        self.step(ps, Event::Refresh { keep: None });
+        true
+    }
+
     /// The existing overflow menu, opened on the Quality page with the ACTIVE rung focused.
     ///
     /// The terminal playback screen has no transport discs, so OK must enter the ladder on the rung
@@ -1042,6 +1105,7 @@ fn label(a: Action) -> std::borrow::Cow<'static, str> {
         Action::Tracks(crate::player_hud::command::TrackTab::Audio) => plx_os::i18n::msg::widgets_tracks_audio().into(),
         Action::Enhance { boost: true } => plx_os::i18n::msg::widgets_tracks_boost_dialog().into(),
         Action::Enhance { boost: false } => plx_os::i18n::msg::widgets_tracks_normalize_loudness().into(),
+        Action::Brightness => plx_os::i18n::msg::widgets_brightness_title().into(),
     }
 }
 
@@ -1074,7 +1138,7 @@ fn is_on(a: Action) -> bool {
         // a rung is not a switch — see `row_for`, which gives it the leading mark instead
         Action::SetQuality(_) | Action::SetSpeed(_) | Action::SendDiagnostics | Action::Hud(_) | Action::None | Action::OpenWatchParty => false,
         // the Settings panel builds these rows itself ([`settings_root`], [`options_form`])
-        Action::Tracks(_) | Action::Enhance { .. } => false,
+        Action::Tracks(_) | Action::Enhance { .. } | Action::Brightness => false,
     }
 }
 
@@ -1278,7 +1342,7 @@ mod tests {
     fn menu(forced: bool, current: plx_media::route::Quality) -> MoreMenuState {
         let ps = plx_media::route::PlaybackSession::default();
         let rows = rows_for(forced);
-        let core = MoreCore { room: None, rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new(), settings: None };
+        let core = MoreCore { room: None, brightness: Default::default(), rows, forced, current, speed: plx_media::player::RATE_NORMAL, speeds: plx_media::player::PLAY_RATES.to_vec(), folded: Vec::new(), settings: None };
         let mut menu = Menu::new(host(crate::player_hud::classic::ctrl_row_hit_rect(), 0), Class::Action, plx_ui::table_screen::BAND_BASE);
         menu.form_mut().set_or_open(root_form(&ps, &core.rows, forced, current, plx_media::player::RATE_NORMAL, &plx_media::player::PLAY_RATES, &[], None), None);
         MoreMenuState { core, menu }
@@ -1570,6 +1634,7 @@ mod tests {
         rows.reverse();
         let core = MoreCore {
             room: None,
+            brightness: Default::default(),
             rows: rows.clone(),
             forced: false,
             current: Quality::Auto,
@@ -1942,6 +2007,7 @@ mod focus_tests {
     fn menu_of(form: MoreTable) -> MoreMenuState {
         let core = MoreCore {
             room: None,
+            brightness: Default::default(),
             rows: Vec::new(),
             forced: false,
             current: plx_media::route::Quality::Auto,
@@ -2131,6 +2197,35 @@ mod focus_tests {
 
     /// **Every row fits the panel, in every shipped language** — the root with each possible
     /// current rung read out beside its Quality row, and the Quality page (title band included).
+    /// **The Settings panel's Brightness row** follows the app's offer: absent while hidden, after Audio reading the
+    /// level ("Normal", "+2"), and dim with the reason while the television refuses, where OK does nothing.
+    #[test]
+    fn the_settings_panel_lists_brightness_after_audio_as_the_app_offers_it() {
+        use crate::brightness_capsule::Offer;
+        plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
+        let ps = plx_media::route::PlaybackSession::default();
+        let mut st = settings_of(&ps, readout(EnhanceOffer::Hidden));
+        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"], "hidden: no row");
+        assert!(st.offer_brightness(&ps, Offer::Available { level: 2 }));
+        assert!(!st.offer_brightness(&ps, Offer::Available { level: 2 }), "the same offer rebuilds nothing");
+        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "brightness", "options"]);
+        fn row(st: &MoreMenuState) -> &plx_ui::table::Row {
+            &st.menu.form().table.sections[0].rows[3]
+        }
+        assert_eq!(row(&st).value.as_deref(), Some("+2"));
+        assert!(matches!(st.step(&ps, Event::Ok(elem(&st, 3))), Out::Picked(Action::Brightness)));
+        st.offer_brightness(&ps, Offer::Available { level: 0 });
+        assert_eq!(row(&st).value.as_deref(), Some("Normal"));
+        st.offer_brightness(&ps, Offer::Available { level: -1 });
+        assert_eq!(row(&st).value.as_deref(), Some("-1"));
+        st.offer_brightness(&ps, Offer::Unavailable);
+        assert!(row(&st).disabled);
+        assert_eq!(row(&st).detail, "The TV did not allow a picture change");
+        assert!(!matches!(st.step(&ps, Event::Ok(elem(&st, 3))), Out::Picked(_)), "a dim row does nothing");
+        st.offer_brightness(&ps, Offer::Hidden);
+        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"]);
+    }
+
     /// The panel hugs its widest row up to [`MENU_MAX_W`](plx_ui::table::MENU_MAX_W), and a row
     /// elides its label to what the value beside it leaves — Spanish *Estadísticas avanzadas* and
     /// Belarusian *Падрабязная статыстыка* both ended in `…` beside their *Off*, and a rung's value
@@ -2174,6 +2269,14 @@ mod focus_tests {
             page.focus_key(MoreRow::OpenSpeed.key().0);
             page.push_page(&ps, MorePage::Speed);
             check(language.tag(), page.menu.form());
+            // the Brightness row at its widest read-out, and dim with the reason
+            for offer in [crate::brightness_capsule::Offer::Available { level: -5 }, crate::brightness_capsule::Offer::Unavailable] {
+                let mut root = MoreMenuState::new(&ps);
+                let form = root_form_with(&ps, &rows, false, plx_media::route::Quality::Auto, plx_media::player::RATE_NORMAL,
+                    &plx_media::player::PLAY_RATES, &[], None, offer);
+                root.menu.form_mut().set(form, None);
+                check(language.tag(), root.menu.form());
+            }
             // the root with every command folded, which no package can exceed, under both readings of Go to
             // (a show's and a movie's) and the longest quality readout
             let fold = |command, section| crate::hud_format::Fold { command, section };
@@ -2745,6 +2848,58 @@ mod folded_tests {
         assert_eq!(a.core.current, Quality::P1080);
         assert_eq!(b.core.current, Quality::Original);
         assert!(!a.refresh_with_quality(&ps, Quality::P1080));
+    }
+
+    /// **The More menu's Brightness row** follows Playback speed and the Watch Party row, and gives way to them and
+    /// to the folded rows when the root has no room left for it, so the side the panel opens on never moves for it.
+    #[test]
+    fn the_brightness_row_gives_way_to_the_room_and_the_folded_rows() {
+        use crate::brightness_capsule::Offer;
+        plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
+        let ps = PlaybackSession::default();
+        let all = [
+            HudCommand::Previous,
+            HudCommand::Next,
+            HudCommand::OpenTracks(TrackTab::Subtitles),
+            HudCommand::ToggleSection(Section::Chapters),
+            HudCommand::ToggleSection(Section::Info),
+            HudCommand::FromBeginning,
+            HudCommand::GoToDetail,
+        ];
+        let rows = vec![
+            Action::SetQuality(plx_media::route::Quality::Auto),
+            Action::SetQuality(plx_media::route::Quality::P720),
+            Action::ToggleStats,
+            Action::SendDiagnostics,
+        ];
+        let key = MoreRow::Act(Action::Brightness).key().0;
+        for n in 0..=all.len() {
+            let folded: Vec<FoldedRow> = all[..n].iter().map(|&command| FoldedRow { command, label: "Previous Episode" }).collect();
+            for room in [None, Some("3 in room")] {
+                for offer in [Offer::Available { level: 3 }, Offer::Unavailable] {
+                    let mut form = FormTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action);
+                    form.set_or_open(root_form_with(&ps, &rows, false, plx_media::route::Quality::Auto, plx_media::player::RATE_NORMAL,
+                        &plx_media::player::PLAY_RATES, &folded, room, offer), None);
+                    let keys: Vec<u32> = (0..form.table.n_rows() as usize).filter_map(|i| form.key_at(i).map(|k| k.0)).collect();
+                    let at = keys.iter().position(|k| *k == key);
+                    let room_shown = room.is_some() && room_fits(n);
+                    if brightness_fits(n, room_shown) {
+                        let before = if room_shown { MoreRow::Act(Action::OpenWatchParty) } else { MoreRow::OpenSpeed };
+                        let before = keys.iter().position(|k| *k == before.key().0).expect("the row before");
+                        assert_eq!(at, Some(before + 1), "{n} folded, {room:?}: Brightness follows");
+                        assert!(form.table.measured_height() <= need_h(n), "{n} folded, {room:?}, {offer:?}: within the room");
+                    } else {
+                        assert_eq!(at, None, "{n} folded, {room:?}: the row gives way");
+                    }
+                }
+            }
+            // Hidden lists nothing at all
+            let mut form = FormTable::with_class(plx_ui::table_screen::BAND_BASE, Class::Action);
+            form.set_or_open(root_form_with(&ps, &rows, false, plx_media::route::Quality::Auto, plx_media::player::RATE_NORMAL,
+                &plx_media::player::PLAY_RATES, &folded, None, Offer::Hidden), None);
+            assert!((0..form.table.n_rows() as usize).all(|i| form.key_at(i).map(|k| k.0) != Some(key)));
+        }
+        assert!(brightness_fits(0, true), "classic, in a room, still lists it");
     }
 
     #[test]

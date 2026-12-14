@@ -1509,7 +1509,8 @@ fn every_kind_is_listed_once() {
         OverlayKind::Tracks { .. }
         | OverlayKind::More { .. }
         | OverlayKind::Timing
-        | OverlayKind::WatchParty => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
+        | OverlayKind::WatchParty
+        | OverlayKind::Brightness => OverlayKind::ALL.iter().any(|a| a.slot() == k.slot()),
     };
     let mut slots: Vec<u8> = OverlayKind::ALL.iter().map(|k| k.slot()).collect();
     slots.sort_unstable();
@@ -1637,4 +1638,49 @@ fn the_room_panel_sends_its_rows_and_hands_confirmations_to_the_player() {
     assert_eq!(press(&mut host, RoomRow::Person(1)), [Err(RoomAsk::MakeHost { peer: "p1".to_owned(), name: "P1".to_owned() })]);
     assert_eq!(press(&mut host, RoomRow::Control), [Ok(WatchPartyReq::EveryoneControls(true))]);
     assert_eq!(press(&mut host, RoomRow::End), [Ok(WatchPartyReq::End)]);
+}
+
+/// **The Brightness row hands off to its slider**, as the Timing row does to its capsule: More closes and asks
+/// for the slider alone (it hides the transport, so no linger rides along). The slider opens on the level the row
+/// read, owns its keys, asks the app for each step, holds at its ends and closes on OK.
+#[test]
+fn brightness_in_more_opens_the_slider_whose_steps_ask_the_app() {
+    use plx_ui::consts::{SDLK_LEFT, SDLK_RIGHT};
+    let _g = plx_base::testlock::serial();
+    plx_media::speed_audio::force_speed_decoder_for_test(true);
+    let ps = plx_media::route::PlaybackSession::IDLE;
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let inputs = crate::registry::ScreenInputs {
+        brightness: plx_appkit::brightness_capsule::Offer::Available { level: 4 },
+        ..Default::default()
+    };
+    let mut page = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::More { page: None }, false, None, Vec::new(), &inputs);
+    let (_, reqs, dismissed) = more_open(&mut page, MoreRow::Act(MoreAction::Brightness));
+    assert!(dismissed, "the row closes More");
+    assert_eq!(reqs, vec![PlayerReq::OpenOverlay(OverlayKind::Brightness)]);
+    assert_eq!(OverlayKind::Brightness.hud_policy(), super::HudPolicy::Hidden);
+    assert_eq!((OverlayKind::Brightness.word(), OverlayKind::Brightness.slot()), ("brightness", 4));
+
+    let mut slider = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::Brightness, false, None, Vec::new(), &inputs);
+    let (handled, reqs, dismissed) = press(&mut slider, SDLK_RIGHT, 0, Edge::Down);
+    assert_eq!((handled, reqs, dismissed), (Handled::Yes, vec![PlayerReq::Brightness(5)], false));
+    let (handled, reqs, dismissed) = press(&mut slider, SDLK_RIGHT, 0, Edge::Down);
+    assert_eq!((handled, reqs, dismissed), (Handled::Yes, vec![], false), "the brightest end holds");
+    assert_eq!(press(&mut slider, SDLK_LEFT, 0, Edge::Down).1, vec![PlayerReq::Brightness(4)]);
+    let (_, reqs, dismissed) = press(&mut slider, SDLK_RETURN, 0, Edge::Down);
+    assert!(dismissed && reqs.is_empty(), "OK closes with the level kept: {reqs:?}");
+}
+
+/// A dim Brightness row (the television refused) is listed with its reason and does nothing.
+#[test]
+fn a_refused_brightness_row_does_nothing() {
+    let _g = plx_base::testlock::serial();
+    plx_media::speed_audio::force_speed_decoder_for_test(true);
+    let ps = plx_media::route::PlaybackSession::IDLE;
+    let meta = plx_data::stores::metadata::MetadataStore::default();
+    let inputs = crate::registry::ScreenInputs { brightness: plx_appkit::brightness_capsule::Offer::Unavailable, ..Default::default() };
+    let mut page = PlayerOverlayScreen::new_captured(&ps, meta.view(), ENTRY, OverlayKind::More { page: None }, false, None, Vec::new(), &inputs);
+    let (_, reqs, dismissed) = more_open(&mut page, MoreRow::Act(MoreAction::Brightness));
+    assert!(!dismissed, "the panel stays up");
+    assert!(!reqs.iter().any(|r| matches!(r, PlayerReq::OpenOverlay(_) | PlayerReq::Brightness(_))), "{reqs:?}");
 }

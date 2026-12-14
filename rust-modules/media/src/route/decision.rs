@@ -38,7 +38,7 @@ pub use memory::{
     commit_audio_pick, commit_forced_only_and_sidecar, commit_forced_only_pick, commit_subtitle_and_sidecar, commit_subtitle_auto_sync, commit_subtitle_pick,
     on_decoded_frame, persist_subtitle_offset, rematch_subtitle_with_names, repoint_parked_subtitle, send_parked_write_back,
 };
-pub use memory::{brightness_title, persist_brightness, remembered_brightness, BrightnessTitle};
+pub use memory::{brightness_title, brightness_title_for, persist_brightness, remembered_brightness, BrightnessTitle};
 pub use memory::{confirm_uri_audio_pick, confirm_uri_subtitle_pick,
     remember_accepted_source_audio, remember_accepted_source_subtitle};
 pub use memory::{choose_version, chosen_version};
@@ -7893,6 +7893,10 @@ pub fn cur_memory_note(ps: &PlaybackSession) -> bool {
 /// ratingKey of the currently-playing item (for /:/timeline progress reports).
 pub fn cur_rk(ps: &PlaybackSession) -> String {
     ps.cur_rk.clone()
+}
+/// [`cur_rk`] borrowed, for a per-frame reader that only compares it.
+pub fn cur_rk_str(ps: &PlaybackSession) -> &str {
+    &ps.cur_rk
 }
 /// The playing version's `mediaIndex` — see [`PlaybackSession::cur_media_index`].
 fn cur_media_index(ps: &PlaybackSession) -> usize {

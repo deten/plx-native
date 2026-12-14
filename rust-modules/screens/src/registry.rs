@@ -391,6 +391,9 @@ pub enum PlayerReq {
     CommitSeek(i64),
     /// Apply the `…` popover's chosen row.
     More(plx_appkit::more_menu::Action),
+    /// **The Brightness slider stepped** (`overlay::OverlayKind::Brightness`): the playing title's level from now on,
+    /// applied to the television's picture at once and remembered for the profile (`app::brightness`).
+    Brightness(i8),
     /// Keep the transport alive while a panel is being read (`HUD_MENU_MS`), or hand it the
     /// ordinary linger as a panel closes (`HUD_LINGER_MS`).
     ExtendHud(u32),

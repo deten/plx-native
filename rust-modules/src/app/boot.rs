@@ -692,6 +692,14 @@ pub(crate) unsafe fn construct(
         Some(initial) => initial.session.persisted.clone(),
         None => plx_plex::plex::session::load(),
     };
+    // The picture value the last run left on the television, if it never put it back (a crash
+    // between applying the brightness nudge and restoring it): owed from the first frame. A
+    // recorded or replayed run touches no picture setting at all.
+    let brightness = if initial.is_some() {
+        super::brightness::Brightness::without_service()
+    } else {
+        super::brightness::Brightness::live(session.picture_restore().cloned())
+    };
     // The window to ask for is the PLATFORM's (`Shell::window`): a television is placed at 0,0 at exactly
     // canvas size (unless a webOS 1-3 owner picked a smaller Interface resolution, which the stored
     // session carries) and takes the panel; a desktop window is centred at whatever fits the display and
@@ -1602,6 +1610,7 @@ pub(crate) unsafe fn construct(
         } else {
             super::theme_music::ThemeMusicController::stub()
         },
+        brightness,
         // Every dev-trigger arm's own state (spec: `dev/scenarios.rs`'s module doc).
         scenarios: crate::dev::scenarios::Scenarios {
             #[cfg(feature = "devtriggers")]

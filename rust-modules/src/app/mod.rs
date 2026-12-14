@@ -56,6 +56,8 @@ pub(crate) mod words;
 pub(crate) mod page_title;
 pub(crate) mod clock;
 mod clock_notice;
+mod brightness;
+pub(crate) mod brightness_machine;
 mod server_security_notice;
 mod hint_taught;
 mod recorder;
@@ -316,6 +318,9 @@ pub(crate) struct App {
     platform: &'static platform::Platform,
     /// Detail screen theme music state machine & lazy SDL2 PCM sink.
     pub(crate) theme_music: theme_music::ThemeMusicController,
+    /// The player's brightness nudge: the television's picture value while a title plays, and the
+    /// value put back when it is left (`app::brightness`). Ticked once per frame after the results.
+    brightness: brightness::Brightness,
 }
 
 impl App {

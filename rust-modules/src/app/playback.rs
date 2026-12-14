@@ -147,6 +147,9 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         // The Settings panel's own rows: the overlay opens the track list and commits the enhancement pair itself
         // (`PlayerReq::OpenOverlay`, `PlayerReq::CommitTrack`), never as `PlayerReq::More`.
         plx_appkit::more_menu::Action::Tracks(_) | plx_appkit::more_menu::Action::Enhance { .. } => {}
+        // The Brightness row opens its slider over the video (`PlayerReq::OpenOverlay`), whose steps arrive as
+        // `PlayerReq::Brightness`.
+        plx_appkit::more_menu::Action::Brightness => {}
     }
 }
 
@@ -1286,6 +1289,8 @@ pub(crate) fn player_requests(
                 }
             }
             PlayerReq::More(action) => apply_more_action(&mut player.session, pa, bridge, action, &mut pages.present),
+            // The Brightness slider stepped: the runner takes it on this frame's tick (`run::brightness_tick`).
+            PlayerReq::Brightness(level) => bridge.ask_brightness(level),
             PlayerReq::CommitTrack(commit) => {
                 commit_track(&mut player.session, pa, bridge.metadata_mut(), commit);
             }

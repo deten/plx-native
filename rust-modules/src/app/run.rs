@@ -248,6 +248,7 @@ impl plx_ui::dispatch::FrameRuntime<AppHost> for ProductFrameRuntime<'_> {
         // the tree and the loop's route mirror ("the tree still says player, the route already
         // says home"); with one authority it is an EDGE, read either side of the frame.
         let was_player = super::bridge::player(&app.pages).is_some();
+        brightness_tick(app, was_player);
         // **Publish the frame's inputs into the tree** (spec §2.3) before the dispatcher's frame and
         // the draw, so every owned screen in one frame reads one consistent picture: the playback
         // session and the calendar date, see `publish_frame`.
@@ -1352,6 +1353,9 @@ unsafe fn host_background(app: &mut App, fr: &mut Frame, edge: Lifecycle, playin
     // the foreground starts a fresh visit of the same screen.
     end_route_visit(app, false);
     app.runtime.bridge(&mut app.bridge).watch_party_background(clock::now());
+    // The television's own picture value goes back while the app is away (Home, another input, a
+    // relaunch): the brightness nudge is for this app's playback only. Both edges; the second asks nothing.
+    app.brightness.background();
     app.instr.set_suspended(true);
     log(&format!(
         "LIFECYCLE: background (playing={})",
@@ -1474,6 +1478,8 @@ unsafe fn host_foreground(app: &mut App, edge: Lifecycle, playing: bool,
         app.player.lifecycle.awaiting_load() as i32
     ));
     plx_base::task::watchdog::set_foreground(true);
+    // The brightness nudge applies again on the next frame, if the title it was for still plays.
+    app.brightness.foreground();
     // The other half of the park (§12.1): `ScreenEvent::Resume` down the tree and
     // `Navigation.suspended` cleared. On BOTH edges, matching `host_background` — webOS sends
     // `will` and `did` and the app is told nothing about which of the two it will get first;
@@ -2394,6 +2400,40 @@ fn finish_foreground_launch(app: &mut App) {
 
 /// Permission to advance playback is independent of the retained page stack. WILL foreground
 /// does not reopen WindowActivity; a parked session must first claim its foreground Load.
+/// **The brightness nudge's frame** (`app::brightness`): the playing title's phase and parts, read
+/// from this frame's playback session, handed to the runner, which lands finished picture jobs and
+/// asks for the level the title wants. `in_player` is whether the player page is on top.
+fn brightness_tick(app: &mut App, in_player: bool) {
+    use super::brightness::{Facts, Phase, TitleParts};
+    use plx_media::player::PlaybackState;
+    let ps = &app.player.session;
+    let film = !plx_media::route::is_live(ps) && !plx_media::route::preview_request(ps);
+    let phase = if !in_player || !film {
+        Phase::Off
+    } else {
+        match plx_media::player::state(ps) {
+            PlaybackState::Idle | PlaybackState::Error => Phase::Off,
+            PlaybackState::Resolving => Phase::Hold,
+            PlaybackState::Connecting | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Playing
+            | PlaybackState::Paused => {
+                if plx_media::player::ended(ps) == Some(true) { Phase::Off } else { Phase::Title }
+            }
+        }
+    };
+    let title = TitleParts {
+        sid: plx_media::route::cur_sid(ps),
+        rating_key: plx_media::route::cur_rk_str(ps),
+        show_rk: plx_media::route::cur_show_rk(ps),
+        episode: plx_media::route::cur_kind(ps) == "episode",
+    };
+    app.brightness.tick(Facts { phase, title });
+    let mut bridge = app.runtime.bridge(&mut app.bridge);
+    if let Some(level) = bridge.take_brightness_ask() {
+        app.brightness.set_level(level);
+    }
+    bridge.publish_brightness(app.brightness.offer());
+}
+
 fn playback_may_run(app: &App) -> bool {
     app.window_activity.allow_present(true) && !app.player.lifecycle.awaiting_load()
 }
@@ -5048,6 +5088,7 @@ pub(in crate::app) mod lifecycle_regression_tests {
             t0: Default::default(),
             instr: plx_base::diag::heartbeat::Instruments::new(false, 22.0),
             theme_music: crate::app::theme_music::ThemeMusicController::stub(),
+            brightness: crate::app::brightness::Brightness::without_service(),
             scenarios: crate::dev::scenarios::Scenarios {
             #[cfg(feature = "devtriggers")]
             poster_gate: Default::default(),

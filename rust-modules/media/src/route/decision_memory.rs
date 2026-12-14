@@ -70,13 +70,18 @@ pub struct BrightnessTitle {
 
 /// The title the playing item's brightness level is kept under ([`BrightnessTitle`]).
 pub fn brightness_title(ps: &PlaybackSession) -> Option<BrightnessTitle> {
-    let show = cur_show_rk(ps);
-    let rating_key = if cur_kind(ps) == "episode" && !show.is_empty() { show.to_owned() } else { cur_rk(ps) };
+    brightness_title_for(cur_sid(ps), &ps.cur_rk, cur_show_rk(ps), cur_kind(ps) == "episode")
+}
+
+/// [`brightness_title`] from the playing item's parts (`sid`, its ratingKey, its show's, and whether
+/// it is an episode), for a reader that keeps them to notice a change without building a title.
+pub fn brightness_title_for(sid: ServerId, rating_key: &str, show_rk: &str, episode: bool) -> Option<BrightnessTitle> {
+    let rating_key = if episode && !show_rk.is_empty() { show_rk } else { rating_key };
     if rating_key.is_empty() {
         return None;
     }
-    let machine_id = plx_plex::plex::client_for(cur_sid(ps))?.machine_id().to_string();
-    (!machine_id.is_empty()).then_some(BrightnessTitle { machine_id, rating_key })
+    let machine_id = plx_plex::plex::client_for(sid)?.machine_id().to_string();
+    (!machine_id.is_empty()).then(|| BrightnessTitle { machine_id, rating_key: rating_key.to_owned() })
 }
 
 /// **The brightness level the seated profile set for `title`**, 0 (Normal) when it set none or no

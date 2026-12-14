@@ -714,6 +714,8 @@ pub(crate) struct BridgeRetained {
     screen_grant_session: std::sync::Arc<plx_plex::plex::session::Session>,
     live_screen_inputs: bool,
     watch_party_notice_seat: Option<(plx_plex::plex::session::Seat, u32)>,
+    /// The level the Brightness slider asked for since the last frame's tick (`PlayerReq::Brightness`).
+    brightness_ask: Option<i8>,
     pub(crate) card_motion_policy: super::card_motion_policy::Capture,
 
     /// This frame's publication of the playback session — see `AppViews::session`. Refreshed by
@@ -1141,6 +1143,7 @@ impl BridgeRetained {
             clock_scratch: Default::default(),
             screen_inputs: Default::default(), screen_grant_key: None, screen_cache_revision: None, screen_grant_session: Default::default(), live_screen_inputs,
             watch_party_notice_seat: None,
+            brightness_ask: None,
             card_motion_policy: if live_screen_inputs { Default::default() } else { super::card_motion_policy::Capture::neutral() },
 
             playback: plx_media::route::PlaybackSession::IDLE,
@@ -1875,6 +1878,26 @@ impl Bridge<'_> {
         self.retained.screen_inputs.player_presentation = next;
         self.retained.screen_inputs.backends = backends;
         self.retained.screen_inputs.revision = self.retained.screen_inputs.revision.wrapping_add(1);
+        true
+    }
+
+    /// The Brightness slider's step, for the next frame's tick to apply (the runner is the App's, which a
+    /// player request cannot reach).
+    pub(crate) fn ask_brightness(&mut self, level: i8) {
+        self.retained.brightness_ask = Some(level);
+    }
+
+    pub(crate) fn take_brightness_ask(&mut self) -> Option<i8> {
+        self.retained.brightness_ask.take()
+    }
+
+    /// **Publish the Brightness row's offer** to the screens (`ScreenInputs::brightness`), read each tick by the
+    /// player's menus. A controlled host publishes nothing. Returns whether it changed.
+    pub(crate) fn publish_brightness(&mut self, offer: plx_appkit::brightness_capsule::Offer) -> bool {
+        if !self.retained.live_screen_inputs || self.retained.screen_inputs.brightness == offer {
+            return false;
+        }
+        self.retained.screen_inputs.brightness = offer;
         true
     }
 
@@ -6967,6 +6990,30 @@ mod screen_input_publication_tests {
         ps.install_backends(BackendSet::BOTH);
         assert!(!bridge.publish_player_presentation(&ps), "a controlled host publishes nothing");
         assert_eq!(bridge.retained.screen_inputs.backends, BackendSet::NONE);
+    }
+
+    /// The Brightness row's offer reaches the screens as `ScreenInputs.brightness` (outside the facts revision, read
+    /// each tick), a controlled host publishes none, and the slider's step waits in the bridge for one tick to take it.
+    #[test]
+    fn the_brightness_offer_and_the_slider_step_cross_the_bridge() {
+        use plx_appkit::brightness_capsule::Offer;
+        let _serial = plx_base::testlock::serial();
+        let mut owner = crate::app::runtime_owners::Harness::new(|| 0);
+        let mut bridge = owner.bridge();
+        assert_eq!(bridge.retained.screen_inputs.brightness, Offer::Hidden);
+        let revision = bridge.retained.screen_inputs.revision;
+        assert!(bridge.publish_brightness(Offer::Available { level: 2 }));
+        assert!(!bridge.publish_brightness(Offer::Available { level: 2 }), "an unchanged offer publishes nothing");
+        assert_eq!(bridge.retained.screen_inputs.brightness, Offer::Available { level: 2 });
+        assert_eq!(bridge.retained.screen_inputs.revision, revision, "read each tick, not a facts change");
+        assert_eq!(bridge.take_brightness_ask(), None);
+        bridge.ask_brightness(-1);
+        bridge.ask_brightness(-2);
+        assert_eq!(bridge.take_brightness_ask(), Some(-2), "the latest step");
+        assert_eq!(bridge.take_brightness_ask(), None, "taken once");
+        bridge.retained.live_screen_inputs = false;
+        assert!(!bridge.publish_brightness(Offer::Unavailable), "a controlled host publishes nothing");
+        assert_eq!(bridge.retained.screen_inputs.brightness, Offer::Available { level: 2 });
     }
 
     #[test]

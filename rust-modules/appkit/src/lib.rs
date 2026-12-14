@@ -35,6 +35,7 @@ pub mod skip_policy;
 pub mod shield_header; // the optional Shield layout's focused-item header as a page holds it: its subject, the settle and the facts (paint in `plx_ui::shield_header`)
 pub mod skip_pill; // the Skip Intro / Skip Credits pill — a `ControlSlot` occupant of the player HUD's control row
 pub mod source_list; // the Sources ROW MODEL, shared by the Library panel and that route
+pub mod brightness_capsule; // the player's Brightness slider (the television's picture brightness per title)
 pub mod timing_capsule; // the on-video Subtitle Timing capsule (plan `subtitle-menu-capsule` §4)
 pub mod preplay_tracks; // Audio & Subtitles before playback (#1532): rows, picks, commit
 pub mod track_menu;
