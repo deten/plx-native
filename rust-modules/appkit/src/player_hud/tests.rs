@@ -618,6 +618,8 @@ fn the_theme_caption_inks_are_tied_to_the_plex_palette() {
 #[test]
 fn the_drawn_caption_takes_the_viewers_colour_and_keeps_its_outline() {
     use plx_plex::plex::session::SubtitleTone;
+    let _serial = plx_base::testlock::serial();
+    let _edge = EdgeGuard::set(plx_media::player::text_style::SubtitleEdge::Outline);
     let ink_runs = |tone: SubtitleTone| {
         let mut model = HudModel::default();
         model.sub_tone = tone;
@@ -644,6 +646,47 @@ fn the_drawn_caption_takes_the_viewers_colour_and_keeps_its_outline() {
     assert_eq!(subtitle_tint(&model), [1.0, 1.0, 1.0, 1.0], "a colour never tints a bitmap");
     model.sub_tone = SubtitleTone::DarkGrey;
     assert_eq!(subtitle_tint(&model), theme::SUBTITLE_INKS[SubtitleTone::DarkGrey.index() as usize], "a grey still dims it");
+}
+
+/// The HUD's caption edge for a test's duration (`text_style::set_subtitle_edge`, process-wide), outline again after.
+struct EdgeGuard;
+impl EdgeGuard {
+    fn set(edge: plx_media::player::text_style::SubtitleEdge) -> Self {
+        plx_media::player::text_style::set_subtitle_edge(edge);
+        EdgeGuard
+    }
+}
+impl Drop for EdgeGuard {
+    fn drop(&mut self) {
+        plx_media::player::text_style::set_subtitle_edge(plx_media::player::text_style::SubtitleEdge::Outline);
+    }
+}
+
+/// **The app's own captions take the HUD's edge** as the text tracks do: under the Shield HUD's soft shadow
+/// (`layout.subtitle_edge: "shadow"`) a caption message and the subtitle style sample draw one shadow copy of their
+/// letters, 2 px down and right in black at 55%, where the outline draws four at 85%.
+#[test]
+fn the_drawn_caption_and_the_style_sample_take_the_huds_shadow_edge() {
+    use plx_media::player::text_style::SubtitleEdge;
+    use plx_plex::plex::session::{SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone};
+    let _serial = plx_base::testlock::serial();
+    assert_eq!(super::caption_edge(SubtitleEdge::Shadow).offsets, &[(2.0, 2.0)]);
+    assert_eq!(super::caption_edge(SubtitleEdge::Outline).offsets.len(), 4);
+    let _edge = EdgeGuard::set(SubtitleEdge::Shadow);
+    let message = plx_ui::draw_census::capture_runs(|| {
+        plx_ui::record_walk(|| draw_subtitle_message("Hello", false, HudBand::CLASSIC, &HudModel::default(), &FM))
+    });
+    let sample = plx_ui::draw_census::capture_runs(|| {
+        plx_ui::record_walk(|| {
+            super::draw_caption_sample(plx_ui::Painter::root(), "Hello", SubtitleSize::Medium, SubtitlePosition::LOW,
+                SubtitleTone::White, SubtitleFont::Inter, &FM)
+        })
+    });
+    for (what, runs) in [("message", message), ("sample", sample)] {
+        assert_eq!(runs.len(), 2, "{what}: the shadow run and the glyph run");
+        assert_eq!(runs[0].ink, theme::scrim_black(0.55), "{what}: the shadow's ink");
+        assert_eq!(runs[1].ink, [1.0, 1.0, 1.0, 1.0], "{what}: the glyph's");
+    }
 }
 
 /// A 1080p-authored PGS rect must land EXACTLY where it always did — the scale is identity,

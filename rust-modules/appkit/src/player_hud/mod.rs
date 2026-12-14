@@ -160,14 +160,14 @@ pub fn draw_caption_sample(
         let runs: Option<Vec<plx_gfx::caption_run::CaptionRun>> =
             lines.iter().map(|line| plx_gfx::caption_run::caption_run(&path, px, line)).collect();
         if let Some(runs) = runs {
-            let outline = theme::scrim_black(0.85);
+            let edge = caption_edge(plx_media::player::text_style::subtitle_edge());
             for (i, run) in runs.iter().enumerate() {
                 let base = lay.line_top(i) + CAPTION_TEXT_INSET
                     + (plx_media::player::text_style::INTER_BOLD_HHEA_ASCENT_EM * lay.face as f32).ceil();
                 let r = Rect::new(((SCR_W - run.w as f32) * 0.5).round(), base - run.ascent as f32, run.w as f32, run.h as f32);
-                // dark outline (4 offsets) then the caption in its tone, as the Inter draw does
-                for (dx, dy) in [(-2.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                    p.tex_premultiplied(run.tex, Rect::new(r.x + dx, r.y + dy, r.w, r.h), outline);
+                // the edge (`caption_edge`) then the caption in its tone, as the Inter draw does
+                for &(dx, dy) in edge.offsets {
+                    p.tex_premultiplied(run.tex, Rect::new(r.x + dx, r.y + dy, r.w, r.h), edge.ink);
                 }
                 p.tex_premultiplied(run.tex, r, ink);
             }
@@ -193,15 +193,35 @@ fn draw_caption_block(lines: &[String], lay: &CaptionLayout, model: &HudModel) {
     draw_caption_lines(Painter::root(), lines, lay, subtitle_ink(model));
 }
 
+/// **How an app-drawn caption stands off the picture**: the copies of its letters drawn under it, each `offsets` away
+/// in `ink`. The HUD in use decides it ([`plx_media::player::text_style::subtitle_edge`]), as it does for the text
+/// tracks libass draws (`text_ass`'s header), so a subtitle style sample and a caption message look like the
+/// subtitles they stand for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct CaptionEdge {
+    pub offsets: &'static [(f32, f32)],
+    pub ink: [f32; 4],
+}
+
+/// [`CaptionEdge`] for `edge`: the outline every package has drawn (four 2 px offsets of black at 85%), or the Shield
+/// HUD's soft drop shadow (one copy 2 px down and right in black at 55%, libass's `Shadow: 2` in `&H73000000`).
+pub(crate) fn caption_edge(edge: plx_media::player::text_style::SubtitleEdge) -> CaptionEdge {
+    use plx_media::player::text_style::SubtitleEdge;
+    match edge {
+        SubtitleEdge::Outline => CaptionEdge { offsets: &[(-2.0, 0.0), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)], ink: theme::scrim_black(0.85) },
+        SubtitleEdge::Shadow => CaptionEdge { offsets: &[(2.0, 2.0)], ink: theme::scrim_black(0.55) },
+    }
+}
+
 fn draw_caption_lines(p: Painter, lines: &[String], lay: &CaptionLayout, ink: [f32; 4]) {
     let cx = SCR_W * 0.5;
-    let outline = theme::scrim_black(0.85);
+    let edge = caption_edge(plx_media::player::text_style::subtitle_edge());
     for (i, ln) in lines.iter().enumerate() {
         let top = lay.line_top(i);
         if let Ok(cs) = CString::new(ln.as_str()) {
-            // dark outline (4 offsets) then the bold caption in its tone — legible over any scene
-            for (dx, dy) in [(-2.0f32, 0.0f32), (2.0, 0.0), (0.0, -2.0), (0.0, 2.0)] {
-                p.text(cs.as_ptr(), cx + dx, top + CAPTION_TEXT_INSET + dy, lay.face, outline, 1, 1);
+            // the edge (`caption_edge`) then the bold caption in its tone — legible over any scene
+            for &(dx, dy) in edge.offsets {
+                p.text(cs.as_ptr(), cx + dx, top + CAPTION_TEXT_INSET + dy, lay.face, edge.ink, 1, 1);
             }
             p.text(cs.as_ptr(), cx, top + CAPTION_TEXT_INSET, lay.face, ink, 1, 1);
         }
