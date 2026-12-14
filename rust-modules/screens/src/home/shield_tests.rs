@@ -352,3 +352,35 @@ fn the_standard_page_is_unchanged() {
     assert_eq!(placed.rest_rect.w, CARD_W * RowStyle::HOME.focus_scale);
     assert!((placed.rect.cx() - (card_x(&RowStyle::HOME, 1, 0.0) + CARD_W * 0.5)).abs() < 0.01);
 }
+
+/// **The Continue Watching row is a poster row in Shield**: its cards draw the item's poster (an
+/// episode's show poster, `thumb`), never the deck's 16:9 still cropped into a portrait card, wear
+/// the resume bar through the shelf, and carry no footer line under them. Standard keeps the deck.
+#[test]
+fn continue_watching_draws_posters_with_their_bar() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = plx_data::pms::PmsState::default();
+    let adapter = std::sync::Arc::new(plx_data::pms::PmsAdapter::default());
+    plx_data::pms::seed_named_hubs_for_test(&mut state, &adapter, 3, &[
+        ("home.continue", "", "Continue Watching"), ("home.movies.recent", "/hubs/recent", "Recent")]);
+    let snapshot = plx_data::pms::hubs_snapshot(&state);
+    let view = snapshot.view();
+    shielded(|| {
+        let s = screen(view);
+        assert_eq!(s.rows[0].identity, HomeHubIdentity::ContinueWatching);
+        for col in 0..s.rows[0].cards.len() {
+            let cards = s.cards(view, 0);
+            let item = cards.item(col).expect("a card");
+            match CardSource::<TestHost>::art(&cards, col) {
+                Art::Poster(Some(facts)) => {
+                    assert!(facts.deck.is_none(), "card {col} does not walk the deck's still chain");
+                    assert_eq!(facts.thumb, item.thumb.as_str(), "card {col} draws the poster");
+                }
+                _ => panic!("card {col} of Continue Watching is a poster in Shield"),
+            }
+            assert_eq!(CardSource::<TestHost>::progress(&cards, col), item.resume_frac(), "the bar rides on the poster");
+        }
+    });
+    let s = screen(view);
+    assert!(matches!(CardSource::<TestHost>::art(&s.cards(view, 0), 0), Art::Still(Some(_))), "Standard keeps the deck of stills");
+}

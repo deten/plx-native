@@ -2838,7 +2838,7 @@ impl HomeScreen {
 
     /// The cards `shelf`'s landing is fading out, in the order it names them.
     fn ghost_source(&self, shelf: &Shelf) -> GhostCards<'_> {
-        GhostCards { cards: shelf.ghost_keys().map(|key| self.ghost_cards.get(&key)).collect(), deck_press: self.deck_press }
+        GhostCards { cards: shelf.ghost_keys().map(|key| self.ghost_cards.get(&key)).collect(), deck_press: self.deck_press, stills: !self.shield }
     }
 
     /// Row `row`'s cards as `cards::Shelf` reads them.
@@ -4798,6 +4798,9 @@ pub(crate) mod cards_harness; // Tier 2 card conformance (cards_conformance_test
 /// (`Shelf::ghost_keys`); a card the screen did not keep is `None` and is not drawn.
 struct GhostCards<'a> {
     deck_press: plx_plex::plex::session::DeckPress,
+    /// The row's cards are stills (Standard). In the Shield layout the deck is a poster shelf, so its
+    /// ghosts fade as the posters they were ([`HomeCards::deck`]).
+    stills: bool,
     cards: Vec<Option<&'a (u32, Arc<PmsMovie>, tile_facts::DeckKeys)>>,
 }
 
@@ -4826,17 +4829,20 @@ impl<H: HomeLike> CardSource<H> for GhostCards<'_> {
         self.cards.iter().position(|c| c.is_some_and(|(elem, ..)| elem == e))
     }
     fn art(&self, i: usize) -> Art<'_> {
-        Art::Still(self.facts(i))
+        if self.stills { Art::Still(self.facts(i)) } else { Art::Poster(self.item(i).map(tile_facts::of)) }
     }
     fn label(&self, _i: usize) -> ui_cards::TileLabel {
         ui_cards::TileLabel::default()
     }
-    /// A still draws its own bar in its footer ([`Self::overlay`]), as the live row's does.
-    fn progress(&self, _i: usize) -> Option<f32> {
-        None
+    /// A still draws its own bar in its footer ([`Self::overlay`]), as the live row's does; a
+    /// Shield poster wears it through the shelf.
+    fn progress(&self, i: usize) -> Option<f32> {
+        if self.stills { return None }
+        self.item(i).and_then(PmsMovie::resume_frac)
     }
     /// The fading still keeps the footer it had ([`tile_facts::deck_overlay`](crate::registry::tile_facts::deck_overlay)).
     fn overlay(&self, p: Painter, i: usize, tile: &ui_cards::Tile, measure: &dyn plx_machine::machine::Measure) {
+        if !self.stills { return }
         if let Some(facts) = self.facts(i) { crate::registry::tile_facts::deck_overlay(p, &facts, tile, measure, self.deck_press) }
     }
     fn loaded(&self, i: usize) -> bool {
@@ -4865,9 +4871,11 @@ impl<'s, 'v, 'l> HomeCards<'s, 'v, 'l> {
 }
 
 impl<'s, 'v, 'l> HomeCards<'s, 'v, 'l> {
-    /// Is this row the Continue Watching deck of landscape stills?
+    /// Is this row the Continue Watching deck of landscape stills? Not in the Shield layout: there
+    /// every row is a poster shelf (`home::shield`), so the deck's cards draw the item's poster (an
+    /// episode's show poster) with the resume bar on it, not a 16:9 still cropped to a portrait card.
     fn deck(&self) -> bool {
-        self.home.rows.get(self.row).is_some_and(|r| r.identity == HomeHubIdentity::ContinueWatching)
+        !self.home.shield && self.home.rows.get(self.row).is_some_and(|r| r.identity == HomeHubIdentity::ContinueWatching)
     }
 
     /// Is this row Live TV's Recent channels shelf?
