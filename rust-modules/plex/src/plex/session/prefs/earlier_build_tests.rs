@@ -4,6 +4,7 @@
 //! only its own field.
 use crate::plex::session::{
     join_canonical, public_session, split_canonical, CreditsSkipPref, IntroSkipPref, Layout, LayoutPref, MarkerSkipMode, Session, Setting,
+    SubtitleAutoSync, SubtitleAutoSyncPref,
 };
 use plx_os::storage::state::PublicPayload;
 use serde_json::{json, Value};
@@ -90,4 +91,46 @@ fn a_garbage_old_value_costs_only_its_own_field() {
     for key in ["intro_skip", "credits_skip", "layout"] {
         assert!(written.get(key).is_none(), "{key}: {written}");
     }
+}
+
+#[test]
+fn subtitle_auto_sync_off_is_written_as_subtitle_auto_sync() {
+    let (joined, written) = canonical(json!({"subtitle_auto_sync_off": true}));
+    assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::Off);
+    assert!(written.get("subtitle_auto_sync").is_none(), "Off is the default, never written: {written}");
+    let (joined, written) = canonical(json!({"subtitle_auto_sync_off": false}));
+    assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::On);
+    assert_eq!(written["subtitle_auto_sync"], "on", "{written}");
+    let file: Session = serde_json::from_value(json!({"subtitle_auto_sync_off": false})).unwrap();
+    assert_eq!(serde_json::to_value(&file).unwrap()["subtitle_auto_sync"], "on", "the session file too");
+}
+
+/// The earlier build never wrote `subtitle_auto_sync_off` while auto-sync was on, so its absence is On
+/// in a record that build plainly wrote, and Off in any other.
+#[test]
+fn an_absent_subtitle_auto_sync_off_is_on_only_in_the_earlier_builds_record() {
+    for marker in [
+        json!({"layout_mode": "shield"}), json!({"skip_intro": "automatic"}), json!({"skip_credits": "off"}),
+        json!({"skip_back": "seconds_30"}), json!({"show_tracks": []}), json!({"resume_rewind": "s5"}),
+        json!({"library_opens": "collections"}), json!({"detailed_logging": "on"}),
+    ] {
+        let (joined, written) = canonical(marker.clone());
+        assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::On, "{marker}");
+        assert_eq!(written["subtitle_auto_sync"], "on", "{marker}: {written}");
+    }
+    for upstream in [json!({}), json!({"layout": "shield", "intro_skip": "automatic", "next_episode_mode": "off"})] {
+        let (joined, written) = canonical(upstream.clone());
+        assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::Off, "{upstream}");
+        assert!(written.get("subtitle_auto_sync").is_none(), "{upstream}: {written}");
+    }
+}
+
+#[test]
+fn a_subtitle_auto_sync_this_build_wrote_wins_and_garbage_costs_only_the_switch() {
+    let (joined, _) = canonical(json!({"subtitle_auto_sync_off": true, "subtitle_auto_sync": "on"}));
+    assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::On);
+    let (joined, written) = canonical(json!({"subtitle_auto_sync_off": "yes", "skip_intro": "automatic"}));
+    assert_eq!(SubtitleAutoSyncPref::get(&joined.prefs), SubtitleAutoSync::Off);
+    assert!(written.get("subtitle_auto_sync").is_none(), "{written}");
+    assert_eq!(written["intro_skip"], "automatic", "the rest of the record is still read: {written}");
 }
