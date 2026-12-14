@@ -1329,7 +1329,7 @@ pub(crate) fn player_requests(
                 exit_player(player, pa, repause_at, refresh_hubs, pages);
             }
             PlayerReq::PostPlay(req) => {
-                if apply_post_play(player, pa, repause_at, refresh_hubs, req, pages, bridge) {
+                if apply_post_play(player, pa, repause_at, refresh_hubs, req, now, pages, bridge) {
                     performed.exiting = true;
                 }
             }
@@ -1353,19 +1353,29 @@ pub(crate) fn auto_advance_allowed(ps: &plx_media::route::PlaybackSession, advan
 /// - *Up Next* is the Next Episode button's own start ([`play_up_next`]); with nothing queued after all the player is
 ///   left as at the end.
 /// - *Just Played* starts the ended episode over: a seek to its start while the stream still plays (the credits),
-///   else the item resolved again from 0 under the request it played with.
+///   which a watch party's room takes as it takes *From beginning*, else the item resolved again from 0 under the
+///   request it played with.
 /// - An *On Deck* card is the Continue Watching start of that catalog row ([`play_item_now`]), resumed where it was
 ///   left, after the outgoing session is stopped as an Up Next advance stops it.
+///
+/// A watch party's guest, whose room chooses what plays ([`room_allows`]), starts nothing here: *Up Next* and an
+/// *On Deck* card are refused as the transport's Next is, and the player stays.
+#[allow(clippy::too_many_arguments)]
 fn apply_post_play(
     player: &mut plx_media::player::machine::Player,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     repause_at: &mut i64,
     refresh_hubs: &mut bool,
     req: plx_screens::registry::PostPlayReq,
+    now: u32,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
     use plx_screens::registry::PostPlayReq;
+    if matches!(req, PostPlayReq::PlayNext | PostPlayReq::Play { .. }) && !bridge.room_allows().queue {
+        log("postplay: the room chooses what plays");
+        return false;
+    }
     match req {
         PostPlayReq::PlayNext => {
             if !play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge) {
@@ -1376,7 +1386,9 @@ fn apply_post_play(
         PostPlayReq::Replay => {
             let ps = &mut player.session;
             if plx_media::player::ended(ps) != Some(true) {
-                from_beginning(ps, pa);
+                if !bridge.watch_party_route(now, super::watch_party::Press::Seek { position_ns: 0 }) {
+                    from_beginning(ps, pa);
+                }
             } else if !plx_media::player::server_stop_applies(ps) && plx_media::route::can_retry_current_play(ps) {
                 close_player_overlays(pages);
                 if plx_media::player::stop_for_replacement(ps, pa) {

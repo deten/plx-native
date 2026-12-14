@@ -202,6 +202,76 @@ fn a_guest_never_plays_up_next_nor_steps_to_the_next_episode() {
     }
 }
 
+/// The first card of the seeded Home shelves, as a post-play On Deck card names it.
+fn a_shelf_card(rig: &mut Rig) -> (plx_plex::plex::ServerId, String) {
+    let mut bridge = rig.app.runtime.bridge(&mut rig.app.bridge);
+    bridge.seed_hubs_for_test(3, plx_data::pms::HubState::Ready);
+    let snapshot = bridge.hubs_snapshot();
+    let view = snapshot.view();
+    let item = view.hub(0).and_then(|hub| hub.items.first()).expect("a seeded shelf card");
+    (item.sid, item.rk.clone())
+}
+
+/// One post-play card's request through the performer.
+fn post_play(rig: &mut Rig, req: plx_screens::registry::PostPlayReq) -> crate::app::playback::PlayerRequestOutcome {
+    crate::app::playback::player_requests(
+        &mut rig.app.player,
+        &mut rig.app.adapters.player,
+        &mut rig.app.repause_at,
+        vec![PlayerReq::PostPlay(req)],
+        0,
+        rig.app.last_input,
+        &mut rig.app.refresh_hubs,
+        &mut rig.app.pages,
+        &mut rig.app.runtime.bridge(&mut rig.app.bridge),
+    )
+}
+
+/// **A room's guest starts nothing from the post-play page**, as its transport offers no Next: *Up Next* and an
+/// *On Deck* card are refused and the player stays, where a host's *Up Next* starts the successor.
+#[test]
+fn a_guest_s_post_play_page_starts_nothing_and_leaves_nothing() {
+    use plx_screens::registry::PostPlayReq;
+    for guest in [true, false] {
+        let _serial = plx_base::testlock::serial();
+        let _paused = TransportPaused::keep();
+        let Some(mut rig) = film(true) else {
+            eprintln!("SKIPPED a_guest_s_post_play_page_starts_nothing_and_leaves_nothing: fixture worker refused");
+            return;
+        };
+        let (sid, rk) = a_shelf_card(&mut rig);
+        if guest {
+            rig.app.runtime.watch_party.driver = WatchParty::guest_for_test("everyone");
+        }
+        let before = plx_media::route::retry_rk(&rig.app.player.session);
+        let next = post_play(&mut rig, PostPlayReq::PlayNext);
+        if !guest {
+            assert!(plx_media::route::play_pending(), "a host's Up Next starts the successor");
+            continue;
+        }
+        assert!(!next.exiting, "a guest's Up Next leaves nothing");
+        let deck = post_play(&mut rig, PostPlayReq::Play { sid, rk });
+        assert!(!deck.exiting, "nor does an On Deck card");
+        assert!(!plx_media::route::play_pending(), "and neither starts a title");
+        assert_eq!(plx_media::route::retry_rk(&rig.app.player.session), before, "the film plays on");
+    }
+}
+
+/// **Just Played over the credits asks the room**, as the Info card's From beginning does: the room's seek, not this
+/// player's alone, takes everyone back to the start.
+#[test]
+fn just_played_over_the_credits_asks_the_room_as_from_beginning_does() {
+    let _serial = plx_base::testlock::serial();
+    let _paused = TransportPaused::keep();
+    let Some(mut rig) = film(true) else {
+        eprintln!("SKIPPED just_played_over_the_credits_asks_the_room_as_from_beginning_does: fixture worker refused");
+        return;
+    };
+    rig.app.runtime.watch_party.driver = WatchParty::in_room_for_test();
+    post_play(&mut rig, plx_screens::registry::PostPlayReq::Replay);
+    assert_eq!(presses_the_room_got(&mut rig), 1);
+}
+
 #[test]
 fn a_profile_switch_from_the_account_menu_leaves_the_room() {
     let _serial = plx_base::testlock::serial();
