@@ -1162,7 +1162,7 @@ pub(crate) fn execute_player_command(request: plx_screens::registry::PlayerReq,
     }
     if outcome.slot_refresh {
         let slot = plx_appkit::player_hud::slot_with_preferences(&resources.player.session,
-            bridge.metadata_view(), bridge.marker_preferences());
+            bridge.metadata_view(), bridge.marker_preferences(), bridge.room_allows());
         super::bridge::send_player_message(pages,
             plx_screens::registry::AppMsg::PlayerSlot { slot, primary: true });
     }
@@ -1928,7 +1928,7 @@ pub(crate) fn play_up_next(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
-    if plx_media::player::server_stop_applies(ps) || !room_allows_queue(bridge.watch_party_seat()) {
+    if plx_media::player::server_stop_applies(ps) || !bridge.room_allows().queue {
         return false;
     }
     // clone off the `&'static` store BEFORE anything can replace it (see `Countdown::take`)
@@ -2186,7 +2186,7 @@ pub(crate) fn perform_hud_command(
             super::bridge::send_player_message(pages,
                 plx_screens::registry::AppMsg::PlayerHudCommand { command, now });
         }
-        HudCommand::Previous | HudCommand::Next if !room_allows_queue(bridge.watch_party_seat()) => return,
+        HudCommand::Previous | HudCommand::Next if !bridge.room_allows().queue => return,
         HudCommand::Previous => {
             queue_transport::step(&mut player.session, pa, QueueStep::Previous, pages, bridge);
             return;
@@ -2224,12 +2224,11 @@ pub(crate) fn perform_hud_command(
         plx_screens::registry::AppMsg::PlayerExtendHud { now, duration_ms: HUD_LINGER_MS });
 }
 
-fn room_allows_queue(seat: super::watch_party::Seat) -> bool {
-    !matches!(seat, super::watch_party::Seat::Guest { .. })
-}
-
-fn room_allows_skip(seat: super::watch_party::Seat) -> bool {
-    !matches!(seat, super::watch_party::Seat::Guest { can_control: false })
+pub(crate) fn room_allows(seat: super::watch_party::Seat) -> plx_appkit::player_hud::RoomAllows {
+    plx_appkit::player_hud::RoomAllows {
+        queue: !matches!(seat, super::watch_party::Seat::Guest { .. }),
+        skip: !matches!(seat, super::watch_party::Seat::Guest { can_control: false }),
+    }
 }
 
 fn transport_press(play: Option<bool>, viewer_paused: bool) -> super::watch_party::Press {
@@ -2946,7 +2945,7 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>, bridge: &mut super::bridge::Bridge,
     advance: Advance) -> bool {
     use plx_appkit::skip_pill::SkipAction;
-    if plx_media::player::server_stop_applies(&player.session) || !room_allows_skip(bridge.watch_party_seat()) {
+    if plx_media::player::server_stop_applies(&player.session) || !bridge.room_allows().skip {
         return false;
     }
     bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
