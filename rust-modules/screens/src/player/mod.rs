@@ -588,6 +588,10 @@ impl PlayerScreen {
             mix(self.model.end_time.map_or(0, |[hour, minute]| 1 + (hour * 60 + minute) as u64));
             mix(plx_media::player::seek_display_ns(ps).unwrap_or(-1) as u64);
             mix(plx_media::player::TX.scrub_ns.load(Relaxed) as u64);
+            // a package that draws the wall clock owes a frame when its minute turns
+            if self.model.wall_clock {
+                mix(self.model.wall.map_or(0, |w| w.unix_s().div_euclid(60) as u64));
+            }
             // the scrub's fades, card and knob clock: a frame is owed for as long as one runs
             if self.row.scrub_motion_animating(now) {
                 mix(u64::from(now));

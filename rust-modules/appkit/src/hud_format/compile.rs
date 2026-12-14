@@ -280,6 +280,8 @@ pub enum ClockMode {
     FollowHead,
     /// elapsed at the bar's start, remaining at its end
     Ends,
+    /// on the track's own line: elapsed before the track, remaining after it (`playbar.inline_clocks`, 1.3)
+    Inline,
 }
 
 /// The transport mark (`playbar.mark`).
@@ -427,6 +429,8 @@ impl Standin {
 pub enum DrawOp {
     /// the dark ground behind the HUD
     Scrim { rect: Rect },
+    /// the darkening at the top of the screen (`layout.top_scrim`, 1.3): the scrim's ink at the top edge to clear
+    TopScrim { rect: Rect },
     /// a `rect` cell's filled panel
     Ground { rect: Rect, ink: Live<Rgba>, radius: f32 },
     Text {
@@ -463,6 +467,12 @@ pub enum DrawOp {
         /// where the two clocks stand on the clock line under the track (decor: I4, I5, I10)
         clock_rects: ClockRects,
         mark: MarkMode,
+        /// the elapsed clock's ink (`playbar.clock_ink`, 1.3), else `fill`'s
+        clock_ink: Option<Live<Rgba>>,
+        /// the knob's ink (`playbar.knob_ink`, 1.3), else `fill`'s
+        knob_ink: Option<Live<Rgba>>,
+        /// the thin tick at rest (`playbar.tick`, 1.3; classic's `true`)
+        tick: bool,
     },
     /// The chapters strip: cards at `pitch`, each laid out as `template` is at card 0. `visible` is the most cards its
     /// Shelf paints at rest (`strip::Geometry::most_painted_at_rest`, a function of the row's style alone, never of the
@@ -828,7 +838,7 @@ impl CompiledState {
             for (i, op) in self.ops.iter().enumerate() {
                 let (what, rect) = match op {
                     // counted above, from the state's own report of them
-                    DrawOp::Scrim { .. } | DrawOp::UpNext { .. } | DrawOp::SkipPill { .. } | DrawOp::Control(_) => continue,
+                    DrawOp::Scrim { .. } | DrawOp::TopScrim { .. } | DrawOp::UpNext { .. } | DrawOp::SkipPill { .. } | DrawOp::Control(_) => continue,
                     DrawOp::Playbar { track, .. } => {
                         if Some(i) != bar_op {
                             out.push(bar_extent(*track, self.origin(i)));
@@ -913,6 +923,8 @@ pub struct Compiled {
     end_time: bool,
     /// where the live-channel banner stands (`layout.live`, HUD format 1.2): the package's, else classic's
     live: crate::player_hud::live::LiveLayout,
+    /// does a state draw the wall clock (`clock.wall`, HUD format 1.3)? Read by [`Compiled::draws_wall_clock`]
+    wall_clock: bool,
 }
 
 /// Which dimensions of a compile the package names.
@@ -941,6 +953,7 @@ impl Default for Compiled {
             assets: Vec::new(),
             end_time: false,
             live: crate::player_hud::live::LiveLayout::CLASSIC,
+            wall_clock: false,
         }
     }
 }
@@ -962,7 +975,18 @@ fn states_declare_end_time(states: &[CompiledState]) -> bool {
     states.iter().flat_map(|s| &s.ops).any(|op| matches!(op, DrawOp::Playbar { clock_rects, .. } if clock_rects.end_time.is_some()))
 }
 
+/// Does any state draw the wall clock (`clock.wall`)?
+fn states_draw_wall_clock(states: &[CompiledState]) -> bool {
+    states.iter().flat_map(|s| &s.ops).any(|op| matches!(op, DrawOp::Text { bind, .. } if bind == "clock.wall"))
+}
+
 impl Compiled {
+    /// **Does the package draw the wall clock?** (`clock.wall`, HUD format 1.3.) The player redraws on the
+    /// minute while the HUD is up only for a package that does, so classic's frames and reports never move.
+    pub fn draws_wall_clock(&self) -> bool {
+        self.wall_clock
+    }
+
     /// **Does the package declare the finish-time lane?** `playbar.end_time_width` is the capability: the
     /// field arrived in HUD format 1.1, so a 1.0 package cannot name it (`E0107`), and a 1.1 package that omits
     /// it asks for the plain remaining clock. The renderer draws the finish time only into a declared lane, so
@@ -1092,6 +1116,7 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
         });
     }
     let end_time = states_declare_end_time(&states);
+    let wall_clock = states_draw_wall_clock(&states);
     let mut compiled = Compiled {
         states,
         named: Named { chapters: layout.named_chapters, episode: layout.named_pair, real_episode: layout.named_episode, paused: frame.paused },
@@ -1102,6 +1127,7 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
         findings,
         assets: package.assets.clone(),
         end_time,
+        wall_clock,
         live: crate::player_hud::live::LiveLayout::read(package.layout.get("live").and_then(Val::as_object)),
     };
     let band = compiled
@@ -1702,7 +1728,12 @@ impl<'e, 'p> Env<'e, 'p> {
             // The cell is the track AND the clocks' line under it: the playbar draws both clocks itself, on a line
             // `CLOCK_TOP` below the track's top, and a band under the bar must start below them (I4, I10).
             "playbar" => {
-                let line = CLOCK_TOP + classic::clock_line_h(self.size_px(o, "clock_size"));
+                // inline clocks stand on the track's own line, so the box is that line or the track
+                let line = if Self::inline_clocks(o) {
+                    self.measure.line_h(self.size_px(o, "clock_size"))
+                } else {
+                    CLOCK_TOP + classic::clock_line_h(self.size_px(o, "clock_size"))
+                };
                 Size::new(self.dim(o, "w").unwrap_or(Dim::Fill), self.num(o, "thickness").unwrap_or(0.0).max(line))
             }
             "segment" => {
@@ -1981,14 +2012,28 @@ impl<'e, 'p> Env<'e, 'p> {
             "rect" => self.emit_rect(o, r, mode, out),
             "vstack" => self.emit_vstack(o, r, valign, mode, out),
             "playbar" => {
-                // the cell holds the track at its top and the clocks' line under it (`size_of`)
-                let track = Rect::new(r.x, r.y, r.w, self.num(o, "thickness").unwrap_or(0.0));
+                // the cell holds the track at its top and the clocks' line under it (`size_of`), or, with inline
+                // clocks, the track centred on the clock line between the two clocks' columns
+                let clock_size = self.size_px(o, "clock_size");
+                let thickness = self.num(o, "thickness").unwrap_or(0.0);
+                let track = if Self::inline_clocks(o) {
+                    let (before, after) = clocks::inline_columns(clock_size, self.measure);
+                    let w = (r.w - before - after).max(0.0);
+                    Rect::new(r.x + before, r.y + (r.h - thickness) * 0.5, w, thickness)
+                } else {
+                    Rect::new(r.x, r.y, r.w, thickness)
+                };
                 let above = self.num_or_default(o, "grab", "above");
                 let below = self.num_or_default(o, "grab", "below");
                 let grab = Rect::new(track.x, track.y - above, track.w, above + track.h + below);
                 out.playbar = Some(PlaybarRects { track, grab });
-                let clock_size = self.size_px(o, "clock_size");
-                let clock_mode = if self.name(o, "clocks") == Some("ends") { ClockMode::Ends } else { ClockMode::FollowHead };
+                let clock_mode = if Self::inline_clocks(o) {
+                    ClockMode::Inline
+                } else if self.name(o, "clocks") == Some("ends") {
+                    ClockMode::Ends
+                } else {
+                    ClockMode::FollowHead
+                };
                 out.push(&o.pointer, DrawOp::Playbar {
                     track,
                     grab,
@@ -2001,6 +2046,9 @@ impl<'e, 'p> Env<'e, 'p> {
                         track, clock_size, clock_mode, self.num(o, "end_time_width"), self.measure,
                     ),
                     mark: if self.name(o, "mark") == Some("busy_only") { MarkMode::BusyOnly } else { MarkMode::AfterElapsed },
+                    clock_ink: o.get("clock_ink").map(|_| self.live_ink(o, "clock_ink")),
+                    knob_ink: o.get("knob_ink").map(|_| self.live_ink(o, "knob_ink")),
+                    tick: o.get("tick").and_then(Val::as_bool).unwrap_or(true),
                 });
             }
             "segment" => {
@@ -2016,6 +2064,11 @@ impl<'e, 'p> Env<'e, 'p> {
             "actions" => self.emit_actions(o, r, out),
             _ => {}
         }
+    }
+
+    /// Whether a playbar sets `inline_clocks` (HUD format 1.3).
+    fn inline_clocks(o: &Object) -> bool {
+        o.get("inline_clocks").and_then(Val::as_bool).unwrap_or(false)
     }
 
     /// `node.key.sub`'s number: the package's value, else the table's default.
@@ -2333,7 +2386,8 @@ impl<'e, 'p> Env<'e, 'p> {
             };
             Some(Rect::new(0.0, top, SCR_W, SCR_H - top))
         });
-        let mut ops: Vec<DrawOp> = scrim.map(|rect| DrawOp::Scrim { rect }).into_iter().collect();
+        let top_scrim = self.num(layout, "top_scrim").filter(|h| *h > 0.0).map(|h| DrawOp::TopScrim { rect: Rect::new(0.0, 0.0, SCR_W, h) });
+        let mut ops: Vec<DrawOp> = scrim.map(|rect| DrawOp::Scrim { rect }).into_iter().chain(top_scrim).collect();
         // the spans: the scrim's own (it never fades), every band's, and the stand-in's, which takes the
         // chrome of the band that hosts it
         let shift = ops.len();
@@ -2351,6 +2405,10 @@ impl<'e, 'p> Env<'e, 'p> {
         // the scrim op is the node `layout.scrim` (its owner is the layout when there is none to name)
         let mut origins: Vec<String> =
             scrim.map(|_| scrim_node.map_or(&layout.pointer, |s| &s.pointer).clone()).into_iter().collect();
+        // the top scrim op is the key `layout.top_scrim`
+        if shift > origins.len() {
+            origins.push(format!("{}/top_scrim", layout.pointer));
+        }
         origins.append(&mut out.origins);
 
         let row_ids = self.row_ids(host, &replaces);
@@ -2563,7 +2621,7 @@ fn plate_rest(rest: Rest, r: Rect) -> u64 {
 fn weigh(op: &DrawOp) -> Contributor {
     let mut c = Contributor { draw_ops: 1, ..Contributor::default() };
     match op {
-        DrawOp::Scrim { rect } => c.blended_px = area(*rect),
+        DrawOp::Scrim { rect } | DrawOp::TopScrim { rect } => c.blended_px = area(*rect),
         DrawOp::Ground { rect, ink, .. } => c.blended_px = if translucent(ink) { area(*rect) } else { 0 },
         DrawOp::Text { .. } => c.glyph_runs = 1,
         DrawOp::Image { rect, .. } => c.texture_bytes = 4 * area(*rect),

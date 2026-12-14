@@ -83,6 +83,16 @@ pub(crate) fn widest_digit(measure: &dyn Measure, size: i32, bold: bool, digits:
     widest.0
 }
 
+/// The space between an inline clock and the track (`playbar.inline_clocks`).
+pub const INLINE_GAP: f32 = 24.0;
+
+/// With inline clocks, the room before the track (the elapsed clock's widest string and the gap) and after it
+/// (the gap and the remaining clock's widest string), at rung `size`.
+pub(crate) fn inline_columns(size: i32, measure: &dyn Measure) -> (f32, f32) {
+    let width = |bold, remaining| measure.width_str(&widest_clock(measure, size, bold, remaining), size, bold);
+    (width(ELAPSED_BOLD, false) + INLINE_GAP, INLINE_GAP + width(REMAINING_BOLD, true))
+}
+
 /// The clocks of a playbar whose track is `track`, with its clocks at rung `size` placed per `mode`, measured
 /// with `measure`.
 pub(crate) fn rects(
@@ -92,9 +102,19 @@ pub(crate) fn rects(
     let h = measure.line_h(size);
     let width = |bold, remaining| measure.width_str(&widest_clock(measure, size, bold, remaining), size, bold);
     let (elapsed_w, remaining_w) = (width(ELAPSED_BOLD, false), width(REMAINING_BOLD, true));
+    if mode == ClockMode::Inline {
+        // on the track's line: centred on it, the elapsed clock ending a gap before the track and the
+        // remaining one starting a gap after it
+        let y = track.y + track.h * 0.5 - h * 0.5;
+        return ClockRects {
+            elapsed: Rect::new(track.x - INLINE_GAP - elapsed_w, y, elapsed_w, h),
+            remaining: Rect::new(track.x + track.w + INLINE_GAP, y, remaining_w, h),
+            end_time: None,
+        };
+    }
     let elapsed = match mode {
-        ClockMode::Ends => Rect::new(track.x, y, elapsed_w.min(track.w), h),
         ClockMode::FollowHead => Rect::new(track.x, y, track.w, h),
+        _ => Rect::new(track.x, y, elapsed_w.min(track.w), h),
     };
     let remaining_w = remaining_w.min(track.w);
     let at_end = |w| Rect::new(track.x + track.w - w, y, w, h);

@@ -823,6 +823,7 @@ fn hud_model(
         // The frame's published wall time: the live airing line is worded from it at draw, and the
         // screen's clock fingerprint follows it.
         wall,
+        wall_clock: false,
         scrub_ns,
         playpos_ns,
         seek_display_ns: plx_media::player::seek_display_ns(ps).unwrap_or(-1),
@@ -889,6 +890,7 @@ fn publish_player_model(app: &mut App) {
             && app.hud.as_ref().is_some_and(|hud| hud.compiled.declares_end_time()),
         bridge.wall());
     model.marker_prefs = bridge.marker_preferences();
+    model.wall_clock = app.hud.as_ref().is_some_and(|hud| hud.compiled.draws_wall_clock());
     model.covered = app.pages.surface_up();
     super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerModel(model));
     let policy = super::bridge::player_hud_policy(&app.pages);

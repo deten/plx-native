@@ -589,6 +589,8 @@ fn walk<H: Host>(
             match op {
                 // its top edge follows the clock and its foot stays on the screen's: a translate would open a gap
                 DrawOp::Scrim { rect } => draw_scrim_at(q, Rect { y: rect.y + m.dy, h: rect.h - m.dy, ..*rect }),
+                // it retracts toward the top edge as the block slides away
+                DrawOp::TopScrim { rect } => crate::player_hud::classic::draw_top_scrim_at(q, Rect { h: (rect.h - m.dy).max(0.0), ..*rect }),
                 _ if hides_transport && !is_section_tab(op) => {}
                 DrawOp::Text { bind, rect, size, bold, ink, alpha, max_lines, leading } => match text_of(bind) {
                     Some(Text::Kicker) => {
@@ -633,7 +635,7 @@ fn walk<H: Host>(
                         });
                     }
                 }
-                DrawOp::Playbar { track, fill, track_ink, clock_size, knob, clocks, mark, clock_rects, .. } => {
+                DrawOp::Playbar { track, fill, track_ink, clock_size, knob, clocks, mark, clock_rects, clock_ink, knob_ink, tick, .. } => {
                     let mut live = Playbar::live(f.model, f.busy, f.focus, row.since_play_ms(f.now), f.now);
                     live.clock_grow = row.preview.motion.clock_grow(f.now);
                     // a cancelled scrub's knob returns to the playhead rather than jumping to it
@@ -648,6 +650,9 @@ fn walk<H: Host>(
                         clocks: *clocks,
                         mark: *mark,
                         end_time_lane: clock_rects.end_time,
+                        clock_ink: clock_ink.as_ref().map(|ink| ink.at(holds)),
+                        knob_ink: knob_ink.as_ref().map(|ink| ink.at(holds)),
+                        tick: *tick,
                     };
                     draw_playbar_look(q, live, look, f.measure);
                     bar = Some((live, *track));

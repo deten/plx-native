@@ -464,7 +464,7 @@ logical resource ids. Icon and face roles validate their resources as the existi
 Identity and resource inventory have one owner in the manifest. Strict parsing rejects unknown and
 duplicate keys in both documents, using the shared duplicate-preserving JSON reader. The schema URLs
 are `https://plxnative.com/hud/schema/manifest/1.0.json` and
-`https://plxnative.com/hud/schema/hud/1.0.json`, `https://plxnative.com/hud/schema/hud/1.1.json` or `https://plxnative.com/hud/schema/hud/1.2.json`. Each optional `$schema` must agree with its document.
+`https://plxnative.com/hud/schema/hud/1.0.json`, `https://plxnative.com/hud/schema/hud/1.1.json`, `https://plxnative.com/hud/schema/hud/1.2.json` or `https://plxnative.com/hud/schema/hud/1.3.json`. Each optional `$schema` must agree with its document.
 
 The initial archive profile is STORE-only. Entries and central records are in ascending ASCII path order.
 ZIP flags, compression, disk numbers, comments, extras and internal attributes are zero. Version-needed
@@ -711,6 +711,14 @@ Up Next arrangement of two buttons (the filled Skip at that width, the Watch but
 timing and cancel rules (`up_next.rs:105-125`, production sites `src/app/run.rs:2001`, `:2026-2045`,
 `src/app/playback.rs:939`), what the buttons do.
 
+**The Shield additions (HUD format 1.3).** Format 1.3 adds what the built-in Shield HUD (`builtin:shield`) draws, as optional keys and binds a 1.2 package cannot name (`E0107`):
+- `layout.top_scrim`: a darkening from the top edge, px tall (0 to 540), the scrim's ink at the edge to clear at its foot, priced like the bottom scrim (blended px) and retracting toward the edge as the block slides away.
+- `playbar.inline_clocks` (default `false`): the elapsed clock ends 24 px before the track and the remaining clock starts 24 px after it, both centred on the track's line; the track gives up the two widest clock strings and the gaps, and the box is the clock line (or the track, if taller). `clocks` and `end_time_width` have no effect then, and the state mark stands before the elapsed clock.
+- `playbar.tick` (default `true`): `false` draws nothing at the playhead at rest, so the knob shows only while the bar holds the focus or a scrub is held.
+- `playbar.clock_ink` and `playbar.knob_ink`: the elapsed clock's (and the mark's) ink and the knob's, each `fill`'s when absent.
+- Text binds: `title.item` (an episode's own title, else `title.main`), `title.show` (an episode's show, else empty), `title.address` ("S2 · E3", app text), `title.byline` (the address and the show joined by a middle dot, else the item's context line), `clock.wall` (the time of day in the television's 12 or 24 hour form, app text; I10 measures every hour of both cycles at the widest minute) and `scrub.delta` (a held scrub's or loading seek's distance from the playhead, "+1:30" or "-0:45", empty at rest; I10 measures the signed widest clock).
+A package that draws `clock.wall` says so (`Compiled::draws_wall_clock`), and only then does the player owe a frame on the minute while the HUD is up.
+
 **The live banner (`layout.live`, HUD format 1.2).** On a Live TV channel the player draws no transport: no scrubber,
 no control row, no Info, Chapters or track menus. What it draws instead is the live banner, the HUD package's the way
 Up Next is: the package says where it stands, the app owns its inside. `layout.live` is optional and names five px
@@ -814,8 +822,9 @@ seconds on the primary button instead of the legacy ten-second clock.
 3. `version` is the plugin's semver and orders updates of one id.
 4. Optional `app.min` and `app.max` constrain the app release.
 
-Package format remains at 1.0. The runtime supports HUD formats 1.0, 1.1 and 1.2. HUD 1.1 adds
-`playbar.end_time_width`; HUD 1.2 adds `layout.live` (below) and Classic declares 1.2. The published HUD 1.0 and 1.1
+Package format remains at 1.0. The runtime supports HUD formats 1.0, 1.1, 1.2 and 1.3. HUD 1.1 adds
+`playbar.end_time_width`; HUD 1.2 adds `layout.live` (below) and Classic declares 1.2; HUD 1.3 adds the Shield
+additions above and the built-in Shield HUD declares 1.3. The published HUD 1.0, 1.1 and 1.2
 schemas stay frozen: a node born in a later minor (`live`) is left out of an earlier version's `$defs`.
 The SDK/report/catalog protocols remain at integer 1, and plugin semver is independent.
 

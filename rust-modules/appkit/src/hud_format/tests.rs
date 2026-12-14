@@ -921,7 +921,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row("command_in_the_wrong_case", r(r##""command": "open_tracks""##, r##""command": "Open_Tracks""##), &codes::E0301, &format!("{CENTER}/0/command")).near("open_tracks").only());
 
     // ----- HUD-E0401, 0402, 0403: the version gate answers alone, at /format -----
-    add(format_row("format_1_3_is_a_newer_minor", r##""1.3""##, &codes::E0402).message(REASON_NEWER));
+    add(format_row("format_1_4_is_a_newer_minor", r##""1.4""##, &codes::E0402).message(REASON_NEWER));
     add(format_row("format_1_9_is_a_newer_minor", r##""1.9""##, &codes::E0402).message(REASON_NEWER));
     add(format_row("format_1_10_is_a_newer_minor", r##""1.10""##, &codes::E0402).message(REASON_NEWER));
     add(format_row("format_2_0_is_a_newer_major", r##""2.0""##, &codes::E0403).message(REASON_NEWER));
@@ -943,7 +943,7 @@ pub(in crate::hud_format) fn corpus() -> Vec<Row> {
     add(row("format_missing", metadata(r##""format": "1.0","##, ""), &codes::E0401, "/hud/format").only());
     add(row(
         "a_newer_package_is_judged_by_its_version_alone",
-        edit(&metadata(r##""format": "1.0""##, r##""format": "1.3""##), r##""name": "Reference","##, r##""name": 6,"##),
+        edit(&metadata(r##""format": "1.0""##, r##""format": "1.4""##), r##""name": "Reference","##, r##""name": 6,"##),
         &codes::E0402,
         "/hud/format",
     )
@@ -1078,7 +1078,7 @@ mod invalid {
             let row = rows.into_iter().find(|r| r.label == label).expect(label);
             parse_checked(&row.bytes).findings
         };
-        let newer_minor = by_label("format_1_3_is_a_newer_minor");
+        let newer_minor = by_label("format_1_4_is_a_newer_minor");
         assert_eq!(newer_minor.len(), 1, "the version gate answers alone");
         assert_eq!(newer_minor[0].message, "Made for a newer Plyn");
         assert_eq!(newer_minor[0].message, REASON_NEWER);

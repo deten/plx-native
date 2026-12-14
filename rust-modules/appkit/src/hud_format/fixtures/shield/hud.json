@@ -1,22 +1,25 @@
 {
   "layout": {
     "anchor": "bottom", "inset": 13, "x_inset": 0, "band": "controls", "sections": "modal",
-    "scrim": { "cover": "fixed", "height": 400 },
+    "scrim": { "cover": "fixed", "height": 300 },
+    "top_scrim": 160,
     "block": [
       { "id": "top", "when": "!sections", "cells": [
         { "align": "start", "valign": "top", "vstack": { "gap": 0, "w": "fill", "cells": [
-          { "text": { "bind": "title.main", "size": "HEADLINE", "leading": 44, "ink": "TEXT_PRIMARY", "bold": true, "max_lines": 1, "w": "fill" } },
-          { "text": { "bind": "title.kicker", "size": "CAPTION", "leading": 34, "ink": "TEXT_SECONDARY", "max_lines": 1, "w": "fill" } }
-        ] } }
+          { "text": { "bind": "title.item", "size": "HEADLINE", "leading": 44, "ink": "TEXT_PRIMARY", "bold": true, "max_lines": 1, "w": "fill" } },
+          { "text": { "bind": "title.byline", "size": "CAPTION", "leading": 34, "ink": "TEXT_SECONDARY", "max_lines": 1, "w": "fill" } }
+        ] } },
+        { "align": "end", "valign": "top", "when": "!slot.up_next", "text": { "bind": "clock.wall", "size": "CAPTION", "leading": 34, "ink": "TEXT_PRIMARY", "max_lines": 1 } }
       ] },
       { "id": "row", "when": "!sections", "gap_before": 654, "cells": [
+        { "align": "start", "valign": "bottom", "when": "!slot.up_next", "text": { "bind": "scrub.delta", "size": "CAPTION", "leading": 34, "ink": "TEXT_PRIMARY", "bold": true, "max_lines": 1 } },
         { "align": "end", "segment": { "id": "row", "gap": 12, "items": [
           { "id": "subs", "command": "open_tracks", "tab": "subtitles", "widget": "disc", "size": 64, "rest": "film", "focus": "accent" },
           { "id": "more", "command": "open_more", "widget": "disc", "size": 64, "rest": "film", "focus": "accent", "face": "gear" }
         ] } }
       ] },
       { "id": "bar", "when": "!sections", "chrome": "steady", "gap_before": 26, "cells": [
-        { "align": "start", "playbar": { "w": "fill", "fill": "RESUME_FILL", "track": "RAIL_TRACK", "thickness": 10, "knob": "always", "clocks": "ends", "clock_size": "CAPTION", "mark": "after_elapsed" } }
+        { "align": "start", "playbar": { "w": "fill", "fill": "RESUME_FILL", "track": "RAIL_TRACK", "thickness": 10, "knob": "tick", "tick": false, "inline_clocks": true, "clock_ink": "TEXT_PRIMARY", "knob_ink": "TEXT_PRIMARY", "clock_size": "CAPTION", "mark": "after_elapsed" } }
       ] },
       { "id": "chapters", "when": "panel.chapters", "cells": [
         { "align": "start", "strip": { "bind": "chapters", "w": "fill", "card_w": 288, "card_h": 162, "gap": 24, "radius": 10,

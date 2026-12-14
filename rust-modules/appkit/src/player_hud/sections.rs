@@ -125,12 +125,39 @@ pub(super) fn text_of(f: &Frame<'_>, bind: &str) -> Option<String> {
     match bind {
         "title.main" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(|| words(plx_media::route::title_cptr(f.ps)), |n| n.title.clone())),
         "title.kicker" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(|| words(plx_media::route::ctxline_cptr(f.ps)), |n| plx_ui::fmt::episode_kicker(n.season, n.index, &n.ep_title))),
+        // HUD format 1.3: the item's own title, an episode's show and address, and the wall clock
+        "title.item" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(|| words(plx_media::route::title_cptr(f.ps)), |n| n.ep_title.clone())),
+        "title.show" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map(|n| n.title.clone()).unwrap_or_default()),
+        "title.address" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map(|n| plx_ui::fmt::episode_address(n.season, n.index)).unwrap_or_default()),
+        "title.byline" => Some(f.meta.now_playing().filter(|n| n.is_real_episode).map_or_else(
+            || words(plx_media::route::ctxline_cptr(f.ps)),
+            |n| [plx_ui::fmt::episode_address(n.season, n.index), n.title.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" \u{b7} "),
+        )),
+        "scrub.delta" => Some(scrub_delta(f.model)),
+        "clock.wall" => Some(f.model.wall.and_then(|w| plx_ui::fmt::clock_face(w.unix_s(), i64::from(w.utc_offset_s))).unwrap_or_default()),
         "info.title" => info_content(f.meta).map(|c| c.title),
         "info.summary" => info_content(f.meta).map(|c| c.summary),
         "label.info" => tab_labels(false)[0].map(str::to_owned),
         "label.chapters" => tab_labels(true)[1].map(str::to_owned),
         _ => None,
     }
+}
+
+/// `scrub.delta`: a held scrub's (else a loading seek's) distance from the published playhead, signed, at whole
+/// seconds; empty when neither is held or the two are within a second.
+pub(crate) fn scrub_delta(model: &super::model::HudModel) -> String {
+    let target = if model.scrub_ns >= 0 {
+        model.scrub_ns
+    } else if model.loading && model.seek_display_ns >= 0 {
+        model.seek_display_ns
+    } else {
+        return String::new();
+    };
+    let delta = target - model.playpos_ns;
+    if delta.abs() < 1_000_000_000 {
+        return String::new();
+    }
+    format!("{}{}", if delta < 0 { '-' } else { '+' }, plx_ui::fmt::clock(delta.abs() / 1_000_000))
 }
 
 /// Whether `bind` is one of the section text binds [`text`] draws.
@@ -387,5 +414,27 @@ where
     match held {
         Some(card) => shelf.paint_held(df, q, &src, at, Some(card)),
         None => shelf.paint(df, q, &src, at),
+    }
+}
+
+#[cfg(test)]
+mod scrub_delta_tests {
+    use super::super::model::HudModel;
+    use super::scrub_delta;
+
+    /// **The jump read-out is the held target's distance from the playhead**, signed, and nothing when neither a
+    /// scrub nor a loading seek is held or the two are within a second.
+    #[test]
+    fn the_jump_read_out_is_signed_and_empty_at_rest() {
+        let s = 1_000_000_000i64;
+        let at = |scrub_ns: i64, loading: bool, seek_display_ns: i64| {
+            scrub_delta(&HudModel { scrub_ns, loading, seek_display_ns, playpos_ns: 600 * s, ..HudModel::default() })
+        };
+        assert_eq!(at(-1, false, -1), "");
+        assert_eq!(at(690 * s, false, -1), "+1:30");
+        assert_eq!(at(555 * s, false, -1), "-0:45");
+        assert_eq!(at(600 * s + s / 2, false, -1), "", "within a second");
+        assert_eq!(at(-1, true, 630 * s), "+0:30", "a loading seek holds its target");
+        assert_eq!(at(-1, false, 630 * s), "", "a settled seek target is not a jump");
     }
 }

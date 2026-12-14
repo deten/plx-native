@@ -46,6 +46,9 @@ pub struct HudModel {
     /// left" are worded from at draw (`plx_ui::fmt::airing_line`), and what the screen's clock
     /// fingerprint follows so the line is redrawn when its words change.
     pub wall: Option<plx_ui::fmt::Wall>,
+    /// The HUD package draws the wall clock (`Compiled::draws_wall_clock`): the screen's clock fingerprint
+    /// then follows `wall`'s minute while the HUD is up. Set by the app per frame; classic's is `false`.
+    pub wall_clock: bool,
     /// `plx_media::player::TX.scrub_ns.load(Relaxed)`: the live scrub preview's target, -1 when no
     /// scrub is in progress.
     pub scrub_ns: i64,
@@ -104,6 +107,7 @@ impl Default for HudModel {
             is_episode: false,
             end_time: None,
             wall: None,
+            wall_clock: false,
             scrub_ns: -1,
             playpos_ns: 0,
             seek_display_ns: -1,

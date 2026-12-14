@@ -343,6 +343,11 @@ pub fn draw_scrim(p: Painter) {
 
 /// [`draw_scrim`] over any rect: the compiled package's scrim (`CompiledState::scrim`) is classic's
 /// rect for `builtin:classic`, and a package's own for another.
+/// The top darkening (`layout.top_scrim`): the scrim's ink at the top edge, clear at `rect`'s foot.
+pub fn draw_top_scrim_at(p: Painter, rect: Rect) {
+    p.rect(rect, 0.0, theme::scrim_black(0.86), theme::scrim_black(0.0), 0.0);
+}
+
 pub fn draw_scrim_at(p: Painter, rect: Rect) {
     p.rect(
         rect,
@@ -565,6 +570,12 @@ pub struct PlaybarLook {
     pub mark: MarkMode,
     /// The package's declared lane for the combined clock, when enabled.
     pub end_time_lane: Option<EndTimeLane>,
+    /// The elapsed clock's and the mark's ink (`playbar.clock_ink`); `None` is `fill`'s.
+    pub clock_ink: Option<[f32; 4]>,
+    /// The knob's and the tick's ink (`playbar.knob_ink`); `None` is `fill`'s.
+    pub knob_ink: Option<[f32; 4]>,
+    /// The thin tick at rest (`playbar.tick`); `false` marks nothing until the bar is focused or held.
+    pub tick: bool,
 }
 
 impl Default for PlaybarLook {
@@ -578,6 +589,9 @@ impl Default for PlaybarLook {
             clocks: ClockMode::FollowHead,
             mark: MarkMode::AfterElapsed,
             end_time_lane: None,
+            clock_ink: None,
+            knob_ink: None,
+            tick: true,
         }
     }
 }
@@ -592,6 +606,9 @@ pub fn draw_playbar(p: Painter, bar: Playbar, measure: &dyn plx_machine::machine
 pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &dyn plx_machine::machine::Measure) {
     let e = hud_env();
     let white = look.fill;
+    let knob_ink = look.knob_ink.unwrap_or(white);
+    let clock_ink = look.clock_ink.unwrap_or(white);
+    let inline = look.clocks == ClockMode::Inline;
     let dim = theme::TEXT_SECONDARY;
     let track = look.track_ink;
     let sx = look.track.x;
@@ -629,25 +646,26 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
         p.rect(
             Rect::new(hx - 11.0, cy - 11.0, 22.0, 22.0),
             11.0,
-            white,
-            white,
+            knob_ink,
+            knob_ink,
             0.0,
         );
     } else if bar.knob == Knob::Held || look.knob == KnobMode::Always {
-        p.rect(Rect::new(hx - 9.0, cy - 9.0, 18.0, 18.0), 9.0, white, white, 0.0);
-    } else {
+        p.rect(Rect::new(hx - 9.0, cy - 9.0, 18.0, 18.0), 9.0, knob_ink, knob_ink, 0.0);
+    } else if look.tick {
         p.rect(
             Rect::new(hx - 1.5, sy - 4.0, 3.0, sh + 8.0),
             0.0,
-            white,
-            white,
+            knob_ink,
+            knob_ink,
             0.0,
         );
     }
 
     // elapsed under the playhead (':' centered on the knob, clamped to the bar); remaining at the
     // right — hidden once the moving elapsed label would overlap it (near the end of the movie).
-    let ty = sy + CLOCK_TOP;
+    // inline clocks stand on the track's own line (`playbar.inline_clocks`), centred on it
+    let ty = if inline { cy - measure.line_h(look.clock_size) * 0.5 } else { sy + CLOCK_TOP };
     // A grown knob clock keeps its BASELINE, so it grows upward and never into the remaining clock's
     // line. It is a CROSSFADE of two ladder rungs (the resting CAPTION and the one above it), each
     // laid out at its own size, never a tweened size or a scaled texture; the extents the rest of
@@ -657,11 +675,21 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
     // clamp inside `draw_clock` put its left edge there.
     let clock_x = if look.clocks == ClockMode::Ends { sx } else { hx };
     let (mut el_l, mut el_r) = (f32::INFINITY, f32::NEG_INFINITY);
-    for (sz, face_a) in crate::scrub_preview::clock_faces(look.clock_size, bar.clock_grow).into_iter().flatten() {
-        let ety = plx_gfx::text::baseline_y(sz, 1, look.clock_size, 1, ty);
-        let (l, r) = draw_clock(p.alpha(face_a), &elapsed, clock_x, ety, sz, white, sx, sx + sw, measure);
-        el_l = el_l.min(l);
-        el_r = el_r.max(r);
+    if inline {
+        // the elapsed clock ends a gap before the track, at the resting size
+        let right = sx - crate::hud_format::clocks::INLINE_GAP;
+        if let Ok(cs) = CString::new(elapsed.as_str()) {
+            p.text(cs.as_ptr(), right, ty, look.clock_size, clock_ink, 2, 1);
+        }
+        el_l = right - measure.width_str(&elapsed, look.clock_size, true);
+        el_r = right;
+    } else {
+        for (sz, face_a) in crate::scrub_preview::clock_faces(look.clock_size, bar.clock_grow).into_iter().flatten() {
+            let ety = plx_gfx::text::baseline_y(sz, 1, look.clock_size, 1, ty);
+            let (l, r) = draw_clock(p.alpha(face_a), &elapsed, clock_x, ety, sz, clock_ink, sx, sx + sw, measure);
+            el_l = el_l.min(l);
+            el_r = el_r.max(r);
+        }
     }
     let remaining = fmt_time(dur - dispos, true);
     let width = |s: &str| measure.width_str(s, look.clock_size, false);
@@ -677,9 +705,14 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
         (reserved <= lane.rect.w && reserved < available).then_some((time, actual))
     });
     let rem_w = end.as_ref().map_or_else(|| width(&remaining), |(_, w)| *w);
-    let rem_l = sx + sw - rem_w;
-    let rem_shown = rem_w < available;
-    if rem_shown {
+    let rem_l = if inline { sx + sw + crate::hud_format::clocks::INLINE_GAP } else { sx + sw - rem_w };
+    let rem_shown = inline || rem_w < available;
+    if inline {
+        // the remaining clock starts a gap after the track
+        if let Ok(cs) = CString::new(remaining) {
+            p.text(cs.as_ptr(), rem_l, ty, look.clock_size, dim, 0, 0);
+        }
+    } else if rem_shown {
         if let Some((time, _)) = end {
             run.draw(p, &[remaining.as_str(), time.as_str()], rem_l, ty);
         } else if let Ok(cs) = CString::new(remaining) {
@@ -737,7 +770,8 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
         // label or the screen edge crowds it, which is the case this branch was originally for.
         let need = (ink.1 - ink.0) * bs + 6.0;
         let room_right = el_r + GAP + need < if rem_shown { rem_l - 8.0 } else { sx + sw };
-        let on_left = mark == TransportMark::Rewind || !room_right;
+        // inline clocks put the mark before the elapsed clock, clear of the track after it
+        let on_left = inline || mark == TransportMark::Rewind || !room_right;
         // Placed by ink on whichever side it lands: the trailing edge sits GAP before the clock's
         // left, or the leading edge GAP after the clock's right.
         let bx = if on_left {
@@ -747,12 +781,12 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
         };
         match glyph {
             Some(id) => {
-                plx_ui::icons::draw(p, id, Rect::new(bx, icy - bs * 0.5, bs, bs), white)
+                plx_ui::icons::draw(p, id, Rect::new(bx, icy - bs * 0.5, bs, bs), clock_ink)
             }
             // placeholder-exempt: the transport's inline busy mark on a button (R_INLINE), reported by the playback pipeline, not a content stand-in
             None => Spinner::new(bx + isz * 0.5, icy, Spinner::R_INLINE)
                 .phase(now)
-                .tint(white)
+                .tint(clock_ink)
                 .draw(&e, p),
         }
     }

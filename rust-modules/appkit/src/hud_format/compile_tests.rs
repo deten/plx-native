@@ -411,6 +411,7 @@ fn compiled_classic_chapters_section_matches_the_chapters_panel() {
 fn kind_of(op: &DrawOp) -> &'static str {
     match op {
         DrawOp::Scrim { .. } => "scrim",
+        DrawOp::TopScrim { .. } => "top_scrim",
         DrawOp::Ground { .. } => "ground",
         DrawOp::Text { .. } => "text",
         DrawOp::Image { .. } => "image",
@@ -1136,6 +1137,7 @@ fn the_playbars_clocks_stand_where_the_playbar_draws_them_as_wide_as_the_widest_
             match mode {
                 ClockMode::Ends => assert_eq!(clocks.elapsed.w, elapsed_w, "{at}: the widest elapsed clock"),
                 ClockMode::FollowHead => assert_eq!(clocks.elapsed.w, track.w, "{at}: the elapsed clock travels the bar"),
+                ClockMode::Inline => unreachable!("{at}: no fixture here sets inline_clocks"),
             }
         }
     }
@@ -1164,6 +1166,50 @@ fn only_a_package_that_declares_the_end_time_lane_supports_the_end_time() {
     assert!(build(&declared, &FM).declares_end_time(), "the lane is declared");
     assert!(!build(REFERENCE, &FM).declares_end_time(), "a playbar with no lane");
     assert!(!Compiled::default().declares_end_time(), "no state at all");
+}
+
+/// **Inline clocks stand on the track's own line** (`playbar.inline_clocks`, HUD format 1.3): the track gives up
+/// the widest elapsed clock and a gap before it and the gap and the widest remaining clock after it, the two clocks
+/// are centred on the track, and the box is the clock line, not the track and a line under it.
+#[test]
+fn inline_clocks_narrow_the_track_and_sit_on_its_line() {
+    let text = REFERENCE.replacen(r#""clock_size": "CAPTION""#, r#""clock_size": "CAPTION", "inline_clocks": true"#, 1);
+    let old = super::fixtures::parse_for("reference", text.as_bytes());
+    assert!(old.findings.iter().any(|f| f.code == "HUD-E0107" && f.pointer.ends_with("/inline_clocks")), "a 1.0 package cannot name it");
+    let (wide, _, _, _) = bar_of(compact(&build(REFERENCE, &FM), Slot::Discs));
+    let (track, clocks, mode, size) = bar_of(compact(&build(&text, &FM), Slot::Discs));
+    assert_eq!(mode, ClockMode::Inline);
+    let (before, after) = super::clocks::inline_columns(size, &FM);
+    assert_eq!(track.x, wide.x + before, "the elapsed column comes off the start");
+    assert_eq!(track.w, wide.w - before - after, "and the remaining one off the end");
+    assert_eq!(clocks.elapsed.x + clocks.elapsed.w + super::clocks::INLINE_GAP, track.x);
+    assert_eq!(clocks.remaining.x, track.x + track.w + super::clocks::INLINE_GAP);
+    for rect in [clocks.elapsed, clocks.remaining] {
+        assert_eq!(rect.y + rect.h * 0.5, track.y + track.h * 0.5, "centred on the track");
+    }
+    assert!(clocks.end_time.is_none(), "no finish-time lane inline");
+}
+
+/// **The 1.3 playbar and layout options reach the draw**: the inks and the resting tick are carried on the op,
+/// classic's defaults when absent; the top scrim is one op from the top edge; only a package that draws
+/// `clock.wall` says so.
+#[test]
+fn the_shield_options_are_carried_and_default_to_classic() {
+    let ops = |c: &Compiled| compact(c, Slot::Discs).ops.clone();
+    let playbar = |c: &Compiled| ops(c).into_iter().find_map(|o| match o {
+        DrawOp::Playbar { clock_ink, knob_ink, tick, .. } => Some((clock_ink.is_some(), knob_ink.is_some(), tick)),
+        _ => None,
+    });
+    let original = build(REFERENCE, &FM);
+    assert_eq!(playbar(&original), Some((false, false, true)));
+    assert!(!ops(&original).iter().any(|o| matches!(o, DrawOp::TopScrim { .. })));
+    assert!(!original.draws_wall_clock());
+    let text = REFERENCE.replacen(r#""clock_size": "CAPTION""#, r#""clock_size": "CAPTION", "tick": false, "clock_ink": "TEXT_PRIMARY", "knob_ink": "TEXT_PRIMARY""#, 1);
+    assert_eq!(playbar(&build(&text, &FM)), Some((true, true, false)));
+    let text = REFERENCE.replacen(r#""anchor": "bottom","#, r#""anchor": "bottom", "top_scrim": 240,"#, 1);
+    assert!(ops(&build(&text, &FM)).iter().any(|o| matches!(o, DrawOp::TopScrim { rect } if *rect == Rect::new(0.0, 0.0, SCR_W, 240.0))));
+    let shield = super::fixtures::hud("shield");
+    assert!(build(&shield, &FM).draws_wall_clock(), "the Shield package draws the wall clock");
 }
 
 /// **The bands are placed in `z` order, equal `z` in declared order.** `z_order` replaced a stable sort by key;

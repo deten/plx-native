@@ -204,6 +204,12 @@ enum AppText {
     ChapterFallback,
     /// `title.kicker`: the episode numbering prefix
     KickerPrefix,
+    /// `title.address`: an episode's "S2 · E3" (HUD format 1.3)
+    Address,
+    /// `clock.wall`: the time of day in either of the television's hour cycles (HUD format 1.3)
+    WallClock,
+    /// `scrub.delta`: a signed playback clock (HUD format 1.3)
+    ScrubDelta,
 }
 
 fn app_text(bind: &str) -> Option<AppText> {
@@ -212,6 +218,9 @@ fn app_text(bind: &str) -> Option<AppText> {
         "item.start" => Some(AppText::ChapterStart),
         "item.title" => Some(AppText::ChapterFallback),
         "title.kicker" => Some(AppText::KickerPrefix),
+        "title.address" => Some(AppText::Address),
+        "clock.wall" => Some(AppText::WallClock),
+        "scrub.delta" => Some(AppText::ScrubDelta),
         _ => None,
     }
 }
@@ -309,6 +318,32 @@ impl<'a> Texts<'a> {
                     })
                     .collect()
             }
+            AppText::Address => {
+                let locale = self.locale()?;
+                (1..=9)
+                    .map(|d| plx_ui::fmt::episode_address_in(locale, repdigit(d, SEASON_DIGITS), repdigit(d, EPISODE_DIGITS)))
+                    .collect()
+            }
+            AppText::WallClock => {
+                // every hour of both cycles, at the widest minute the faces can show
+                let preference = self.locale()?.preference();
+                let mut faces = Vec::new();
+                for &bold in bolds {
+                    let minute = 10 * self.widest_digit(size, bold, 0..=5) + self.widest_digit(size, bold, 0..=9);
+                    for clock in ["12", "24"] {
+                        let locale = LocaleContext::resolve(preference, None, None, Some(clock), None);
+                        faces.extend((0..24).filter_map(|hour| locale.time_of_day([hour, minute as i32])));
+                    }
+                }
+                faces
+            }
+            AppText::ScrubDelta => bolds
+                .iter()
+                .flat_map(|&bold| {
+                    let clock = self.widest_clock(size, bold);
+                    [format!("+{clock}"), format!("-{clock}")]
+                })
+                .collect(),
         };
         widest_of(self.measure, candidates, size, bolds)
     }
@@ -757,6 +792,10 @@ impl Scan<'_, '_> {
         };
         // a non-episode's kicker is the item's context line, which is server text
         if kind == AppText::KickerPrefix && layout.key.real_episode == Some(false) {
+            return;
+        }
+        // a non-episode has no address: the line is empty
+        if kind == AppText::Address && layout.key.real_episode == Some(false) {
             return;
         }
         let Some((string, measured)) = self.texts.widest(kind, op.bind, op.size, bolds) else {

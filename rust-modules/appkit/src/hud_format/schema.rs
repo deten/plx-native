@@ -752,6 +752,12 @@ pub static BINDINGS: &[Binding] = &[
     Binding { name: "info.facts", since: V1_0, doc: "The playing item's facts run, fitted by a `facts` cell." },
     Binding { name: "label.chapters", since: V1_0, doc: "The app's Chapters label (app text, localized)." },
     Binding { name: "label.info", since: V1_0, doc: "The app's Info label (app text, localized)." },
+    Binding { name: "title.item", since: (1, 3), doc: "The playing item's own title (server text): an episode's own title, else `title.main`." },
+    Binding { name: "title.show", since: (1, 3), doc: "An episode's show title (server text); empty for anything else." },
+    Binding { name: "title.address", since: (1, 3), doc: "An episode's season and episode numbers, \"S2 · E3\" (app text, localized); empty for anything else." },
+    Binding { name: "title.byline", since: (1, 3), doc: "An episode's address and show title, \"S2 · E3 · Show\" (app and server text); else the item's context line." },
+    Binding { name: "scrub.delta", since: (1, 3), doc: "While a scrub or a seek is held: how far its target is from the playhead, signed, \"+1:30\" or \"-0:45\" (app text); else empty." },
+    Binding { name: "clock.wall", since: (1, 3), doc: "The time of day on the television's clock, in its 12 or 24 hour form (app text); empty where the platform cannot say." },
 ];
 
 /// What a `text` cell's `bind` may name.
@@ -764,6 +770,12 @@ pub const TEXT_BINDS: &[&str] = &[
     "label.info",
     "item.start",
     "item.title",
+    "title.item",
+    "title.show",
+    "title.address",
+    "title.byline",
+    "scrub.delta",
+    "clock.wall",
 ];
 /// What an `image` cell's `bind` may name.
 pub const IMAGE_BINDS: &[&str] = &["info.still"];
@@ -951,6 +963,12 @@ pub static LAYOUT: Node = Node {
             Ty::Object("scrim"),
             "The darkening behind the HUD. Absent: none.",
         ),
+        Field::opt(
+            "top_scrim",
+            Ty::Int { min: 0, max: 540 },
+            "A darkening at the top of the screen behind a band that stands there (a title, a clock): its height in px, from the app's scrim ink at the top edge to transparent at its foot. Absent: none.",
+        )
+        .at((1, 3)),
         Field::req(
             "block",
             Ty::List { of: &Ty::Object("band"), max_len: 16 },
@@ -1398,6 +1416,22 @@ pub static CELL_PLAYBAR: Node = Node {
         .default("\"follow_head\""),
         Field::req("clock_size", Ty::Enum(BODY_SIZES), "The clocks' type-scale rung."),
         Field::opt("end_time_width", PX_W, "Width in px reserved at the right edge for the remaining clock, separator and estimated finish time. Omit to show only the remaining clock.").at((1, 1)),
+        Field::opt(
+            "inline_clocks",
+            Ty::Bool,
+            "`true`: the two clocks stand on the track's own line, the elapsed one before the track and the remaining one after it, and the track takes the room between them; the box is as tall as the clock line or the track. `clocks` and `end_time_width` then have no effect.",
+        )
+        .default("false")
+        .at((1, 3)),
+        Field::opt(
+            "tick",
+            Ty::Bool,
+            "`false`: nothing marks the playhead at rest, and the knob shows only while the bar holds the focus or a scrub is held. Has no effect with `knob: always`.",
+        )
+        .default("true")
+        .at((1, 3)),
+        Field::opt("clock_ink", Ty::Ink, "The elapsed clock's ink. Absent: `fill`'s.").at((1, 3)),
+        Field::opt("knob_ink", Ty::Ink, "The knob's and the tick's ink. Absent: `fill`'s.").at((1, 3)),
         Field::opt(
             "mark",
             Ty::Enum(&["after_elapsed", "busy_only"]),
@@ -2014,9 +2048,10 @@ mod tests {
                 ("playbar", "end_time_width") => f.since == (1, 1),
                 ("layout", "live") => f.since == (1, 2),
                 ("live", _) => f.since == (1, 2),
+                ("layout", "top_scrim") | ("playbar", "inline_clocks" | "tick" | "clock_ink" | "knob_ink") => f.since == (1, 3),
                 _ => false,
             }),
-            "the end-time lane is the only 1.1 addition; the live banner's placement (`layout.live` and its node) the only 1.2"
+            "the end-time lane is the only 1.1 addition; the live banner's placement (`layout.live` and its node) the only 1.2; the top scrim and the playbar's inline clocks and inks the 1.3 fields"
         );
     }
 
@@ -2323,7 +2358,7 @@ mod tests {
     fn hud_format_schema_binding_lists_are_subsets_of_the_catalogue_and_card_scope_is_by_name() {
         let names: HashSet<_> = BINDINGS.iter().map(|b| b.name).collect();
         assert_eq!(names.len(), BINDINGS.len(), "binding names are unique");
-        assert_eq!(BINDINGS.len(), 30);
+        assert_eq!(BINDINGS.len(), 36);
         for list in [
             TEXT_BINDS,
             IMAGE_BINDS,
@@ -2463,7 +2498,7 @@ mod tests {
         };
         assert_eq!(
             keys(&LAYOUT),
-            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "block", "up_next", "live"]
+            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "top_scrim", "block", "up_next", "live"]
         );
         assert_eq!(
             field(&LAYOUT, "anchor").unwrap().ty,
@@ -2530,6 +2565,10 @@ mod tests {
                 "clocks",
                 "clock_size",
                 "end_time_width",
+                "inline_clocks",
+                "tick",
+                "clock_ink",
+                "knob_ink",
                 "mark",
                 "grab"
             ]
