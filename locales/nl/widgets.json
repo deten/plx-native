@@ -268,5 +268,10 @@
   "widgets.live.playing": "Speelt",
   "widgets.tracks.style_font": "Lettertype",
   "widgets.tracks.style_font_fallback": "Geen letters voor {language}, getoond in Noto",
-  "widgets.tracks.style_font_fallback_note": "Dit lettertype heeft geen letters voor {language}, die worden in Noto getoond."
+  "widgets.tracks.style_font_fallback_note": "Dit lettertype heeft geen letters voor {language}, die worden in Noto getoond.",
+  "widgets.brightness.title": "Helderheid",
+  "widgets.brightness.normal": "Normaal",
+  "widgets.brightness.darker": "Donkerder",
+  "widgets.brightness.brighter": "Helderder",
+  "widgets.brightness.refused": "De tv stond geen beeldwijziging toe"
 }

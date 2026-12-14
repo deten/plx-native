@@ -276,5 +276,10 @@
   "widgets.live.playing": "Цяпер",
   "widgets.tracks.style_font": "Шрыфт",
   "widgets.tracks.style_font_fallback": "Няма літар для {language}: паказ у Noto",
-  "widgets.tracks.style_font_fallback_note": "У гэтым шрыфце няма літар для {language}, таму яны паказваюцца шрыфтам Noto."
+  "widgets.tracks.style_font_fallback_note": "У гэтым шрыфце няма літар для {language}, таму яны паказваюцца шрыфтам Noto.",
+  "widgets.brightness.title": "Яркасць",
+  "widgets.brightness.normal": "Звычайная",
+  "widgets.brightness.darker": "Цямней",
+  "widgets.brightness.brighter": "Ярчэй",
+  "widgets.brightness.refused": "Тэлевізар не дазволіў змяніць выяву"
 }

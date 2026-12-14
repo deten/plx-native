@@ -276,5 +276,10 @@
   "widgets.live.playing": "Идёт",
   "widgets.tracks.style_font": "Шрифт",
   "widgets.tracks.style_font_fallback": "Нет букв для {language}: показ в Noto",
-  "widgets.tracks.style_font_fallback_note": "В этом шрифте нет букв для {language}, поэтому они показываются шрифтом Noto."
+  "widgets.tracks.style_font_fallback_note": "В этом шрифте нет букв для {language}, поэтому они показываются шрифтом Noto.",
+  "widgets.brightness.title": "Яркость",
+  "widgets.brightness.normal": "Обычная",
+  "widgets.brightness.darker": "Темнее",
+  "widgets.brightness.brighter": "Ярче",
+  "widgets.brightness.refused": "Телевизор не дал изменить картинку"
 }

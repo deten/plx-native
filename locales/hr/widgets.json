@@ -272,5 +272,10 @@
   "widgets.live.playing": "Reproducira se",
   "widgets.tracks.style_font": "Font",
   "widgets.tracks.style_font_fallback": "Nema slova za {language}, prikaz u fontu Noto",
-  "widgets.tracks.style_font_fallback_note": "Ovaj font nema slova za {language}, pa se prikazuju fontom Noto."
+  "widgets.tracks.style_font_fallback_note": "Ovaj font nema slova za {language}, pa se prikazuju fontom Noto.",
+  "widgets.brightness.title": "Svjetlina",
+  "widgets.brightness.normal": "Uobičajena",
+  "widgets.brightness.darker": "Tamnije",
+  "widgets.brightness.brighter": "Svjetlije",
+  "widgets.brightness.refused": "Televizor nije dopustio promjenu slike"
 }

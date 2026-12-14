@@ -272,5 +272,10 @@
   "widgets.live.playing": "A reproduzir",
   "widgets.tracks.style_font": "Tipo de letra",
   "widgets.tracks.style_font_fallback": "Sem letras para {language}: apresentado em Noto",
-  "widgets.tracks.style_font_fallback_note": "Este tipo de letra não tem letras para {language}, que são apresentadas em Noto."
+  "widgets.tracks.style_font_fallback_note": "Este tipo de letra não tem letras para {language}, que são apresentadas em Noto.",
+  "widgets.brightness.title": "Brilho",
+  "widgets.brightness.normal": "Normal",
+  "widgets.brightness.darker": "Mais escuro",
+  "widgets.brightness.brighter": "Mais claro",
+  "widgets.brightness.refused": "O televisor não permitiu alterar a imagem"
 }

@@ -268,5 +268,10 @@
   "widgets.live.playing": "Játszik",
   "widgets.tracks.style_font": "Betűtípus",
   "widgets.tracks.style_font_fallback": "Nincs betűje ehhez: {language}, Noto pótolja",
-  "widgets.tracks.style_font_fallback_note": "Ebben a betűtípusban nincsenek betűk ehhez: {language}, ezért Noto betűtípussal jelennek meg."
+  "widgets.tracks.style_font_fallback_note": "Ebben a betűtípusban nincsenek betűk ehhez: {language}, ezért Noto betűtípussal jelennek meg.",
+  "widgets.brightness.title": "Fényerő",
+  "widgets.brightness.normal": "Normál",
+  "widgets.brightness.darker": "Sötétebb",
+  "widgets.brightness.brighter": "Világosabb",
+  "widgets.brightness.refused": "A tévé nem engedélyezte a kép módosítását"
 }

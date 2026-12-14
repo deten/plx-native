@@ -1225,5 +1225,25 @@
   "widgets.live.playing": {
     "value": "Playing",
     "description": "Number entry on Live TV: the small tag on the channel that is already on screen, so OK on it is never a silent no-op. One short word (MICRO, in a chip)."
+  },
+  "widgets.brightness.title": {
+    "value": "Brightness",
+    "description": "Player menu row (the Settings panel and the More menu) and the heading of its on-video slider: nudges the television's own picture brightness for this movie or show. One or two words."
+  },
+  "widgets.brightness.normal": {
+    "value": "Normal",
+    "description": "Value of the player's Brightness row and the slider's read-out when the title plays at the television's own brightness (no nudge). One short word."
+  },
+  "widgets.brightness.darker": {
+    "value": "Darker",
+    "description": "Small label under the left end of the player's Brightness slider: steps to the left make the picture darker. One short word."
+  },
+  "widgets.brightness.brighter": {
+    "value": "Brighter",
+    "description": "Small label under the right end of the player's Brightness slider: steps to the right make the picture brighter. One short word."
+  },
+  "widgets.brightness.refused": {
+    "value": "The TV did not allow a picture change",
+    "description": "Second line of the player's Brightness row, drawn dim, when the television refused to change its picture setting (or the change failed): the row cannot be used for the rest of this run. One short line."
   }
 }

@@ -276,5 +276,10 @@
   "widgets.live.playing": "Odtwarzany",
   "widgets.tracks.style_font": "Czcionka",
   "widgets.tracks.style_font_fallback": "Brak liter dla {language}, wyświetlane w Noto",
-  "widgets.tracks.style_font_fallback_note": "Ta czcionka nie ma liter dla {language}, więc są wyświetlane w Noto."
+  "widgets.tracks.style_font_fallback_note": "Ta czcionka nie ma liter dla {language}, więc są wyświetlane w Noto.",
+  "widgets.brightness.title": "Jasność",
+  "widgets.brightness.normal": "Normalna",
+  "widgets.brightness.darker": "Ciemniej",
+  "widgets.brightness.brighter": "Jaśniej",
+  "widgets.brightness.refused": "Telewizor nie pozwolił zmienić obrazu"
 }

@@ -268,5 +268,10 @@
   "widgets.live.playing": "Po luhet",
   "widgets.tracks.style_font": "Shkronja",
   "widgets.tracks.style_font_fallback": "Pa shkronja për {language}, shfaqet me Noto",
-  "widgets.tracks.style_font_fallback_note": "Ky font nuk ka shkronja për {language}, prandaj shfaqen me Noto."
+  "widgets.tracks.style_font_fallback_note": "Ky font nuk ka shkronja për {language}, prandaj shfaqen me Noto.",
+  "widgets.brightness.title": "Ndriçimi",
+  "widgets.brightness.normal": "Normale",
+  "widgets.brightness.darker": "Më errët",
+  "widgets.brightness.brighter": "Më e ndritshme",
+  "widgets.brightness.refused": "Televizori nuk lejoi ndryshimin e figurës"
 }

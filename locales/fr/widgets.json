@@ -272,5 +272,10 @@
   "widgets.live.playing": "En cours",
   "widgets.tracks.style_font": "Police",
   "widgets.tracks.style_font_fallback": "Pas de lettres pour {language} : affiché en Noto",
-  "widgets.tracks.style_font_fallback_note": "Cette police n’a pas de lettres pour {language} : elles s’affichent en Noto."
+  "widgets.tracks.style_font_fallback_note": "Cette police n’a pas de lettres pour {language} : elles s’affichent en Noto.",
+  "widgets.brightness.title": "Luminosité",
+  "widgets.brightness.normal": "Normale",
+  "widgets.brightness.darker": "Plus sombre",
+  "widgets.brightness.brighter": "Plus lumineux",
+  "widgets.brightness.refused": "Le téléviseur a refusé ce réglage d’image"
 }

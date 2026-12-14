@@ -272,5 +272,10 @@
   "widgets.live.playing": "Reproduciendo",
   "widgets.tracks.style_font": "Fuente",
   "widgets.tracks.style_font_fallback": "Sin letras de {language}: se muestra en Noto",
-  "widgets.tracks.style_font_fallback_note": "Esta fuente no tiene letras de {language}; se muestran en Noto."
+  "widgets.tracks.style_font_fallback_note": "Esta fuente no tiene letras de {language}; se muestran en Noto.",
+  "widgets.brightness.title": "Brillo",
+  "widgets.brightness.normal": "Normal",
+  "widgets.brightness.darker": "Más oscuro",
+  "widgets.brightness.brighter": "Más claro",
+  "widgets.brightness.refused": "El televisor no permitió cambiar la imagen"
 }
