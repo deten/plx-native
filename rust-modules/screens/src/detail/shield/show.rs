@@ -724,6 +724,11 @@ impl DetailScreen {
                 plx_ui::shield_rows::draw_card(pa, plx_ui::widgets::Art::Thumb { sid, key: &ep.thumb, res }, rect, s, &geo::STILL, progress(ep),
                     focused, None);
                 geo::draw_badge(pa, rect, s, &plx_os::i18n::msg::core_episode(ep.index), ep.watched, measure);
+                // the still dimmed while its season reloads is a placeholder, counted and covered as the classic strip's
+                if stale {
+                    plx_ui::placeholder::note(pa, plx_ui::placeholder::Reason::StaleEpisodes, &ep.rk);
+                    plx_ui::placeholder::stale_cover(pa, rect, geo::STILL.tile_radius(rect, s));
+                }
             }
             // a page of the season not in yet: its slot, quiet
             None => pa.rect(rect, plx_ui::shield_rows::CARD_RADIUS * s, theme::SHIELD_TAB_TRACK, theme::SHIELD_TAB_TRACK, 0.0),
