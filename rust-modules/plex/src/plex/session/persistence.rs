@@ -406,7 +406,7 @@ fn acl_only_envelope(envelope: &str) -> bool {
         == Some("db8-acl-only-v1")
 }
 
-fn preserve_unknown_preferences(current: &serde_json::Value, next: &mut serde_json::Value) {
+pub(super) fn preserve_unknown_preferences(current: &serde_json::Value, next: &mut serde_json::Value) {
     let (Some(current), Some(next)) = (current.as_object(), next.as_object_mut()) else {
         return;
     };

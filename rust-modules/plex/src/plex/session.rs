@@ -658,7 +658,8 @@ impl Serialize for Session {
 impl<'de> Deserialize<'de> for Session {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut session = Session::deserialize(deserializer)?;
-        prefs::adopt_earlier_build(&mut session.prefs, &session.extensions.0);
+        let account = account_stamp(&session);
+        prefs::adopt_earlier_build(&mut session.prefs, &session.extensions.0, &account);
         Ok(session)
     }
 }
@@ -794,14 +795,13 @@ pub fn join_canonical(
         }
         _ => return Err(()),
     };
-    let mut preferences = serde_json::from_value::<CanonicalSessionPreferences>(
+    let preferences = serde_json::from_value::<CanonicalSessionPreferences>(
         public.preferences.clone(),
     )
     .unwrap_or_default();
-    prefs::adopt_earlier_build(&mut preferences.prefs, &preferences.extensions);
     let home_pins = serde_json::from_value(public.pins.clone()).unwrap_or_default();
     let recent_searches = serde_json::from_value(public.recents.clone()).unwrap_or_default();
-    Ok(Session {
+    let mut session = Session {
         client_id: public.client_id.clone().unwrap_or_default(),
         account_token: auth.account_token,
         server: auth.server,
@@ -814,25 +814,32 @@ pub fn join_canonical(
         prefs: preferences.prefs,
         profiles,
         extensions: auth.extensions,
-    })
+    };
+    // What an earlier build of this app left in the public half, onto this build's keys; the account
+    // is known here, so its per-show track memory is carried too.
+    let account = account_stamp(&session);
+    prefs::adopt_earlier_build(&mut session.prefs, &preferences.extensions, &account);
+    Ok(session)
 }
 
 /// Public snapshot for a locked protected bundle. It deliberately contains no offline credentials.
 fn public_session(public: &plx_os::storage::state::PublicPayload) -> Session {
-    let mut preferences = serde_json::from_value::<CanonicalSessionPreferences>(
+    let preferences = serde_json::from_value::<CanonicalSessionPreferences>(
         public.preferences.clone(),
     )
     .unwrap_or_default();
-    prefs::adopt_earlier_build(&mut preferences.prefs, &preferences.extensions);
     let home_pins = serde_json::from_value(public.pins.clone()).unwrap_or_default();
     let recent_searches = serde_json::from_value(public.recents.clone()).unwrap_or_default();
-    Session {
+    let mut session = Session {
         client_id: public.client_id.clone().unwrap_or_default(),
         language: preferences.language,
         prefs: preferences.prefs,
         home_pins, recent_searches,
         ..Default::default()
-    }
+    };
+    // No account: the settings are carried, the per-show track memory waits for a read that knows one.
+    prefs::adopt_earlier_build(&mut session.prefs, &preferences.extensions, "");
+    session
 }
 
 fn de_soft_hero_blur<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[[f32; 3]; 4]>, D::Error> {
