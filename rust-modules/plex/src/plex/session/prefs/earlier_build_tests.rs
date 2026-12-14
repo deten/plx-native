@@ -219,6 +219,13 @@ fn show_tracks_fill_only_the_shows_track_memory_does_not_hold() {
     assert_eq!(kid_items(&after).len(), 2, "show 200 is still held, once");
 }
 
+/// It is account data, so sign-out drops it with `track_memory` (the os layer's `ClearTenure`).
+#[test]
+fn sign_out_drops_show_tracks() {
+    assert!(plx_os::storage::state::EARLIER_BUILD_ACCOUNT_PREFERENCES.contains(&"show_tracks"));
+    assert!(plx_os::storage::state::ACCOUNT_BOUND_PREFERENCES.contains(&"track_memory"));
+}
+
 #[test]
 fn show_tracks_obey_the_bounds_of_track_memory() {
     let long = "x".repeat(200);

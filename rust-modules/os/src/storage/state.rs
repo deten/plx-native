@@ -200,6 +200,15 @@ pub const ACCOUNT_BOUND_PREFERENCES: &[&str] = &[
     "library_order",
 ];
 
+/// **Account data an earlier build of this app left in the public preferences**, under keys this
+/// build does not model and so never writes, but keeps: a write carries every unknown key of the stored
+/// preferences forward. Sign-out drops them with [`ACCOUNT_BOUND_PREFERENCES`], so they do not outlive
+/// the account that wrote them. `show_tracks` is the Shield-layout build's per-show track memory (each
+/// profile's audio and subtitle picks, naming a server and a show), which the session layer reads into
+/// `track_memory` under the signed-in account; left behind, the next account to sign in would read it
+/// as its own.
+pub const EARLIER_BUILD_ACCOUNT_PREFERENCES: &[&str] = &["show_tracks"];
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum Mutation {
@@ -723,7 +732,7 @@ impl CanonicalState {
                 next.auth_envelope = None;
                 let mut preferences = self.public.preferences.clone();
                 if let Some(preferences) = preferences.as_object_mut() {
-                    for key in ACCOUNT_BOUND_PREFERENCES {
+                    for key in ACCOUNT_BOUND_PREFERENCES.iter().chain(EARLIER_BUILD_ACCOUNT_PREFERENCES) {
                         preferences.remove(*key);
                     }
                 }
@@ -1883,6 +1892,26 @@ mod tests {
         let (cleared, _) = state.apply(&operation(&state, 3, clear)).unwrap();
         assert_eq!(cleared.public.preferences,
             json!({"language": "be", "auto_sign_in": true}));
+    }
+
+    /// Sign-out forgets an earlier build's per-show track memory too, which would otherwise be read as
+    /// the next account's own; that build's install-wide settings stay with the television.
+    #[test]
+    fn clear_tenure_forgets_the_earlier_builds_track_memory() {
+        let state = initial();
+        let setting = Mutation::UpdatePreferences {
+            public: PublicPayload {
+                preferences: json!({
+                    "language": "be", "skip_intro": "automatic",
+                    "show_tracks": [{"user": "", "shows": [{"machine_id": "m", "show_rk": "42", "audio": {"lang": "eng"}}]}],
+                }),
+                ..PublicPayload::default()
+            },
+        };
+        let (state, _) = state.apply(&operation(&state, 2, setting)).unwrap();
+        let clear = Mutation::ClearTenure { auth_generation: generation(4) };
+        let (cleared, _) = state.apply(&operation(&state, 3, clear)).unwrap();
+        assert_eq!(cleared.public.preferences, json!({"language": "be", "skip_intro": "automatic"}));
     }
 
     /// The taught hold hints are the television's, not the account's: sign-out keeps them, so the

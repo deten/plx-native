@@ -29,7 +29,9 @@
 //! writes (`persistence::preserve_unknown_preferences`), and the session file keeps them in its
 //! `extensions`; so `skip_intro`, `skip_credits`, `subtitle_auto_sync_off` and `show_tracks` are read
 //! again at every start. That is why every rule above fills only what this build has no value for:
-//! a later read changes nothing a save or a pick of this build wrote.
+//! a later read changes nothing a save or a pick of this build wrote. Sign-out drops `show_tracks`
+//! with the account-bound keys (`storage::state::EARLIER_BUILD_ACCOUNT_PREFERENCES`), so the next
+//! account to sign in does not read it as its own.
 //!
 //! A value is carried only onto a key this build has no value for (its default, which it never
 //! writes): a value this build wrote wins, and a second read finds nothing left to fill.
