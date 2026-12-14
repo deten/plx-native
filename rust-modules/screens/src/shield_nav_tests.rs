@@ -201,6 +201,58 @@ fn a_visited_library_that_is_not_a_favourite_keeps_its_row() {
         "on a favourite, the non-favourite stays out");
 }
 
+/// The favourites in `targets`' order as the store publishes them for Settings' Library order.
+fn ordered(d: DirectorySnapshot, targets: &[OrderTarget]) -> DirectorySnapshot {
+    use plx_data::browse::{LibraryOrderRow, OrderKind};
+    let rows = targets.iter().map(|&target| LibraryOrderRow {
+        target, machine_id: String::new(), key: 0, title: String::new(),
+        kind: match target { OrderTarget::LiveTv => OrderKind::LiveTv, OrderTarget::Section(_) => OrderKind::Library(SecKind::Movie) },
+        handle: String::new(),
+    }).collect();
+    d.with_library_order(rows, Vec::new(), Default::default(), Default::default())
+}
+
+/// **Live TV has a row while the Standard layout would show its pill**: tunable channels and a
+/// favourite. It stands where the profile's Library order puts it (last while none is published),
+/// OK on it goes to Live TV, the panel opens on it over the Live TV page, and a channel count or
+/// favourite that moves while the panel is up adds or drops it on the next tick.
+#[test]
+fn live_tv_has_a_row_where_the_library_order_puts_it() {
+    let lib = |key, kind| Some(Go::Library { sid: sid(1), key, kind });
+    let listed = |screen: &ShieldNavScreen| -> Vec<_> {
+        (0..screen.row_rects().len()).map(|i| screen.go_at(i))
+            .filter(|go| matches!(go, Some(Go::Library { .. } | Go::LiveTv))).collect()
+    };
+    assert!(!listed(&panel(Current::Home, &directory().with_live_tv(0, true))).contains(&Some(Go::LiveTv)),
+        "no channels, no row");
+    assert!(!listed(&panel(Current::Home, &directory().with_live_tv(4, false))).contains(&Some(Go::LiveTv)),
+        "not a favourite, no row");
+
+    let d = directory().with_live_tv(4, true);
+    let screen = panel(Current::Home, &d);
+    assert_eq!(listed(&screen), vec![lib(1, SecKind::Movie), lib(2, SecKind::Show), lib(4, SecKind::Movie), Some(Go::LiveTv)],
+        "no published order: the default order's place, last");
+
+    let d = ordered(directory().with_live_tv(4, true),
+        &[OrderTarget::Section(0), OrderTarget::LiveTv, OrderTarget::Section(1), OrderTarget::Section(3)]);
+    let mut screen = panel(Current::Home, &d);
+    assert_eq!(listed(&screen), vec![lib(1, SecKind::Movie), Some(Go::LiveTv), lib(2, SecKind::Show), lib(4, SecKind::Movie)]);
+    let elem = screen.key_of(Go::LiveTv).unwrap();
+    let (_, out) = step(&mut screen, ScreenEvent::Activate(elem), &cx(&d, Some(elem)));
+    assert_eq!(asked(&out), (Some(Go::LiveTv), true));
+
+    let first = ordered(directory().with_live_tv(4, true),
+        &[OrderTarget::LiveTv, OrderTarget::Section(0), OrderTarget::Section(1), OrderTarget::Section(3)]);
+    let _ = step(&mut screen, ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx(&first, None));
+    assert_eq!(listed(&screen)[0], Some(Go::LiveTv), "a reorder moves it on the next tick");
+    let unpinned = directory().with_live_tv(4, false);
+    let _ = step(&mut screen, ScreenEvent::Tick(Tick { ms: 32, dt_us: 16_000 }), &cx(&unpinned, None));
+    assert!(!listed(&screen).contains(&Some(Go::LiveTv)), "unfavourited, it goes on the next tick");
+
+    let screen = panel(Current::LiveTv, &d);
+    assert_eq!(go_of(&screen, seat(&screen, &d)), Some(Go::LiveTv), "over the Live TV page the panel opens on its row");
+}
+
 /// No favourite library, no header: the panel still offers every destination the bar did.
 #[test]
 fn a_profile_with_no_libraries_has_no_header() {
@@ -300,7 +352,7 @@ fn the_panels_own_words_fit_in_every_shipped_language() {
     use plx_machine::machine::Measure;
     for language in plx_os::i18n::SHIPPED {
         let _guard = plx_os::i18n::language_on_this_thread_for_test(language);
-        for word in own_entry_words() {
+        for word in own_entry_words().into_iter().chain([live_tv_word()]) {
             let w = ShippedMeasure.width_str(word, shield_nav::LABEL_SIZE, false);
             assert!(w <= shield_nav::LABEL_MAX_W, "{language:?}: {word:?} is {w}px of {}", shield_nav::LABEL_MAX_W);
         }

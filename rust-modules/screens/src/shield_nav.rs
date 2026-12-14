@@ -7,8 +7,9 @@
 //! The rows, top to bottom: the profile (face, name, chevron), Watchlist, Search, Home, a
 //! *Libraries* header, then every favourite library by name in the profile's Library order (the order the
 //! Library's own header names them in; the library on view among them when it is not a favourite),
-//! and Settings last. A library row carries a film or a
-//! television glyph by its type.
+//! with Live TV where that order puts it while its channels are tunable and it is a favourite (the
+//! Standard layout's Live TV pill), and Settings last. A library row carries a film or a
+//! television glyph by its type, as Live TV's does.
 //!
 //! **What a row does is the application's, and every row dismisses.** OK sends a
 //! [`LoopReq::ShieldNav`] naming the destination ([`Go`]), the same navigation the top bar's pill,
@@ -27,6 +28,7 @@ use std::borrow::Cow;
 use std::ffi::CString;
 
 use crate::registry::{AppFx, DirectoryLike, LoopReq};
+use plx_data::browse::OrderTarget;
 use plx_data::stores::browse::{DirectoryView, SecKind};
 use plx_machine::machine::{
     Canon, Cx, Edge, Effects, EntryId, FocusKey, Fx, GroupId, Handled, InputKind, Key,
@@ -54,6 +56,7 @@ pub enum Current {
     Search,
     /// The Library (or a page of its family), on this library.
     Library { sid: ServerId, key: i64 },
+    LiveTv,
 }
 
 /// The profile the panel's first row shows, as the application captured it for the shared chrome:
@@ -82,6 +85,7 @@ impl LogicalState for ShieldNavArg {
             Current::Watchlist => { c.u32(1); }
             Current::Search => { c.u32(2); }
             Current::Library { sid, key } => { c.u32(3).u32(sid.raw() as u32).u64(key as u64); }
+            Current::LiveTv => { c.u32(4); }
         }
         c.str(&self.profile.name).str(&self.profile.initial).str(&self.profile.thumb).u32(self.profile.src as u32);
     }
@@ -100,6 +104,8 @@ pub enum Go {
     Home,
     /// The Library, on this library.
     Library { sid: ServerId, key: i64, kind: SecKind },
+    /// The Live TV page, as the Standard layout's Live TV pill opens it.
+    LiveTv,
     /// The Settings surface.
     Settings,
 }
@@ -113,6 +119,7 @@ enum Row {
     Home,
     Header,
     Library { sid: ServerId, key: i64, kind: SecKind },
+    LiveTv,
     Settings,
 }
 
@@ -131,6 +138,7 @@ impl Row {
             Row::Search => Go::Search,
             Row::Home => Go::Home,
             Row::Library { sid, key, kind } => Go::Library { sid, key, kind },
+            Row::LiveTv => Go::LiveTv,
             Row::Settings => Go::Settings,
             Row::Header => return None,
         })
@@ -140,14 +148,15 @@ impl Row {
             Row::Watchlist => Icon::Bookmark,
             Row::Search => Icon::Search,
             Row::Library { kind: SecKind::Movie, .. } => Icon::Film,
-            Row::Library { kind: SecKind::Show, .. } => Icon::Tv,
+            Row::Library { kind: SecKind::Show, .. } | Row::LiveTv => Icon::Tv,
             Row::Settings => Icon::Gear,
             Row::Home | Row::Account | Row::Header => Icon::Home,
         }
     }
     fn is(&self, current: Current) -> bool {
         match (self, current) {
-            (Row::Home, Current::Home) | (Row::Watchlist, Current::Watchlist) | (Row::Search, Current::Search) => true,
+            (Row::Home, Current::Home) | (Row::Watchlist, Current::Watchlist) | (Row::Search, Current::Search)
+            | (Row::LiveTv, Current::LiveTv) => true,
             (Row::Library { sid, key, .. }, Current::Library { sid: s, key: k }) => *sid == s && *key == k,
             _ => false,
         }
@@ -162,6 +171,7 @@ const SEARCH: u32 = 3;
 const HOME: u32 = 4;
 const SETTINGS: u32 = 5;
 const HEADER: u32 = 6;
+const LIVE_TV: u32 = 7;
 const LIBRARY_BASE: u32 = 100;
 
 /// **The library rows, from the retained directory**: pure, so a test drives it with any
@@ -170,19 +180,47 @@ const LIBRARY_BASE: u32 = 100;
 /// order the directory PRESENTS them (the profile's Library order, the order the Library's header
 /// names them in; `sections` itself stays in table order), as `(sid, key, kind, title, owner)`:
 /// `owner` is the share's owner handle, empty on the household's own server, so a row names a
-/// library as the Library header does.
-fn library_rows(directory: DirectoryView<'_>, current: Current) -> Vec<(ServerId, i64, SecKind, String, String)> {
+/// library as the Library header does. Live TV (`None`) stands among them where
+/// [`live_tv_place`] puts it.
+fn library_rows(directory: DirectoryView<'_>, current: Current) -> Vec<Option<(ServerId, i64, SecKind, String, String)>> {
     let on_view = |section: &plx_data::stores::browse::SectionView| matches!(current,
         Current::Library { sid, key } if section.sid == Some(sid) && section.key == key);
-    directory.presentation_order().iter()
-        .filter_map(|&index| directory.sections().get(index))
-        .filter(|section| section.row.pinned || on_view(section))
-        .filter_map(|section| section.sid.map(|sid| {
+    let listed: Vec<(usize, ServerId, i64, SecKind, String, String)> = directory.presentation_order().iter()
+        .filter_map(|&index| directory.sections().get(index).map(|section| (index, section)))
+        .filter(|(_, section)| section.row.pinned || on_view(section))
+        .filter_map(|(index, section)| section.sid.map(|sid| {
             let owner = directory.sources().iter().find(|(id, _)| *id == sid)
                 .map(|(_, source)| source.handle.clone()).unwrap_or_default();
-            (sid, section.key, section.kind, section.row.title.clone(), owner)
+            (index, sid, section.key, section.kind, section.row.title.clone(), owner)
         }))
-        .collect()
+        .collect();
+    let indices: Vec<usize> = listed.iter().map(|row| row.0).collect();
+    let mut rows: Vec<_> = listed.into_iter()
+        .map(|(_, sid, key, kind, title, owner)| Some((sid, key, kind, title, owner))).collect();
+    if let Some(at) = live_tv_place(directory, &indices) {
+        rows.insert(at, None);
+    }
+    rows
+}
+
+/// **Where Live TV stands among the listed libraries** (their table indices, in order), or `None`
+/// when the Standard layout would show no Live TV pill: its channels are not tunable or it is not
+/// a favourite (`Bridge::livetv_available`'s directory half; the directory counts channels only
+/// while the feed is on). It follows the favourite the profile's Library order puts right before
+/// it, first when none does, and last (its place in the default order) while no order is published.
+fn live_tv_place(directory: DirectoryView<'_>, listed: &[usize]) -> Option<usize> {
+    if !directory.has_live_tv() || !directory.live_tv_pinned() {
+        return None;
+    }
+    let order = directory.library_order();
+    let Some(at) = order.iter().position(|row| row.target == OrderTarget::LiveTv) else {
+        return Some(listed.len());
+    };
+    let before: Vec<usize> = order[..at].iter().filter_map(|row| match row.target {
+        OrderTarget::Section(index) => Some(index),
+        OrderTarget::LiveTv => None,
+    }).collect();
+    Some(listed.iter().rposition(|index| before.contains(index)).map_or(0, |i| i + 1))
 }
 
 /// **A library's name fitted to the panel's column**, as the Library header fits it
@@ -195,6 +233,11 @@ fn fit_library_name(title: &str, owner: &str, measure: &dyn plx_machine::machine
         return full;
     }
     plx_gfx::text::elide_by(title, shield_nav::LABEL_MAX_W, false, width)
+}
+
+/// Live TV's row's words: the Standard layout's Live TV pill's own.
+pub fn live_tv_word() -> &'static str {
+    plx_os::i18n::msg::browse_chrome_live_tv()
 }
 
 /// The app's own words on the panel's entries, for the fit test: Watchlist, Search, Home and
@@ -247,13 +290,21 @@ impl ShieldNavScreen {
     }
 
     /// What the rows were built from. A Library order moves the presentation order and nothing
-    /// else here, and a share's owner handle is part of a row's name (as the Library header's
-    /// fingerprint reads both), so their hash is part of it.
+    /// else here, a share's owner handle is part of a row's name (as the Library header's
+    /// fingerprint reads both), and Live TV's row comes and goes with its channels and its
+    /// favourite and moves with the order, so their hash is part of it.
     fn publication(directory: DirectoryView<'_>) -> (Option<u32>, u32, u32, usize, u64) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         directory.presentation_order().hash(&mut h);
         for (id, source) in directory.sources() { (id.raw(), source.handle.as_str()).hash(&mut h); }
+        (directory.has_live_tv(), directory.live_tv_pinned()).hash(&mut h);
+        for row in directory.library_order() {
+            match row.target {
+                OrderTarget::Section(index) => (0u8, index).hash(&mut h),
+                OrderTarget::LiveTv => (1u8, 0usize).hash(&mut h),
+            }
+        }
         (directory.epoch(), directory.sections_gen(), directory.tabs_gen(), directory.section_count(), h.finish())
     }
 
@@ -267,9 +318,14 @@ impl ShieldNavScreen {
             self.rows.push(Row::Header);
         }
         let mut titles = Vec::with_capacity(libraries.len());
-        for (sid, key, kind, title, owner) in libraries {
-            self.rows.push(Row::Library { sid, key, kind });
-            titles.push((title, owner));
+        for listed in libraries {
+            match listed {
+                Some((sid, key, kind, title, owner)) => {
+                    self.rows.push(Row::Library { sid, key, kind });
+                    titles.push((title, owner));
+                }
+                None => self.rows.push(Row::LiveTv),
+            }
         }
         self.rows.push(Row::Settings);
         let mut titles = titles.into_iter();
@@ -285,6 +341,7 @@ impl ShieldNavScreen {
                 Row::Home => (HOME, home.to_string()),
                 Row::Header => (HEADER, plx_os::i18n::msg::shield_nav_libraries().to_string()),
                 Row::Settings => (SETTINGS, settings.to_string()),
+                Row::LiveTv => (LIVE_TV, live_tv_word().to_string()),
                 Row::Library { sid, key, .. } => {
                     // a library's name is the server's, so it may elide; the app's words never do
                     let (title, owner) = titles.next().unwrap_or_default();
@@ -467,7 +524,8 @@ impl<H: DirectoryLike> Focusable<H> for ShieldNavScreen {
     }
     /// The panel is the Shield layout's navigation, so a row answers the strip's own name for its
     /// destination in the `nav` namespace (`nav.home`, `nav.search`, `nav.watchlist`, `nav.profile`),
-    /// Settings `nav.settings` and a library `nav.library.<n>`, its place among the panel's libraries.
+    /// Settings `nav.settings`, Live TV `nav.livetv` (the page's own word) and a library
+    /// `nav.library.<n>`, its place among the panel's libraries.
     fn a11y(&self, elem: &u32, _: &Cx<'_, H>) -> Option<A11y<'_>> {
         let i = self.index_of(*elem)?;
         let path = A11yPath::new();
@@ -477,6 +535,7 @@ impl<H: DirectoryLike> Focusable<H> for ShieldNavScreen {
             Row::Search => path.name("search"),
             Row::Home => path.name("home"),
             Row::Settings => path.name("settings"),
+            Row::LiveTv => path.name("livetv"),
             Row::Library { .. } => path.name("library")
                 .index(self.rows[..i].iter().filter(|row| matches!(row, Row::Library { .. })).count()),
             Row::Header => return None,

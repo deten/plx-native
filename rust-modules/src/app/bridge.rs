@@ -1394,6 +1394,7 @@ impl Bridge<'_> {
         let current = match arg {
             AppArg::Watchlist => Current::Watchlist,
             AppArg::Search => Current::Search,
+            AppArg::LiveTv => Current::LiveTv,
             arg if arg.is_library_family() => directory.current()
                 .and_then(|i| directory.sections().get(i))
                 .and_then(|section| section.sid.map(|sid| Current::Library { sid, key: section.key }))
@@ -5785,8 +5786,8 @@ pub(crate) fn nav_tab(
 }
 
 /// **A row of the Shield layout's side panel** (`LoopReq::ShieldNav`): the navigation the Standard
-/// layout's control for the same destination performs: the Home, Watchlist and Search pills, a
-/// library name, the profile chip and its menu's Settings row. The panel has already asked to be
+/// layout's control for the same destination performs: the Home, Watchlist, Search and Live TV
+/// pills, a library name, the profile chip and its menu's Settings row. The panel has already asked to be
 /// dismissed in the same drain, so a surface presented here replaces it as the account menu's
 /// Settings row's does.
 pub(crate) fn shield_nav_go(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, go: plx_screens::shield_nav::Go) {
@@ -5800,6 +5801,7 @@ pub(crate) fn shield_nav_go(d: &mut Dispatcher<AppHost>, rig: &mut Bridge, go: p
         }
         Go::Watchlist => nav_tab(d, rig, HomeTab::Watchlist, None, None),
         Go::Search => nav_tab(d, rig, HomeTab::Search, None, None),
+        Go::LiveTv => nav_tab(d, rig, HomeTab::LiveTv, None, None),
         Go::Library { sid, key, kind } => rig.show_library(d, sid, key, kind),
     }
 }

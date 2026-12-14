@@ -181,7 +181,7 @@ fn only_left_off_a_bar_wearing_page_in_shield_presents_the_panel() {
     rig.browse_run(plx_data::stores::browse::BrowseCmd::SetCur(0));
     wearing(Layout::Shield, || {
         for (arg, current) in [(AppArg::Home, Current::Home), (AppArg::Search, Current::Search),
-            (AppArg::Watchlist, Current::Watchlist)] {
+            (AppArg::Watchlist, Current::Watchlist), (AppArg::LiveTv, Current::LiveTv)] {
             let (surface, style) = rig.edge_surface(&arg, plx_ui::screen::Dir::Left).expect("the panel");
             assert_eq!(style, Style::Sheet);
             match surface {
