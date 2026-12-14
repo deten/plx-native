@@ -255,9 +255,9 @@ fn the_season_views_chips_describe_the_episode() {
     let ep = Episode { resolution: "1080".into(), width: 1920, height: 1080, vcodec: "h264".into(), acodec: "ac3".into(), channels: 6, ..episode("e2", 2) };
     let d = show();
     let words = |chips: Vec<(Option<plx_ui::icons::Icon>, String)>| chips.into_iter().map(|(g, l)| (g.is_some(), l)).collect::<Vec<_>>();
-    assert_eq!(words(super::super::episode_chips(&d, &ep)), vec![(false, "1080p (H.264)".to_owned()), (true, "AC3 5.1".to_owned())]);
+    assert_eq!(words(super::super::episode_chips(&d, test_store().view(), &ep)), vec![(false, "1080p (H.264)".to_owned()), (true, "AC3 5.1".to_owned())]);
     let bare = Episode { acodec: "aac".into(), ..episode("e3", 3) };
-    assert_eq!(words(super::super::episode_chips(&d, &bare)), vec![(true, "AAC".to_owned())]);
+    assert_eq!(words(super::super::episode_chips(&d, test_store().view(), &bare)), vec![(true, "AAC".to_owned())]);
     assert_eq!(geo::STRIP_CHIPS_ROW_Y + geo::CHIP_DY, 512.0, "17-show-detail");
     assert!(geo::STRIP_CHIP_Y + geo::CHIP_H < geo::STRIP_Y, "the chips stand clear above the strip");
     assert!(geo::STRIP_CHIPS_MIN_X >= CONTENT_X + geo::SUMMARY_W);

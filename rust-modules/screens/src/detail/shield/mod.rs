@@ -163,15 +163,35 @@ pub(super) fn pill_label(d: Option<&Detail>, set: hero::HeroSet) -> CString {
 
 /// The media chips: the picture's resolution and codec as it will play ("1080p (H.264)") and its
 /// range, the audio track ("English (AAC 5.1)") and the subtitle track the item opens with, those two
-/// led by their glyphs.
-fn chips(d: &Detail) -> Vec<(Option<Icon>, String)> {
+/// led by their glyphs, as Play will start them ([`played_tracks`]).
+fn chips(d: &Detail, meta: plx_data::metadata::MetadataView<'_>) -> Vec<(Option<Icon>, String)> {
+    let (audio, subs) = played_tracks(d, meta);
+    chips_of(d, &audio, &subs)
+}
+
+/// **The audio and subtitle tracks Play starts with**, the Tracks panel's read: the file Play takes
+/// (`taken_version`, so a version the viewer chose names its own tracks) with the viewer's pre-play
+/// pick applied over its flags (`PreplayPick::applied`, the read the Standard facts line takes too);
+/// the page's own streams under the same pick while the store offers no picker source.
+fn played_tracks(d: &Detail, meta: plx_data::metadata::MetadataView<'_>) -> (Vec<plx_data::metadata::Stream>, Vec<plx_data::metadata::Stream>) {
+    use plx_data::metadata::PreplayPick;
+    let picks = meta.picks_of(d.sid, d.play_rk());
+    let owned = |t: plx_data::metadata::PickedTracks<'_>| (t.audio.into_owned(), t.subs.into_owned());
+    match meta.preplay_tracks(d.sid, d.play_rk(), taken_version(d)) {
+        Some(file) => owned(PreplayPick::applied(&picks, plx_plex::plex::part_id_of(&file.part), &file.audio, &file.subs)),
+        None => owned(PreplayPick::applied(&picks, plx_plex::plex::part_id_of(d.streams_part()), &d.audio, &d.subs)),
+    }
+}
+
+/// [`chips`] over the tracks `audio` and `subs`.
+fn chips_of(d: &Detail, audio: &[plx_data::metadata::Stream], subs: &[plx_data::metadata::Stream]) -> Vec<(Option<Icon>, String)> {
     let played = plx_media::route::detail_played_video(d);
     let picture = played.as_ref().and_then(|f| picture_chip(f.resolution, f.width, f.height, f.vcodec));
     picture
         .into_iter()
         .chain(played.as_ref().and_then(|f| plx_ui::fmt::dynamic_range(f.range())).map(str::to_owned))
         .map(|chip| (None, chip))
-        .chain(track_chips(&d.audio, &d.subs))
+        .chain(track_chips(audio, subs))
         .collect()
 }
 
@@ -179,9 +199,9 @@ fn chips(d: &Detail) -> Vec<(Option<Icon>, String)> {
 /// episode whose tracks the page carries (the one Play starts, the only episode a page holds tracks
 /// for); for another, what its listing says of its file: the picture, and the audio by codec and
 /// layout (a listing names no track, so no language and no subtitle chip).
-pub(super) fn episode_chips(d: &Detail, ep: &plx_data::metadata::Episode) -> Vec<(Option<Icon>, String)> {
+pub(super) fn episode_chips(d: &Detail, meta: plx_data::metadata::MetadataView<'_>, ep: &plx_data::metadata::Episode) -> Vec<(Option<Icon>, String)> {
     if d.play_episode_streaming(&ep.rk).is_some() {
-        return chips(d);
+        return chips(d, meta);
     }
     let picture = picture_chip(&ep.resolution, ep.width, ep.height, &ep.vcodec);
     let audio = [Some(ep.acodec.to_uppercase()).filter(|c| !c.is_empty()), channels(ep.channels).map(str::to_owned)]
@@ -365,7 +385,7 @@ impl DetailScreen {
         if let Some(d) = d.filter(|d| self.season_view(d)) {
             self.draw_season_head(prose, d, meta, measure);
             if let Some(ep) = self.described(d).and_then(|i| d.episodes.get(i)).filter(|_| !self.strip_stale(d, meta)) {
-                geo::draw_chips(prose, &episode_chips(d, ep), geo::STRIP_CHIPS_ROW_Y, geo::STRIP_CHIPS_MIN_X, measure);
+                geo::draw_chips(prose, &episode_chips(d, meta, ep), geo::STRIP_CHIPS_ROW_Y, geo::STRIP_CHIPS_MIN_X, measure);
             }
             self.draw_strip(f.painter.alpha(self.preview_chrome), d, focused, meta, self.spin_ms, measure);
             let lifted = f
@@ -413,7 +433,7 @@ impl DetailScreen {
             let set = self.hero_set(meta);
             let (_, n) = hero::hero_ctls(set);
             let row = self.hero_row(set, n, column.row_y, measure, meta);
-            geo::draw_chips(prose, &chips(d), column.row_y, row.x + row.w + geo::CTL_GAP, measure);
+            geo::draw_chips(prose, &chips(d, meta), column.row_y, row.x + row.w + geo::CTL_GAP, measure);
         }
         let lifted = f
             .lifted

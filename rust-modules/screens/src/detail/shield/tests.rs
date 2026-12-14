@@ -237,11 +237,11 @@ fn the_chips_name_the_tracks_with_their_glyphs() {
         lang: lang.into(), codec: codec.into(), channels, selected: true, ..Default::default()
     };
     let d = Detail { audio: vec![stream("English", "aac", 6)], subs: vec![stream("English", "srt", 0)], ..film() };
-    let chips = chips(&d);
+    let chips = chips_of(&d, &d.audio, &d.subs);
     assert!(chips.contains(&(Some(Icon::Speaker), "English (AAC 5.1)".to_owned())), "{chips:?}");
     assert!(chips.contains(&(Some(Icon::Cc), "English (SRT)".to_owned())), "{chips:?}");
     let coded = Detail { audio: vec![stream("eng", "ac3", 6)], ..film() };
-    assert!(super::chips(&coded).contains(&(Some(Icon::Speaker), "English (AC3 5.1)".to_owned())), "a code is named, never shown");
+    assert!(chips_of(&coded, &coded.audio, &coded.subs).contains(&(Some(Icon::Speaker), "English (AC3 5.1)".to_owned())), "a code is named, never shown");
     assert_eq!(video_codec("h264").as_deref(), Some("H.264"));
 }
 
@@ -252,4 +252,28 @@ fn the_facts_row_carries_the_play_mode_clause() {
     let d = film();
     assert_eq!(hero::play_mode_words(&d, &[], false), vec![plx_os::i18n::msg::browse_detail_no_playback().to_owned()]);
     assert!(hero::play_mode_words(&d, &[], true).is_empty(), "a quiet route adds no note");
+}
+
+/// **The audio and subtitle chips follow the viewer's pre-play pick**, as the Tracks panel and the
+/// Standard facts line do: a pick of the French track and no subtitles names French and drops the
+/// subtitle chip, and without a pick the server's selection stands.
+#[test]
+fn the_track_chips_follow_the_pre_play_pick() {
+    use plx_data::metadata::{PreplayPick, Stream, SubPick};
+    let audio = |id: i64, lang: &str, codec: &str, channels: i64, selected: bool| Stream {
+        id, lang: lang.into(), codec: codec.into(), channels, selected, ..Default::default()
+    };
+    let d = Detail {
+        part: "/library/parts/7/file.mkv".into(),
+        audio: vec![audio(1, "English", "aac", 6, true), audio(2, "French", "ac3", 2, false)],
+        subs: vec![Stream { id: 3, lang: "English".into(), codec: "srt".into(), selected: true, ..Default::default() }],
+        ..film()
+    };
+    let _guard = install(d.clone());
+    let tracks = |meta| chips(&d, meta).into_iter().filter(|(glyph, _)| glyph.is_some()).map(|(_, label)| label).collect::<Vec<_>>();
+    assert_eq!(tracks(test_store().view()), vec!["English (AAC 5.1)".to_owned(), "English (SRT)".to_owned()], "the server's selection");
+    let pick = PreplayPick { part_id: 7, audio_sid: 2, sub: SubPick::Off };
+    assert!(test_store().run(plx_data::stores::metadata::MetadataCmd::PatchTracks { sid: d.sid, rk: d.rk.clone(), pick }));
+    assert_eq!(tracks(test_store().view()), vec!["French (AC3 2.0)".to_owned()], "the pick's tracks");
+    clear();
 }
