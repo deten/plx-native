@@ -157,6 +157,33 @@ fn the_libraries_follow_the_library_order() {
     assert_eq!(libs(&screen), vec![lib(2, SecKind::Show), lib(1, SecKind::Movie), lib(4, SecKind::Movie)]);
 }
 
+/// A share's library is named as the Library header names it, its title then its owner's handle,
+/// and a handle that arrives while the panel is up renames the row on the next tick.
+#[test]
+fn a_shared_library_is_named_with_its_owners_handle() {
+    let group = |handle: &str| plx_data::browse::SrcGroup { name: "server".into(), handle: handle.into(), ..Default::default() };
+    let with = |own: &str, friend: &str| {
+        let section = |i: usize, sid_n, title: &str| SectionView {
+            sid: Some(sid(sid_n)),
+            key: i as i64 + 1,
+            kind: SecKind::Movie,
+            row: SrcRow { section: i, title: title.into(), pinned: true, ..Default::default() },
+        };
+        DirectorySnapshot::fixture_with_sources(3, 0, vec![(sid(1), group(own)), (sid(2), group(friend))],
+            vec![section(0, 1, "Films"), section(1, 2, "Films")])
+    };
+    let names = |screen: &ShieldNavScreen| -> Vec<String> {
+        (0..screen.row_rects().len()).filter(|&i| matches!(screen.go_at(i), Some(Go::Library { .. })))
+            .map(|i| screen.label_at(i).unwrap_or_default().to_string()).collect()
+    };
+    let d = with("", "anna");
+    let mut screen = panel(Current::Home, &d);
+    assert_eq!(names(&screen), vec!["Films".to_string(), plx_ui::page_header::joined_name("Films", "anna")]);
+    let renamed = with("", "bert");
+    let _ = step(&mut screen, ScreenEvent::Tick(Tick { ms: 16, dt_us: 16_000 }), &cx(&renamed, None));
+    assert_eq!(names(&screen), vec!["Films".to_string(), plx_ui::page_header::joined_name("Films", "bert")]);
+}
+
 /// No favourite library, no header: the panel still offers every destination the bar did.
 #[test]
 fn a_profile_with_no_libraries_has_no_header() {

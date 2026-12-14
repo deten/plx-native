@@ -166,13 +166,30 @@ const LIBRARY_BASE: u32 = 100;
 /// **The library rows, from the retained directory**: pure, so a test drives it with any
 /// directory. The profile's favourites with an address, in the order the directory PRESENTS them
 /// (the profile's Library order, the order the Library's header names them in; `sections` itself
-/// stays in table order), as `(sid, key, kind, title)`.
-fn library_rows(directory: DirectoryView<'_>) -> Vec<(ServerId, i64, SecKind, String)> {
+/// stays in table order), as `(sid, key, kind, title, owner)`: `owner` is the share's owner handle,
+/// empty on the household's own server, so a row names a library as the Library header does.
+fn library_rows(directory: DirectoryView<'_>) -> Vec<(ServerId, i64, SecKind, String, String)> {
     directory.presentation_order().iter()
         .filter_map(|&index| directory.sections().get(index))
         .filter(|section| section.row.pinned)
-        .filter_map(|section| section.sid.map(|sid| (sid, section.key, section.kind, section.row.title.clone())))
+        .filter_map(|section| section.sid.map(|sid| {
+            let owner = directory.sources().iter().find(|(id, _)| *id == sid)
+                .map(|(_, source)| source.handle.clone()).unwrap_or_default();
+            (sid, section.key, section.kind, section.row.title.clone(), owner)
+        }))
         .collect()
+}
+
+/// **A library's name fitted to the panel's column**, as the Library header fits it
+/// (`page_header::fit_name`): the title and its owner's handle when someone else's; the credit is
+/// atomic, so when the pair does not fit the title alone is elided to the column.
+fn fit_library_name(title: &str, owner: &str, measure: &dyn plx_machine::machine::Measure) -> String {
+    let width = |t: &str| measure.width_str(t, shield_nav::LABEL_SIZE, false);
+    let full = plx_ui::page_header::joined_name(title, owner);
+    if width(&full) <= shield_nav::LABEL_MAX_W {
+        return full;
+    }
+    plx_gfx::text::elide_by(title, shield_nav::LABEL_MAX_W, false, width)
 }
 
 /// The app's own words on the panel's entries, for the fit test: Watchlist, Search, Home and
@@ -225,11 +242,13 @@ impl ShieldNavScreen {
     }
 
     /// What the rows were built from. A Library order moves the presentation order and nothing
-    /// else here, so its hash is part of it.
+    /// else here, and a share's owner handle is part of a row's name (as the Library header's
+    /// fingerprint reads both), so their hash is part of it.
     fn publication(directory: DirectoryView<'_>) -> (Option<u32>, u32, u32, usize, u64) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         directory.presentation_order().hash(&mut h);
+        for (id, source) in directory.sources() { (id.raw(), source.handle.as_str()).hash(&mut h); }
         (directory.epoch(), directory.sections_gen(), directory.tabs_gen(), directory.section_count(), h.finish())
     }
 
@@ -243,9 +262,9 @@ impl ShieldNavScreen {
             self.rows.push(Row::Header);
         }
         let mut titles = Vec::with_capacity(libraries.len());
-        for (sid, key, kind, title) in libraries {
+        for (sid, key, kind, title, owner) in libraries {
             self.rows.push(Row::Library { sid, key, kind });
-            titles.push(title);
+            titles.push((title, owner));
         }
         self.rows.push(Row::Settings);
         let mut titles = titles.into_iter();
@@ -263,11 +282,8 @@ impl ShieldNavScreen {
                 Row::Settings => (SETTINGS, settings.to_string()),
                 Row::Library { sid, key, .. } => {
                     // a library's name is the server's, so it may elide; the app's words never do
-                    let title = titles.next().unwrap_or_default();
-                    let title = plx_gfx::text::elide_by(&title, shield_nav::LABEL_MAX_W, false, |t| {
-                        measure.width_str(t, shield_nav::LABEL_SIZE, false)
-                    });
-                    (self.library_key(sid, key), title)
+                    let (title, owner) = titles.next().unwrap_or_default();
+                    (self.library_key(sid, key), fit_library_name(&title, &owner, measure))
                 }
             };
             self.keys.push(key);
@@ -337,6 +353,12 @@ impl ShieldNavScreen {
     #[cfg(any(test, feature = "test-support"))]
     pub fn key_of(&self, go: Go) -> Option<u32> {
         self.rows.iter().position(|row| row.go() == Some(go)).map(|i| self.keys[i])
+    }
+
+    /// Row `i`'s drawn words, for a test.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn label_at(&self, i: usize) -> Option<&str> {
+        self.labels.get(i).and_then(|label| label.to_str().ok())
     }
 
     /// Each row's drawn rect at the current scroll, for a geometry test.
