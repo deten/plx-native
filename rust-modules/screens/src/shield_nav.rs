@@ -5,7 +5,7 @@
 //! column.
 //!
 //! The rows, top to bottom: the profile (face, name, chevron), Watchlist, Search, Home, a
-//! *Libraries* header, then every favourite library by name in the directory's order (the order the
+//! *Libraries* header, then every favourite library by name in the profile's Library order (the order the
 //! Library's own header names them in), and Settings last. A library row carries a film or a
 //! television glyph by its type.
 //!
@@ -164,10 +164,12 @@ const HEADER: u32 = 6;
 const LIBRARY_BASE: u32 = 100;
 
 /// **The library rows, from the retained directory**: pure, so a test drives it with any
-/// directory. The profile's favourites with an address, in the directory's order (the order the
-/// Library's header names them in), as `(sid, key, kind, title)`.
+/// directory. The profile's favourites with an address, in the order the directory PRESENTS them
+/// (the profile's Library order, the order the Library's header names them in; `sections` itself
+/// stays in table order), as `(sid, key, kind, title)`.
 fn library_rows(directory: DirectoryView<'_>) -> Vec<(ServerId, i64, SecKind, String)> {
-    directory.sections().iter()
+    directory.presentation_order().iter()
+        .filter_map(|&index| directory.sections().get(index))
         .filter(|section| section.row.pinned)
         .filter_map(|section| section.sid.map(|sid| (sid, section.key, section.kind, section.row.title.clone())))
         .collect()
@@ -202,7 +204,7 @@ pub struct ShieldNavScreen {
     /// The list's scroll: how far it has moved up to keep focus inside the frame.
     scroll: f32,
     /// The directory publication the rows were built from.
-    built_for: Option<(Option<u32>, u32, u32, usize)>,
+    built_for: Option<(Option<u32>, u32, u32, usize, u64)>,
     name: CString,
     initial: CString,
 }
@@ -222,8 +224,13 @@ impl ShieldNavScreen {
         s
     }
 
-    fn publication(directory: DirectoryView<'_>) -> (Option<u32>, u32, u32, usize) {
-        (directory.epoch(), directory.sections_gen(), directory.tabs_gen(), directory.section_count())
+    /// What the rows were built from. A Library order moves the presentation order and nothing
+    /// else here, so its hash is part of it.
+    fn publication(directory: DirectoryView<'_>) -> (Option<u32>, u32, u32, usize, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        directory.presentation_order().hash(&mut h);
+        (directory.epoch(), directory.sections_gen(), directory.tabs_gen(), directory.section_count(), h.finish())
     }
 
     /// Re-derive the rows from the directory. Keys are identities, so focus survives a rebuild on
