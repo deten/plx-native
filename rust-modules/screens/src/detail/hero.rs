@@ -881,6 +881,33 @@ fn play_mode(d: &Detail, picks: &[PreplayPick], playable: bool) -> PlayMode {
     }
 }
 
+/// **The play-mode clause in words**, for a head that lays its own facts row out (the Shield layout's):
+/// what [`draw_facts`] says of the route Play would take, one string per run between its separators
+/// ("Converts on server", "hardware conversion needs PLEX PASS"), the warning glyph left to the
+/// Standard line. Empty when the line says nothing.
+pub(super) fn play_mode_words(d: &Detail, picks: &[PreplayPick], playable: bool) -> Vec<String> {
+    let (bits, n) = play_mode(d, picks, playable).bits(false);
+    let mut runs: Vec<String> = vec![String::new()];
+    for bit in &bits[..n] {
+        let word = match *bit {
+            Bit::Word(text, _, _) => text.to_string_lossy(),
+            Bit::Capsule => std::borrow::Cow::Borrowed("PLEX PASS"),
+            Bit::Sep => {
+                runs.push(String::new());
+                continue;
+            }
+            Bit::Glyph | Bit::Air(_) => continue,
+        };
+        let run = runs.last_mut().expect("one run at least");
+        if !run.is_empty() {
+            run.push(' ');
+        }
+        run.push_str(&word);
+    }
+    runs.retain(|run| !run.is_empty());
+    runs
+}
+
 impl PlayMode {
     /// The clause's bits, behind a separator of its own when something already stands in front of it (`after`).
     fn bits(self, after: bool) -> ([Bit; FACTS_BITS], usize) {

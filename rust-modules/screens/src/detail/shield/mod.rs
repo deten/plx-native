@@ -7,7 +7,7 @@
 //! stand and how the head of the page looks:
 //!
 //! - **The head** is the Shield header column (`plx_ui::shield_header`): the clearLogo in the 720x160
-//!   box, the facts row with its rating plate, the review scores on their own line, a three-line
+//!   box, the facts row with its rating plate and the Standard facts line's play-mode clause after it, the review scores on their own line, a three-line
 //!   summary and the credit line ("Directed by ..."), over the header's ground (the item's UltraBlur
 //!   wash and its backdrop at the right, dissolving left and down).
 //! - **The action row** is the Standard row's controls in the layout's shapes (`plx_ui::shield_detail`):
@@ -387,6 +387,8 @@ impl DetailScreen {
         });
         let episode = d.is_some_and(|d| d.kind == "episode" && !d.show_title.is_empty());
         let facts = d.map(facts).unwrap_or_default();
+        let notes = d.map(|d| hero::play_mode_words(d, &meta.picks_of(d.sid, d.play_rk()), H::screen_inputs(f.cx).can_play()))
+            .unwrap_or_default();
         let header = HeaderFacts {
             sid: sid.raw(),
             logo_rk: logo,
@@ -394,6 +396,7 @@ impl DetailScreen {
             subtitle: if episode { title } else { "" },
             facts: &facts,
             rating: d.map_or("", |d| d.rating.as_str()),
+            notes: &notes,
             summary: "",
         };
         shield_header::draw(prose, &header, measure);

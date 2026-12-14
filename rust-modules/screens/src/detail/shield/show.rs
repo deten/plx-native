@@ -632,6 +632,7 @@ impl DetailScreen {
             subtitle: &subtitle,
             facts: &facts,
             rating,
+            notes: &[],
             summary,
         };
         plx_ui::shield_header::draw(p, &header, measure);

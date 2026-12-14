@@ -81,6 +81,9 @@ pub struct HeaderFacts<'a> {
     pub facts: &'a [String],
     /// The content rating's plate text, or empty for none.
     pub rating: &'a str,
+    /// What follows the plate on the row, in order: a Detail page's play-mode clause ("Converts on
+    /// server"), as the Standard facts line ends with it.
+    pub notes: &'a [String],
     pub summary: &'a str,
 }
 
@@ -104,7 +107,8 @@ pub fn summary_cap_top(measure: &dyn Measure) -> f32 {
 }
 
 /// **The header**, through `p` (its alpha is the subject cross-fade). Every run is server text and
-/// elides; the facts row drops what no longer fits the summary's width, the plate last.
+/// elides; the facts row drops what no longer fits the summary's width: the notes after the plate
+/// first, then the plate, then the facts from the last.
 pub fn draw(p: Painter, facts: &HeaderFacts<'_>, measure: &dyn Measure) {
     let short = !facts.subtitle.is_empty();
     let rung = if short { LogoRung::Compact } else { LogoRung::Hero };
@@ -129,6 +133,7 @@ pub fn draw(p: Painter, facts: &HeaderFacts<'_>, measure: &dyn Measure) {
             Label::new(c.as_ptr(), META_SIZE, theme::SHIELD_HERO_TEXT).draw(p, Rect::new(span.x, META_Y, span.w, META_H));
         }
     }
+    let mut plated = facts.rating.is_empty();
     if !facts.rating.is_empty() {
         let w = measure.width_str(facts.rating, META_SIZE, false);
         let plate = rating_rect(row.next_x(), w);
@@ -138,6 +143,18 @@ pub fn draw(p: Painter, facts: &HeaderFacts<'_>, measure: &dyn Measure) {
             if let Ok(c) = CString::new(facts.rating) {
                 Label::new(c.as_ptr(), META_SIZE, theme::SHIELD_RATING_INK).h(HAlign::Center).draw(p, plate);
             }
+            row.push(Item::new(plate.w));
+            plated = true;
+        }
+    }
+    for note in facts.notes.iter().filter(|n| !n.is_empty() && plated) {
+        let w = measure.width_str(note, META_SIZE, false);
+        if row.next_x() + w > right {
+            break;
+        }
+        let Some(span) = row.push(Item::new(w)) else { continue };
+        if let Ok(c) = CString::new(note.as_str()) {
+            Label::new(c.as_ptr(), META_SIZE, theme::SHIELD_HERO_TEXT).draw(p, Rect::new(span.x, META_Y, span.w, META_H));
         }
     }
     if !facts.summary.is_empty() {

@@ -83,6 +83,7 @@ impl Facts {
             subtitle: &self.subtitle,
             facts: &self.facts,
             rating: &self.rating,
+            notes: &[],
             summary: &self.summary,
         }
     }

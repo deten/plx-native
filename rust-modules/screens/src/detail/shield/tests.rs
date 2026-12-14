@@ -244,3 +244,12 @@ fn the_chips_name_the_tracks_with_their_glyphs() {
     assert!(super::chips(&coded).contains(&(Some(Icon::Speaker), "English (AC3 5.1)".to_owned())), "a code is named, never shown");
     assert_eq!(video_codec("h264").as_deref(), Some("H.264"));
 }
+
+/// **The facts row ends with the Standard line's play-mode clause**: a device with no playback driver
+/// says so, and a route the line says nothing of (no file to read here) adds nothing.
+#[test]
+fn the_facts_row_carries_the_play_mode_clause() {
+    let d = film();
+    assert_eq!(hero::play_mode_words(&d, &[], false), vec![plx_os::i18n::msg::browse_detail_no_playback().to_owned()]);
+    assert!(hero::play_mode_words(&d, &[], true).is_empty(), "a quiet route adds no note");
+}
