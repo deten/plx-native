@@ -5,6 +5,7 @@ use super::tests::{Fixture, HostFixture};
 use super::*;
 use plx_data::browse::GenreEntry;
 use plx_plex::plex::session::Layout as PageLayout;
+use plx_ui::page_header::HeaderItem;
 use plx_ui::shield_browse as sb;
 
 fn step(page: &mut LibraryScreen, fixture: &Fixture, focus: Option<FocusKey<u32>>, ev: ScreenEvent<HostFixture>) -> Vec<AppFx> {
@@ -27,7 +28,7 @@ fn in_the_shield_layout_the_library_wears_tabs_and_a_captioned_grid() {
     assert!(standard.header_elems().contains(&MORE) && !standard.header_elems().contains(&TAB_BROWSE));
     crate::registry::layout::with_layout(PageLayout::Shield, || {
         let page = fixture.screen();
-        assert_eq!(page.header_elems(), vec![RECOMMENDED, TAB_BROWSE, TAB_CATEGORIES, SORTFILTER, MORE]);
+        assert_eq!(page.header_elems(), vec![RECOMMENDED, TAB_BROWSE, COLLECTIONS, TAB_CATEGORIES, SORTFILTER, MORE]);
         let focus = page.header_focus().unwrap();
         let tab = focus.place(RECOMMENDED, At::Drawn).unwrap().rect;
         assert_eq!((tab.x, tab.y, tab.h), (sb::TAB_TRACK_X + sb::TAB_INSET, sb::TAB_TRACK_Y + sb::TAB_INSET, sb::TAB_PILL_H));
@@ -56,7 +57,7 @@ fn the_categories_tab_shows_genre_tiles_and_a_tile_filters_browse() {
         let tab = page.key(TAB_CATEGORIES);
         step(&mut page, &fixture, Some(tab), ScreenEvent::Activate(TAB_CATEGORIES));
         assert!(page.categories_on());
-        assert_eq!(page.header_elems(), vec![RECOMMENDED, TAB_BROWSE, TAB_CATEGORIES], "no Browse controls on Categories");
+        assert_eq!(page.header_elems(), vec![RECOMMENDED, TAB_BROWSE, COLLECTIONS, TAB_CATEGORIES], "no Browse controls on Categories");
         assert_eq!(page.header.row().and_then(|row| row.selected_stop()), Some(TAB_CATEGORIES));
         let genres = (0..6).map(|i| GenreEntry { id: format!("{}", 100 + i), title: format!("Genre {i}") }).collect();
         page.dress_for_test().set_genres_for_test(genres);
@@ -80,6 +81,58 @@ fn the_categories_tab_shows_genre_tiles_and_a_tile_filters_browse() {
         assert!(page.header_elems().contains(&SORTFILTER));
         assert!(!fx.is_empty() || page.pending.grid().is_some(), "the genre filter is staged");
     });
+}
+
+/// **Collections is a tab while the library's count of them is known and not zero**, the Standard
+/// header's Collections control's rule: OK on it opens the Collections page as that control does,
+/// and an unknown or empty count leaves it off the row.
+#[test]
+fn the_collections_tab_stands_while_the_library_counts_collections() {
+    let _guard = plx_base::testlock::serial();
+    let fixture = Fixture::new();
+    crate::registry::layout::with_layout(PageLayout::Shield, || {
+        let mut page = fixture.screen();
+        assert_eq!(page.collections, CollectionsControl::Count(4), "premise: the fixture's probe counted four");
+        assert!(page.header_elems().contains(&COLLECTIONS));
+        let labels: Vec<String> = page.header.row().unwrap().page.spec().right.iter().map(|item| item.label.clone()).collect();
+        assert!(labels.iter().any(|label| label == plx_os::i18n::msg::library_header_collections()));
+        let key = page.key(COLLECTIONS);
+        let fx = step(&mut page, &fixture, Some(key), ScreenEvent::Activate(COLLECTIONS));
+        assert!(fx.iter().any(|fx| matches!(fx,
+            AppFx::Library(crate::registry::LibraryReq::OpenListing { listing: Listing::Collections, .. }))),
+            "OK opens the Collections page");
+        for hidden in [CollectionsControl::Unknown, CollectionsControl::Hidden] {
+            let row = super::shield::head_row(&plx_ui::fixture::FixtureMeasure, TAB_BROWSE, TAB_BROWSE,
+                matches!(hidden, CollectionsControl::Count(_)), Vec::new());
+            assert!(!row.stops.iter().any(|(elem, _)| *elem == COLLECTIONS), "{hidden:?}: no tab");
+        }
+    });
+}
+
+/// The Shield header row (the four tabs, the widest sort chip the shared table names, a five-digit
+/// count and the options chip) stays on the screen in every shipped language.
+#[test]
+fn the_shield_header_with_collections_fits_in_every_shipped_language() {
+    use plx_base::fontcov::advances::ShippedMeasure;
+    use plx_machine::machine::Measure;
+    for language in plx_os::i18n::SHIPPED {
+        let _guard = plx_os::i18n::language_on_this_thread_for_test(language);
+        let sort = plx_data::sortfacts::SortFact::ALL.iter().map(|fact| fact.label())
+            .max_by(|a, b| ShippedMeasure.width_str(a, sb::CHIP_SIZE, false).total_cmp(&ShippedMeasure.width_str(b, sb::CHIP_SIZE, false)))
+            .unwrap().to_owned();
+        let count = plx_data::browse::LibraryType::Primary.count_label(SecKind::Movie, 12_345);
+        let controls = vec![
+            (Some(SORTFILTER), sb::Control::Chip { w: ShippedMeasure.width_str(&sort, sb::CHIP_SIZE, false), glyph: true },
+                HeaderItem { label: sort, focusable: true, glyph: Some(plx_ui::icons::Icon::Sort), ..Default::default() }),
+            (None, sb::Control::Count { w: ShippedMeasure.width_str(&count, sb::COUNT_SIZE, false) },
+                HeaderItem { label: count, readout: true, ..Default::default() }),
+            (Some(MORE), sb::Control::Round, HeaderItem { label: String::new(), focusable: true,
+                glyph: Some(plx_ui::icons::Icon::More), ..Default::default() }),
+        ];
+        let row = super::shield::head_row(&ShippedMeasure, TAB_BROWSE, TAB_BROWSE, true, controls);
+        let right = row.layout.items.iter().map(|item| item.plate.x + item.plate.w).fold(0.0, f32::max);
+        assert!(right <= SCR_W - plx_ui::consts::MARGIN_X, "{language:?}: the row ends at {right}");
+    }
 }
 
 /// A live switch re-dresses the mounted page on its next event: Shield builds the tabs, and the

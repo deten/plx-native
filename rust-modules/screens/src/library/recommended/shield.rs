@@ -120,7 +120,7 @@ impl RecommendedScreen {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (std::ptr::from_ref(plx_os::i18n::current()) as usize).hash(&mut h);
-        self.dress.tabs.get(h.finish(), || super::super::shield::head_row(cx.measure, browse(), RECOMMENDED, Vec::new()))
+        self.dress.tabs.get(h.finish(), || super::super::shield::head_row(cx.measure, browse(), RECOMMENDED, false, Vec::new()))
     }
 
     /// The header row's panel: the whole screen in Shield (the tabs stand above the rows' cut).

@@ -2,11 +2,12 @@
 //! transactions, keys, fades, paging, menus and press paths, dressed as the Plex app on Android TV
 //! lays a library out.
 //!
-//! - **The tabs** replace the library names: *Recommended | Browse | Categories* in a track at the
-//!   top (`plx_ui::shield_browse`). They are the header row's stops, so the shared row's focus rules
+//! - **The tabs** replace the library names: *Recommended | Browse | Collections | Categories* in a
+//!   track at the top (`plx_ui::shield_browse`), Collections only while the library's count of them
+//!   is known and not zero (the Standard header's Collections control's own rule). They are the header row's stops, so the shared row's focus rules
 //!   hold (one Left/Right path, the selected tab seated from below, LEFT off the first tab is the
-//!   side panel's door). Recommended pushes the Recommended page exactly as the Standard header's
-//!   control does; Browse and Categories are this page's two views, and OK on one switches the view
+//!   side panel's door). Recommended and Collections push their pages exactly as the Standard
+//!   header's controls do; Browse and Categories are this page's two views, and OK on one switches the view
 //!   with focus left on the tab. The side panel chooses the library, so no names are built.
 //! - **Browse** is the grid, with the Sort & Filter chip, the item count and the Library options
 //!   chip after the tabs on the same line, and every card captioned under it on a 460 row pitch
@@ -90,19 +91,22 @@ pub(super) fn label_policy(layout: &Layout, standard: CaptionPolicy) -> CaptionP
     if layout.shield_grid() { CAPTIONS } else { standard }
 }
 
-/// **A Shield library page's header row**: the Recommended, Browse and Categories tabs (`browse` is
-/// the Browse tab's element on the page that builds it, `selected` the tab of the page on view),
-/// then `controls` on the same line after the track, each `(element, measure, face)`, a read-out
-/// with no element. The shared row's focus answers hold for it (`HeaderRow::focus`); [`draw_head`]
-/// paints it.
-pub(super) fn head_row(measure: &dyn plx_machine::machine::Measure, browse: u32, selected: u32,
+/// **A Shield library page's header row**: the Recommended, Browse, Collections (with
+/// `collections`, the Collections control's element) and Categories tabs (`browse` is the Browse
+/// tab's element on the page that builds it, `selected` the tab of the page on view), then
+/// `controls` on the same line after the track, each `(element, measure, face)`, a read-out with no
+/// element. The shared row's focus answers hold for it (`HeaderRow::focus`); [`draw_head`] paints it.
+pub(super) fn head_row(measure: &dyn plx_machine::machine::Measure, browse: u32, selected: u32, collections: bool,
     controls: Vec<(Option<u32>, sb::Control, HeaderItem)>) -> HeaderRow {
     use plx_os::i18n::msg;
-    let tabs = [
+    let mut tabs = vec![
         (RECOMMENDED, msg::library_header_recommended()),
         (browse, msg::shield_library_browse()),
-        (TAB_CATEGORIES, msg::shield_library_categories()),
     ];
+    if collections {
+        tabs.push((COLLECTIONS, msg::library_header_collections()));
+    }
+    tabs.push((TAB_CATEGORIES, msg::shield_library_categories()));
     let widths: Vec<f32> = tabs.iter().map(|(_, label)| measure.width_str(label, sb::TAB_SIZE, false)).collect();
     let pills = sb::tab_pills(&widths);
     let track_right = sb::tab_track(&pills).map_or(sb::TAB_TRACK_X, |track| track.x + track.w);
@@ -200,7 +204,9 @@ impl LibraryScreen {
         if self.shield_page() { Rect::FULL } else { content_clip() }
     }
 
-    /// **The header row the Shield layout builds**: the three tabs, then on Browse the Sort & Filter
+    /// **The header row the Shield layout builds**: the tabs (Collections among them while the
+    /// library's count of them is known and not zero, as the Standard row's control), then on
+    /// Browse the Sort & Filter
     /// chip, the item count (the filtered read-out while a filter narrows the list) and the Library
     /// options chip. The shared row's focus answers hold for it; [`draw_head`] paints it.
     pub(super) fn shield_header<H: LibraryLike>(&mut self, cx: &Cx<'_, H>) -> HeaderRow {
@@ -224,7 +230,7 @@ impl LibraryScreen {
                 label: plx_os::i18n::msg::browse_library_libraries().to_owned(), focusable: true,
                 glyph: Some(Icon::More), ..Default::default() }));
         }
-        head_row(measure, TAB_BROWSE, selected, controls)
+        head_row(measure, TAB_BROWSE, selected, matches!(self.collections, CollectionsControl::Count(_)), controls)
     }
 
     /// **Paint the Shield header row** at the drawn scroll, lit by the engine's focus.
