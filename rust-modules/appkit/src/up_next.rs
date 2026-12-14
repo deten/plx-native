@@ -128,19 +128,6 @@ pub fn tick(&mut self, slot: crate::player_hud::ControlSlot, now: u32) {
 }
 
 impl Countdown {
-/// [`Self::tick`] for an offer that is not the control row's occupant: the post-play page held over the ended stream
-/// (`layout.post_play`, `screens::player::post_play`), which arms the same countdown. `offered` false is the
-/// segment over, as for the row.
-pub fn tick_offered(&mut self, offered: bool, now: u32) {
-    if !offered {
-        self.reset();
-        return;
-    }
-    if self.deadline == 0 && !self.cancelled {
-        self.deadline = now.wrapping_add(COUNTDOWN_MS).max(1);
-    }
-}
-
 /// Whole seconds left on a running countdown, rounded up: the post-play heading's "Up Next · 8".
 pub fn seconds_left(&self, now: u32) -> Option<u32> {
     self.armed().then(|| self.remaining_ms(now).div_ceil(1000))

@@ -1,18 +1,18 @@
 //! **The post-play page** (`layout.post_play`, the built-in Shield HUD's): what the player shows in place of the
-//! transport while an episode's credits offer its successor, and holds over the ended stream when the end is the
-//! viewer's to choose. Its content and paint are `plx_appkit::post_play`; what a key does on it, when it shows and
-//! what the end of the stream does under it are here.
+//! transport while an episode's credits offer its successor. Its content and paint are `plx_appkit::post_play`; what a
+//! key does on it and when it shows are here.
 //!
-//! - It shows while the control row's occupant is the Up Next offer (the credits, [`ControlSlot::UpNext`]) or the page
-//!   is held over the ended stream, a successor is queued, and no failure read-out owns the frame. A package without
-//!   `layout.post_play` (classic) never shows it, and keeps its Up Next pair in the row.
+//! - It shows while the control row's occupant is the Up Next offer (the credits, [`ControlSlot::UpNext`]), a
+//!   successor is queued, and no failure read-out owns the frame. A package without `layout.post_play` (classic) never
+//!   shows it, and keeps its Up Next pair in the row.
 //! - Its focus starts on *Up Next*; LEFT and RIGHT walk the two leading cards and the On Deck row, DOWN goes down to
 //!   the row and UP back. The Up Next countdown runs only while *Up Next* holds focus: moving off it cancels it, as
 //!   taking hold of *Watch Credits* does in the row.
-//! - OK plays what the focused card names ([`PostPlayReq`]); BACK over the credits dismisses the offer (the credits
-//!   play on under the ordinary transport) and over the ended stream leaves the player.
-//! - The end of the stream asks [`eos_hold`]: a running countdown advances as it always has; a cancelled one, or the
-//!   *After credits* mode, holds the page, its countdown armed again unless the viewer had cancelled it.
+//! - OK plays what the focused card names ([`PostPlayReq`]); BACK dismisses the offer (the credits play on under the
+//!   ordinary transport).
+//! - The end of the stream is the ordinary end under every package (`app::playback::finish_playback`): the successor
+//!   starts unless Next episode is *Off* or Passout protection holds the advance back, which leave the player. The page
+//!   never holds the ended stream, so nothing can leave a viewer on it once the episode is over.
 
 use plx_appkit::player_hud::{self, ControlSlot};
 use plx_appkit::post_play::PostPlayModel;
@@ -26,8 +26,6 @@ use crate::registry::{AppLike, PlayerLike, PlayerReq, PostPlayReq};
 /// The page's state on the player's instance.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PostState {
-    /// Held over the ended stream ([`EosHold::Open`]).
-    pub held: bool,
     /// On screen at the last Tick: the edge that seats its focus.
     pub shown: bool,
     pub focus: PostFocus,
@@ -36,37 +34,6 @@ pub struct PostState {
     /// What the page shows, re-read each Tick while it is up and replaced only when it changed (a card's artwork is
     /// admitted by the identity of its path).
     pub model: Option<PostPlayModel>,
-}
-
-/// What the end of the stream does under the post-play page ([`eos_hold`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EosHold {
-    /// The ordinary end: `finish_playback` (advance, or leave).
-    Finish,
-    /// The page is already held: nothing more.
-    Hold,
-    /// Hold the page now.
-    Open,
-}
-
-/// PURE: the end of the stream. `post_play` is the package's `layout.post_play`, `shown`/`held` the page's and `armed`
-/// whether its countdown runs. Without the page, with no successor and under *Off* it is the ordinary end.
-pub fn eos_hold(post_play: bool, mode: plx_media::route::NextEpisodeMode, has_next: bool, shown: bool, held: bool, armed: bool) -> EosHold {
-    use plx_media::route::NextEpisodeMode;
-    if !post_play || !has_next || mode == NextEpisodeMode::Off {
-        return EosHold::Finish;
-    }
-    if held {
-        return EosHold::Hold;
-    }
-    match (shown, armed, mode) {
-        // the countdown was still running when the credits ran out: the ordinary advance
-        (true, true, _) => EosHold::Finish,
-        // the viewer cancelled it: the page stays, the choice theirs
-        (true, false, _) => EosHold::Open,
-        (false, _, NextEpisodeMode::AfterCredits) => EosHold::Open,
-        _ => EosHold::Finish,
-    }
 }
 
 /// PURE: where a direction moves the page's focus, the On Deck row `n` cards long.
@@ -91,43 +58,17 @@ impl PlayerScreen {
         self.compiled.post_play()
             && !plx_media::route::is_live(ps)
             && plx_media::route::up_next(ps).is_some()
-            && (matches!(self.slot, ControlSlot::UpNext(_)) || self.post.held)
+            && matches!(self.slot, ControlSlot::UpNext(_))
             && !player_hud::readout_owns_frame(self.busy)
     }
 
-    /// Is the page held over the ended stream? Its countdown then advances as the row's does (the loop's expiry).
-    pub fn post_held(&self) -> bool {
-        self.post.held
-    }
-
-    /// The end of the stream, asked by the loop ([`eos_hold`] over this instance's state); the loop passes the Next
-    /// episode preference it holds, so the screen reads no ambient preference.
-    pub fn eos_hold(&self, ps: &plx_media::route::PlaybackSession, mode: plx_media::route::NextEpisodeMode) -> EosHold {
-        eos_hold(self.compiled.post_play(), mode, plx_media::route::up_next(ps).is_some(),
-            self.post.shown, self.post.held, self.up_next.armed())
-    }
-
-    /// **Hold the page over the ended stream**, the loop's answer to [`EosHold::Open`]: it comes up (if it is not
-    /// already) on *Up Next*, and its countdown arms on the next Tick unless the viewer had cancelled it.
-    pub fn hold_post_play(&mut self) {
-        self.post.held = true;
-        if !self.post.shown {
-            self.post.focus = PostFocus::UpNext;
-            self.post.scroll = 0.0;
-        }
-        self.publish();
-    }
-
-    /// The page's half of the Tick, ahead of the countdown: a hold the stream left (a replay, another start) is
-    /// released, its focus is seated as it appears, and its content is re-read while it stands.
+    /// The page's half of the Tick, ahead of the countdown: its focus is seated as it appears, and its content is
+    /// re-read while it stands.
     pub(super) fn post_tick<H: PlayerLike + crate::registry::MetadataLike>(&mut self, cx: &Cx<'_, H>) {
         if !self.compiled.post_play() {
             return;
         }
         let ps = H::session(cx);
-        if self.post.held && plx_media::player::ended(ps) != Some(true) {
-            self.post.held = false;
-        }
         let up = self.post_play_up(ps);
         if up && !self.post.shown {
             self.post.focus = PostFocus::UpNext;
@@ -161,8 +102,7 @@ impl PlayerScreen {
         !self.model.covered && self.post.focus == PostFocus::UpNext
     }
 
-    /// The countdown's refusal: the row's pair is declined as a move onto *Watch Credits* declines it, and a countdown
-    /// with no pair under it (the held page) is cancelled outright.
+    /// The countdown's refusal: the row's pair is declined as a move onto *Watch Credits* declines it.
     pub(super) fn post_decline(&mut self) {
         self.decline_pair();
         self.up_next.cancel();
@@ -201,9 +141,7 @@ impl PlayerScreen {
             }
             Key::Back => {
                 if edge == Edge::Down {
-                    if self.post.held {
-                        self.leave(fx);
-                    } else if let Some(marker) = self.slot.marker() {
+                    if let Some(marker) = self.slot.marker() {
                         self.dismiss_offer(marker, now, fx);
                         self.post.shown = false;
                         self.post.model = None;
@@ -257,6 +195,6 @@ impl PlayerScreen {
             PostFocus::UpNext => 1,
             PostFocus::Deck(i) => 2 + i as u32,
         };
-        c.bool(self.post.held).bool(self.post.shown).u32(focus).f32(self.post.scroll);
+        c.bool(self.post.shown).u32(focus).f32(self.post.scroll);
     }
 }

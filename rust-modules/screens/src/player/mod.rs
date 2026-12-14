@@ -952,11 +952,6 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 if *decline { self.decline_pair(); } else { self.up_next.cancel(); }
                 Handled::Yes
             }
-            ScreenEvent::App(AppMsg::PlayerHoldPostPlay) => {
-                self.hold_post_play();
-                fx.invalidate(plx_machine::present::Provenance::Input);
-                Handled::Yes
-            }
             ScreenEvent::App(AppMsg::PlayerHudCommand { command, now }) => {
                 match command {
                     player_hud::command::HudCommand::TogglePlay => {
@@ -1145,14 +1140,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                 // segment. Stepped for the whole route, not per-overlay: the countdown must keep
                 // running whichever panel is up (`up_next::tick`).
                 // The post-play page (`layout.post_play`) stands first, so the countdown below reads this frame's page:
-                // held over the ended stream it keeps the countdown's offer, and while it is up its focus, not the
-                // row's, decides whether the countdown runs.
+                // while it is up its focus, not the row's, decides whether the countdown runs.
                 self.post_tick(cx);
-                if self.post.held {
-                    self.up_next.tick_offered(true, tick.ms);
-                } else {
-                    self.up_next.tick(self.slot, tick.ms);
-                }
+                self.up_next.tick(self.slot, tick.ms);
                 if self.pair_declined() { self.up_next.cancel(); }
                 if self.up_next.armed() {
                     if self.post.shown {
@@ -4504,23 +4494,6 @@ pub(crate) mod step_ladder_tests {
         rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot: offer, now: 1_000 }));
         assert!(!page.hud.dismissed, "classic raises the transport for the offer");
         assert!(page.skip_alone.is_none());
-    }
-
-    /// **The end of the stream under the post-play page** (`post_play::eos_hold`): classic, *Off* and no successor end as
-    /// ever; a held page stays; a running countdown advances; a cancelled one, and *After credits*, hold the page.
-    #[test]
-    fn the_end_of_the_stream_under_the_post_play_page() {
-        use plx_media::route::NextEpisodeMode::{AfterCredits, Countdown, Off};
-        use post_play::{eos_hold, EosHold};
-        // (post_play, mode, has_next, shown, held, armed)
-        assert_eq!(eos_hold(false, AfterCredits, true, true, false, false), EosHold::Finish, "classic");
-        assert_eq!(eos_hold(true, Off, true, true, false, false), EosHold::Finish, "Off");
-        assert_eq!(eos_hold(true, Countdown, false, true, false, false), EosHold::Finish, "no successor");
-        assert_eq!(eos_hold(true, Countdown, true, true, true, false), EosHold::Hold);
-        assert_eq!(eos_hold(true, Countdown, true, true, false, true), EosHold::Finish, "a running countdown advances");
-        assert_eq!(eos_hold(true, Countdown, true, true, false, false), EosHold::Open, "a cancelled one holds the page");
-        assert_eq!(eos_hold(true, AfterCredits, true, false, false, false), EosHold::Open);
-        assert_eq!(eos_hold(true, Countdown, true, false, false, false), EosHold::Finish);
     }
 
     /// **The post-play page's focus walk**: LEFT and RIGHT between the two leading cards, DOWN to the On Deck card under

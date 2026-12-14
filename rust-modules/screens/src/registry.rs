@@ -1970,8 +1970,6 @@ pub enum AppMsg {
     LiveChannelPicked { sid: plx_plex::plex::ServerId, dvr: String, channel: String },
     PlayerFollowRow { slot: plx_appkit::player_hud::ControlSlot, now: u32 },
     PlayerCancelNext { decline: bool },
-    /// **Hold the post-play page over the ended stream** (`player::post_play::EosHold::Open`), sent by the loop at the end.
-    PlayerHoldPostPlay,
     PlayerHudCommand { command: plx_appkit::player_hud::command::HudCommand, now: u32 },
     PlayerModel(plx_appkit::player_hud::model::HudModel),
     PlayerCompiled(std::sync::Arc<plx_appkit::hud_format::compile::Compiled>),
