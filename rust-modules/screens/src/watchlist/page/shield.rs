@@ -19,8 +19,6 @@ use plx_ui::icons::Icon;
 use plx_ui::shield_browse::{self as sb, TabState};
 use plx_ui::shield_rows::CARD_W as SHIELD_CARD_W;
 
-/// Every card captioned with its title and year, as the library grid's.
-pub(super) const CAPTIONS: CaptionPolicy = CaptionPolicy::same(true, DetailParts::MOVIE_DEFAULT);
 /// The grid opens no Standard caption band: the ring card's caption is drawn under every card.
 pub(super) const NO_BAND: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 /// m01: six posters at x 127, 415, 703, 991, 1279 and 1567.

@@ -298,3 +298,19 @@ fn a_trailer_picture_shows_through_the_shield_ground() {
     assert!(drawn.iter().any(|(tag, _)| *tag == 26), "the hero's shade keeps the row legible: {drawn:?}");
     clear();
 }
+
+/// **Related and the collection's posters follow the Under posters setting**: each is named, and the
+/// second line says what the setting's parts pick (Genre here), or nothing under Nothing.
+#[test]
+fn the_related_captions_follow_the_under_posters_parts() {
+    use plx_ui::caption_policy::{CaptionPolicy, DetailPart, DetailParts};
+    let d = Detail { related: vec![plx_data::pms::PmsMovie { rk: "r".into(), title: "Heat".into(), year: 1995, genre: Some("Crime".into()), kind: 1, ..Default::default() }], ..film() };
+    let (by_key, by_local) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+    let caption = |details| {
+        let cards = super::super::cards::Cards::new(super::super::cards::Which::Related, &d, CaptionPolicy::same(false, details), &by_key, &by_local).shielded(true);
+        let label = cards.shield_label(0).expect("the related poster");
+        [label.title, label.caption].map(|line| line.map(|c| c.to_string_lossy().into_owned()))
+    };
+    assert_eq!(caption(DetailParts::of(&[DetailPart::Genre])), [Some("Heat".to_owned()), Some("Crime".to_owned())]);
+    assert_eq!(caption(DetailParts::NONE), [Some("Heat".to_owned()), None], "Nothing: the name alone");
+}

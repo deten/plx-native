@@ -45,8 +45,6 @@ pub(super) const CATEGORIES_GROUP: GroupId = GroupId(0x4c49_4220);
 const TILE_BASE: u32 = 0x0c00_0000;
 const TILE_MASK: u32 = 0xff00_0000;
 
-/// The captions a Browse card wears: its title, then its year and length.
-pub(super) const CAPTIONS: CaptionPolicy = CaptionPolicy::same(true, DetailParts::MOVIE_DEFAULT);
 /// The band policy a Browse grid opens under its focused row: none, since every card is captioned.
 pub(super) const NO_BAND: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 
@@ -85,10 +83,11 @@ impl Dress {
     }
 }
 
-/// The label policy a grid of `layout` captions its cards with: a Shield poster grid's own, else
-/// `standard`, the Under posters setting as the page's inputs carry it.
+/// The label policy a grid of `layout` captions its cards with, from `standard`, the Under posters
+/// setting as the page's inputs carry it: a Shield poster grid names every card and words its second
+/// line by the setting's parts ([`shield_policy`](crate::registry::captions::shield_policy)).
 pub(super) fn label_policy(layout: &Layout, standard: CaptionPolicy) -> CaptionPolicy {
-    if layout.shield_grid() { CAPTIONS } else { standard }
+    if layout.shield_grid() { crate::registry::captions::shield_policy(&standard) } else { standard }
 }
 
 /// **A Shield library page's header row**: the Recommended, Browse, Collections (with

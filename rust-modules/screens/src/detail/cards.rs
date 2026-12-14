@@ -161,6 +161,13 @@ impl<'a> Cards<'a> {
         }
     }
 
+    /// **A Shield poster's caption** (Related and the collection's members): its name over the
+    /// second line the Under posters setting words ([`shield_policy`](crate::registry::captions::shield_policy)).
+    pub(super) fn shield_label(&self, i: usize) -> Option<TileLabel> {
+        let policy = crate::registry::captions::shield_policy(&self.policy);
+        self.movies().get(i).map(|m| crate::registry::captions::label(&policy, &tile_facts::caption_facts(m), None))
+    }
+
     fn movies(&self) -> &'a [PmsMovie] {
         match self.which {
             Which::Related => &self.d.related,
@@ -272,9 +279,12 @@ impl<H: Host<Elem = u32>> CardSource<H> for Cards<'_> {
     fn overlay(&self, p: Painter, i: usize, tile: &Tile, measure: &dyn Measure) {
         if self.shield {
             let caption = match self.which {
-                Which::Related | Which::Collection => self.movies().get(i).map(|m| {
-                    (Cow::Borrowed(m.title.as_str()), if m.year > 0 { Cow::Owned(m.year.to_string()) } else { Cow::Borrowed("") })
-                }),
+                Which::Related | Which::Collection => {
+                    if let Some(label) = self.shield_label(i) {
+                        plx_ui::shield_browse::draw_caption(p, tile.rect, tile.scale, &label, tile.focused, measure);
+                    }
+                    return;
+                }
                 Which::Cast => self.d.credit(i).map(|c| (Cow::Borrowed(c.tag.as_str()), Cow::Borrowed(self.d.credit_role(i).unwrap_or("")))),
                 // the season's name over its episode count
                 Which::Seasons => self.d.seasons.get(i).map(|s| {

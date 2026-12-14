@@ -137,6 +137,14 @@ pub const NOTHING_UNDER_STILLS: CaptionPolicy = CaptionPolicy {
     show_details: DetailParts::NONE,
 };
 
+/// **The policy a Shield poster grid captions every card by**: the Under posters setting's detail
+/// parts word the second line (Nothing drops it), and the title line stands whatever the Title switch
+/// says, since a Shield grid names each card under it and has no focused block to name it in (the
+/// Library's Browse, the Watchlist, Search's rows and Detail's Related and collection shelves).
+pub fn shield_policy(policy: &CaptionPolicy) -> CaptionPolicy {
+    CaptionPolicy { title: true, ..*policy }
+}
+
 /// The focused block of one poster under `policy`: `[title, details]` as the setting words them
 /// from `facts`, the details line being `state` when the tile has one. No line carries a mark. With no detail part ticked for
 /// the tile's kind the state is dropped with the details line (the Continue Watching deck is the
@@ -264,6 +272,17 @@ mod tests {
     fn lines(l: &TileLabel) -> [Option<String>; 2] {
         let text = |c: &Option<std::ffi::CString>| c.as_ref().map(|c| c.to_string_lossy().into_owned());
         [text(&l.title), text(&l.caption)]
+    }
+
+    /// **A Shield grid's caption follows the Under posters parts**: the picked parts word the second
+    /// line, Nothing drops it, and the card keeps its name under any Title switch.
+    #[test]
+    fn a_shield_caption_follows_the_under_posters_parts() {
+        let facts = CaptionFacts { title: Some("Heat".into()), year: Some(1995), genre: Some("Crime".into()), ..Default::default() };
+        let shield = |title, details| label(&shield_policy(&CaptionPolicy::same(title, details)), &facts, None);
+        assert_eq!(lines(&shield(false, DetailParts::NONE)), [Some("Heat".into()), None], "Nothing: the name alone");
+        assert_eq!(lines(&shield(false, DetailParts::of(&[DetailPart::Genre]))), [Some("Heat".into()), Some("Crime".into())]);
+        assert_eq!(lines(&shield(true, DetailParts::of(&[DetailPart::Year]))), [Some("Heat".into()), Some("1995".into())]);
     }
 
     /// A Live TV tile's label: the title over the airing's words, or the title alone when there are none.

@@ -163,3 +163,16 @@ fn the_recommended_pages_categories_tab_opens_the_library_on_categories() {
         assert!(page.categories_on());
     });
 }
+
+/// **The Browse grid's captions follow the Under posters setting**: a Shield poster grid names every
+/// card and words the second line by the setting's parts; the episode stills and the Standard grid
+/// take the setting as it is.
+#[test]
+fn the_browse_captions_follow_the_under_posters_parts() {
+    use plx_ui::caption_policy::{CaptionPolicy, DetailPart, DetailParts};
+    let genre = CaptionPolicy::same(false, DetailParts::of(&[DetailPart::Genre]));
+    let shield = super::layout::Layout::new(false, 40).with_shield(true);
+    assert_eq!(super::shield::label_policy(&shield, genre), CaptionPolicy::same(true, DetailParts::of(&[DetailPart::Genre])));
+    assert_eq!(super::shield::label_policy(&shield.with_episodes(true), genre), genre, "episode stills");
+    assert_eq!(super::shield::label_policy(&super::layout::Layout::new(false, 40), genre), genre, "Standard");
+}

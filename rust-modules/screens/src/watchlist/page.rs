@@ -314,10 +314,11 @@ impl Page {
         if self.shield { shield::grid_spec() } else { grid_spec() }
     }
 
-    /// The cards' caption policy: the Under posters setting, or in the Shield layout every card
-    /// captioned.
+    /// The cards' caption policy: the Under posters setting, in the Shield layout with every card
+    /// named ([`shield_policy`](crate::registry::captions::shield_policy)).
     fn card_policy<H: ContentLike>(&self, cx: &Cx<'_, H>) -> plx_ui::caption_policy::CaptionPolicy {
-        if self.shield { shield::CAPTIONS } else { crate::registry::captions::policy_for(H::screen_inputs(cx)) }
+        let policy = crate::registry::captions::policy_for(H::screen_inputs(cx));
+        if self.shield { crate::registry::captions::shield_policy(&policy) } else { policy }
     }
 
     /// The caption of the tile at `i` under the Under posters setting: its row and state, and the

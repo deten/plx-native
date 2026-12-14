@@ -32,8 +32,6 @@ pub(super) const KEY_BASE: u32 = 0x0F00_0000;
 pub(super) const KEYS_GROUP: GroupId = GroupId(0x5345_4110);
 /// A kind's heading section (never focusable).
 const TITLE_GROUP: u32 = 0x5345_4120;
-/// The posters' captions: the title and the year under every card, as the library grid's.
-const CAPTIONS: CaptionPolicy = CaptionPolicy::same(true, DetailParts::MOVIE_DEFAULT);
 /// The grids open no Standard caption band: the ring card's caption is drawn under every card.
 const NO_BAND: CaptionPolicy = CaptionPolicy::same(false, DetailParts::NONE);
 const STOP: [EdgeRule; 4] = [EdgeRule::Stop; 4];
@@ -202,9 +200,10 @@ pub(super) fn sections(page: &SearchScreen, out: &mut Vec<SectionSpec<Sec>>) {
     }
 }
 
-/// The cards' caption policy and the grids' band: every card captioned, no Standard band.
-pub(super) fn card_policy() -> CaptionPolicy {
-    CAPTIONS
+/// The cards' caption policy from `standard`, the Under posters setting, and the grids' band: every
+/// card named and its second line worded by the setting's parts, no Standard band.
+pub(super) fn card_policy(standard: &CaptionPolicy) -> CaptionPolicy {
+    crate::registry::captions::shield_policy(standard)
 }
 pub(super) fn band_policy() -> CaptionPolicy {
     NO_BAND

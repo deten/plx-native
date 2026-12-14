@@ -768,7 +768,8 @@ impl<H: SearchLike> StackPage<H> for SearchScreen {
     fn cards<'a>(&'a self, cx: &'a Cx<'_, H>, k: Sec) -> Option<RowCards<'a>> {
         let Sec::Row(kind, _) = k else { return None };
         let row = self.rows.iter().position(|row| row.kind == kind)?;
-        let policy = if self.shield { shield::card_policy() } else { crate::registry::captions::policy_for(H::screen_inputs(cx)) };
+        let policy = crate::registry::captions::policy_for(H::screen_inputs(cx));
+        let policy = if self.shield { shield::card_policy(&policy) } else { policy };
         self.row_cards(H::search(cx), row, policy)
     }
     /// Only a library item opens an item menu on a hold; a collection hit opens its page.
