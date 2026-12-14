@@ -138,12 +138,15 @@ pub const V1_0: Since = (1, 0);
 /// does not make a file the built-in: whether a package IS the built-in comes from where it was loaded
 /// from (compiled in), never from this string, and a store that takes files from outside refuses it.
 pub const BUILTIN_CLASSIC_ID: &str = "builtin:classic";
+/// The second built-in, the Shield layout's player. [`Pattern::ReverseDns`] accepts it beside
+/// [`BUILTIN_CLASSIC_ID`] for the same reason, and the same store refuses it from a file.
+pub const BUILTIN_SHIELD_ID: &str = "builtin:shield";
 
 /// A string shape a [`Ty::Pattern`] checks. Each is a closed grammar, never a regular expression.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
     /// `[a-z0-9.-]`, at least two dot-separated labels, each starting with a letter: `com.plxnative.x`.
-    /// The one other string it accepts is [`BUILTIN_CLASSIC_ID`].
+    /// The other strings it accepts are the built-ins' ids, [`BUILTIN_CLASSIC_ID`] and [`BUILTIN_SHIELD_ID`].
     ReverseDns,
     /// `MAJOR.MINOR.PATCH` numeric semver (no pre-release, no build metadata).
     Semver,
@@ -163,9 +166,9 @@ impl Pattern {
     /// pins the two to the same answer. A length bound is the parser's, so a regex may accept a longer string.
     pub const fn regex(self) -> &'static str {
         match self {
-            // The first alternative is [`BUILTIN_CLASSIC_ID`], the one string the parser accepts besides a
-            // reverse-DNS name; a test pins the regex to the parser on it.
-            Pattern::ReverseDns => r"^(builtin:classic|[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+)$",
+            // The first alternatives are the built-ins' ids, the strings the parser accepts besides a
+            // reverse-DNS name; a test pins the regex to the parser on them.
+            Pattern::ReverseDns => r"^(builtin:classic|builtin:shield|[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+)$",
             Pattern::Semver => r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$",
             Pattern::FormatVersion => r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$",
             Pattern::SchemaUrl => r"^https://[!-~]+$",
@@ -866,7 +869,7 @@ pub static MANIFEST: Node = Node {
     fields: &[
         Field::opt("$schema", Ty::Pattern(Pattern::SchemaUrl), "The package manifest schema URL for editors."),
         Field::req("package_format", Ty::Pattern(Pattern::FormatVersion), "MAJOR.MINOR of the package container profile."),
-        Field::req("id", Ty::Pattern(Pattern::ReverseDns), "The package's reverse-DNS identity. builtin:classic is reserved for the embedded package."),
+        Field::req("id", Ty::Pattern(Pattern::ReverseDns), "The package's reverse-DNS identity. builtin:classic and builtin:shield are reserved for the embedded packages."),
         Field::req("version", Ty::Pattern(Pattern::Semver), "The plugin's numeric MAJOR.MINOR.PATCH version."),
         Field::req("name", Ty::Text { max_len: 64 }, "The display name."),
         Field::req("author", Ty::Text { max_len: 64 }, "The author."),

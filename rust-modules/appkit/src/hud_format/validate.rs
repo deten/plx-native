@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use plx_media::route::SkipInterval;
 
 use super::parse::{Object, Package, Val};
-use super::schema::BUILTIN_CLASSIC_ID;
+use super::schema::{BUILTIN_CLASSIC_ID, BUILTIN_SHIELD_ID};
 use super::{codes, pointer_push, Finding};
 
 /// Every invariant of this module, over `package`, in the order: identity, palette, face ladder.
@@ -80,14 +80,14 @@ fn identity(layout: &Object, out: &mut Vec<Finding>) {
     });
 }
 
-/// I9. The built-in declares no palette: a palette is user data compiled into an ink, and the built-in
+/// I9. A built-in declares no palette: a palette is user data compiled into an ink, and a built-in
 /// writes none (D12).
 fn builtin_has_no_palette(package: &Package, out: &mut Vec<Finding>) {
-    if package.id == BUILTIN_CLASSIC_ID && !package.palette.is_empty() {
+    if [BUILTIN_CLASSIC_ID, BUILTIN_SHIELD_ID].contains(&package.id.as_str()) && !package.palette.is_empty() {
         out.push(Finding::new(
             &codes::E0902,
             "/palette",
-            format!("`{BUILTIN_CLASSIC_ID}` declares no palette"),
+            format!("`{}` declares no palette", package.id),
             "ink the built-in with theme tokens only, and delete \"palette\"",
         ));
     }

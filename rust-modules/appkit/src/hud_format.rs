@@ -60,6 +60,11 @@ pub use reach::{check, Checked, Fold, Slot};
 /// tests parse exactly these bytes, and `--hud-export builtin:classic` prints exactly these bytes.
 pub const CLASSIC_PACKAGE: &[u8] = include_bytes!("hud_format/fixtures/classic.plxhud");
 
+/// **`builtin:shield`, as the bytes the app ships**: the Shield layout's player, packed from
+/// `fixtures/shield/` by the same packer as classic, and loaded and compiled by the same loader
+/// ([`crate::player_hud::loaded::load_shield`]).
+pub const SHIELD_PACKAGE: &[u8] = include_bytes!("hud_format/fixtures/shield.plxhud");
+
 #[cfg(any(test, feature = "test-support"))]
 pub const CLASSIC_HUD: &str = include_str!("hud_format/fixtures/classic/hud.json");
 
@@ -217,6 +222,10 @@ pub const REASON_OLDER: &str = "Uses an older HUD format";
 /// The embedded classic package (`builtin:classic`), byte for byte the file `fixtures/classic.plxhud`:
 /// what `plxnative-sim --hud-export builtin:classic` prints and the package the lint's goldens run.
 pub const BUILTIN_CLASSIC: &[u8] = CLASSIC_PACKAGE;
+
+/// The embedded Shield package (`builtin:shield`), byte for byte the file `fixtures/shield.plxhud`:
+/// what `plxnative-sim --hud-export builtin:shield` prints.
+pub const BUILTIN_SHIELD: &[u8] = SHIELD_PACKAGE;
 
 /// `base` followed by one more reference token, RFC 6901-escaped (`~` is `~0`, `/` is `~1`). `base` is
 /// `""` for the document.

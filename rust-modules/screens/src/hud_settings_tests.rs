@@ -3,7 +3,7 @@
 use super::*;
 use plx_ui::theme;
 use plx_base::fontcov::advances::ShippedMeasure;
-use plx_data::hudpacks::{Meta, Source};
+use plx_data::hudpacks::{Meta, Source, BUILTIN_CLASSIC};
 use plx_machine::machine::{FocusRead, PressId, PressRead, Stamped, Tick};
 use plx_machine::present::Present;
 use plx_os::i18n::{language_on_this_thread_for_test, SHIPPED};

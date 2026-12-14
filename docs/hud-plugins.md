@@ -454,7 +454,7 @@ Every member's original bytes are preserved, including JSON key order.
 The manifest owns `package_format`, `id`, `version`, `name`, `author`, `license` and
 `hud: {format, entry}`. Optional fields are `resources`, `notices`, `app` and `$schema`.
 `package_format` and `hud.format` independently start at `"1.0"`. `id` is reverse-DNS, with
-`builtin:classic` reserved for the embedded package. External installation refuses that reserved id.
+`builtin:classic` and `builtin:shield` (the Shield layout's player) reserved for the embedded packages. External installation refuses those reserved ids.
 `version` is the plugin's semver. `resources` maps logical ids to package-root-relative file paths.
 `notices` lists UTF-8 legal text members. Each member has exactly one inventory owner, every inventory
 path exists, every resource is used by the HUD, and additional archive members are rejected.

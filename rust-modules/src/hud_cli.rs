@@ -4,7 +4,7 @@
 
 use plx_appkit::hud_format::bundle::{self, Decoded};
 use plx_appkit::hud_format::lint::{lint_decoded, LintLang, LintOptions};
-use plx_appkit::hud_format::{report, schema, schema_emit, BUILTIN_CLASSIC};
+use plx_appkit::hud_format::{report, schema, schema_emit, BUILTIN_CLASSIC, BUILTIN_SHIELD};
 use plx_machine::machine::Measure;
 use crate::app::hud_source::{self, Source};
 
@@ -18,7 +18,7 @@ const INSPECT: &str = "--hud-inspect";
 const EXIT_CLEAN: i32 = 0;
 const EXIT_FINDINGS: i32 = 1;
 const EXIT_USAGE: i32 = 2;
-const USAGE: &str = "usage: plxnative-sim --hud-lint <file|directory> [--format text|json] [--lang all|<tag>] [--text-skew <profile>] | --hud-pack <directory> --out <file> [--format text|json] | --hud-schema manifest|hud --version <major.minor> | --hud-export builtin:classic --out <file> | --hud-info | --hud-text-metrics [--lang all|<tag>] | --hud-inspect <file|directory> [--lang all|<tag>]";
+const USAGE: &str = "usage: plxnative-sim --hud-lint <file|directory> [--format text|json] [--lang all|<tag>] [--text-skew <profile>] | --hud-pack <directory> --out <file> [--format text|json] | --hud-schema manifest|hud --version <major.minor> | --hud-export builtin:classic|builtin:shield --out <file> | --hud-info | --hud-text-metrics [--lang all|<tag>] | --hud-inspect <file|directory> [--lang all|<tag>]";
 
 pub fn wants(args: &[String]) -> bool {
     args.iter().any(|arg| matches!(arg.as_str(), LINT | SCHEMA | EXPORT | PACK | INFO | METRICS | INSPECT))
@@ -164,8 +164,12 @@ pub(crate) fn run(
             EXIT_CLEAN
         }
         Command::Export { id, output } => {
-            if id != "builtin:classic" { return usage(err, &format!("unknown package {id:?} to export; known: builtin:classic"), false); }
-            match (io.write)(&output, BUILTIN_CLASSIC) { Ok(()) => EXIT_CLEAN, Err(reason) => usage(err, &reason, false) }
+            let bytes = match id.as_str() {
+                "builtin:classic" => BUILTIN_CLASSIC,
+                "builtin:shield" => BUILTIN_SHIELD,
+                _ => return usage(err, &format!("unknown package {id:?} to export; known: builtin:classic, builtin:shield"), false),
+            };
+            match (io.write)(&output, bytes) { Ok(()) => EXIT_CLEAN, Err(reason) => usage(err, &reason, false) }
         }
         Command::Metrics { langs } => {
             let measure = match measure() { Ok(value) => value, Err(reason) => return usage(err, &reason, false) };
@@ -743,7 +747,12 @@ mod tests {
         let (mut out, mut err) = (String::new(), String::new());
         let code = run(&args(&["--hud-export", "builtin:classic", "--out", "classic.plxhud"]), &io, &never, &never, &|| panic!("font identity"), &mut out, &mut err);
         assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
-        assert_eq!(written.into_inner(), [("classic.plxhud".to_owned(), super::BUILTIN_CLASSIC.to_vec())]);
+        let code = run(&args(&["--hud-export", "builtin:shield", "--out", "shield.plxhud"]), &io, &never, &never, &|| panic!("font identity"), &mut out, &mut err);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+        assert_eq!(written.into_inner(), [
+            ("classic.plxhud".to_owned(), super::BUILTIN_CLASSIC.to_vec()),
+            ("shield.plxhud".to_owned(), super::BUILTIN_SHIELD.to_vec()),
+        ]);
     }
 
     /// **The real measurer, run: the shipped faces opened with no window and no GL context.** Every other

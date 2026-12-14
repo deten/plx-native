@@ -1,0 +1,15 @@
+{
+  "package_format": "1.0",
+  "id": "builtin:shield",
+  "version": "1.0.0",
+  "name": "Shield",
+  "author": "PlxNative",
+  "license": "GPL-3.0-or-later",
+  "hud": {
+    "format": "1.2",
+    "entry": "hud.json"
+  },
+  "resources": {
+    "gear": "assets/gear.svg"
+  }
+}

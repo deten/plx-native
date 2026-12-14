@@ -83,6 +83,13 @@ pub fn load_classic(app_version: &str, cx: &LocaleContext, measure: &dyn Measure
     load(crate::hud_format::CLASSIC_PACKAGE, app_version, cx, measure).expect("the embedded builtin:classic parses")
 }
 
+/// `builtin:shield`, the Shield layout's embedded package ([`crate::hud_format::SHIELD_PACKAGE`]), compiled.
+/// It cannot fail for the reason [`load_classic`] cannot: `shield_loads_with_no_findings_in_every_shipped_language`
+/// parses and compiles the embedded bytes in every shipped language.
+pub fn load_shield(app_version: &str, cx: &LocaleContext, measure: &dyn Measure) -> LoadedHud {
+    load(crate::hud_format::SHIELD_PACKAGE, app_version, cx, measure).expect("the embedded builtin:shield parses")
+}
+
 /// **`builtin:classic` for a test that builds a player page**: English on the fixture advances
 /// (`FixtureMeasure`, the measurer every host rig lays out with), compiled once per call, outside any frame.
 /// The ONE helper a test builder takes its `PlayerScreen::new` argument from.
@@ -279,6 +286,22 @@ mod tests {
             }
         }
         assert_eq!(asked, SHIPPED.len() * 3 * 2 * 2 * 2, "the fifteen languages x every combination");
+    }
+
+    /// **`builtin:shield` is a package like classic**: it parses, lays out with no finding and answers every
+    /// frame the player can be in, in every shipped language, and its key is the embedded bytes' hash.
+    #[test]
+    fn shield_loads_with_no_findings_in_every_shipped_language() {
+        for language in SHIPPED {
+            let cx = LocaleContext::resolve(language, None, None, None, None);
+            let hud = load_shield("0.0.0-test", &cx, &ShippedMeasure);
+            assert!(hud.compiled.findings().is_empty(), "{}: {:?}", language.tag(), hud.compiled.findings());
+            assert!(answers_every_frame(&hud.compiled), "{}", language.tag());
+            assert_eq!(hud.key.sha256, plx_base::sha256::sha256(crate::hud_format::SHIELD_PACKAGE));
+        }
+        use crate::hud_format::lint::{lint_report, LintLang, LintOptions};
+        let linted = lint_report(crate::hud_format::fixtures::hud("shield"), &ShippedMeasure, &LintLang::shipped(), &LintOptions::default());
+        assert!(linted.findings.is_empty(), "the lint passes it in every language, costs included: {:#?}", linted.findings);
     }
 
     #[test]

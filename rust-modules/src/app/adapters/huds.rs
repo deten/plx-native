@@ -66,7 +66,7 @@ use plx_base::storage_worker::submit_retained;
 use plx_data::hudpacks::address::Address;
 use plx_data::hudpacks::{
     Candidate, Entry, FetchError, HudEffect, HudEvent, HudStore, Loc, Meta, Notice, ReadError, Setup, Sha, Tag,
-    Unloadable, Verdict, WriteOutcome, BUILTIN_CLASSIC,
+    Unloadable, Verdict, WriteOutcome, BUILTIN_CLASSIC, BUILTIN_SHIELD,
 };
 use plx_net::net::{RequestFailure, Resp};
 use plx_data::hudpacks::catalog;
@@ -554,6 +554,8 @@ const FACES: &str = "faces";
 enum Want {
     /// Nothing to compile: the built-in.
     Classic,
+    /// The Shield built-in, compiled from the embedded bytes on first want.
+    Shield,
     /// Compile the package `sha` once its bytes arrive.
     Pack(Sha),
 }
@@ -622,6 +624,8 @@ pub(crate) struct HudDriver {
     /// recompiles classic, drops the staged pack and compiles the selection again.
     language: Option<&'static str>,
     classic: Option<LoadedHud>,
+    /// `builtin:shield`, compiled the first time the resolved selection names it (in this language).
+    shield: Option<LoadedHud>,
     /// The compile of the last package that fit: (sha, language tag), and the result. One entry: the
     /// resolved selection is one package, and the language and the app version are fixed per process.
     compiled: Option<(Sha, &'static str, LoadedHud)>,
@@ -664,6 +668,7 @@ impl HudDriver {
             started: false,
             language: None,
             classic: None,
+            shield: None,
             compiled: None,
             unfit: BTreeMap::new(),
             logged: BTreeSet::new(),
@@ -872,6 +877,7 @@ impl HudDriver {
             if self.language.is_some() {
                 self.classic = Some(plx_appkit::player_hud::loaded::load_classic(env.app_version, env.cx, env.measure));
             }
+            self.shield = None;
             self.language = Some(language);
             // A pack staged in the last language was fitted and priced in it: it starts again at the fit in this one, and is
             // never loaded here unfitted and stamped for it.
@@ -902,6 +908,11 @@ impl HudDriver {
         self.dirty = false;
         match self.want() {
             Want::Classic => self.show(self.classic.clone()),
+            Want::Shield => {
+                let shield = self.shield.get_or_insert_with(|| plx_appkit::player_hud::loaded::load_shield(env.app_version, env.cx, env.measure));
+                let shield = Some(shield.clone());
+                self.show(shield)
+            }
             Want::Pack(sha) => {
                 let language = env.cx.language().tag();
                 if self.compiled.as_ref().is_some_and(|(s, l, _)| *s == sha && *l == language) {
@@ -924,6 +935,9 @@ impl HudDriver {
         let resolved = self.store.resolved();
         if resolved == BUILTIN_CLASSIC {
             return Want::Classic;
+        }
+        if resolved == BUILTIN_SHIELD {
+            return Want::Shield;
         }
         match self.store.entries().into_iter().find(|e: &Entry| e.id == resolved).and_then(|e| e.sha) {
             Some(sha) => Want::Pack(sha),
@@ -1474,6 +1488,28 @@ mod tests {
         assert_eq!(driver.take_selections(), [BUILTIN_CLASSIC]);
     }
 
+    /// **Picking the Shield built-in draws it**: no file is read or written, the compile is the embedded
+    /// package's, and picking classic again hands back the classic compile the driver started with.
+    #[test]
+    fn picking_the_shield_builtin_draws_the_embedded_package() {
+        let dir = Dir::new("shield-builtin");
+        let mut driver = driver(&dir);
+        let cx = english();
+        settle(&mut driver, &cx);
+        driver.select(BUILTIN_SHIELD.to_string());
+        let shown = settle(&mut driver, &cx);
+        assert_eq!(shown.len(), 1, "one compile lands");
+        assert_eq!(driver.take_selections(), [BUILTIN_SHIELD]);
+        assert_eq!(shown[0].key.sha256, plx_base::sha256::sha256(plx_appkit::hud_format::SHIELD_PACKAGE), "the embedded bytes");
+        assert_eq!(driver.store().resolved(), BUILTIN_SHIELD);
+        assert!(!dir.0.join("packs").exists() && !dir.0.join("installed.json").exists(), "nothing was written");
+        driver.select(BUILTIN_CLASSIC.to_string());
+        let back = settle(&mut driver, &cx);
+        let classic = load_classic(APP, &cx, &ShippedMeasure);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].key.sha256, classic.key.sha256, "back to classic");
+    }
+
     /// The selection survives a restart (a new driver, the profile's setting handed in) and is per profile: a
     /// second profile's empty setting reads the built-in from the same directory.
     #[test]
@@ -1591,7 +1627,7 @@ mod tests {
         assert!(driver.take_notices().iter().any(|n| matches!(n, Notice::Refused { reason: Refusal::BuiltinId, .. })));
         assert!(!dir.0.join("packs").exists() && !dir.0.join("installed.json").exists(), "nothing was written");
         let ids: Vec<_> = driver.store().entries().into_iter().map(|e| e.id).collect();
-        assert_eq!(ids, [BUILTIN_CLASSIC], "one built-in row, and the file made no second one");
+        assert_eq!(ids, [BUILTIN_CLASSIC, BUILTIN_SHIELD], "the built-ins' rows, and the file made no third one");
         driver.select(BUILTIN_CLASSIC.to_string());
         assert_eq!(driver.take_selections(), [BUILTIN_CLASSIC]);
     }

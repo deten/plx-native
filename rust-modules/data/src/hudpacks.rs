@@ -93,12 +93,26 @@ use serde_json::Map;
 /// (`app/adapters/huds.rs::tests`).
 pub const BUILTIN_CLASSIC: &str = "builtin:classic";
 
+/// The second built-in HUD, the Shield layout's player (`builtin:shield`): compiled in, listed after
+/// classic, selectable and never removable like it, and the default a profile that wears the Shield
+/// layout plays with when it has not picked a HUD ([`HudStore::set_default`]). The same literal as
+/// `appkit::hud_format::schema::BUILTIN_SHIELD_ID`.
+pub const BUILTIN_SHIELD: &str = "builtin:shield";
+
+/// Every built-in HUD, in the order the package list shows them.
+pub const BUILTINS: [&str; 2] = [BUILTIN_CLASSIC, BUILTIN_SHIELD];
+
+/// Whether `id` names a built-in HUD: compiled in, always loadable, claimed by no file.
+pub fn is_builtin(id: &str) -> bool {
+    BUILTINS.contains(&id)
+}
+
 /// The manifest/index identifier bound, shared with the appkit descriptor walker.
 pub const MAX_PACKAGE_ID_BYTES: usize = 256;
 
 /// A reverse-DNS package identity, including the reserved embedded Classic identity.
 pub fn valid_package_id(text: &str) -> bool {
-    if text == BUILTIN_CLASSIC {
+    if is_builtin(text) {
         return true;
     }
     text.len() <= MAX_PACKAGE_ID_BYTES
@@ -821,7 +835,7 @@ let (mut listing,): (Listing,) = (Listing { todo, flight: None, stray },);
             HudEvent::Selected { id } => 'select: {
 let (id,): (String,) = (id,);
 
-        let allowed = id == BUILTIN_CLASSIC
+        let allowed = is_builtin(&id)
             || self.winners().get(id.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none());
         if !allowed {
             break 'select Handled::No;
@@ -939,7 +953,7 @@ let (offer, meta, dir,): (Offer, Meta, usize,) = (offer, meta, 0,);
             HudEvent::Removed { id } => 'begin_removal: {
 let (id,): (String,) = (id,);
 
-        if self.busy() || id == BUILTIN_CLASSIC {
+        if self.busy() || is_builtin(&id) {
             break 'begin_removal Handled::No;
         }
         if !self.dirs.iter().any(|dir| dir.index.contains_key(&id)) {
@@ -1432,10 +1446,12 @@ let (mut removing,): (Removing,) = (removing,);
         &self.selected
     }
 
-    /// What a playback starts with: the selection when it is listed and loadable, else the built-in.
+    /// What a playback starts with: a built-in, or the selection when it is listed and loadable, else classic.
     pub fn resolved(&self) -> &str {
-        if self.selected != BUILTIN_CLASSIC
-            && self.winners().get(self.selected.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none())
+        if is_builtin(&self.selected) {
+            return &self.selected;
+        }
+        if self.winners().get(self.selected.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none())
         {
             &self.selected
         } else {
@@ -1443,19 +1459,19 @@ let (mut removing,): (Removing,) = (removing,);
         }
     }
 
-    /// The package list: the built-in first, then one row per installed id, by id.
+    /// The package list: the built-ins first ([`BUILTINS`]' order), then one row per installed id, by id.
     pub fn entries(&self) -> Vec<Entry> {
-        let mut out = vec![Entry {
-            id: BUILTIN_CLASSIC.to_string(),
+        let mut out: Vec<Entry> = BUILTINS.iter().map(|id| Entry {
+            id: id.to_string(),
             meta: None,
             sha: None,
             source: None,
             trust: Trust::BuiltIn,
             loadable: Ok(()),
             until_restart: false,
-            selected: self.selected == BUILTIN_CLASSIC,
+            selected: self.selected == *id,
             dev_source: None,
-        }];
+        }).collect();
         for (id, win) in self.winners() {
             out.push(Entry {
                 id: id.to_string(),
@@ -1587,7 +1603,7 @@ let (mut removing,): (Removing,) = (removing,);
             Verdict::Loadable(meta) => (meta, None),
             Verdict::Unloadable(meta, why) => (meta, Some(*why)),
         };
-        if meta.id == BUILTIN_CLASSIC {
+        if is_builtin(&meta.id) {
             return Err(Refusal::BuiltinId);
         }
         if let Some(why) = unloadable {
@@ -1769,7 +1785,7 @@ fn parse_index(bytes: &[u8]) -> Dir {
     if file.v != INDEX_FORMAT { return readonly(); }
     let mut index = Index::new();
     for (id, record) in file.packs {
-        if id == BUILTIN_CLASSIC || !valid_package_id(&id) || record.package_format != "1.0" || record.hud_format != "1.0" {
+        if is_builtin(&id) || !valid_package_id(&id) || record.package_format != "1.0" || record.hud_format != "1.0" {
             return readonly();
         }
         let Some(sha) = Sha::parse(&record.sha) else { return readonly() };
