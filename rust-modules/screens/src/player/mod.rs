@@ -1746,12 +1746,15 @@ impl PlayerScreen {
         if live && matches!(key, Key::Left { alt: true } | Key::Right { alt: true }) {
             return Handled::Yes;
         }
-        if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
-            return Handled::Yes;
-        }
-        // **The post-play page owns its directions, OK and BACK** (`post_play`) while it stands.
+        // **The post-play page owns its directions, OK and BACK** (`post_play`) while it stands, ahead of the jump
+        // keys: LEFT and RIGHT walk its cards even under Instant D-pad seeking, whose hidden-transport jump would
+        // otherwise take them once the transport's linger has run out under the page. FAST-FORWARD and REWIND
+        // still seek.
         if let Some(handled) = self.post_key(key, edge, now, fx) {
             return handled;
+        }
+        if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
+            return Handled::Yes;
         }
         // **The Skip offer standing alone** (`layout.skip_alone`): over the bare picture OK takes it and BACK puts it
         // away; any other key raises the transport as ever, whose row holds the same offer.
@@ -4611,6 +4614,38 @@ pub(crate) mod step_ladder_tests {
             rk: "101".into(), ep_title: "Next".into(), season: 1, index: 2, ..Default::default()
         }));
         (ps, player_hud::slot_for(Some(credits), true, plx_media::route::NextEpisodeMode::Countdown))
+    }
+
+    /// **LEFT and RIGHT walk the post-play page under Instant D-pad seeking**: the transport's linger runs out under the
+    /// page, and the hidden-transport jump must not take the page's directions; FAST-FORWARD and REWIND still seek.
+    #[test]
+    fn the_post_play_page_keeps_left_and_right_under_instant_dpad_seeking() {
+        use plx_plex::plex::session::InstantDpadSeeking;
+        use plx_ui::shield_postplay::PostFocus;
+        let _g = plx_base::testlock::serial();
+        let saved = super::overlay_tests::dpad_input();
+        super::overlay_tests::set_dpad_input(InstantDpadSeeking::On);
+        let (ps, slot) = post_play_session();
+        let mut page = PlayerScreen::new(ENTRY, plx_appkit::player_hud::loaded::shield_for_test());
+        fresh(&mut page);
+        page.slot = slot;
+        let mut rig = Rig::on_session(&page, ENTRY, &ps);
+        rig.deliver(&mut page, ScreenEvent::Tick(Tick { ms: 1_000, dt_us: 16_000 }));
+        assert!(page.post.shown, "premise: the page stands");
+        // long past the transport's linger: a press now finds it down
+        let late = 60_000;
+        rig.deliver(&mut page, ScreenEvent::Tick(Tick { ms: late, dt_us: 16_000 }));
+        assert!(!page.hud.visible(&ps, late, false), "premise: the transport is down under the page");
+        let (handled, _) = rig.key(&mut page, plx_ui::consts::SDLK_LEFT, 0, Edge::Down, late + 100);
+        assert_eq!(handled, Handled::Yes);
+        assert_eq!(page.post.focus, PostFocus::JustPlayed, "LEFT walks the page, it does not seek");
+        rig.key(&mut page, plx_ui::consts::SDLK_LEFT, 0, Edge::Up, late + 150);
+        let (_, _) = rig.key(&mut page, plx_ui::consts::SDLK_RIGHT, 0, Edge::Down, late + 200);
+        rig.key(&mut page, plx_ui::consts::SDLK_RIGHT, 0, Edge::Up, late + 250);
+        assert_eq!(page.post.focus, PostFocus::UpNext, "RIGHT walks back");
+        rig.key(&mut page, 0, plx_ui::consts::WCODE_REWIND, Edge::Down, late + 300);
+        assert_eq!(page.post.focus, PostFocus::UpNext, "REWIND is the transport's, not the page's");
+        super::overlay_tests::set_dpad_input(saved);
     }
 
     /// **A HUD package swap drops what the outgoing package stood up**: the post-play page's state and a lone Skip pill

@@ -176,7 +176,8 @@ impl PlayerScreen {
             return None;
         }
         match key {
-            Key::Up | Key::Down | Key::Left { .. } | Key::Right { .. } => {
+            // the D-pad's; FAST-FORWARD and REWIND (`alt`) are the transport's and fall through to its seek
+            Key::Up | Key::Down | Key::Left { alt: false } | Key::Right { alt: false } => {
                 if edge != Edge::Up {
                     let to = post_move(self.post.focus, key, self.deck_len());
                     if to != self.post.focus {
