@@ -113,6 +113,11 @@ pub struct AppLabels {
     pub go_to_movie: String,
     /// Other command labels used by declared pills/buttons, all measured in this compile's language.
     pub commands: Vec<(&'static str, String)>,
+    /// `clock.wall` (HUD format 1.3): every hour on the hour in both of the television's hour cycles. The compile
+    /// sizes the cell over them with each digit at its widest.
+    pub wall_clocks: Vec<String>,
+    /// `title.address` (HUD format 1.3): a two-digit season and three-digit episode, sized the same way.
+    pub address: String,
 }
 
 impl AppLabels {
@@ -147,6 +152,14 @@ impl AppLabels {
                 ("more_speed", msg::widgets_menu_speed_in(cx).to_owned()),
                 ("toggle_stats", msg::widgets_menu_stats_in(cx).to_owned()),
             ],
+            wall_clocks: ["12", "24"]
+                .into_iter()
+                .flat_map(|clock| {
+                    let cx = LocaleContext::resolve(cx.preference(), None, None, Some(clock), None);
+                    (0..24).filter_map(move |hour| cx.time_of_day([hour, 0])).collect::<Vec<_>>()
+                })
+                .collect(),
+            address: plx_ui::fmt::episode_address_in(cx, 11, 111),
         }
     }
 
@@ -1693,15 +1706,38 @@ impl<'e, 'p> Env<'e, 'p> {
         }
     }
 
+    /// The widest a 1.3 app-text bind can print in the compile's language, at `size` and `bold`: what its cell hugs
+    /// (D10), so a fill beside it stops at its edge. `None` for any other bind.
+    fn app_text_w(&self, o: &Object, size: i32, bold: bool) -> Option<f32> {
+        let width = |s: &str| self.measure.width_str(s, size, bold);
+        let digit = |digits| clocks::widest_digit(self.measure, size, bold, digits);
+        // every digit at the widest one: a little over the true widest, never under it
+        let widest = |s: &str| {
+            let d = char::from_digit(digit(0..=9), 10).unwrap_or('0');
+            width(&s.chars().map(|c| if c.is_ascii_digit() { d } else { c }).collect::<String>())
+        };
+        match o.get("bind").and_then(Val::as_str)? {
+            "clock.wall" => Some(self.labels.wall_clocks.iter().map(|t| widest(t)).fold(0.0, f32::max)),
+            "scrub.delta" => {
+                let clock = clocks::widest_clock(self.measure, size, bold, false);
+                Some(width(&format!("+{clock}")).max(width(&format!("-{clock}"))))
+            }
+            "title.address" => Some(widest(&self.labels.address)),
+            _ => None,
+        }
+    }
+
     /// A cell's width (a number or fill) and height.
     fn size_of(&self, kind: &str, o: &'p Object) -> Size {
         match kind {
             "text" => {
                 let w = self.dim(o, "w").unwrap_or_else(|| {
-                    self.text_label(o).map_or(Dim::Fill, |label| {
-                        let bold = self.live_bold(o).base;
-                        Dim::Px(self.measure.width_str(label, self.size_px(o, "size"), bold))
-                    })
+                    let bold = self.live_bold(o).base;
+                    let size = self.size_px(o, "size");
+                    if let Some(w) = self.app_text_w(o, size, bold) {
+                        return Dim::Px(w.ceil());
+                    }
+                    self.text_label(o).map_or(Dim::Fill, |label| Dim::Px(self.measure.width_str(label, size, bold)))
                 });
                 Size::new(w, self.text_h(o))
             }

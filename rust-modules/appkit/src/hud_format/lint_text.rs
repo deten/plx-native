@@ -120,7 +120,7 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
     for lang in langs {
         // Exhaustive destructuring makes a new compiler label require a corpus decision.
         let AppLabels { tab_info, tab_chapters, next_episode, next_seconds, watch_credits,
-            skip_intro, watch_intro, skip_credits, from_beginning, go_to_show, go_to_movie, commands } = &lang.labels;
+            skip_intro, watch_intro, skip_credits, from_beginning, go_to_show, go_to_movie, commands, wall_clocks, address } = &lang.labels;
         let mut strings: Vec<(String, String)> = [
             ("label.info", tab_info), ("label.chapters", tab_chapters), ("next", next_episode),
             ("credits", watch_credits), ("skip.intro", skip_intro), ("watch.intro", watch_intro), ("skip.credits", skip_credits),
@@ -128,6 +128,8 @@ pub fn metrics(measure: &dyn Measure, langs: &[super::lint::LintLang]) -> Vec<Me
         ].into_iter().map(|(role, text)| (role.to_owned(), text.clone())).collect();
         strings.extend(commands.iter().map(|(role, text)| (format!("command.{role}"), text.clone())));
         strings.extend(next_seconds.iter().enumerate().map(|(n, text)| (format!("next.seconds.{n}"), text.clone())));
+        strings.extend(wall_clocks.iter().enumerate().map(|(n, text)| (format!("clock.wall.{n}"), text.clone())));
+        strings.push(("title.address".to_owned(), address.clone()));
         if let Some(locale) = locale_of(lang.tag) {
             for digit in 1..=9 {
                 strings.push((format!("chapter.{digit}"), msg::widgets_chapters_number_in(&locale, repdigit(digit, CHAPTER_DIGITS))));

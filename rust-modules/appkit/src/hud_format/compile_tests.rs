@@ -56,6 +56,8 @@ fn labels() -> AppLabels {
         go_to_show: msg::widgets_info_go_show().to_owned(),
         go_to_movie: msg::widgets_info_go_movie().to_owned(),
         commands: AppLabels::in_language(plx_os::i18n::current()).commands,
+        wall_clocks: AppLabels::in_language(plx_os::i18n::current()).wall_clocks,
+        address: AppLabels::in_language(plx_os::i18n::current()).address,
     }
 }
 

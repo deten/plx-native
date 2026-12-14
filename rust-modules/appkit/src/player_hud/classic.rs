@@ -708,9 +708,11 @@ pub fn draw_playbar_look(p: Painter, bar: Playbar, look: PlaybarLook, measure: &
     let rem_l = if inline { sx + sw + crate::hud_format::clocks::INLINE_GAP } else { sx + sw - rem_w };
     let rem_shown = inline || rem_w < available;
     if inline {
-        // the remaining clock starts a gap after the track
+        // the remaining clock stands in its column a gap after the track, ending where the column ends (the bar's
+        // own end), so it does not wander as its digits change
+        let column = width(&crate::hud_format::clocks::widest_clock(measure, look.clock_size, false, true));
         if let Ok(cs) = CString::new(remaining) {
-            p.text(cs.as_ptr(), rem_l, ty, look.clock_size, dim, 0, 0);
+            p.text(cs.as_ptr(), rem_l + column, ty, look.clock_size, dim, 2, 0);
         }
     } else if rem_shown {
         if let Some((time, _)) = end {

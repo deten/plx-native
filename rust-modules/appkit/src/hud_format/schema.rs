@@ -1220,6 +1220,24 @@ pub static CELL_TEXT: Node = Node {
             require: &[],
             forbid: &["w", "max_lines"],
         },
+        Rule::IfValue {
+            key: "bind",
+            equals: "title.address",
+            require: &[],
+            forbid: &["w", "max_lines"],
+        },
+        Rule::IfValue {
+            key: "bind",
+            equals: "clock.wall",
+            require: &[],
+            forbid: &["w", "max_lines"],
+        },
+        Rule::IfValue {
+            key: "bind",
+            equals: "scrub.delta",
+            require: &[],
+            forbid: &["w", "max_lines"],
+        },
     ],
     doc: "A line of bound text. App-owned text (`label.*`, `item.start`) takes no `w` and no `max_lines`.",
 };
