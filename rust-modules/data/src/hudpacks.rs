@@ -681,6 +681,8 @@ pub struct HudStore {
     packs: BTreeMap<Sha, Loaded>,
     drops: Vec<Dropped>,
     selected: String,
+    /// The built-in a profile with no pick plays with ([`HudStore::set_default`]).
+    default: &'static str,
     op: Op,
     tags: u32,
     catalog: catalog::Catalog,
@@ -699,7 +701,8 @@ impl HudStore {
             dirs: Vec::new(),
             packs: BTreeMap::new(),
             drops: Vec::new(),
-            selected: BUILTIN_CLASSIC.to_string(),
+            selected: String::new(),
+            default: BUILTIN_CLASSIC,
             op: Op::Idle,
             tags: 0,
             catalog: catalog::Catalog::default(),
@@ -788,7 +791,7 @@ let (setup, selected,): (Setup, String,) = (setup, selected,);
         self.dirs = vec![Dir::default(); n];
         self.packs.clear();
         self.drops.clear();
-        self.selected = if selected.is_empty() { BUILTIN_CLASSIC.to_string() } else { selected };
+        self.selected = selected;
         self.setup = setup;
         let mut todo: VecDeque<Job> = (0..n).map(Job::Index).collect();
         todo.push_back(Job::Plan);
@@ -993,7 +996,7 @@ let (mut removing,): (Removing,) = (Removing { id, dirs, incomplete: false, flig
         self.packs.retain(|sha, _| dirs.iter().any(|d| d.index.values().any(|r| r.sha == *sha)));
         let listed = self.winners().contains_key(removing.id.as_str());
         if !listed && self.selected == removing.id {
-            self.selected = BUILTIN_CLASSIC.to_string();
+            self.selected = self.default.to_string();
             fx.push(HudEffect::Selection { id: self.selected.clone() });
         }
         let id = removing.id;
@@ -1396,7 +1399,7 @@ let (mut removing,): (Removing,) = (removing,);
         self.packs.retain(|sha, _| dirs.iter().any(|d| d.index.values().any(|r| r.sha == *sha)));
         let listed = self.winners().contains_key(removing.id.as_str());
         if !listed && self.selected == removing.id {
-            self.selected = BUILTIN_CLASSIC.to_string();
+            self.selected = self.default.to_string();
             fx.push(HudEffect::Selection { id: self.selected.clone() });
         }
         let id = removing.id;
@@ -1424,7 +1427,7 @@ let (mut removing,): (Removing,) = (removing,);
 };
 // The cache can land before the installed-pack listing: apply the same rule after either.
         if self.winners().get(self.selected.as_str()).is_some_and(|w| self.catalog.snapshot().revoked(w.record.sha).is_some()) {
-            self.selected = BUILTIN_CLASSIC.into();
+            self.selected = self.default.into();
             fx.push(HudEffect::Selection { id: self.selected.clone() });
         }
         handled
@@ -1441,21 +1444,38 @@ let (mut removing,): (Removing,) = (removing,);
         !matches!(self.op, Op::Idle)
     }
 
-    /// The selection as the profile holds it; it may name a package that is gone or cannot load.
+    /// The selection as the profile holds it, or the default built-in ([`set_default`](Self::set_default)) when the
+    /// profile has picked none; it may name a package that is gone or cannot load.
     pub fn selected(&self) -> &str {
-        &self.selected
+        if self.selected.is_empty() { self.default } else { &self.selected }
     }
 
-    /// What a playback starts with: a built-in, or the selection when it is listed and loadable, else classic.
+    /// What a playback starts with: a built-in, or the selection when it is listed and loadable, else the default
+    /// built-in.
     pub fn resolved(&self) -> &str {
-        if is_builtin(&self.selected) {
-            return &self.selected;
+        let selected = self.selected();
+        if is_builtin(selected) {
+            return selected;
         }
-        if self.winners().get(self.selected.as_str()).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none())
+        if self.winners().get(selected).is_some_and(|w| w.loaded.loadable.is_ok() && self.catalog.snapshot().revoked(w.record.sha).is_none())
         {
-            &self.selected
+            selected
         } else {
-            BUILTIN_CLASSIC
+            self.default
+        }
+    }
+
+    /// **The built-in a profile that picked no HUD plays with**: classic, or Shield while the profile wears the
+    /// Shield layout. The profile's own pick (or the install-wide key it falls back to) always wins; this only
+    /// answers for an empty one, and for a pick that cannot run. Nothing is written: the default is not a pick.
+    /// Returns whether it changed. An id that is not a built-in is ignored.
+    pub fn set_default(&mut self, id: &str) -> bool {
+        match BUILTINS.iter().find(|builtin| **builtin == id) {
+            Some(builtin) if *builtin != self.default => {
+                self.default = builtin;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1469,7 +1489,7 @@ let (mut removing,): (Removing,) = (removing,);
             trust: Trust::BuiltIn,
             loadable: Ok(()),
             until_restart: false,
-            selected: self.selected == *id,
+            selected: self.selected() == *id,
             dev_source: None,
         }).collect();
         for (id, win) in self.winners() {
@@ -1481,7 +1501,7 @@ let (mut removing,): (Removing,) = (removing,);
                 trust: win.record.source.trust(),
                 loadable: if self.catalog.snapshot().revoked(win.record.sha).is_some() { Err(Unloadable::Revoked) } else { win.loaded.loadable },
                 until_restart: win.loaded.volatile,
-                selected: self.selected == id,
+                selected: self.selected() == id,
                 dev_source: win.record.from.clone(),
             });
         }

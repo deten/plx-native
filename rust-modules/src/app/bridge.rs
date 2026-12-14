@@ -1595,6 +1595,7 @@ impl Bridge<'_> {
             app_version: plx_plex::plex::identity::version(),
             // a player page is mounted, or a playback is live (starting included): no compile runs now
             player: route_player || self.retained.playback_live,
+            shield: shield_layout(),
         };
         let hud = self.huds.tick(&env);
         self.huds_settle();

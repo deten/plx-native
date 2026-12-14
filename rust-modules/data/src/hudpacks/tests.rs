@@ -1594,3 +1594,30 @@ fn the_shield_builtin_is_listed_selectable_and_claimed_by_no_file() {
     assert_eq!(r.ids(), [BUILTIN_CLASSIC, BUILTIN_SHIELD]);
     assert!(valid_package_id(BUILTIN_SHIELD) && is_builtin(BUILTIN_SHIELD) && !is_builtin("org.example.hud"));
 }
+
+/// **The default built-in answers only for a profile with no pick**: an empty pick reads and resolves to the
+/// default (and its row is ticked), an explicit pick wins, a pick that cannot run falls back to the default,
+/// a removed selected package hands the selection to the default, and only a built-in can be the default.
+#[test]
+fn the_default_builtin_answers_for_an_empty_pick_only() {
+    let mut r = Rig::new();
+    r.refresh();
+    assert_eq!((r.m.selected(), r.m.resolved()), (BUILTIN_CLASSIC, BUILTIN_CLASSIC));
+    assert!(r.m.set_default(BUILTIN_SHIELD));
+    assert!(!r.m.set_default(BUILTIN_SHIELD), "no change, no answer");
+    assert!(!r.m.set_default("org.example.hud"), "only a built-in");
+    assert_eq!((r.m.selected(), r.m.resolved()), (BUILTIN_SHIELD, BUILTIN_SHIELD));
+    assert!(r.entry(BUILTIN_SHIELD).selected && !r.entry(BUILTIN_CLASSIC).selected);
+    assert!(r.selections.is_empty(), "the default is not a pick");
+
+    assert_eq!(r.send(HudEvent::Selected { id: BUILTIN_CLASSIC.to_string() }), Handled::Yes);
+    assert_eq!(r.m.resolved(), BUILTIN_CLASSIC, "a pick wins");
+
+    let bytes = pack("org.example.hud", "1.0.0");
+    r.install(&bytes, Source::Address, 1);
+    assert_eq!(r.send(HudEvent::Selected { id: "org.example.hud".to_string() }), Handled::Yes);
+    assert_eq!(r.m.resolved(), "org.example.hud");
+    assert_eq!(r.send(HudEvent::Removed { id: "org.example.hud".into() }), Handled::Yes);
+    assert_eq!(r.m.selected(), BUILTIN_SHIELD, "the removed pick hands over to the default");
+    assert_eq!(r.selections.last().map(String::as_str), Some(BUILTIN_SHIELD));
+}

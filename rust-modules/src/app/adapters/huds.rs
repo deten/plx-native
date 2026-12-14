@@ -601,6 +601,9 @@ pub(crate) struct Env<'a> {
     pub app_version: &'a str,
     /// A player page is mounted or a playback is starting: no compile runs now ([`HudDriver`]'s rule).
     pub player: bool,
+    /// The seated profile wears the Shield layout: a profile with no HUD pick plays with `builtin:shield`
+    /// ([`HudStore::set_default`]).
+    pub shield: bool,
 }
 
 pub(crate) struct HudDriver {
@@ -871,6 +874,11 @@ impl HudDriver {
     pub(crate) fn tick(&mut self, env: &Env<'_>) -> Option<LoadedHud> {
         if !self.started {
             return None;
+        }
+        // The layout decides the built-in a profile with no pick plays with; the pick, when there is one, wins.
+        if self.store.set_default(if env.shield { BUILTIN_SHIELD } else { BUILTIN_CLASSIC }) {
+            self.dirty = true;
+            self.revision += 1;
         }
         let language = env.cx.language().tag();
         if self.language != Some(language) {
@@ -1235,7 +1243,7 @@ mod tests {
 
     /// [`settle`] with `measure` as the television's text measure.
     fn settle_with(driver: &mut HudDriver, cx: &LocaleContext, measure: &dyn Measure) -> Vec<LoadedHud> {
-        let env = Env { measure, cx, app_version: APP, player: false };
+        let env = Env { measure, cx, app_version: APP, player: false, shield: false };
         let mut shown = Vec::new();
         for _ in 0..64 {
             shown.extend(driver.tick(&env));
@@ -1366,7 +1374,7 @@ mod tests {
     /// Tick until nothing is in flight: the runner's answers land and the store goes on. An offer waiting for the viewer
     /// is not in flight, so unlike `settle` this does not insist the store is idle.
     fn pump(driver: &mut HudDriver, cx: &LocaleContext) {
-        let env = Env { measure: &ShippedMeasure, cx, app_version: APP, player: false };
+        let env = Env { measure: &ShippedMeasure, cx, app_version: APP, player: false, shield: false };
         for _ in 0..64 {
             driver.tick(&env);
         }
@@ -1508,6 +1516,37 @@ mod tests {
         let classic = load_classic(APP, &cx, &ShippedMeasure);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].key.sha256, classic.key.sha256, "back to classic");
+    }
+
+    /// **The layout picks the built-in for a profile that picked none**: in the Shield layout the empty pick
+    /// plays `builtin:shield`, back in Standard it plays classic again, and an explicit pick (here classic)
+    /// wins over the layout. Nothing is written for the default: it is not a pick.
+    #[test]
+    fn the_shield_layout_defaults_an_unpicked_profile_to_the_shield_builtin() {
+        let dir = Dir::new("shield-default");
+        let mut driver = driver(&dir);
+        let cx = english();
+        settle(&mut driver, &cx);
+        let tick = |driver: &mut HudDriver, shield: bool| {
+            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield };
+            (0..64).flat_map(|_| driver.tick(&env)).collect::<Vec<_>>()
+        };
+        let shown = tick(&mut driver, true);
+        assert_eq!(shown.len(), 1, "the Shield compile lands");
+        assert_eq!(shown[0].key.sha256, plx_base::sha256::sha256(plx_appkit::hud_format::SHIELD_PACKAGE));
+        assert_eq!((driver.store().selected(), driver.store().resolved()), (BUILTIN_SHIELD, BUILTIN_SHIELD));
+        assert!(entry(&driver, BUILTIN_SHIELD).unwrap().selected, "the page ticks the row that plays");
+        assert!(driver.take_selections().is_empty(), "the default is not written as a pick");
+        assert!(tick(&mut driver, true).is_empty(), "a steady layout asks for nothing more");
+
+        let back = tick(&mut driver, false);
+        assert_eq!(back.len(), 1);
+        assert_eq!(driver.store().resolved(), BUILTIN_CLASSIC, "Standard plays classic again");
+
+        driver.refresh(BUILTIN_CLASSIC.to_string());
+        tick(&mut driver, true);
+        assert_eq!(driver.store().resolved(), BUILTIN_CLASSIC, "the profile's own pick wins over the layout");
+        assert!(!dir.0.join("installed.json").exists(), "nothing was written");
     }
 
     /// The selection survives a restart (a new driver, the profile's setting handed in) and is per profile: a
@@ -1732,7 +1771,7 @@ mod tests {
         install_reference(&dir, &mut driver, &cx);
         driver.select(REFERENCE_ID.to_string());
         let tick = |driver: &mut HudDriver, player: bool| {
-            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player };
+            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player, shield: false };
             driver.tick(&env)
         };
         // the playback starts: every tick the listing, the read and the landing take has a player up
@@ -1771,7 +1810,7 @@ mod tests {
         let mut driver = driver(&dir);
         install_reference(&dir, &mut driver, &cx);
         driver.select(REFERENCE_ID.to_string());
-        let env = |player| Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player };
+        let env = |player| Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player, shield: false };
         let mut guard = 0;
         while driver.reading.is_none() && guard < 64 {
             assert!(driver.tick(&env(false)).is_none());
@@ -1804,7 +1843,7 @@ mod tests {
         driver.select(REFERENCE_ID.to_string());
         let asked = std::cell::Cell::new(0);
         let measure = Counting(&asked);
-        let env = |player| Env { measure: &measure, cx: &cx, app_version: APP, player };
+        let env = |player| Env { measure: &measure, cx: &cx, app_version: APP, player, shield: false };
         let mut guard = 0;
         while driver.pending.is_none() && guard < 64 {
             driver.tick(&env(false));
@@ -1837,7 +1876,7 @@ mod tests {
         driver.select(REFERENCE_ID.to_string());
         let asked = std::cell::Cell::new(0);
         let measure = Counting(&asked);
-        let env = Env { measure: &measure, cx: &cx, app_version: APP, player: false };
+        let env = Env { measure: &measure, cx: &cx, app_version: APP, player: false, shield: false };
         let mut guard = 0;
         while driver.pending.is_none() {
             assert_eq!(asked.get(), 0, "nothing is compiled before the bytes land");
@@ -1901,7 +1940,7 @@ mod tests {
         let sha = install_and_select(&dir, &mut driver, &cx, "heavy.plxhud", &over_a_ceiling(), HEAVY_ID);
         let asked = std::cell::Cell::new(0);
         let measure = Counting(&asked);
-        let env = Env { measure: &measure, cx: &cx, app_version: APP, player: false };
+        let env = Env { measure: &measure, cx: &cx, app_version: APP, player: false, shield: false };
         let mut guard = 0;
         while driver.pending.is_none() {
             assert!(driver.tick(&env).is_none());
@@ -2065,7 +2104,7 @@ mod tests {
         driver.refresh(String::new());
         assert!(settle(&mut driver, &cx).is_empty());
         let (revision, worked) = (driver.revision(), driver.worked);
-        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false };
+        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield: false };
         for _ in 0..1000 {
             assert!(driver.tick(&env).is_none());
         }
@@ -2083,7 +2122,7 @@ mod tests {
         let cx = english();
         driver.refresh("x".into());
         driver.select("y".into());
-        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false };
+        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield: false };
         assert!(driver.tick(&env).is_none());
         assert!(!driver.started() && driver.runner.is_idle() && driver.revision() == 0);
     }
@@ -2167,7 +2206,7 @@ mod tests {
     /// the tick that lands the bytes runs it otherwise; the others wait at the stage the tick before them reached.
     fn wait_at(driver: &mut HudDriver, cx: &LocaleContext, id: &str, stage: Stage) {
         driver.select(id.to_string());
-        let env = Env { measure: &ShippedMeasure, cx, app_version: APP, player: stage == Stage::Fit };
+        let env = Env { measure: &ShippedMeasure, cx, app_version: APP, player: stage == Stage::Fit, shield: false };
         let mut guard = 0;
         while !driver.pending.as_ref().is_some_and(|p| p.stage == stage) {
             assert!(driver.tick(&env).is_none());
@@ -2179,7 +2218,7 @@ mod tests {
     /// Tick with no player until the pack `sha` has landed and been fitted, then once per remaining stage: the fit, the price
     /// and the load on three successive ticks, the last one handing the package over.
     fn compiles_in_three_ticks(driver: &mut HudDriver, cx: &LocaleContext, measure: &dyn Measure, sha: Sha, text: &str) {
-        let env = Env { measure, cx, app_version: APP, player: false };
+        let env = Env { measure, cx, app_version: APP, player: false, shield: false };
         let mut guard = 0;
         while driver.pending.is_none() {
             assert!(driver.tick(&env).is_none());
@@ -2217,7 +2256,7 @@ mod tests {
             assert!(driver.pending.as_ref().is_some_and(|p| p.sha == old), "{stage:?}: the old pack waits");
 
             driver.select(MINIMAL_ID.to_string());
-            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false };
+            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield: false };
             assert!(driver.tick(&env).is_none());
             assert!(driver.pending.is_none(), "{stage:?}: the old pack is dropped, and spends no stage");
             assert!(driver.compiled.is_none() && driver.unfit.is_empty(), "{stage:?}: it compiled nothing and was refused nothing");
@@ -2241,7 +2280,7 @@ mod tests {
             wait_at(&mut driver, &cx, id, stage);
 
             driver.select(BUILTIN_CLASSIC.to_string());
-            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false };
+            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield: false };
             for _ in 0..20 {
                 assert!(driver.tick(&env).is_none(), "{stage:?}: classic is already what draws");
             }
@@ -2274,7 +2313,7 @@ mod tests {
             let model = plx_gfx::text::read_price_model(&regular, &bold);
             let package = found.then(|| Ok(verified(REFERENCE)));
             answer.send(Landed { package, model: Some(model) }).unwrap();
-            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false };
+            let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: false, shield: false };
             let shown = driver.tick(&env);
             let what = format!("found={found}, wanted={wanted}");
             assert!(shown.is_none(), "{what}");
@@ -2301,7 +2340,7 @@ mod tests {
 
             let asked = std::cell::Cell::new(0);
             let measure = Counting(&asked);
-            let env = Env { measure: &measure, cx: &other, app_version: APP, player: false };
+            let env = Env { measure: &measure, cx: &other, app_version: APP, player: false, shield: false };
             driver.tick(&env);
             assert!(driver.pending.is_none(), "{stage:?}: the staged pack is dropped");
             assert!(driver.compiled.is_none() && driver.unfit.is_empty(), "{stage:?}: nothing was loaded, stamped for the new language");
@@ -2360,7 +2399,7 @@ mod tests {
         install_reference(&dir, &mut driver, &cx);
         let sha = entry(&driver, REFERENCE_ID).unwrap().sha.unwrap();
         driver.select(REFERENCE_ID.to_string());
-        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: true };
+        let env = Env { measure: &ShippedMeasure, cx: &cx, app_version: APP, player: true, shield: false };
         for _ in 0..64 {
             assert!(driver.tick(&env).is_none());
         }
