@@ -70,6 +70,7 @@ use plx_data::metadata::{
     fetch_full, finish_alt_sources_job, finish_detail_fetch, finish_episodes_job, finish_related_job, finish_season_job, MetaAltSourcesPort, MetaAltSourcesReq, DetailPort,
     DetailReq, MetaEpisodesPort, MetaEpisodesReq, MetaRelatedPort, MetaRelatedReq, MetaSeasonPort, MetaSeasonReq,
 };
+use plx_data::metadata::shuffle::{finish_shuffle_job, MetaShufflePort, MetaShuffleReq};
 use plx_data::person::{finish_person_job, PersonPort, PersonReq};
 use plx_data::stores::catalog::{finish_catalog_job, CatalogPort, CatalogReq};
 use plx_data::stores::viewreconcile::{finish_reconcile_job, ReconcilePort, ReconcileReq};
@@ -405,6 +406,7 @@ impl StoreRunner {
             StoreJob::MetaRelated(job, port) => self.start_meta_related(job, port),
             StoreJob::MetaAltSources(job, port) => self.start_alt_sources(job, port),
             StoreJob::NotifyStream(job, port) => self.start_notify_stream(job, port),
+            StoreJob::MetaShuffle(job, port) => self.start_meta_shuffle(job, port),
         }
     }
 
@@ -461,6 +463,7 @@ impl StoreRunner {
                 | StoreJob::MetaSeason(..)
                 | StoreJob::MetaEpisodes(..)
                 | StoreJob::MetaRelated(..)
+                | StoreJob::MetaShuffle(..)
                 | StoreJob::MetaAltSources(..)
                 | StoreJob::NotifyStream(..)) => self.start(other),
         }
@@ -565,6 +568,7 @@ impl StoreRunner {
                     | StoreJob::MetaSeason(..)
                     | StoreJob::MetaEpisodes(..)
                     | StoreJob::MetaRelated(..)
+                    | StoreJob::MetaShuffle(..)
                     | StoreJob::MetaAltSources(..)
                     | StoreJob::NotifyStream(..)
                 ) => held.push(kept),
@@ -986,6 +990,35 @@ fn start_watchlist_stream(&mut self, job: StoreJob) {
         }
         let Job { addr, req } = job;
         launch(Box::new(move || finish_alt_sources_job(&port, addr, plx_plex::plex::client_for, req)))
+    }
+
+    /// A Shuffle (the POST that makes a shuffled PlayQueue) is not on the tape either. A launch that
+    /// did not happen is refused, which answers the request as a queue the server did not make, so
+    /// the wait for it ends.
+    fn start_meta_shuffle(&mut self, job: Job<MetaShuffleReq>, port: MetaShufflePort) {
+        let addr = job.addr;
+        let refusal = port.clone();
+        if !self.launch_meta_shuffle(job, port) {
+            refusal.refused(addr);
+        }
+    }
+
+    /// Start the POST on a worker through the client resolved here, once, for the container's
+    /// server. A server the registry holds none for still launches, and its worker answers the
+    /// failure without a request.
+    fn launch_meta_shuffle(&mut self, job: Job<MetaShuffleReq>, port: MetaShufflePort) -> bool {
+        match self {
+            Self::Live => {
+                let client = plx_plex::plex::client_for(job.req.sid);
+                let Job { addr, req } = job;
+                plx_base::task::spawn_small("shuffle", move || finish_shuffle_job(&port, addr, client, req))
+            }
+            #[cfg(test)]
+            Self::Held { parked, .. } => {
+                parked.push(StoreJob::MetaShuffle(job, port));
+                true
+            }
+        }
     }
 
     /// A read-back batch is not on the tape either: the launch is the whole decision. A launch that
@@ -1474,6 +1507,9 @@ fn start_watchlist_stream(&mut self, job: StoreJob) {
                 StoreJob::NotifyStream(job, port) => {
                     Self::release_notify_stream_with(job, port, |req| transport.resolve(req),
                         |job, port, client| transport.launch(job, port, client));
+                }
+                StoreJob::MetaShuffle(job, port) => {
+                    finish_shuffle_job(&port, job.addr, plx_plex::plex::client_for(job.req.sid), job.req);
                 }
             }
         }

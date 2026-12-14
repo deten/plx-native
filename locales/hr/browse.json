@@ -80,6 +80,8 @@
   "browse.menu.remove_deck": "Ukloni s početne stranice",
   "browse.menu.select_version": "Odaberi verziju…",
   "browse.menu.select_version_title": "Odabir verzije",
+  "browse.menu.shuffle_season": "Nasumično reproduciraj sezonu",
+  "browse.menu.shuffle_show": "Nasumično reproduciraj seriju",
   "browse.login.deleted": "Lokalni podaci izbrisani",
   "browse.login.deleted_detail": "Uklonjeni su podaci za prijavu, postavke, telemetrija i lokalni dijagnostički podaci.",
   "browse.login.partial": "Odjavljeni ste, a većina lokalnih podataka je izbrisana",

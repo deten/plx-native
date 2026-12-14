@@ -157,6 +157,13 @@ static VOIDED: AtomicU32 = AtomicU32::new(0);
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 /// Bumped by every engine-level `start`/`stop`: a `sync` queued before one is stale after it.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// The engine run a published anchor may still come from. [`stop`] ends a run: it bumps this under
+/// the anchor's lock as it clears the anchor, so the run's demux worker, which keeps reading until
+/// the teardown joins it, cannot put back an anchor the clear just removed ([`publish_anchor`]). A
+/// reader of the next run would otherwise take that stale keyframe as its own clock and draw every
+/// cue a constant few seconds off (a quick second seek replaced the first's remux just after it read
+/// its first keyframe).
+static ANCHOR_RUN: AtomicU64 = AtomicU64::new(0);
 /// The clock delta the last reader measured (or was given), read by the reader that replaces it.
 static LAST_DELTA: Mutex<Option<i64>> = Mutex::new(None);
 /// What [`EXACT_DELTA_NS`] holds while no byte-exact match has been measured for this engine run.
@@ -275,7 +282,12 @@ pub fn stop(reason: &str) {
     void_failures();
     // The engine run is over: its anchor names a stream that no reader will match again, whether
     // or not a reader was running (the sync worker may have stopped it already, keeping the anchor).
-    *FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The run ends under the anchor's lock, so its demux worker cannot publish after the clear.
+    {
+        let mut anchor = FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner());
+        ANCHOR_RUN.fetch_add(1, Ordering::AcqRel);
+        *anchor = None;
+    }
     // The same reason: whether or not a reader ran, a run that gets none (off the gate) must not
     // inherit the clock of the run before it, which would shift its sidecar by a stranger's snap.
     *LAST_DELTA.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -385,6 +397,22 @@ fn nap(stop: &SideStop, d: Duration) {
     if !stop.is_set() {
         std::thread::park_timeout(d);
     }
+}
+
+/// The engine run a demux worker captured now belongs to ([`ANCHOR_RUN`]).
+pub fn anchor_run() -> u64 {
+    ANCHOR_RUN.load(Ordering::Acquire)
+}
+
+/// The demux worker of engine run `run` publishes (or clears) the anchor. Refused, returning
+/// `false`, once [`stop`] has ended that run: the check and the write share the anchor's lock.
+pub fn publish_anchor(run: u64, anchor: Option<Anchor>) -> bool {
+    let mut slot = FEED_SHARED.side_anchor.lock().unwrap_or_else(|e| e.into_inner());
+    if ANCHOR_RUN.load(Ordering::Acquire) != run {
+        return false;
+    }
+    *slot = anchor;
+    true
 }
 
 /// Wait for the main demuxer's first keyframe. `None` when stopped first.

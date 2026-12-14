@@ -81,6 +81,8 @@
   "browse.menu.remove_deck": "Quitar de Continuar viendo",
   "browse.menu.select_version": "Elegir versión…",
   "browse.menu.select_version_title": "Elegir versión",
+  "browse.menu.shuffle_season": "Temporada aleatoria",
+  "browse.menu.shuffle_show": "Serie aleatoria",
   "browse.login.deleted": "Datos locales eliminados",
   "browse.login.deleted_detail": "Se han eliminado las credenciales, las preferencias, la telemetría y los diagnósticos locales.",
   "browse.login.partial": "Sesión cerrada y la mayoría de los datos locales eliminados",

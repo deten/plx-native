@@ -132,6 +132,9 @@ pub(crate) struct Adapters {
 pub(crate) struct App {
     home_one_poster: bool,
     last_input: u32,
+    /// Passout protection has logged, for the stretch of idleness now running, that the episode on
+    /// screen plays to its end and then does not advance (`playback::passout_watch`'s `noted`).
+    passout_noted: bool,
     loop_t: u32,
     iters_ct: i32,
     loop_shown: i32,

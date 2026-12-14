@@ -64,7 +64,7 @@ fn activate(app: &mut App, now: &mut u32, key: u32) {
 
 fn player_request(app: &mut App, now: u32, req: plx_screens::registry::PlayerReq) {
     crate::app::playback::player_requests(
-        &mut app.player, &mut app.adapters.player, &mut app.repause_at, vec![req], now,
+        &mut app.player, &mut app.adapters.player, &mut app.repause_at, vec![req], now, app.last_input,
         &mut app.refresh_hubs, &mut app.pages, &mut app.runtime.bridge(&mut app.bridge),
     );
 }

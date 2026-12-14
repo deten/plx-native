@@ -13,5 +13,13 @@
   "settings.playback.remote_control": "Daljinsko upravljanje",
   "settings.playback.remote_control.copy": "Omogućuje aplikacijama Plex na mreži ili računu otkrivanje ovog televizora i upravljanje reprodukcijom. Isključeno zaustavlja otkrivanje i daljinske naredbe.",
   "settings.playback.remote_control.on": "Uključeno",
-  "settings.playback.remote_control.off": "Isključeno"
+  "settings.playback.remote_control.off": "Isključeno",
+  "settings.playback.passout_protection": "Zaštita od zaspivanja",
+  "settings.playback.passout_protection.copy": "Nakon toliko vremena bez pritiska tipke, epizoda kojoj je ostalo 20 minuta ili manje reproducira se do kraja, svaka druga odmah se zaustavlja, a sljedeća se ne pokreće.",
+  "settings.playback.passout_protection.off": "Isključeno",
+  "settings.playback.passout_protection.hours": {
+    "one": "Nakon {count} sata",
+    "few": "Nakon {count} sata",
+    "other": "Nakon {count} sati"
+  }
 }

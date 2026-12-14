@@ -38,7 +38,7 @@
 //! ([`SubtitleOffsetsPref`], [`VersionChoicesPref`], [`RecentChannelsPref`]).
 use super::{
     DetailAutoplay, MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, RemoteControl, UriEngine, DeckPress, DirectPlayMode, HdrOverlayBrightness, LastLibrary, LibraryOrder, LibraryViews, NativeAudioRefusal, NextEpisodeMode, OpaqueExtensions,
-    PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleFont, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
+    PassoutProtection, PlaintextConsent, HoldHintTaught, PlaybackQuality, ServerKeyPin, Session, SkipInterval, SubtitleAutoSync, SubtitleFont, SubtitleOffsetEntry, SubtitleOffsets, SubtitlePosition,
     SubtitleSize, SubtitleTone, UiResolution, UnderPosters, VersionChoiceEntry, VersionChoices, Layout,
 };
 use serde::de::DeserializeOwned;
@@ -129,6 +129,10 @@ pub struct Preferences {
     /// it did before.
     #[serde(default, deserialize_with = "de_soft_next_episode_mode", skip_serializing_if = "is_default_next_episode_mode")]
     pub next_episode_mode: NextEpisodeMode,
+    /// How long without a press before Up Next stops advancing on its own (see
+    /// [`PassoutProtection`]); `Off` by default.
+    #[serde(default, deserialize_with = "de_soft_passout_protection", skip_serializing_if = "PassoutProtection::is_default")]
+    pub passout_protection: PassoutProtection,
     /// **How far one Left/Right press jumps in the player** — see [`SkipInterval`]. A frozen
     /// fallback like [`Preferences::playback_quality`], one value for both directions. Absence is 10 s, the
     /// hop every build before the field made. Skipped at the default so a session predating this
@@ -148,6 +152,10 @@ pub struct Preferences {
     pub intro_skip: MarkerSkipMode,
     #[serde(default, deserialize_with = "de_soft_marker_skip", skip_serializing_if = "MarkerSkipMode::is_default")]
     pub credits_skip: MarkerSkipMode,
+    /// Plex Pass subtitle auto-sync (`Off` or `On`, see [`SubtitleAutoSync`]); `Off` by default. A
+    /// frozen fallback like [`Preferences::subtitle_tone`], which no build has written.
+    #[serde(default, deserialize_with = "de_soft_subtitle_auto_sync", skip_serializing_if = "SubtitleAutoSync::is_default")]
+    pub subtitle_auto_sync: SubtitleAutoSync,
     /// Whether Plex Companion remote-control listeners and remote playback commands are enabled;
     /// `On` by default.
     #[serde(default, deserialize_with = "de_soft_remote_control", skip_serializing_if = "RemoteControl::is_default")]
@@ -599,6 +607,8 @@ setting!(DirectPlayModePref: DirectPlayMode = direct_play_mode, "direct_play_mod
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(NextEpisodeModePref: NextEpisodeMode = next_episode_mode, "next_episode_mode", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
+setting!(PassoutProtectionPref: PassoutProtection = passout_protection, "passout_protection", Profile fallback LegacyInstallKey,
+    account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(InstantDpadSeekingPref: InstantDpadSeeking = instant_dpad_seeking, "instant_dpad_seeking", Profile fallback LegacyInstallKey,
     account false, live true, settings Some(SettingsWrite::Confirm), parse Soft);
 setting!(UriEnginePref: UriEngine = uri_engine, "uri_engine", Profile fallback LegacyInstallKey,
@@ -633,6 +643,8 @@ setting!(SubtitleTonePref: SubtitleTone = subtitle_tone, "subtitle_tone", Profil
 // Enhancements have no Settings row: the player panel is their only writer.
 setting!(AudioEnhancementsPref: crate::plex::AudioEnhancements = audio_enhancements,
     "audio_enhancements", Profile fallback LegacyInstallKey, account false, live true, settings None, parse Soft);
+setting!(SubtitleAutoSyncPref: SubtitleAutoSync = subtitle_auto_sync, "subtitle_auto_sync", Profile fallback LegacyInstallKey,
+    account false, live true, settings None, parse Soft);
 
 /// The chosen player HUD (PR10): a per-profile [`Row`] whose value is a package id, a `String`, so not a
 /// [`Setting`] (`Setting::Value` is `Copy`). It declares the same facts as the `LegacyInstallKey` settings;
@@ -792,6 +804,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<SubtitleFontPref>(),
     Descriptor::of::<HdrOverlayBrightnessPref>(),
     Descriptor::of::<NextEpisodeModePref>(),
+    Descriptor::of::<PassoutProtectionPref>(),
     Descriptor::of::<SkipIntervalPref>(),
     Descriptor::of::<InstantDpadSeekingPref>(),
     Descriptor::of::<UriEnginePref>(),
@@ -802,6 +815,7 @@ pub const DESCRIPTORS: &[Descriptor] = &[
     Descriptor::of::<DeckPressPref>(),
     Descriptor::of::<UnderPostersPref>(),
     Descriptor::of::<AudioEnhancementsPref>(),
+    Descriptor::of::<SubtitleAutoSyncPref>(),
     Descriptor::of::<HudSelectionPref>(),
     Descriptor::of::<LayoutPref>(),
     // A5: the remaining keys.
@@ -1799,6 +1813,28 @@ where
         return Ok(DolbyVisionMode::default());
     };
     Ok(serde_json::from_value::<DolbyVisionMode>(v).unwrap_or_default())
+}
+
+/// Subtitle auto-sync is a preference too: a spelling this build does not know degrades to Off.
+fn de_soft_subtitle_auto_sync<'de, D>(d: D) -> Result<SubtitleAutoSync, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(SubtitleAutoSync::default());
+    };
+    Ok(serde_json::from_value::<SubtitleAutoSync>(v).unwrap_or_default())
+}
+
+/// Passout protection is a preference too: a spelling this build does not know degrades to Off.
+fn de_soft_passout_protection<'de, D>(d: D) -> Result<PassoutProtection, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(v) = serde_json::Value::deserialize(d) else {
+        return Ok(PassoutProtection::default());
+    };
+    Ok(serde_json::from_value::<PassoutProtection>(v).unwrap_or_default())
 }
 
 /// Remote control is a preference too: a spelling this build does not know degrades to On.

@@ -118,7 +118,8 @@ pub struct AudioRoute<'a> {
 }
 
 /// **What only the route knows about the Subtitles page**: the Timing read-out, whether the server draws the
-/// subtitle, and the remembered-subtitle note. Passed to [`subtitles_page`] while playing, never otherwise.
+/// subtitle, the remembered-subtitle note and the Auto-sync switch. Passed to [`subtitles_page`] while playing, never
+/// otherwise.
 pub struct SubtitleRoute {
     /// The Timing row's read-out, in ms.
     pub offset_ms: i64,
@@ -127,6 +128,10 @@ pub struct SubtitleRoute {
     /// The show's remembered subtitle was chosen for this play and the route shows none of it: one inert note
     /// closes the first group.
     pub memory_note: bool,
+    /// The selected sidecar's auto-sync state as the panel shows it (`player::sidecar::auto_sync_status`): the
+    /// Auto-sync switch and its note follow Timing and Style. `None` declares no switch: no sidecar is selected, the
+    /// server cannot re-time it, or the server draws the subtitle.
+    pub auto_sync: Option<plx_media::player::sidecar::AutoSyncStatus>,
 }
 
 /// **The context a page's rows are built for**: what every page reads, the checked audio and subtitle.
@@ -234,7 +239,8 @@ pub fn audio_page(cx: &TrackCx<'_>, audio: &[Stream], names: &TrackNames, route:
 /// **The Subtitles page** from the grouping (`sub_layout::sub_sections`): Off (and, while playing, Forced only)
 /// and every single-track "yours" language under one *Subtitles* header, a several-track "yours" language in its
 /// own section, ONE *Other languages* drill-in, and, while playing, Timing and Style (disabled with the reason
-/// while the server draws the subtitle) and the remembered-subtitle note. Opens on the row that stands for the
+/// while the server draws the subtitle), the remembered-subtitle note and, for a sidecar the server can re-time,
+/// the Auto-sync switch ([`auto_sync_section`]). Opens on the row that stands for the
 /// checked subtitle: Forced only while it is the mode, the Other languages row when the checked track lives
 /// behind it, else its own row or Off. `route` is `Some` exactly when `cx` is playing.
 pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&SubtitleRoute>) -> TrackPageOf {
@@ -313,6 +319,10 @@ pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&Subtitl
         let remembered = route.is_some_and(|r| r.memory_note);
         form.section(if at == 0 && remembered { out.note(msg::widgets_tracks_sub_remembered_note()) } else { out })
     });
+    let form = match route.and_then(|r| r.auto_sync).map(auto_sync_section) {
+        Some(section) => form.section(section),
+        None => form,
+    };
     let initial = match sub {
         SubState::ForcedOnly { .. } => TrackRow::SubForcedOnly,
         SubState::Track(i) if model.other.iter().any(|o| o.tracks.iter().any(|t| t.i == i)) => TrackRow::OpenOther,
@@ -320,6 +330,25 @@ pub fn subtitles_page(cx: &TrackCx<'_>, model: &SubModel, route: Option<&Subtitl
         SubState::Off => TrackRow::SubOff,
     };
     Page::new(form, msg::widgets_tracks_subtitles()).initial(Some(initial))
+}
+
+/// The Subtitles page's Auto-sync switch and the one-line note under it, for the selected sidecar's auto-sync
+/// state: on unless the viewer has it off, and a note once the file is in (the server's re-timed copy is drawn, or
+/// the server did not sync it and the file is drawn as it is).
+fn auto_sync_section(status: plx_media::player::sidecar::AutoSyncStatus) -> FormSection<TrackRow, (), TrackPage> {
+    use plx_media::player::sidecar::AutoSyncStatus;
+    use plx_os::i18n::msg;
+    let section = FormSection::new("").item(
+        TrackRow::AutoSync,
+        RowKind::Toggle,
+        (),
+        Row::new(msg::widgets_tracks_auto_sync()).toggle(status != AutoSyncStatus::Off),
+    );
+    match status {
+        AutoSyncStatus::Synced => section.note(msg::widgets_tracks_auto_sync_note_synced()),
+        AutoSyncStatus::NotSynced => section.note(msg::widgets_tracks_auto_sync_note_not_synced()),
+        AutoSyncStatus::Off | AutoSyncStatus::Pending => section,
+    }
 }
 
 /// A language's row on the Other languages page: the pick row of its only track, or its drill-in. The one rule

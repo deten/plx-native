@@ -21,6 +21,8 @@
 
 use super::*;
 pub(super) mod queue_transport;
+#[cfg(test)]
+mod passout_tests;
 // The list is what the LOOP still spells, and phase 12 (PX-PLAYER) is why it is short: the scrub
 // gesture's constants and its two pure policies (`scrub_press`, `failed_key_action`) are read by
 // `screens::player` alone now, so re-exporting them here would be this module claiming a
@@ -937,7 +939,7 @@ pub(crate) fn commit_track(
         }
         // The route commits the pick and performs the sidecar half of it too
         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
-        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
+        TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, sidecar_auto_sync, memo } => {
             if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
                 // Off names no native track: a driver that hands its cues to the app carries it (`select_uri_subtitle`:
                 // the app no longer draws them), and only a refusal re-resolves it. Any other driver re-resolves Off.
@@ -946,14 +948,14 @@ pub(crate) fn commit_track(
                     || pa.uri_maps_track(ps, plx_playback_contract::TrackKind::Subtitle,
                         stream_id) == Some(false)))
                     || !pa.commit_subtitle_track(ps, render_ordinal, stream_id,
-                        sidecar_key.clone(), sidecar_codec.clone(), memo.clone()) {
+                        sidecar_key.clone(), sidecar_codec.clone(), sidecar_auto_sync, memo.clone()) {
                     let mode = if stream_id == 0 { plx_media::route::SubMode::Off }
                         else { plx_media::route::SubMode::Track };
                     return reconfigure_uri_subtitle(ps, pa, meta, stream_id, mode, None, memo);
                 }
                 return true;
             }
-            return pa.commit_subtitle_track(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, memo);
+            return pa.commit_subtitle_track(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, sidecar_auto_sync, memo);
         }
         // Forced only (FO): the panel matched the forced track for the playing audio (or nothing),
         // the route holds the mode and remembers `ForcedOnly { lang }` when it changed, and drops
@@ -970,6 +972,8 @@ pub(crate) fn commit_track(
             pa.commit_forced_only_track(ps, render_ordinal, stream_id, &lang, changed);
         }
         TrackCommit::SubtitleTone(tone) => plx_media::player::set_subtitle_tone(tone),
+        // the preference, the refetch of the selected sidecar and the offset it invalidates
+        TrackCommit::SubtitleAutoSync(v) => plx_media::route::commit_subtitle_auto_sync(ps, v),
         // live first, persisted after, nothing republished on completion (`route::select_subtitle_size`)
         TrackCommit::SubtitleSize(size) => plx_media::route::select_subtitle_size(size, None),
         TrackCommit::SubtitlePosition(position) => plx_media::route::select_subtitle_position(position, None),
@@ -1042,6 +1046,7 @@ pub(crate) fn commit_track_pair(
                 stream_id,
                 sidecar_key,
                 sidecar_codec,
+                sidecar_auto_sync,
                 memo: s_memo,
             }),
         ) = (audio.as_ref(), subtitle.as_ref())
@@ -1089,6 +1094,7 @@ pub(crate) fn commit_track_pair(
                 *stream_id,
                 sidecar_key.clone(),
                 sidecar_codec.clone(),
+                *sidecar_auto_sync,
                 s_memo.clone(),
             ) {
                 return reconfigure_uri_tracks_pair(
@@ -1149,7 +1155,7 @@ pub(crate) fn execute_player_command(request: plx_screens::registry::PlayerReq,
         return AppCommandOutcome::Refused;
     }
     let outcome = player_requests(resources.player, &mut resources.adapters.player,
-        resources.repause_at, vec![request], now, resources.refresh_hubs, pages, bridge);
+        resources.repause_at, vec![request], now, resources.last_input, resources.refresh_hubs, pages, bridge);
     if outcome.back_cursor.is_some() || resources.ptr.back_cursor_active() {
         let target = if outcome.exiting { None } else { back_cursor_target(pages) };
         resources.ptr.sync_back_cursor(bridge.shell(), target, outcome.back_cursor);
@@ -1174,6 +1180,7 @@ pub(crate) fn player_requests(
     repause_at: &mut i64,
     reqs: Vec<plx_screens::registry::PlayerReq>,
     now: u32,
+    last_input: u32,
     refresh_hubs: &mut bool,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
@@ -1229,7 +1236,8 @@ pub(crate) fn player_requests(
                     && plx_media::player::seek_pending(&player.session).is_none() && active == Some(id.marker)
                     && plx_media::player::is_playing(&player.session)
                     && super::bridge::player(pages).is_some_and(|screen| screen.accepts_auto_skip(id)) {
-                    perform_skip_prompt(player, pa, repause_at, plx_appkit::skip_pill::prompt_for(id.marker), refresh_hubs, pages, bridge);
+                    perform_skip_prompt(player, pa, repause_at, plx_appkit::skip_pill::prompt_for(id.marker), refresh_hubs, pages, bridge,
+                        Advance::automatic(now, last_input));
                     performed.slot_refresh = true;
                     outcome = OfferOutcome::Applied;
                 }
@@ -1625,10 +1633,205 @@ pub(crate) fn return_hold_settle(app: &mut super::App, now: u32) {
 /// and moves it a beat later. 300 ms is the plan's proposal, not yet judged on the television.
 pub(crate) const CW_RETURN_HOLD_MS: u32 = 300;
 
+/// **How an advance to the next episode was asked for**, the one fact Passout protection turns on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Advance {
+    /// The viewer pressed for it: *Next Episode* on the Up Next tile, or *Skip Credits* on a `final`
+    /// marker. Never held back, because the press is itself the input the protection waits for.
+    Pressed,
+    /// The player is about to advance on its own (the end of the stream, or the Up Next countdown
+    /// running out), `idle_ms` after the viewer's last press.
+    Automatic { idle_ms: u32 },
+}
+
+impl Advance {
+    /// An automatic advance at `now`, the viewer's last press having arrived at `last_input`.
+    ///
+    /// That instant is `App::last_input`, which the loop's input ingest stamps for every fresh key
+    /// press, click, wheel and pointer movement, on the player and on every other page, and which
+    /// nothing the app does by itself writes. A play the viewer started therefore starts the count
+    /// afresh (it began with a press), while Up Next's own advances leave it running, which is the
+    /// point: the limit is time since a person last touched the remote, however many episodes have
+    /// played since. The idle time is [`idle_ms`]'s.
+    pub(crate) fn automatic(now: u32, last_input: u32) -> Self {
+        Advance::Automatic { idle_ms: idle_ms(now, last_input) }
+    }
+}
+
+/// **The time since the viewer's last press**, at `now`, the press having arrived at `last_input`
+/// (`App::last_input`, see [`Advance::automatic`]). A `last_input` ahead of `now` (a replay's stamp)
+/// reads as no idle time, the codebase's half-range wrapping idiom.
+pub(crate) fn idle_ms(now: u32, last_input: u32) -> u32 {
+    let idle = now.wrapping_sub(last_input);
+    if idle < 0x8000_0000 { idle } else { 0 }
+}
+
+/// **Passout protection's decision at an advance**, pure: whether this advance is held back. Only
+/// an automatic advance, only to a successor that exists, and only once the chosen limit has
+/// passed. A successor is only ever an episode (`route::UpNext` is built for episodes alone), so a
+/// movie never reaches this with one; the episode on screen is [`passout_during_playback`]'s.
+pub(crate) fn passout_holds(advance: Advance, protection: plx_plex::plex::session::PassoutProtection, has_successor: bool) -> bool {
+    match advance {
+        Advance::Pressed => false,
+        Advance::Automatic { idle_ms } => has_successor && protection.holds(idle_ms),
+    }
+}
+
+/// **Passout protection's gate**, asked at the two places Up Next starts the successor on its own:
+/// the end of the stream ([`finish_playback`]) and the countdown running out ([`countdown_elapsed`]).
+/// True means the advance is held back; the one `up next: passout` line is logged here, and the
+/// caller leaves the player as it would under *Next episode: Off*.
+pub(crate) fn passout_holds_back(advance: Advance, ps: &plx_media::route::PlaybackSession) -> bool {
+    let protection = plx_media::route::passout_protection();
+    if !passout_holds(advance, protection, plx_media::route::up_next(ps).is_some()) {
+        return false;
+    }
+    if let Advance::Automatic { idle_ms } = advance {
+        log(&format!("up next: passout after {}m idle (limit {}h), not advancing", idle_ms / 60_000, protection.hours()));
+    }
+    true
+}
+
+/// **How much of an episode Passout protection still lets play out.** When the limit is reached
+/// while an episode plays, one with this much or less left plays to its end (where the advance is
+/// then held back, [`passout_holds_back`]), and one with more left is stopped at once. Twenty
+/// minutes is the closing stretch and credits of a typical episode: a sleeper loses nothing by
+/// letting it finish, while anything longer is a large part of an episode played to an empty room,
+/// which the resume point keeps instead. A fixed rule rather than a setting; the Settings copy
+/// (`settings.playback.passout_protection.copy`) names the same twenty minutes.
+pub(crate) const PASSOUT_FINISH_WITHIN_MS: u64 = 20 * 60_000;
+
+/// **What Passout protection makes of the item on screen**, [`passout_during_playback`]'s answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Passout {
+    /// Nothing to do: protection Off, not a TV episode, the limit not reached yet, or the item's
+    /// length not known yet.
+    Watching,
+    /// The limit is reached with [`PASSOUT_FINISH_WITHIN_MS`] or less left: the episode plays to its
+    /// end, which then does not advance.
+    FinishEpisode,
+    /// The limit is reached with more than [`PASSOUT_FINISH_WITHIN_MS`] left, or on a paused
+    /// episode: stop now, as Back does.
+    Stop,
+}
+
+/// **Passout protection's decision while an item plays**, pure, asked every frame
+/// ([`passout_watch`]). Only a TV episode (`is_episode`: never a movie, trailer, extra or clip) is
+/// ever touched, and only once `idle_ms` reaches the chosen limit. `remaining_ms` is the time left
+/// to the item's end, `None` while its length is not known.
+///
+/// A `paused` episode is stopped at the limit whatever is left: it can never reach its end on its
+/// own, so letting it finish means leaving it paused on screen indefinitely, and the stop keeps its
+/// resume point exactly as Back would.
+pub(crate) fn passout_during_playback(
+    protection: plx_plex::plex::session::PassoutProtection,
+    idle_ms: u32,
+    is_episode: bool,
+    remaining_ms: Option<u64>,
+    paused: bool,
+) -> Passout {
+    if !is_episode || !protection.holds(idle_ms) {
+        return Passout::Watching;
+    }
+    match remaining_ms {
+        None => Passout::Watching,
+        Some(left) if paused || left > PASSOUT_FINISH_WITHIN_MS => Passout::Stop,
+        Some(_) => Passout::FinishEpisode,
+    }
+}
+
+/// **Passout protection's watch over the episode on screen**, asked once a frame by the loop's
+/// playback tick while the player page holds a live Engine. The decision is
+/// [`passout_during_playback`]'s, fed the same reads the HUD's own model takes (the playhead and
+/// length from the player, `now_playing().is_real_episode` for `is_episode`, the viewer's pause).
+///
+/// On [`Passout::Stop`] the player is left through [`exit_player`], the Back ritual: the stop
+/// reports the position, so the resume point is kept and the episode is not marked watched. On
+/// [`Passout::FinishEpisode`] nothing changes but one log line: the end of the stream and the Up
+/// Next countdown then hold their advance ([`passout_holds_back`]), since the idle time only grows
+/// until a press. `noted` keeps that line to one per stretch of idleness: it is cleared whenever the
+/// answer is [`Passout::Watching`] again (a press). Returns whether the player was left.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn passout_watch(
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    is_episode: bool,
+    idle_ms: u32,
+    noted: &mut bool,
+) -> bool {
+    let protection = plx_media::route::passout_protection();
+    let duration_ns = plx_media::player::observed_duration_ns(&player.session).unwrap_or(0);
+    let position_ns = plx_media::player::observed_position_ns(&player.session).unwrap_or(0);
+    let remaining_ms = (duration_ns > 0)
+        .then(|| u64::try_from(duration_ns.saturating_sub(position_ns)).unwrap_or(0) / 1_000_000);
+    let paused = super::lifecycle::viewer_paused_for(&player.session, pa);
+    // Built only for the line that is written: the watch runs every frame. Minutes left round up,
+    // so 20 min 30 s reads "21m left" beside "stopping".
+    let head = || format!(
+        "passout: {}m idle (limit {}h), {}m left",
+        idle_ms / 60_000,
+        protection.hours(),
+        remaining_ms.unwrap_or(0).div_ceil(60_000),
+    );
+    match passout_during_playback(protection, idle_ms, is_episode, remaining_ms, paused) {
+        Passout::Watching => {
+            *noted = false;
+            false
+        }
+        Passout::FinishEpisode => {
+            if !*noted {
+                log(&format!("{}, ending after this episode", head()));
+                *noted = true;
+            }
+            false
+        }
+        Passout::Stop => {
+            log(&format!("{}{}, stopping", head(), if paused { ", paused" } else { "" }));
+            // The exit only parks the pop: don't let a countdown fire meanwhile.
+            super::bridge::send_player_message(pages,
+                plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
+            exit_player(player, pa, repause_at, refresh_hubs, pages);
+            true
+        }
+    }
+}
+
+/// **Up Next's countdown ran out**: start the queued episode on its own. When Passout protection
+/// holds the advance back ([`passout_holds_back`]), the episode ends here instead and the player is
+/// left as *Next episode: Off* leaves it at an episode's end. The countdown only runs inside a
+/// `final` credits segment, so ending there is finishing the item, as *Skip Credits* on that
+/// segment is (`SkipAction::Finish`): the flag makes the stop mark it watched.
+pub(crate) fn countdown_elapsed(
+    player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    repause_at: &mut i64,
+    refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    advance: Advance,
+) {
+    if passout_holds_back(advance, &player.session) {
+        // The exit only parks the pop: don't re-fire meanwhile.
+        super::bridge::send_player_message(pages,
+            plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
+        player.session.finished = true;
+        exit_player(player, pa, repause_at, refresh_hubs, pages);
+        return;
+    }
+    if !play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge) {
+        super::bridge::send_player_message(pages,
+            plx_screens::registry::AppMsg::PlayerCancelNext { decline: false });
+    }
+}
+
 /// The episode is OVER — drained to EOS, or the user skipped a `final` credits marker.
 /// Starts the queued episode when the show has one, else leaves the player exactly as
 /// `exit_player` would. There is no interstitial: "always the next episode" — except under the
-/// Next episode preference `Off`, which leaves the player here like a film.
+/// Next episode preference `Off`, which leaves the player here like a film, and when Passout
+/// protection holds back an `advance` nobody has pressed for in too long ([`passout_holds_back`]).
 ///
 /// Returns whether playback was handed off to Up Next (`true`) or the player was left (`false`).
 /// `exit_player`'s `PopTo` only PARKS the navigation (`Dispatcher::request`, applied at the next
@@ -1642,11 +1845,13 @@ pub(crate) fn finish_playback(
     refresh_hubs: &mut bool,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
+    advance: Advance,
 ) -> bool {
     player.session.finish_metric_request(
         plx_media::player::attempt_metrics::RequestOutcome::Ended);
     pa.sync_request_metrics(&mut player.session);
     if plx_media::route::next_episode_mode() != plx_media::route::NextEpisodeMode::Off
+        && !passout_holds_back(advance, &player.session)
         && play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge)
     {
         return true;
@@ -1682,7 +1887,8 @@ pub(crate) fn activate_ctrl_row(
         // *Watch Credits* does nothing beyond the cancel the frame block below performs
         // for it — the button exists so that "let it run" is a THING YOU CAN PRESS rather
         // than an absence, which on a countdown is the difference between choosing and
-        // being caught out.
+        // being caught out. A press of *Next Episode* is never held back by Passout protection
+        // (`Advance::Pressed`): only the player's own advances are.
         ControlSlot::UpNext(_) | ControlSlot::AutomaticUpNext(_) => {
             if btn == plx_appkit::up_next::BTN_NEXT {
                 play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge)
@@ -1698,7 +1904,7 @@ pub(crate) fn activate_ctrl_row(
             bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
             false
         }
-        ControlSlot::Skip(pr) => perform_skip_prompt(player, pa, repause_at, pr, refresh_hubs, pages, bridge),
+        ControlSlot::Skip(pr) => perform_skip_prompt(player, pa, repause_at, pr, refresh_hubs, pages, bridge, Advance::Pressed),
         ControlSlot::Discs(_) => false,
     }
 }
@@ -1749,6 +1955,21 @@ pub(crate) fn play_up_next(
         season: u.season, index: u.index, part: u.part, vcodec: u.vcodec, acodec: u.acodec,
         resume_ms: u.resume_ms, dur_ms: u.dur_ms, ..Default::default()
     }, hud_ms, pages, bridge)
+}
+
+/// Start a queue the server has just made, at the row it selected: the item menu's Shuffle Show /
+/// Shuffle Season, once its shuffled queue lands (`input::menu_play_tick`). The resolve reads that
+/// queue on rather than creating an in-order one, so [`play_up_next`] and the transport's Next
+/// follow the shuffle; playing anything else starts an ordinary queue and so ends it.
+pub(crate) fn play_new_queue(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    queue: plx_media::route::QueueContinuation,
+    hud_ms: u32,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+) -> bool {
+    queue_transport::start(ps, pa, queue, hud_ms, pages, bridge)
 }
 
 /// Direct-play a LEAF catalog item (movie or episode) — the hero-pill / Continue-Watching
@@ -2714,12 +2935,16 @@ mod play_start_caps_tests {
     }
 }
 
-/// Both a manual press and an automatic expiry use this exact native-action path.
+/// Both a manual press and an automatic expiry use this exact native-action path. `advance` says
+/// which one it is: on a `final` credits segment the skip finishes the item, and an automatic
+/// expiry's advance to the next episode is the player's own, which Passout protection may hold
+/// back ([`finish_playback`]), while a press of *Skip Credits* never is.
 #[allow(clippy::too_many_arguments)]
 fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
     pa: &mut plx_media::player::adapter::PlayerAdapter, repause_at: &mut i64,
     pr: plx_appkit::skip_pill::Prompt, refresh_hubs: &mut bool,
-    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>, bridge: &mut super::bridge::Bridge) -> bool {
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>, bridge: &mut super::bridge::Bridge,
+    advance: Advance) -> bool {
     use plx_appkit::skip_pill::SkipAction;
     if plx_media::player::server_stop_applies(&player.session) || !room_allows_skip(bridge.watch_party_seat()) {
         return false;
@@ -2747,7 +2972,7 @@ fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
                 // a `final` credits segment: skipping it IS finishing the item
                 SkipAction::Finish => {
                     player.session.finished = true;
-                    let _ = finish_playback(player, pa, repause_at, refresh_hubs, pages, bridge);
+                    let _ = finish_playback(player, pa, repause_at, refresh_hubs, pages, bridge, advance);
                     true
                 }
             }
@@ -2781,7 +3006,7 @@ mod uri_subtitle_off_tests {
         let mut meta = plx_data::stores::metadata::MetadataStore::default();
 
         assert!(super::commit_track(&mut ps, &mut pa, &mut meta, TrackCommit::Subtitle { render_ordinal: -1,
-            stream_id: 0, sidecar_key: None, sidecar_codec: String::new(),
+            stream_id: 0, sidecar_key: None, sidecar_codec: String::new(), sidecar_auto_sync: false,
             memo: Some(plx_plex::plex::session::prefs::SubtitleMemo::Off) }), "the Off pick is accepted");
         let offs: Vec<_> = handle.dispatched().into_iter().filter(|(attempt, _, operation)|
             *attempt == route.contract_id() && *operation == Operation::SelectTrack { kind: TrackKind::Subtitle,
@@ -3436,6 +3661,7 @@ mod commit_track_pair_tests {
             stream_id,
             sidecar_key: None,
             sidecar_codec: String::new(),
+            sidecar_auto_sync: false,
             memo: None,
         }
     }

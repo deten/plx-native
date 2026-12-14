@@ -19,7 +19,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
 use plx_appkit::skip_policy::MarkerPrefsView;
-use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, Layout, LayoutPref, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref, SubtitleFontPref};
+use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, Layout, LayoutPref, PassoutProtection, RemoteControl, UiResolution, UriEngine, DetailAutoplay, QualityPref, DirectPlayModePref, SubtitleSizePref, SubtitlePositionPref, SubtitleTonePref, HdrOverlayBrightnessPref, NextEpisodeModePref, PassoutProtectionPref, DeckPressPref, SkipIntervalPref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, DolbyVisionModePref, DetailAutoplayPref, SubtitleFontPref};
 use plx_plex::plex::account::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate};
 use plx_media::route::{Choice, DeckPress, DirectPlayMode, NextEpisodeMode, Quality, SkipInterval, SubtitleFont, SubtitlePosition, SubtitleSize, SubtitleTone, HdrOverlayBrightness};
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
@@ -51,6 +51,7 @@ impl PickerKind {
         Self::Quality => plx_os::i18n::msg::settings_playback_quality(), Self::DirectPlay => plx_os::i18n::msg::settings_playback_direct_play(),
         Self::HdrOverlay => plx_os::i18n::msg::settings_playback_hdr_overlay(),
         Self::NextEpisode => plx_os::i18n::msg::settings_playback_next_episode(),
+        Self::PassoutProtection => plx_os::i18n::msg::settings_playback_passout_protection(),
         Self::DeckPress => plx_os::i18n::msg::settings_playback_deck_press(),
         Self::SkipInterval => plx_os::i18n::msg::settings_playback_skip_interval(),
         Self::InstantDpadSeeking => plx_os::i18n::msg::settings_playback_instant_dpad_seeking(),
@@ -72,6 +73,7 @@ impl PickerKind {
         Self::DirectPlay => plx_os::i18n::msg::settings_playback_direct_play_copy(),
         Self::HdrOverlay => plx_os::i18n::msg::settings_playback_hdr_overlay_copy(),
         Self::NextEpisode => plx_os::i18n::msg::settings_playback_next_episode_copy(),
+        Self::PassoutProtection => plx_os::i18n::msg::settings_playback_passout_protection_copy(),
         Self::DeckPress => plx_os::i18n::msg::settings_playback_deck_press_copy(),
         Self::SkipInterval => plx_os::i18n::msg::settings_playback_skip_interval_copy(),
         Self::InstantDpadSeeking => plx_os::i18n::msg::settings_playback_instant_dpad_seeking_copy(),
@@ -88,7 +90,7 @@ impl PickerKind {
     /// The field-list page this field belongs to; `None` for a field the Settings root lists itself.
     fn kind(self) -> Option<Kind> {
         match self {
-            Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip | Self::RemoteControl => Some(Kind::Playback),
+            Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::PassoutProtection | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip | Self::RemoteControl => Some(Kind::Playback),
             Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles => Some(Kind::AudioSubtitles),
             Self::UiResolution | Self::DetailAutoplay | Self::Layout => None,
         }
@@ -114,7 +116,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(SubtitleFont), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Layout(Layout), Language(String), Mode(i64), Forced(i64) }
+enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), RemoteControl(RemoteControl), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), PassoutProtection(PassoutProtection), DetailAutoplay(DetailAutoplay), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleFont(SubtitleFont), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Layout(Layout), Language(String), Mode(i64), Forced(i64) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -287,6 +289,7 @@ impl Txn {
             Value::SubtitleFont(font) => PreferenceCmd::Choose(Choice::SubtitleFont(font), reply),
             Value::HdrOverlay(brightness) => PreferenceCmd::Choose(Choice::HdrOverlayBrightness(brightness), reply),
             Value::NextEpisode(mode) => PreferenceCmd::Choose(Choice::NextEpisode(mode), reply),
+            Value::PassoutProtection(protection) => PreferenceCmd::Choose(Choice::PassoutProtection(protection), reply),
             Value::DeckPress(mode) => PreferenceCmd::Choose(Choice::DeckPress(mode), reply),
             Value::InstantDpadSeeking(seeking) => PreferenceCmd::Choose(Choice::InstantDpadSeeking(seeking), reply),
             Value::RemoteControl(mode) => PreferenceCmd::Choose(Choice::RemoteControl(mode), reply),
@@ -385,6 +388,8 @@ impl FormId for RowId {
             Self::Field(PickerKind::IntroSkip) => 13,
             Self::Field(PickerKind::CreditsSkip) => 14,
             Self::Field(PickerKind::RemoteControl) => 20,
+            // Not 15 (the Style editor row) nor 16 or 18 (retired subtitle rows): a number of its own.
+            Self::Field(PickerKind::PassoutProtection) => 21,
             // Listed on the Settings root, like Interface resolution; 90 keeps the fork's key clear of upstream's.
             Self::Field(PickerKind::Layout) => 90,
             Self::Retry => 6,
@@ -396,6 +401,7 @@ impl FormId for RowId {
             Self::Field(PickerKind::DirectPlay) => "direct_play",
             Self::Field(PickerKind::HdrOverlay) => "hdr_overlay",
             Self::Field(PickerKind::NextEpisode) => "next_episode",
+            Self::Field(PickerKind::PassoutProtection) => "passout_protection",
             Self::Field(PickerKind::SkipInterval) => "skip_interval",
             Self::Field(PickerKind::DeckPress) => "deck_press",
             Self::Field(PickerKind::AudioLanguage) => "audio_language",
@@ -456,6 +462,7 @@ pub struct PreferencesPage {
     /// The next-episode mode, deck press and skip interval the rows were last built from (not
     /// canonical state, like `look`).
     next_episode: NextEpisodeMode,
+    passout_protection: PassoutProtection,
     deck_press: DeckPress,
     skip_interval: SkipInterval,
     instant_dpad_seeking: InstantDpadSeeking,
@@ -473,7 +480,8 @@ impl PreferencesPage {
                 quality: inputs.preference::<QualityPref>(), direct_play: inputs.preference::<DirectPlayModePref>(), values: Vec::new() },
             copy: String::new(), follow: plx_ui::follow_copy::FollowCopy::new(""), txn: Txn::new(false, &inputs.profile),
             look: preference_look(inputs),
-            next_episode: inputs.preference::<NextEpisodeModePref>(), deck_press: inputs.preference::<DeckPressPref>(),
+            next_episode: inputs.preference::<NextEpisodeModePref>(),
+            passout_protection: inputs.preference::<PassoutProtectionPref>(), deck_press: inputs.preference::<DeckPressPref>(),
             skip_interval: inputs.preference::<SkipIntervalPref>(), instant_dpad_seeking: inputs.preference::<InstantDpadSeekingPref>(),
             remote_control: inputs.preference::<RemoteControlPref>(),
             uri_engine: inputs.preference::<UriEnginePref>(),
@@ -510,6 +518,7 @@ impl PreferencesPage {
         self.state.direct_play = self.inputs.preference::<DirectPlayModePref>();
         self.look = preference_look(&self.inputs);
         self.next_episode = self.inputs.preference::<NextEpisodeModePref>();
+        self.passout_protection = self.inputs.preference::<PassoutProtectionPref>();
         self.deck_press = self.inputs.preference::<DeckPressPref>();
         self.skip_interval = self.inputs.preference::<SkipIntervalPref>();
         self.instant_dpad_seeking = self.inputs.preference::<InstantDpadSeekingPref>();
@@ -558,7 +567,7 @@ fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
         Kind::Playback => [
             (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine]),
             (msg::settings_playback_group_player(), &[PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip, PickerKind::RemoteControl]),
-            (msg::settings_playback_group_up_next(), &[PickerKind::NextEpisode, PickerKind::DeckPress]),
+            (msg::settings_playback_group_up_next(), &[PickerKind::NextEpisode, PickerKind::PassoutProtection, PickerKind::DeckPress]),
         ],
         Kind::AudioSubtitles => [
             (msg::settings_audio_group_audio(), &[PickerKind::AudioLanguage]),
@@ -628,6 +637,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
         PickerKind::DirectPlay => Value::DirectPlay(direct_play),
         PickerKind::HdrOverlay => Value::HdrOverlay(local.preference::<HdrOverlayBrightnessPref>()),
         PickerKind::NextEpisode => Value::NextEpisode(local.preference::<NextEpisodeModePref>()),
+        PickerKind::PassoutProtection => Value::PassoutProtection(local.preference::<PassoutProtectionPref>()),
         PickerKind::DeckPress => Value::DeckPress(local.preference::<DeckPressPref>()),
         PickerKind::SkipInterval => Value::SkipInterval(local.preference::<SkipIntervalPref>()),
         PickerKind::InstantDpadSeeking => Value::InstantDpadSeeking(local.preference::<InstantDpadSeekingPref>()),
@@ -656,6 +666,8 @@ fn field_options(field: PickerKind, _quality: Quality, _direct_play: DirectPlayM
             .map(|b| (hdr_overlay_label(b).into(), Value::HdrOverlay(b))).collect(),
         PickerKind::NextEpisode => NextEpisodeMode::LADDER.into_iter()
             .map(|m| (next_episode_label(m).into(), Value::NextEpisode(m))).collect(),
+        PickerKind::PassoutProtection => PassoutProtection::LADDER.into_iter()
+            .map(|p| (passout_protection_label(p), Value::PassoutProtection(p))).collect(),
         PickerKind::DeckPress => DeckPress::LADDER.into_iter()
             .map(|m| (deck_press_label(m).into(), Value::DeckPress(m))).collect(),
         PickerKind::InstantDpadSeeking => InstantDpadSeeking::LADDER.into_iter()
@@ -796,6 +808,13 @@ pub(crate) fn layout_label(layout: Layout) -> &'static str {
         Layout::Shield => plx_os::i18n::msg::settings_layout_shield(),
     }
 }
+/// Off, or the limit in hours (*After 2 hours*).
+fn passout_protection_label(protection: PassoutProtection) -> String {
+    match protection {
+        PassoutProtection::Off => plx_os::i18n::msg::settings_playback_passout_protection_off().into(),
+        _ => plx_os::i18n::msg::settings_playback_passout_protection_hours(i64::from(protection.hours())),
+    }
+}
 fn deck_press_label(mode: DeckPress) -> &'static str {
     match mode {
         DeckPress::Details => plx_os::i18n::msg::settings_playback_deck_press_details(),
@@ -904,6 +923,7 @@ impl Machine<InnerHost> for PreferencesPage {
                     || self.state.direct_play != self.inputs.preference::<DirectPlayModePref>()
                     || self.look != preference_look(&self.inputs)
                     || self.next_episode != self.inputs.preference::<NextEpisodeModePref>()
+                    || self.passout_protection != self.inputs.preference::<PassoutProtectionPref>()
                     || self.deck_press != self.inputs.preference::<DeckPressPref>()
                     || self.skip_interval != self.inputs.preference::<SkipIntervalPref>()
                     || self.instant_dpad_seeking != self.inputs.preference::<InstantDpadSeekingPref>()

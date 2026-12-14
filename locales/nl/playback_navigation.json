@@ -13,5 +13,12 @@
   "settings.playback.remote_control": "Afstandsbediening",
   "settings.playback.remote_control.copy": "Laat Plex-apps op je netwerk of account deze tv vinden en het afspelen bedienen. Uit stopt detectie en opdrachten op afstand.",
   "settings.playback.remote_control.on": "Aan",
-  "settings.playback.remote_control.off": "Uit"
+  "settings.playback.remote_control.off": "Uit",
+  "settings.playback.passout_protection": "Inslaapbeveiliging",
+  "settings.playback.passout_protection.copy": "Na zo lang zonder op een knop te drukken speelt een aflevering met nog 20 minuten of minder tot het einde, stopt elke andere meteen en start de volgende niet.",
+  "settings.playback.passout_protection.off": "Uit",
+  "settings.playback.passout_protection.hours": {
+    "one": "Na {count} uur",
+    "other": "Na {count} uur"
+  }
 }

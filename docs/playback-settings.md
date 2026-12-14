@@ -2,7 +2,7 @@
 
 Settings has **Video & playback** and **Audio & subtitles** pages. **Video & playback** holds
 Video (quality, Direct Play, Dolby Vision, Playback engine), Player (skip interval, D-pad seeking, HDR overlay,
-intro and credits skip, Player HUD) and Up next (next episode, Continue Watching). Subtitle position,
+intro and credits skip, Player HUD) and Up next (next episode, passout protection, Continue Watching). Subtitle position,
 size, font and color live in the Style group of **Audio & subtitles**, on one **Subtitle style** page (its row there
 is **Style editor**, the name the player's menu gives it too): this app's own settings, kept per profile and
 never sent to the account. The page (also opened by the Style editor row of the player's Subtitles > Style menu,
@@ -102,6 +102,45 @@ quarantined until the app restarts, the next title's Experimental bind is refuse
 handoff to Standard. When a play stays on Standard with Experimental on, the event log names the reason
 in one line, `uri: original declined (<reason>)` (`docs/uri-mode.md`, "Why a play stayed in Standard"); that line
 is local and nothing about this setting is sent to telemetry or diagnostics.
+
+## Passout protection
+
+**Passout protection** (Off by default, or after 1, 2 or 3 hours) acts once nobody has pressed a
+button for that long, the way other players ask whether you are still watching. It is listed in the
+Up next group of the Video & playback page, under Next episode, and it applies to TV episodes only: a movie, a trailer,
+an extra or a clip always plays to its end as it does with the setting Off.
+
+When the limit is reached while an episode plays (the loop asks on every frame), what is left of
+it decides:
+
+- **More than 20 minutes left**: playback stops at once, exactly as Back does. The player goes back
+  to the page it was opened from, the stop reports the position so the resume point is kept, and
+  the episode is not marked watched. The event log records
+  `passout: <N>m idle (limit <H>h), <M>m left, stopping`.
+- **20 minutes or less left**: the episode plays to its end and then does not advance, as under
+  *Next episode: Off*. The event log records
+  `passout: <N>m idle (limit <H>h), <M>m left, ending after this episode` once.
+
+The 20 minutes is fixed (`PASSOUT_FINISH_WITHIN_MS`), not a setting. A paused episode is stopped at
+the limit whatever is left, since it would never reach its end on its own; once the television's
+screensaver has taken the decoder back the session is already parked with nothing playing, and it
+waits for the viewer's next press as before.
+
+The advance itself is held back at the player's own advance points: the Up Next countdown
+running out, the end of the stream under *Up Next countdown* or *After credits*, and an automatic
+skip of the final credits (*Skip credits: Automatic*, see below) running out. The player then
+goes back to the page it was opened from, exactly as under *Next episode: Off*; a countdown held
+back ends the episode in its final credits and marks it watched, as Skip Credits on that segment
+does. Each held advance records `up next: passout after <N>m idle (limit <H>h), not advancing`.
+
+The idle time runs from the viewer's last key press, click, wheel or pointer movement on any page
+(`App::last_input`, stamped only by the loop's input ingest), so nothing the app does by itself
+restarts it, and episodes that started on their own do not either. Paused time counts. A press of
+*Next Episode* on the Up Next tile, and the transport's Next, always start the next episode. The
+decisions are pure: `app::playback::passout_during_playback` while an episode plays, asked once a
+frame by `passout_watch` from the loop's playback tick, and `app::playback::passout_holds` at an
+advance, asked by `passout_holds_back` from `finish_playback` and `countdown_elapsed`. Off changes
+nothing, and an unknown stored value reads as Off.
 
 ## Plex account preferences
 

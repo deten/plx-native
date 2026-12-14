@@ -13,5 +13,14 @@
   "settings.playback.remote_control": "Удалённое управление",
   "settings.playback.remote_control.copy": "Позволяет приложениям Plex в вашей сети или учётной записи находить этот телевизор и управлять воспроизведением. «Выкл.» отключает обнаружение и удалённые команды.",
   "settings.playback.remote_control.on": "Вкл.",
-  "settings.playback.remote_control.off": "Выкл."
+  "settings.playback.remote_control.off": "Выкл.",
+  "settings.playback.passout_protection": "Защита от засыпания",
+  "settings.playback.passout_protection.copy": "Если столько времени не нажималась ни одна кнопка, серия, до конца которой осталось 20 минут или меньше, доиграет до конца, любая другая сразу остановится, а следующая не начнётся.",
+  "settings.playback.passout_protection.off": "Выкл.",
+  "settings.playback.passout_protection.hours": {
+    "one": "Через {count} час",
+    "few": "Через {count} часа",
+    "many": "Через {count} часов",
+    "other": "Через {count} часа"
+  }
 }

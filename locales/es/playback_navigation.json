@@ -13,5 +13,13 @@
   "settings.playback.remote_control": "Control remoto",
   "settings.playback.remote_control.copy": "Permite que las apps de Plex en tu red o cuenta detecten este televisor y controlen la reproducción. Desactivado detiene la detección y los comandos remotos.",
   "settings.playback.remote_control.on": "Activado",
-  "settings.playback.remote_control.off": "Desactivado"
+  "settings.playback.remote_control.off": "Desactivado",
+  "settings.playback.passout_protection": "Protección por inactividad",
+  "settings.playback.passout_protection.copy": "Tras este tiempo sin pulsar ningún botón, un episodio al que le queden 20 minutos o menos se reproduce hasta el final, cualquier otro se detiene al momento y el siguiente no empieza.",
+  "settings.playback.passout_protection.off": "Desactivada",
+  "settings.playback.passout_protection.hours": {
+    "one": "Tras {count} hora",
+    "many": "Tras {count} horas",
+    "other": "Tras {count} horas"
+  }
 }

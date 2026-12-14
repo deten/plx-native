@@ -1929,6 +1929,7 @@ impl Bridge<'_> {
             subtitle_tone: Some(plx_media::player::subtitle_tone()),
             hdr_overlay_brightness: Some(plx_media::route::hdr_overlay_brightness()),
             next_episode_mode: Some(plx_media::route::next_episode_mode()),
+            passout_protection: Some(plx_media::route::passout_protection()),
             skip_interval: Some(plx_media::route::skip_interval()),
             uri_engine: Some(plx_media::route::uri_engine()),
             dolby_vision_mode: Some(plx_media::route::dolby_vision_mode()),
@@ -4395,7 +4396,7 @@ pub(crate) fn app_frame_with_tap(app: &mut super::App, tick: Tick, inputs: Vec<I
         playback: &mut super::playback::LivePlaybackResources,
                 repause_at: &mut app.repause_at, refresh_hubs: &mut app.refresh_hubs, ptr: &mut app.ptr,
                 rec: &mut app.rec, boot_initial: &mut app.boot_initial,
-                theme_music: &mut app.theme_music,
+                theme_music: &mut app.theme_music, last_input: app.last_input,
     }, tick, inputs, tap)
 }
 

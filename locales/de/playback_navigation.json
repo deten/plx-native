@@ -13,5 +13,12 @@
   "settings.playback.remote_control": "Fernsteuerung",
   "settings.playback.remote_control.copy": "Erlaubt Plex-Apps im Netzwerk oder Konto, diesen Fernseher zu finden und die Wiedergabe zu steuern. Aus stoppt Erkennung und Fernbefehle.",
   "settings.playback.remote_control.on": "Ein",
-  "settings.playback.remote_control.off": "Aus"
+  "settings.playback.remote_control.off": "Aus",
+  "settings.playback.passout_protection": "Einschlafschutz",
+  "settings.playback.passout_protection.copy": "Nach so langer Zeit ohne Tastendruck läuft eine Folge mit höchstens 20 Minuten Restzeit zu Ende, jede andere stoppt sofort, und die nächste startet nicht.",
+  "settings.playback.passout_protection.off": "Aus",
+  "settings.playback.passout_protection.hours": {
+    "one": "Nach {count} Stunde",
+    "other": "Nach {count} Stunden"
+  }
 }

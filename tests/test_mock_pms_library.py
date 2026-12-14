@@ -7,6 +7,7 @@ import json
 import hashlib
 import os
 import pathlib
+import random
 import re
 import shutil
 import socket
@@ -1680,7 +1681,8 @@ class Enhancement266(unittest.TestCase):
         self.assertEqual(json.loads(body), {
             "refuse_enhancements": True, "ignore_enhancements": False, "refuse_conversions": False,
             "plex_pass": True, "viewer_intro_skip": True, "viewer_credits_skip": True,
-            "allow_media_deletion": False, "refuse_media_deletion": False, "fail_media_deletion": False})
+            "allow_media_deletion": False, "refuse_media_deletion": False, "fail_media_deletion": False,
+            "subtitle_auto_sync": False, "refuse_subtitle_auto_sync": False})
         self.assertIs(pms.refuse_enhancements, True)
         self.assertIs(pms.ignore_enhancements, False)
 
@@ -1745,6 +1747,59 @@ class Enhancement266(unittest.TestCase):
     def test_missing_transcode_fixture_file_is_rejected(self):
         with self.assertRaises(ValueError):
             serve(0, movies=0, transcode_fixture=pathlib.Path("/no/such/fixture.mkv"))
+
+
+class SubtitleAutoSync(unittest.TestCase):
+    """The opt-in subtitle auto-sync mode: off changes nothing; on marks versions and external
+    subtitles as syncable and answers the autoAdjustSubtitle=1 sidecar re-timed, or refused."""
+
+    SRT = b"1\n00:00:01,000 --> 00:00:04,000\nHI\n"
+
+    def _external(self, pms):
+        item = get(pms, f"/library/metadata/{ENHANCEMENT_EXTERNAL_SRT_RK}")["Metadata"][0]
+        media = item["Media"][0]
+        stream = next(s for s in media["Part"][0]["Stream"] if s.get("streamType") == 3 and s.get("key"))
+        return media, stream
+
+    def _pms_with_sidecar(self):
+        pms = MockPms(Library(seed=1))
+        _, stream = self._external(pms)
+        if getattr(pms.lib, "sidecars", None) is None:
+            pms.lib.sidecars = {}
+        pms.lib.sidecars[stream["id"]] = self.SRT
+        return pms, stream["key"]
+
+    def test_off_by_default_and_byte_identical(self):
+        pms = MockPms(Library(seed=1))
+        path = f"/library/metadata/{ENHANCEMENT_EXTERNAL_SRT_RK}"
+        before = pms.handle("GET", path)
+        media, stream = self._external(pms)
+        self.assertNotIn("hasVoiceActivity", media)
+        self.assertNotIn("canAutoSync", stream)
+        pms.subtitle_auto_sync = True
+        pms.subtitle_auto_sync = False
+        self.assertEqual(pms.handle("GET", path), before)
+
+    def test_on_marks_versions_and_streams_and_re_times_only_the_synced_copy(self):
+        pms, key = self._pms_with_sidecar()
+        status, _, data = pms.handle("POST", "/_mock/config", json.dumps({"subtitle_auto_sync": True}).encode())
+        self.assertEqual(status, 200)
+        self.assertIs(json.loads(data)["subtitle_auto_sync"], True)
+        media, stream = self._external(pms)
+        self.assertEqual(media["hasVoiceActivity"], 1)
+        self.assertIs(stream["canAutoSync"], True)
+        _, _, plain = pms.handle("GET", key + "?encoding=utf-8&format=srt")
+        _, _, synced = pms.handle("GET", key + "?encoding=utf-8&format=srt&autoAdjustSubtitle=1")
+        self.assertEqual(plain, self.SRT)
+        self.assertEqual(synced, b"1\n00:00:02,000 --> 00:00:05,000\nHI\n")
+
+    def test_refusal_keeps_the_flags_and_answers_500_to_the_synced_request_only(self):
+        pms, key = self._pms_with_sidecar()
+        pms.handle("POST", "/_mock/config", json.dumps({"refuse_subtitle_auto_sync": True}).encode())
+        _, stream = self._external(pms)
+        self.assertIs(stream["canAutoSync"], True)
+        self.assertEqual(pms.handle("GET", key + "?encoding=utf-8&format=srt&autoAdjustSubtitle=1")[0], 500)
+        self.assertEqual(pms.handle("GET", key + "?encoding=utf-8&format=srt")[2], self.SRT)
 
 
 # The fields the detail page draws that the demo catalog can supply (docs: the S1a stage of the
@@ -1964,6 +2019,57 @@ class DetailFixtures(unittest.TestCase):
 
 def first_of(lib, kind):
     return next(it for it in lib.items.values() if it["type"] == kind)
+
+
+class ShuffledQueues(unittest.TestCase):
+    """Shuffle Show / Shuffle Season (docs/pms-api.md, "Shuffle a show or season"): a queue named by a
+    container's children key holds every episode under it, shuffled on request, answers a short POST
+    window and pages the rest through `GET /playQueues/<id>`, the read the app makes for each play."""
+
+    def post(self, pms, rk, shuffle=1):
+        uri = urllib.parse.quote(f"server://m/com.plexapp.plugins.library/library/metadata/{rk}/children")
+        status, _, data = pms.handle("POST", f"/playQueues?type=video&uri={uri}&shuffle={shuffle}&repeat=0")
+        self.assertEqual(status, 200)
+        return json.loads(data)["MediaContainer"]
+
+    def read(self, pms, mc):
+        first = mc["Metadata"][0]["playQueueItemID"]
+        return get(pms, f"/playQueues/{mc['playQueueID']}?own=0&center={first}&window=50"
+                        "&includeBefore=1&includeAfter=1")["Metadata"]
+
+    def test_a_show_queue_holds_every_episode_shuffled_and_pages_the_rest(self):
+        pms = MockPms(Library(seed=1))
+        show = first_of(pms.lib, "show")
+        episodes = pms.lib.leaves_of(show)
+        self.assertGreater(len(episodes), 3, "premise: a show longer than the POST window")
+        mc = self.post(pms, show["ratingKey"])
+        self.assertEqual(mc["playQueueTotalCount"], len(episodes))
+        self.assertEqual(len(mc["Metadata"]), 3, "the POST answers a window")
+        self.assertTrue(mc["playQueueShuffled"])
+        self.assertEqual(mc["playQueueSelectedItemID"], mc["Metadata"][0]["playQueueItemID"])
+        page = self.read(pms, mc)
+        shuffled = list(episodes)
+        random.Random(int(show["ratingKey"])).shuffle(shuffled)
+        self.assertEqual([r["ratingKey"] for r in page], [e["ratingKey"] for e in shuffled],
+                         "the read holds the whole queue, in the order the POST began")
+        self.assertEqual(len({r["playQueueItemID"] for r in page}), len(page))
+
+    def test_a_season_queue_holds_only_that_season(self):
+        pms = MockPms(Library(seed=1))
+        season = first_of(pms.lib, "season")
+        mc = self.post(pms, season["ratingKey"])
+        page = self.read(pms, mc)
+        self.assertEqual(len(page), len(pms.lib.leaves_of(season)))
+        self.assertTrue(all(r["parentRatingKey"] == season["ratingKey"] for r in page))
+
+    def test_each_queue_has_its_own_id_and_without_shuffle_the_shows_own_order(self):
+        pms = MockPms(Library(seed=1))
+        show = first_of(pms.lib, "show")
+        a, b = self.post(pms, show["ratingKey"], shuffle=0), self.post(pms, show["ratingKey"])
+        self.assertNotEqual(a["playQueueID"], b["playQueueID"])
+        self.assertNotIn(a["playQueueID"], (0, 1), "the ordinary queue keeps id 1")
+        self.assertEqual([r["ratingKey"] for r in self.read(pms, a)],
+                         [e["ratingKey"] for e in pms.lib.leaves_of(show)])
 
 
 def window(path, start, size, headers=False):

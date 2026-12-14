@@ -1351,6 +1351,7 @@ pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::Se
         "picker-detail-autoplay" => SettingsPage::Picker(PickerKind::DetailAutoplay),
         "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
         "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
+        "picker-passout-protection" => SettingsPage::Picker(PickerKind::PassoutProtection),
         "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
         "picker-skip-interval" => SettingsPage::Picker(PickerKind::SkipInterval),
         "picker-remote-control" => SettingsPage::Picker(PickerKind::RemoteControl),
@@ -2145,6 +2146,7 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
             stream_id,
             sidecar_key: None,
             sidecar_codec: String::new(),
+            sidecar_auto_sync: false,
             // A setup commit, not the viewer's choice: it remembers nothing.
             memo: None,
         },
