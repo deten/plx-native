@@ -2553,7 +2553,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // already, nothing more; opened, the page is held over the ended stream with the choice the viewer's.
         let eos_hold = super::bridge::player(&app.pages)
             .filter(|_| playback_may_run(app) && plx_media::player::ended(&app.player.session) == Some(true))
-            .map(|p| p.eos_hold(&app.player.session));
+            .map(|p| p.eos_hold(&app.player.session, plx_media::route::next_episode_mode()));
         if eos_hold == Some(plx_screens::player::post_play::EosHold::Open) {
             log("EOS: post-play page held");
             super::bridge::send_player_message(&mut app.pages, plx_screens::registry::AppMsg::PlayerHoldPostPlay);

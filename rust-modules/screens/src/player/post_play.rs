@@ -100,9 +100,10 @@ impl PlayerScreen {
         self.post.held
     }
 
-    /// The end of the stream, asked by the loop ([`eos_hold`] over this instance's state).
-    pub fn eos_hold(&self, ps: &plx_media::route::PlaybackSession) -> EosHold {
-        eos_hold(self.compiled.post_play(), plx_media::route::next_episode_mode(), plx_media::route::up_next(ps).is_some(),
+    /// The end of the stream, asked by the loop ([`eos_hold`] over this instance's state); the loop passes the Next
+    /// episode preference it holds, so the screen reads no ambient preference.
+    pub fn eos_hold(&self, ps: &plx_media::route::PlaybackSession, mode: plx_media::route::NextEpisodeMode) -> EosHold {
+        eos_hold(self.compiled.post_play(), mode, plx_media::route::up_next(ps).is_some(),
             self.post.shown, self.post.held, self.up_next.armed())
     }
 
