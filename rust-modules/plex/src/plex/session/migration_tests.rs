@@ -777,7 +777,7 @@ fn helper_signout_retains_the_language_and_only_the_delete_all_reset_removes_it(
         persistence::CanonicalCommit::Durable { .. }));
     assert!(matches!(persistence::load_helper_with(&mut transport),
         CanonicalRead::Cleared {
-            kept: Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720 }, ..
+            kept: Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720, picture_restore: None }, ..
         }),
         "sign-out must keep the install-wide language and Interface resolution readable");
     let client::Load::Present(cleared) = client::load_with(&mut transport).unwrap() else {
@@ -788,7 +788,7 @@ fn helper_signout_retains_the_language_and_only_the_delete_all_reset_removes_it(
         persistence::CanonicalCommit::Durable { .. }));
     assert!(matches!(persistence::load_helper_with(&mut transport),
         CanonicalRead::Cleared {
-            kept: Retained { language: plx_os::i18n::Preference::System, ui_resolution: UiResolution::Hd720 }, ..
+            kept: Retained { language: plx_os::i18n::Preference::System, ui_resolution: UiResolution::Hd720, picture_restore: None }, ..
         }),
         "Delete all local data must reset the language (the cleared tenure accepts the removal of `language` alone)");
     let client::Load::Present(reset) = client::load_with(&mut transport).unwrap() else {

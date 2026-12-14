@@ -3884,14 +3884,14 @@ pub fn screen_input_revision() -> (u64, u64) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_cleared_for_test(ui_resolution: UiResolution) {
     plx_base::testlock::assert_held("cleared screen input fixture");
-    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution };
+    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution, ..Default::default() };
     set_cache_locked(Cached::Settled(std::sync::Arc::new(ReadState::Cleared { kept })));
 }
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn install_locked_defaults_for_test(ui_resolution: UiResolution) {
     plx_base::testlock::assert_held("locked screen input fixture");
-    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution };
+    let kept = Retained { language: plx_os::i18n::Preference::System, ui_resolution, ..Default::default() };
     set_cache_locked(Cached::Transient { state: std::sync::Arc::new(ReadState::Locked { kept }) });
 }
 
@@ -4699,14 +4699,16 @@ pub struct DeferredLoad {
     save: bool,
 }
 fn read_identity(read: &ReadState) -> Vec<u8> {
+    // Empty while nothing is owed, so a signed-out identity is what it was before the field.
+    let owed = |kept: &Retained| kept.picture_restore.as_ref().map(|r| serde_json::to_vec(r).expect("PictureRestore serialization")).unwrap_or_default();
     match read {
         ReadState::Missing => vec![0],
         ReadState::Blocked => vec![1],
-        ReadState::Locked { kept } => [vec![1], kept.language.tag().as_bytes().to_vec(), kept.ui_resolution.tag().as_bytes().to_vec()].concat(),
+        ReadState::Locked { kept } => [vec![1], kept.language.tag().as_bytes().to_vec(), kept.ui_resolution.tag().as_bytes().to_vec(), owed(kept)].concat(),
         // Its own bucket, distinct from both Missing and Locked/Blocked: a concurrent transition
         // into or out of Cleared must be detectable by `DeferredLoad::apply`'s identity check, not
         // silently matched against whichever of those two buckets it happens to share a vec! with.
-        ReadState::Cleared { kept } => [vec![2], kept.language.tag().as_bytes().to_vec(), kept.ui_resolution.tag().as_bytes().to_vec()].concat(),
+        ReadState::Cleared { kept } => [vec![2], kept.language.tag().as_bytes().to_vec(), kept.ui_resolution.tag().as_bytes().to_vec(), owed(kept)].concat(),
         ReadState::Ready { session, .. } => serde_json::to_vec(&**session).expect("Session serialization"),
     }
 }
@@ -5758,7 +5760,7 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
     let native = storage_authority() == Authority::Helper;
     // File backends need a credential-free resource before the credential file disappears.
     let mut preference_failures = Vec::new();
-    if !all_local && !native && !install_preferences::save(kept) {
+    if !all_local && !native && !install_preferences::save(&kept) {
         preference_failures.push("install preferences could not be retained".into());
     }
     // Signing out changes what `peek` answers exactly as durably as a save does — and it must drop
@@ -5878,7 +5880,7 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
     if let ClearOutcome::Durable { legacy_swept: complete } = &mut outcome {
         *complete &= legacy_swept;
     }
-    let mut retained = kept;
+    let mut retained = kept.clone();
     if all_local {
         // Native ClearTenure deliberately retains preferences. Remove only language with a
         // public-only, same-generation CAS after confirmed clearing, never ReplaceAuth.
@@ -5890,10 +5892,13 @@ pub fn clear_for_erase(all_local: bool, retry: Option<Retained>) -> Erasure {
             retained.language = plx_os::i18n::Preference::System;
             // The file backend's retained file is gone whole. Native ClearTenure keeps every other
             // public preference, and its Cleared state accepts the removal of `language` alone.
-            if !native { retained.ui_resolution = UiResolution::Auto; }
+            if !native {
+                retained.ui_resolution = UiResolution::Auto;
+                retained.picture_restore = None;
+            }
         }
     } else if native && !matches!(outcome, ClearOutcome::Durable { .. })
-        && !install_preferences::save(kept) {
+        && !install_preferences::save(&kept) {
         // A failed helper clear can still leave only an explicitly supported file fallback.
         preference_failures.push("fallback install preferences could not be retained".into());
     }
@@ -6522,21 +6527,29 @@ mod ui_resolution_tests {
         assert_eq!(join_canonical(&public, &protected).unwrap().ui_resolution(), UiResolution::Auto);
     }
 
-    /// A signed-out read (Cleared or Locked) carries the resolution exactly as it carries the
-    /// language, in the cached session `peek` serves and in the owned one a writer starts from.
+    /// A signed-out read (Cleared or Locked) carries the resolution and the picture value owed to the
+    /// television exactly as it carries the language, in the cached session `peek` serves and in the
+    /// owned one a writer starts from (boot reads the owed value from it to repair a crash).
     #[test]
     fn a_signed_out_read_carries_the_resolution_like_the_language() {
-        let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Sd540 };
-        for read in [ReadState::Cleared { kept }, ReadState::Locked { kept }] {
+        let owed = prefs::PictureRestore { key: plx_os::tv::picture::Key::Brightness, original: 50, applied: 40, dimension: Default::default() };
+        let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Sd540, picture_restore: Some(owed.clone()) };
+        for read in [ReadState::Cleared { kept: kept.clone() }, ReadState::Locked { kept: kept.clone() }] {
             for session in [session_from_read(&read), (*session_of(&read)).clone()] {
                 assert_eq!(session.language, plx_os::i18n::Preference::Be);
                 assert_eq!(session.ui_resolution(), UiResolution::Sd540);
+                assert_eq!(session.picture_restore(), Some(&owed));
                 assert!(session.account_token.is_empty());
             }
         }
-        let other = Retained { ui_resolution: UiResolution::Hd720, ..kept };
-        assert_ne!(read_identity(&ReadState::Cleared { kept }), read_identity(&ReadState::Cleared { kept: other }),
+        let other = Retained { ui_resolution: UiResolution::Hd720, ..kept.clone() };
+        assert_ne!(read_identity(&ReadState::Cleared { kept: kept.clone() }), read_identity(&ReadState::Cleared { kept: other }),
             "a change of resolution is a change of identity for a deferred load");
+        let repaid = Retained { picture_restore: None, ..kept.clone() };
+        assert_ne!(read_identity(&ReadState::Cleared { kept: kept.clone() }), read_identity(&ReadState::Cleared { kept: repaid }),
+            "so is the owed picture value");
+        let signed_in = Session::default().with_picture_restore(Some(owed.clone()));
+        assert_eq!(Retained::of(&signed_in).picture_restore, Some(owed), "sign-out keeps what the television is owed");
     }
 
     /// The retained file holds the resolution beside the language, a spelling this build does not
@@ -6557,10 +6570,18 @@ mod ui_resolution_tests {
         ] {
             std::fs::write(&path, body).unwrap();
             let loaded = install_preferences::load();
-            assert_eq!(loaded, Some(Retained { language, ui_resolution: resolution }), "{body}");
+            assert_eq!(loaded, Some(Retained { language, ui_resolution: resolution, ..Default::default() }), "{body}");
         }
-        assert!(install_preferences::save(Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Auto }));
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("ui_resolution"), "Automatic is not written");
+        assert!(install_preferences::save(&Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Auto, ..Default::default() }));
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("ui_resolution") && !written.contains("picture_restore"), "Automatic and nothing owed are not written: {written}");
+        // The picture value owed to the television round-trips; an unreadable one costs only itself.
+        let owed = prefs::PictureRestore { key: plx_os::tv::picture::Key::Brightness, original: 50, applied: 40, dimension: Default::default() };
+        let kept = Retained { language: plx_os::i18n::Preference::Be, picture_restore: Some(owed), ..Default::default() };
+        assert!(install_preferences::save(&kept));
+        assert_eq!(install_preferences::load(), Some(kept));
+        std::fs::write(&path, r#"{"version":1,"language":"be","picture_restore":{"key":"volume"}}"#).unwrap();
+        assert_eq!(install_preferences::load(), Some(Retained { language: plx_os::i18n::Preference::Be, ..Default::default() }));
         redirect_candidates_for_test(None);
         let _ = std::fs::remove_dir_all(&dir);
     }

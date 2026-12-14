@@ -205,7 +205,7 @@ fn an_edit_after_a_memory_only_sign_in_neither_refuses_nor_loses_the_session() {
     assert!(set_language(plx_os::i18n::Preference::Be));
     assert!(set_ui_resolution(UiResolution::Hd720));
     let (kept, id) = install_preferences::read().expect("the install file");
-    assert_eq!(kept, Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720 });
+    assert_eq!(kept, Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720, ..Default::default() });
     assert_eq!(id.as_deref(), Some("install-1"));
     assert_eq!(peek().account_token, ACCOUNT);
     assert_eq!(install.files_holding_a_credential(), Vec::<PathBuf>::new());
@@ -276,8 +276,8 @@ fn a_new_process_ignores_planted_credentials_and_keeps_only_the_install_choices(
     assert!(!install.files_holding_a_credential().is_empty(), "setup: the credentials are on disk");
 
     install.run_as(StoreMode::MemoryOnly);
-    let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720 };
-    assert!(install_preferences::save_v2(kept, "planted-install"));
+    let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720, ..Default::default() };
+    assert!(install_preferences::save_v2(&kept, "planted-install"));
     let planted = install.files();
 
     install.relaunch();
@@ -377,11 +377,11 @@ fn the_version_1_file_is_byte_identical_to_what_webos_and_desktop_have_always_wr
     let _serial = plx_base::testlock::serial();
     let install = Install::new("v1-bytes", StoreMode::Durable);
     let be = plx_os::i18n::Preference::Be;
-    assert!(install_preferences::save(Retained { language: be, ui_resolution: UiResolution::Hd720 }));
+    assert!(install_preferences::save(&Retained { language: be, ui_resolution: UiResolution::Hd720, ..Default::default() }));
     assert_eq!(read_file(&install.install_file()), r#"{"version":1,"language":"be","ui_resolution":"720p"}"#);
-    assert!(install_preferences::save(Retained { language: be, ui_resolution: UiResolution::Auto }));
+    assert!(install_preferences::save(&Retained { language: be, ui_resolution: UiResolution::Auto, ..Default::default() }));
     assert_eq!(read_file(&install.install_file()), r#"{"version":1,"language":"be"}"#);
-    assert_eq!(install_preferences::load(), Some(Retained { language: be, ui_resolution: UiResolution::Auto }));
+    assert_eq!(install_preferences::load(), Some(Retained { language: be, ui_resolution: UiResolution::Auto, ..Default::default() }));
     assert_eq!(install_preferences::read().map(|(_, id)| id), Some(None), "a version 1 file carries no id");
 }
 
@@ -389,24 +389,24 @@ fn the_version_1_file_is_byte_identical_to_what_webos_and_desktop_have_always_wr
 fn the_version_2_file_carries_the_client_id_and_round_trips() {
     let _serial = plx_base::testlock::serial();
     let install = Install::new("v2-file", StoreMode::MemoryOnly);
-    let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720 };
-    assert!(install_preferences::save_v2(kept, "id-1"));
+    let kept = Retained { language: plx_os::i18n::Preference::Be, ui_resolution: UiResolution::Hd720, ..Default::default() };
+    assert!(install_preferences::save_v2(&kept, "id-1"));
     assert_eq!(read_file(&install.install_file()),
         r#"{"version":2,"language":"be","ui_resolution":"720p","client_id":"id-1"}"#);
-    assert_eq!(install_preferences::read(), Some((kept, Some("id-1".to_owned()))));
-    assert_eq!(install_preferences::load(), Some(kept), "load accepts version 2 too");
+    assert_eq!(install_preferences::read(), Some((kept.clone(), Some("id-1".to_owned()))));
+    assert_eq!(install_preferences::load(), Some(kept.clone()), "load accepts version 2 too");
 
     // An unchanged write leaves the file alone: a write renames a new inode into place.
     use std::os::unix::fs::MetadataExt;
     let inode = std::fs::metadata(install.install_file()).unwrap().ino();
-    assert!(install_preferences::save_v2(kept, "id-1"));
+    assert!(install_preferences::save_v2(&kept, "id-1"));
     assert_eq!(std::fs::metadata(install.install_file()).unwrap().ino(), inode);
 
     // An empty id has nothing to carry: the version 1 file, and none at all for the defaults.
     assert!(install_preferences::erase().is_empty());
-    assert!(install_preferences::save_v2(Retained::default(), ""));
+    assert!(install_preferences::save_v2(&Retained::default(), ""));
     assert_eq!(install.files(), BTreeMap::new());
-    assert!(install_preferences::save_v2(kept, ""));
+    assert!(install_preferences::save_v2(&kept, ""));
     assert_eq!(read_file(&install.install_file()), r#"{"version":1,"language":"be","ui_resolution":"720p"}"#);
 }
 

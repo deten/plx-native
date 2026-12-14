@@ -13,7 +13,8 @@
 //!   the input, picture mode and dynamic range that value belongs to. Written durably BEFORE the
 //!   first change reaches the set and cleared once the value is put back, so a crash in between is
 //!   repaired at the next start. Install-wide (it is about this television, not an account) and kept
-//!   across sign-out, so a sign-out under an applied nudge still puts the picture back.
+//!   across sign-out (`install_preferences::Retained`, which a signed-out or locked start reads), so a
+//!   sign-out under an applied nudge still puts the picture back.
 //!
 //! Neither is ever a write to the Plex account.
 use super::{MemoryEntry, Parse, ProfileList, Row, Scope, SettingsWrite};

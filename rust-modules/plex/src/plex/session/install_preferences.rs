@@ -1,5 +1,6 @@
-//! Credential-free install-wide choices (the UI language and the Interface resolution) retained by
-//! file stores and explicitly supported file fallbacks.
+//! Credential-free install-wide choices (the UI language and the Interface resolution) and the
+//! picture value the app owes the television, retained by file stores and explicitly supported file
+//! fallbacks.
 //! The storage helper (DB8) remains authoritative whenever the platform states one
 //! ([`Authority::Helper`]) and it answers; these files cannot authorize login.
 //!
@@ -12,23 +13,27 @@ use plx_os::tv::secure::{mode, StoreMode};
 use std::path::PathBuf;
 
 /// The install-wide choices a sign-out keeps, because the next launch reads them before anyone is
-/// signed in: the language, and the window size `construct` asks `SDL_CreateWindow` for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// signed in: the language, the window size `construct` asks `SDL_CreateWindow` for, and the picture
+/// value the app owes the television ([`prefs::PictureRestore`]), which boot puts back on its first
+/// frame whoever is signed in (a locked or signed-out start included).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Retained {
     pub language: plx_os::i18n::Preference,
     pub ui_resolution: UiResolution,
+    pub picture_restore: Option<prefs::PictureRestore>,
 }
 
 impl Retained {
     /// The signed-out session: defaults, plus exactly what is retained. The one place a
     /// Cleared/Locked read becomes a [`Session`].
-    pub(super) fn into_session(self) -> Session {
-        Session { language: self.language, prefs: Preferences { ui_resolution: self.ui_resolution, ..Default::default() }, ..Default::default() }
+    pub(super) fn into_session(&self) -> Session {
+        let prefs = Preferences { ui_resolution: self.ui_resolution, picture_restore: self.picture_restore.clone(), ..Default::default() };
+        Session { language: self.language, prefs, ..Default::default() }
     }
 
     /// What a session being signed out leaves behind.
     pub(super) fn of(session: &Session) -> Self {
-        Retained { language: session.language, ui_resolution: session.ui_resolution() }
+        Retained { language: session.language, ui_resolution: session.ui_resolution(), picture_restore: session.picture_restore().cloned() }
     }
 }
 
@@ -47,6 +52,17 @@ struct Saved {
     /// The install's client id: present in a version 2 file and in no other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     client_id: Option<String>,
+    /// The picture value owed to the television. Absent while nothing is owed, which is nearly always
+    /// (a sign-out under an applied brightness nudge is the one case that writes it), so the file
+    /// stays byte-identical to an older build's. Soft: an unreadable record costs the repair, never
+    /// the language.
+    #[serde(default, deserialize_with = "de_soft_picture_restore", skip_serializing_if = "Option::is_none")]
+    picture_restore: Option<prefs::PictureRestore>,
+}
+
+fn de_soft_picture_restore<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<prefs::PictureRestore>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or(None))
 }
 
 impl Saved {
@@ -57,7 +73,8 @@ impl Saved {
             2 => self.client_id.as_deref().is_some_and(|id| !id.is_empty()),
             _ => false,
         };
-        id_ok.then_some((Retained { language: self.language, ui_resolution: self.ui_resolution }, self.client_id))
+        let kept = Retained { language: self.language, ui_resolution: self.ui_resolution, picture_restore: self.picture_restore };
+        id_ok.then_some((kept, self.client_id))
     }
 }
 
@@ -109,24 +126,31 @@ fn write_first(bytes: &[u8]) -> bool {
 }
 
 /// Called under Session IO on the persistence worker, before credentials are cleared.
-pub(super) fn save(kept: Retained) -> bool {
+pub(super) fn save(kept: &Retained) -> bool {
     // Absence already means System and Automatic, and need not create a file on a fresh installation.
-    if kept == Retained::default() && load().is_none() { return true; }
-    let bytes = serde_json::to_vec(&Saved { version: 1, language: kept.language, ui_resolution: kept.ui_resolution, client_id: None })
-        .expect("install preference serialization");
+    if *kept == Retained::default() && load().is_none() { return true; }
+    let bytes = serde_json::to_vec(&Saved {
+        version: 1,
+        language: kept.language,
+        ui_resolution: kept.ui_resolution,
+        client_id: None,
+        picture_restore: kept.picture_restore.clone(),
+    })
+    .expect("install preference serialization");
     write_first(&bytes)
 }
 
 /// The [`StoreMode::MemoryOnly`] write: the same choices plus the install's client id, version 2.
 /// An empty id has nothing to carry yet and writes the version 1 file.
-pub(super) fn save_v2(kept: Retained, client_id: &str) -> bool {
+pub(super) fn save_v2(kept: &Retained, client_id: &str) -> bool {
     if client_id.is_empty() { return save(kept); }
-    if read() == Some((kept, Some(client_id.to_owned()))) { return true; }
+    if read() == Some((kept.clone(), Some(client_id.to_owned()))) { return true; }
     let bytes = serde_json::to_vec(&Saved {
         version: 2,
         language: kept.language,
         ui_resolution: kept.ui_resolution,
         client_id: Some(client_id.to_owned()),
+        picture_restore: kept.picture_restore.clone(),
     }).expect("install preference serialization");
     write_first(&bytes)
 }

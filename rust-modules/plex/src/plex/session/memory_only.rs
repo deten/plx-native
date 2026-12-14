@@ -58,7 +58,7 @@ pub(super) fn read_locked() -> ReadState {
 /// A routine write over a revoked cell leaves it revoked, exactly as on a durable platform: only a
 /// fresh sign-in ends a revocation.
 pub(super) fn save_locked(s: &Session, authority: SaveAuthority, generation: u64) -> async_persistence::LiveWrite {
-    let install_kept = install_preferences::save_v2(Retained::of(s), &s.client_id);
+    let install_kept = install_preferences::save_v2(&Retained::of(s), &s.client_id);
     // A sign-in writes more than once (discovery, then the final commit): the log says so once, when
     // the cell first takes this account, not once per write.
     let first_for_this_account = authority == SaveAuthority::FreshReauthentication
@@ -95,13 +95,13 @@ pub(super) fn clear_locked(all_local: bool, retry: Option<Retained>) -> Erasure 
     let kept = retry.unwrap_or_else(|| Retained::of(&session));
     revoke_cached_session();
     let mut preference_failures = Vec::new();
-    let mut retained = kept;
+    let mut retained = kept.clone();
     if all_local {
         preference_failures.extend(install_preferences::erase());
         if preference_failures.is_empty() {
-            retained = Retained { language: plx_os::i18n::Preference::System, ui_resolution: UiResolution::Auto };
+            retained = Retained { language: plx_os::i18n::Preference::System, ui_resolution: UiResolution::Auto, ..Default::default() };
         }
-    } else if !install_preferences::save_v2(kept, &session.client_id) {
+    } else if !install_preferences::save_v2(&kept, &session.client_id) {
         preference_failures.push("install preferences could not be retained".into());
     }
     Erasure { outcome: ClearOutcome::Durable { legacy_swept: true }, retained, preference_failures }

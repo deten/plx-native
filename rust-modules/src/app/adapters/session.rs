@@ -868,7 +868,7 @@ impl SessionAdapter {
         let now = crate::app::clock::now();
         // SDL's millisecond counter wraps; the retry is due within the forward half-range.
         if pending.ticket.is_some() || now.wrapping_sub(pending.retry_at) >= u32::MAX / 2 { return; }
-        let (diagnostics, all_local, kept) = (pending.diagnostics, pending.all_local, pending.kept);
+        let (diagnostics, all_local, kept) = (pending.diagnostics, pending.all_local, pending.kept.clone());
         pending.ticket = plx_base::storage_worker::submit(move || {
             let erasure = plx_plex::plex::session::clear_for_erase(all_local, kept);
             let cleared = matches!(erasure.outcome,
