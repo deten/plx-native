@@ -534,7 +534,12 @@ impl std::fmt::Debug for OpaqueExtensions {
 
 
 /// The full persisted session. Empty fields mean "not logged in yet" for that stage.
+///
+/// `remote = "Self"` turns the derives into inherent functions, so the trait impls below can wrap
+/// the read: what an earlier build left in the file is carried onto this build's keys
+/// ([`prefs::adopt_earlier_build`]) on every parse, whichever path read the file.
 #[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(remote = "Self")]
 pub struct Session {
     /// Install-wide UI language, applied on the next process launch. Absent means System, and
     /// System is not written, so a session that never chose a language serializes exactly as it
@@ -642,6 +647,20 @@ pub struct Session {
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
     pub extensions: OpaqueExtensions,
 
+}
+
+impl Serialize for Session {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Session::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Session {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut session = Session::deserialize(deserializer)?;
+        prefs::adopt_earlier_build(&mut session.prefs, &session.extensions.0);
+        Ok(session)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -775,10 +794,11 @@ pub fn join_canonical(
         }
         _ => return Err(()),
     };
-    let preferences = serde_json::from_value::<CanonicalSessionPreferences>(
+    let mut preferences = serde_json::from_value::<CanonicalSessionPreferences>(
         public.preferences.clone(),
     )
     .unwrap_or_default();
+    prefs::adopt_earlier_build(&mut preferences.prefs, &preferences.extensions);
     let home_pins = serde_json::from_value(public.pins.clone()).unwrap_or_default();
     let recent_searches = serde_json::from_value(public.recents.clone()).unwrap_or_default();
     Ok(Session {
@@ -799,10 +819,11 @@ pub fn join_canonical(
 
 /// Public snapshot for a locked protected bundle. It deliberately contains no offline credentials.
 fn public_session(public: &plx_os::storage::state::PublicPayload) -> Session {
-    let preferences = serde_json::from_value::<CanonicalSessionPreferences>(
+    let mut preferences = serde_json::from_value::<CanonicalSessionPreferences>(
         public.preferences.clone(),
     )
     .unwrap_or_default();
+    prefs::adopt_earlier_build(&mut preferences.prefs, &preferences.extensions);
     let home_pins = serde_json::from_value(public.pins.clone()).unwrap_or_default();
     let recent_searches = serde_json::from_value(public.recents.clone()).unwrap_or_default();
     Session {

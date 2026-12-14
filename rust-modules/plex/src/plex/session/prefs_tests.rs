@@ -147,20 +147,27 @@ fn every_marker_names_its_own_field() {
 }
 
 /// **The earlier Shield build's `layout_mode`**: a session record holding only `"layout_mode":"shield"`
-/// reads the Shield layout install-wide and for a profile that has not picked one, a spelling it does
-/// not know reads Standard, `layout` wins once present, and the old name is never written back.
+/// reads the Shield layout install-wide and for a profile that has not picked one, and is carried onto
+/// `layout` while it is parsed, so a save writes the new key (never the old name) and the layout
+/// survives the round trip. A spelling it does not know reads Standard, and `layout` wins once present.
 #[test]
 fn the_earlier_builds_layout_mode_is_read_as_the_legacy_layout() {
     use crate::plex::session::{Layout, LayoutPref, Session};
     let session: Session = serde_json::from_str(r#"{"layout_mode":"shield"}"#).unwrap();
     assert_eq!(LayoutPref::get(&session.prefs), Layout::Shield);
+    assert_eq!(session.prefs.layout, Layout::Shield, "carried onto the key a save writes");
     assert_eq!(crate::plex::session::effective::<LayoutPref>(&session.prefs, None), Layout::Shield, "a profile with no pick reads it");
     let json = serde_json::to_string(&session).unwrap();
-    assert!(!json.contains("layout_mode") && !json.contains("\"layout\""), "nothing written back: {json}");
+    assert!(!json.contains("layout_mode") && json.contains(r#""layout":"shield""#), "written under the new key: {json}");
+    let round: Session = serde_json::from_str(&json).unwrap();
+    assert_eq!(LayoutPref::get(&round.prefs), Layout::Shield, "the layout survives the first save");
     let odd: Session = serde_json::from_str(r#"{"layout_mode":"tiles"}"#).unwrap();
     assert_eq!(LayoutPref::get(&odd.prefs), Layout::Standard, "soft: an unknown spelling is Standard");
+    assert!(!serde_json::to_string(&odd).unwrap().contains("\"layout\""), "nothing to carry");
     let both: Session = serde_json::from_str(r#"{"layout_mode":"standard","layout":"shield"}"#).unwrap();
     assert_eq!(LayoutPref::get(&both.prefs), Layout::Shield, "the new key wins");
+    let mixed: Session = serde_json::from_str(r#"{"layout_mode":"shield","layout":"standard"}"#).unwrap();
+    assert_eq!(LayoutPref::get(&mixed.prefs), Layout::Shield, "a default `layout` is no value of its own");
     assert_eq!(LayoutPref::get(&Session::default().prefs), Layout::Standard);
 }
 

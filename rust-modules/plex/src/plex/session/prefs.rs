@@ -47,6 +47,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 mod brightness;
 #[cfg(test)]
 mod brightness_tests;
+mod earlier_build;
+#[cfg(test)]
+mod earlier_build_tests;
 mod profile_prefs;
 #[cfg(test)]
 mod profile_prefs_tests;
@@ -65,6 +68,7 @@ pub use profile_prefs::{
     stored_marker_grants, stored_server_catalog, stored_watch_party_notice, CachedSection, CachedServerCatalog, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, SERVER_CATALOG_TITLE_MAX_BYTES,
 };
+pub(in crate::plex::session) use earlier_build::adopt_earlier_build;
 pub use brightness::{BrightnessEntry, BrightnessNudgesPref, PictureRestore, PictureRestorePref, LEVELS as BRIGHTNESS_LEVELS, MAX_NUDGES};
 pub use recent_channels::{RecentChannelEntry, RecentChannelsPref, MAX_RECENT};
 pub use track_memory::{
@@ -202,9 +206,10 @@ pub struct Preferences {
     #[serde(default, deserialize_with = "de_soft_layout", skip_serializing_if = "Layout::is_default")]
     pub layout: Layout,
     /// **The earlier Shield build's install-wide layout**, which it stored as `layout_mode`
-    /// (`"standard"` / `"shield"`): [`LayoutPref`]'s legacy value while `layout` is absent, so an
-    /// install upgraded from that build keeps its layout. Read softly, and never written back under
-    /// that name (the key is consumed here, not carried as an unknown extension).
+    /// (`"standard"` / `"shield"`): carried onto `layout` while the record is parsed
+    /// (`earlier_build`), so an install upgraded from that build keeps its layout and the first save
+    /// writes it under the new key. Read softly, and never written back under that name (the key is
+    /// consumed here, not carried as an unknown extension).
     #[serde(default, rename = "layout_mode", deserialize_with = "de_soft_layout", skip_serializing)]
     pub legacy_layout_mode: Layout,
 
