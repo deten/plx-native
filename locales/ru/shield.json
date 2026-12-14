@@ -27,6 +27,7 @@
   "shield.player.playback_options": "Параметры воспроизведения",
   "shield.player.boost_detail": "Речь слышнее",
   "shield.player.loudness_detail": "Выравнивает громкие и тихие сцены",
+  "shield.player.speed": "Скорость",
   "shield.postplay.just_played": "Только что",
   "shield.postplay.up_next": "Далее",
   "shield.postplay.up_next_count": "Далее · {seconds}",

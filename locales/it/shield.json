@@ -26,6 +26,7 @@
   "shield.player.playback_options": "Opzioni di riproduzione",
   "shield.player.boost_detail": "Dialoghi più facili da sentire",
   "shield.player.loudness_detail": "Uniforma scene forti e silenziose",
+  "shield.player.speed": "Velocità",
   "shield.postplay.just_played": "Appena visto",
   "shield.postplay.up_next": "Prossimo",
   "shield.postplay.up_next_count": "Prossimo · {seconds}",

@@ -26,6 +26,7 @@
   "shield.player.playback_options": "Mogućnosti reprodukcije",
   "shield.player.boost_detail": "Govor se bolje čuje",
   "shield.player.loudness_detail": "Ujednačuje glasne i tihe scene",
+  "shield.player.speed": "Brzina",
   "shield.postplay.just_played": "Upravo pogledano",
   "shield.postplay.up_next": "Sljedeće",
   "shield.postplay.up_next_count": "Sljedeće · {seconds}",

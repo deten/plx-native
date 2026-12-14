@@ -26,6 +26,7 @@
   "shield.player.playback_options": "Opcions de reproducció",
   "shield.player.boost_detail": "Diàlegs més fàcils d'entendre",
   "shield.player.loudness_detail": "Iguala escenes fortes i suaus",
+  "shield.player.speed": "Velocitat",
   "shield.postplay.just_played": "Acabat de veure",
   "shield.postplay.up_next": "A continuació",
   "shield.postplay.up_next_count": "A continuació · {seconds}",

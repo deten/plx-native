@@ -334,7 +334,7 @@ pub fn audio_readout(ps: &plx_media::route::PlaybackSession, meta: plx_data::met
 }
 
 /// **The Settings panel's root** (`layout.menus: "side"`): Quality (the rung page, when a rung can change what plays),
-/// Subtitles and Audio (each reading out its track; OK lists the tab over the panel) and Playback Options, then the
+/// Playback speed (the speed page, when this playback can play more than one speed), Subtitles and Audio (each reading out its track; OK lists the tab over the panel) and Playback Options, then the
 /// folded commands and the watch party's room, as the More root lists them.
 fn settings_root(ps: &plx_media::route::PlaybackSession, core: &MoreCore, s: &SettingsReadout) -> MoreForm {
     use crate::player_hud::command::TrackTab;
@@ -348,6 +348,15 @@ fn settings_root(ps: &plx_media::route::PlaybackSession, core: &MoreCore, s: &Se
             RowKind::Nav(MorePage::Quality),
             Action::None,
             Row::new(msg::widgets_menu_quality()).value(quality_readout(ps, core.current)),
+        )
+        // the More root's Playback speed row, offered as it offers it (`root_form_with`), under the panel's short word:
+        // the long one leaves its read-out no room in a side panel row
+        .item_if(
+            core.speeds.len() > 1,
+            MoreRow::OpenSpeed,
+            RowKind::Nav(MorePage::Speed),
+            Action::None,
+            Row::new(msg::shield_player_speed()).value(speed_label(core.speed)),
         )
         .item(MoreRow::Act(subs), RowKind::Button, subs, Row::new(label(subs)).value(s.subtitles.clone()))
         .item_if(!s.audio.is_empty(), MoreRow::Act(audio), RowKind::Button, audio, Row::new(label(audio)).value(s.audio.clone()));
@@ -2205,15 +2214,15 @@ mod focus_tests {
         plx_media::speed_audio::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
         let ps = plx_media::route::PlaybackSession::default();
         let mut st = settings_of(&ps, readout(EnhanceOffer::Hidden));
-        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"], "hidden: no row");
+        assert_eq!(ids_of(&st), ["quality", "speed", "subtitles", "audio", "options"], "hidden: no row");
         assert!(st.offer_brightness(&ps, Offer::Available { level: 2 }));
         assert!(!st.offer_brightness(&ps, Offer::Available { level: 2 }), "the same offer rebuilds nothing");
-        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "brightness", "options"]);
+        assert_eq!(ids_of(&st), ["quality", "speed", "subtitles", "audio", "brightness", "options"]);
         fn row(st: &MoreMenuState) -> &plx_ui::table::Row {
-            &st.menu.form().table.sections[0].rows[3]
+            &st.menu.form().table.sections[0].rows[4]
         }
         assert_eq!(row(&st).value.as_deref(), Some("+2"));
-        assert!(matches!(st.step(&ps, Event::Ok(elem(&st, 3))), Out::Picked(Action::Brightness)));
+        assert!(matches!(st.step(&ps, Event::Ok(elem(&st, 4))), Out::Picked(Action::Brightness)));
         st.offer_brightness(&ps, Offer::Available { level: 0 });
         assert_eq!(row(&st).value.as_deref(), Some("Normal"));
         st.offer_brightness(&ps, Offer::Available { level: -1 });
@@ -2221,9 +2230,9 @@ mod focus_tests {
         st.offer_brightness(&ps, Offer::Unavailable);
         assert!(row(&st).disabled);
         assert_eq!(row(&st).detail, "The TV did not allow a picture change");
-        assert!(!matches!(st.step(&ps, Event::Ok(elem(&st, 3))), Out::Picked(_)), "a dim row does nothing");
+        assert!(!matches!(st.step(&ps, Event::Ok(elem(&st, 4))), Out::Picked(_)), "a dim row does nothing");
         st.offer_brightness(&ps, Offer::Hidden);
-        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"]);
+        assert_eq!(ids_of(&st), ["quality", "speed", "subtitles", "audio", "options"]);
     }
 
     /// The panel hugs its widest row up to [`MENU_MAX_W`](plx_ui::table::MENU_MAX_W), and a row
@@ -2441,9 +2450,9 @@ mod focus_tests {
         assert_eq!(readout_language(&s("qqq", "")), "qqq", "a code the catalog does not know stays as sent");
     }
 
-    /// **The Settings panel stacks Quality, Subtitles, Audio and Playback Options** (`layout.menus: "side"`), as the
-    /// right-side panel titled Settings: Subtitles and Audio read out their track and ask for the track list on their
-    /// tab; Playback Options holds Boost dialog and Normalize loudness (dim with the reason when the route cannot take
+    /// **The Settings panel stacks Quality, Playback speed, Subtitles, Audio and Playback Options** (`layout.menus:
+    /// "side"`), as the right-side panel titled Settings: Playback speed opens the More menu's speed page where the
+    /// playback offers a choice; Subtitles and Audio read out their track and ask for the track list on their tab; Playback Options holds Boost dialog and Normalize loudness (dim with the reason when the route cannot take
     /// them, absent without Plex Pass) and the statistics switch. The More menu is unchanged.
     #[test]
     fn the_settings_panel_stacks_quality_subtitles_audio_and_playback_options() {
@@ -2454,12 +2463,24 @@ mod focus_tests {
         let mut st = settings_of(&ps, readout(offered.clone()));
         assert!(st.is_settings());
         assert_eq!(st.menu.side_title(), Some(plx_os::i18n::msg::settings_title()), "presented as the side panel");
-        assert_eq!(ids_of(&st), ["quality", "subtitles", "audio", "options"]);
+        assert_eq!(ids_of(&st), ["quality", "speed", "subtitles", "audio", "options"]);
         let row = |st: &MoreMenuState, i: usize| st.menu.form().table.sections[0].rows[i].value.clone();
-        assert_eq!(row(&st, 1).as_deref(), Some("English SDH (PGS)"));
-        assert_eq!(row(&st, 2).as_deref(), Some("English (TrueHD 7.1 Atmos)"));
-        let subtitles = elem(&st, 1);
+        assert_eq!(row(&st, 1).as_deref(), Some(plx_os::i18n::msg::widgets_speed_normal()), "Playback speed reads out the speed");
+        assert_eq!(row(&st, 2).as_deref(), Some("English SDH (PGS)"));
+        assert_eq!(row(&st, 3).as_deref(), Some("English (TrueHD 7.1 Atmos)"));
+        let subtitles = elem(&st, 2);
         assert!(matches!(st.step(&ps, Event::Ok(subtitles)), Out::Picked(Action::Tracks(TrackTab::Subtitles))));
+        // Playback speed drills into the More menu's own speed page
+        assert!(st.focus_key(MoreRow::OpenSpeed.key().0));
+        st.push_page(&ps, MorePage::Speed);
+        assert_eq!(st.page(), Some(MorePage::Speed));
+        assert_eq!(ids_of(&st).len(), plx_media::player::PLAY_RATES.len(), "one row per speed");
+        // a playback that plays one speed only lists no speed row, as the More root does
+        let mut one = settings_of(&ps, readout(offered.clone()));
+        one.core.speeds = vec![plx_media::player::RATE_NORMAL];
+        one.step(&ps, Event::ReplaceRoot { slide: None });
+        assert_eq!(ids_of(&one), ["quality", "subtitles", "audio", "options"]);
+        let mut st = settings_of(&ps, readout(offered.clone()));
         // Playback Options
         assert!(st.focus_key(MoreRow::OpenOptions.key().0));
         st.push_page(&ps, MorePage::Options);
@@ -2470,7 +2491,7 @@ mod focus_tests {
         assert!(flipped.boost_dialog && !flipped.normalize_loudness);
         // without audio, without the pair
         let st = settings_of(&ps, SettingsReadout { audio: String::new(), ..readout(EnhanceOffer::Hidden) });
-        assert_eq!(ids_of(&st), ["quality", "subtitles", "options"]);
+        assert_eq!(ids_of(&st), ["quality", "speed", "subtitles", "options"]);
         let mut st = settings_of(&ps, readout(EnhanceOffer::Hidden));
         assert!(st.focus_key(MoreRow::OpenOptions.key().0));
         st.push_page(&ps, MorePage::Options);
@@ -2494,6 +2515,10 @@ mod focus_tests {
         for language in SHIPPED {
             let _guard = language_on_this_thread_for_test(language);
             let tag = language.tag();
+            let mut speed = settings_of(&ps, readout(EnhanceOffer::Hidden));
+            assert!(speed.focus_key(MoreRow::OpenSpeed.key().0));
+            speed.push_page(&ps, MorePage::Speed);
+            out.extend(plx_ui::side_panel::fit_failures(&speed.menu.form().table, speed.menu.side_title().unwrap_or_default(), &measure, &format!("{tag} speed")));
             let offers = [
                 EnhanceOffer::Offered { shown: plx_plex::plex::AudioEnhancements::default(), note: None },
                 EnhanceOffer::Disabled { reason: plx_os::i18n::msg::widgets_tracks_enh_reason_not_copyable().to_string() },

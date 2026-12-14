@@ -26,6 +26,7 @@
   "shield.player.playback_options": "Options de lecture",
   "shield.player.boost_detail": "Rendre les voix plus claires",
   "shield.player.loudness_detail": "Équilibrer scènes fortes et calmes",
+  "shield.player.speed": "Vitesse",
   "shield.postplay.just_played": "Vient d'être lu",
   "shield.postplay.up_next": "À suivre",
   "shield.postplay.up_next_count": "À suivre · {seconds}",

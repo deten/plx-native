@@ -25,6 +25,7 @@
   "shield.player.playback_options": "Lejátszási beállítások",
   "shield.player.boost_detail": "Érthetőbb beszéd",
   "shield.player.loudness_detail": "Kiegyenlíti a hangos és halk részeket",
+  "shield.player.speed": "Sebesség",
   "shield.postplay.just_played": "Most nézted",
   "shield.postplay.up_next": "Következik",
   "shield.postplay.up_next_count": "Következik · {seconds}",

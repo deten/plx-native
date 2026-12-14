@@ -25,6 +25,7 @@
   "shield.player.playback_options": "Wiedergabeoptionen",
   "shield.player.boost_detail": "Sprache besser verstehen",
   "shield.player.loudness_detail": "Laute und leise Szenen angleichen",
+  "shield.player.speed": "Geschwindigkeit",
   "shield.postplay.just_played": "Gerade gesehen",
   "shield.postplay.up_next": "Als Nächstes",
   "shield.postplay.up_next_count": "Als Nächstes · {seconds}",

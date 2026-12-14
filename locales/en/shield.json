@@ -106,6 +106,10 @@
     "value": "Even out loud and quiet scenes",
     "description": "Second line under the Normalize loudness switch on the Shield layout player's Playback Options page. One short line beside a switch"
   },
+  "shield.player.speed": {
+    "value": "Speed",
+    "description": "Row in the Shield layout player's Settings panel (opened from the round gear button over the playbar) that opens the playback speed choices (0.5x to 2x); the current speed reads beside it, so keep it to one short word"
+  },
   "shield.postplay.just_played": {
     "value": "Just Played",
     "description": "Heading over the episode that just ended on the Shield layout's post-play page; selecting it plays that episode again from the start"

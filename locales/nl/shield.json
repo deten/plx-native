@@ -25,6 +25,7 @@
   "shield.player.playback_options": "Afspeelopties",
   "shield.player.boost_detail": "Spraak beter verstaanbaar",
   "shield.player.loudness_detail": "Luide en stille scènes gelijktrekken",
+  "shield.player.speed": "Snelheid",
   "shield.postplay.just_played": "Net bekeken",
   "shield.postplay.up_next": "Hierna",
   "shield.postplay.up_next_count": "Hierna · {seconds}",

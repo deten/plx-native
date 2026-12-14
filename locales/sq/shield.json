@@ -25,6 +25,7 @@
   "shield.player.playback_options": "Opsionet e luajtjes",
   "shield.player.boost_detail": "Të folurit dëgjohet më mirë",
   "shield.player.loudness_detail": "Barazon skenat e forta dhe të qeta",
+  "shield.player.speed": "Shpejtësia",
   "shield.postplay.just_played": "Sapo u pa",
   "shield.postplay.up_next": "Në vijim",
   "shield.postplay.up_next_count": "Në vijim · {seconds}",
