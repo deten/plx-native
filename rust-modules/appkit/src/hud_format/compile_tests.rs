@@ -1210,6 +1210,8 @@ fn the_shield_options_are_carried_and_default_to_classic() {
     assert!(ops(&build(&text, &FM)).iter().any(|o| matches!(o, DrawOp::TopScrim { rect } if *rect == Rect::new(0.0, 0.0, SCR_W, 240.0))));
     let shield = super::fixtures::hud("shield");
     assert!(build(&shield, &FM).draws_wall_clock(), "the Shield package draws the wall clock");
+    assert_eq!(build(&shield, &FM).skip_alone_ms(), Some(15_000), "and stands a Skip offer alone for 15 s");
+    assert_eq!(original.skip_alone_ms(), None, "classic raises the transport for it");
 }
 
 /// **The bands are placed in `z` order, equal `z` in declared order.** `z_order` replaced a stable sort by key;

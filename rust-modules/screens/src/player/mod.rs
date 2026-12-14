@@ -228,6 +228,9 @@ pub struct PlayerScreen {
     /// named phases stepped by keys and the frame ([`zap::Live`]). Idle on every VOD playback, which draws and
     /// answers nothing from it.
     live: zap::Live,
+    /// **A manual Skip offer standing alone over the picture** (`layout.skip_alone`, HUD format 1.3): the deadline
+    /// and the offer's marker, set when a fresh offer finds the transport down and the package asks for it.
+    skip_alone: Option<(u32, plx_data::metadata::Marker)>,
 }
 
 impl PlayerScreen {
@@ -267,6 +270,7 @@ impl PlayerScreen {
             model: HudModel::default(),
             compiled,
             live: zap::Live::default(),
+            skip_alone: None,
         }
     }
 
@@ -623,6 +627,7 @@ impl PlayerScreen {
         mix(u64::from(plx_media::player::sidecar::notice_shown()));
         mix(pos.and_then(plx_media::player::active_bitmap_key).unwrap_or(0) as u64);
         mix(u64::from(hud_up));
+        mix(u64::from(self.skip_alone_shown(hud_up, now).is_some()));
         mix(u64::from(
             self.row
                 .since_play_ms(now)
@@ -688,6 +693,16 @@ impl PlayerScreen {
         self.scrub.cancel();
         self.hud.raise_for_offer(now, primary);
         self.publish();
+    }
+
+    /// **The Skip offer standing alone this frame**, if it is: the package asks for it, the transport is down, the
+    /// deadline has not passed and the row still offers the same manual skip.
+    fn skip_alone_shown(&self, hud_up: bool, now: u32) -> Option<plx_appkit::skip_pill::Prompt> {
+        let (until, marker) = self.skip_alone?;
+        match self.slot {
+            ControlSlot::Skip(pr) if !hud_up && now < until && !pr.automatic && pr.marker == marker => Some(pr),
+            _ => None,
+        }
     }
 
     /// Does the caption block lift clear of the transport this frame? While the transport is up,
@@ -910,8 +925,16 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Machine<H> for PlayerScreen 
                     if let Some((kind, start)) = offer {
                         plx_base::eventlog::log(&format!("marker offer: {kind:?} at {}s", start / 1000));
                     }
-                    self.raise_for_offer(*now, slot.primary_btn());
-                    Self::repair_focus(fx, self.hud.nav.focus);
+                    // a package that stands a manual Skip alone leaves a transport that is down where it is
+                    let alone = match (slot, self.compiled.skip_alone_ms()) {
+                        (ControlSlot::Skip(pr), Some(ms)) if !pr.automatic && !self.hud_up(H::session(cx), *now) => Some((now.wrapping_add(ms), pr.marker)),
+                        _ => None,
+                    };
+                    self.skip_alone = alone;
+                    if alone.is_none() {
+                        self.raise_for_offer(*now, slot.primary_btn());
+                        Self::repair_focus(fx, self.hud.nav.focus);
+                    }
                 } else if player_hud::standin_left_the_ring(self.hud.was_standin, *slot,
                     self.hud.nav.focus == GROUP_ROW) {
                     self.hud.nav = HudNav::HOME;
@@ -1696,6 +1719,23 @@ impl PlayerScreen {
         }
         if !live && self.jump_key(ps, key, edge, now, fx, instant_dpad_seeking, interval) {
             return Handled::Yes;
+        }
+        // **The Skip offer standing alone** (`layout.skip_alone`): over the bare picture OK takes it and BACK puts it
+        // away; any other key raises the transport as ever, whose row holds the same offer.
+        if let Some(pr) = self.skip_alone_shown(false, now).filter(|_| !self.hud.visible_at_press && edge == Edge::Down) {
+            match key {
+                Key::Ok => {
+                    self.skip_alone = None;
+                    Self::ask(fx, PlayerReq::StandIn);
+                    return Handled::Yes;
+                }
+                Key::Back => {
+                    self.skip_alone = None;
+                    Self::ask(fx, PlayerReq::DismissOffer(pr.marker));
+                    return Handled::Yes;
+                }
+                _ => {}
+            }
         }
         if self.hud.visible_at_press && matches!(self.hud.nav.focus, GROUP_ROW | GROUP_STRIP)
             && matches!(key, Key::Left { alt: false } | Key::Right { alt: false }) {
@@ -3286,6 +3326,9 @@ impl<H: PlayerLike + crate::registry::MetadataLike> Screen<H> for PlayerScreen {
             self.draw_hud(ps, now, f, H::metadata(f.cx));
         } else {
             self.row.reset_title();
+            if let Some(pr) = self.skip_alone_shown(false, now) {
+                plx_appkit::skip_pill::draw_alone(plx_ui::Painter::root(), pr, f.measure);
+            }
         }
         if over_section {
             self.draw_captions(ps, f.cx.measure, subs_lift, band);
@@ -4378,6 +4421,40 @@ pub(crate) mod step_ladder_tests {
             assert_eq!(page.hud.nav.focus, GROUP_ROW, "{marker:?}: the ring stays on the row");
             assert_eq!(page.hud.nav.btn, page.row_primary(), "{marker:?}: on a real disc");
         }
+    }
+
+    /// **A Shield Skip offer stands alone over the bare picture** (`layout.skip_alone`): a fresh manual Skip that
+    /// finds the transport down leaves it down and shows the pill for the package's 15 s; OK over it is the
+    /// stand-in, BACK dismisses the offer. Classic raises the transport for the same offer, as ever.
+    #[test]
+    fn a_shield_skip_offer_stands_alone_over_the_bare_picture() {
+        let _g = plx_base::testlock::serial();
+        let marker = plx_data::metadata::Marker { kind: plx_data::metadata::MarkerKind::Intro, start_ms: 35_000, end_ms: 90_000, final_seg: false };
+        let offer = ControlSlot::Skip(plx_appkit::skip_pill::prompt_for(marker));
+        let down = |compiled| {
+            let mut page = PlayerScreen::new(ENTRY, compiled);
+            page.hud.dismissed = true;
+            page.hud.until = 0;
+            page
+        };
+        for (sym, wcode, want) in [(SDLK_RETURN, 0, PlayerReq::StandIn), (0, WCODE_BACK, PlayerReq::DismissOffer(marker))] {
+            let mut page = down(plx_appkit::player_hud::loaded::shield_for_test());
+            let mut rig = Rig::on(&page, ENTRY);
+            rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot: offer, now: 1_000 }));
+            assert!(page.hud.dismissed, "the transport stays down");
+            assert!(page.skip_alone_shown(false, 1_000).is_some(), "the pill stands alone");
+            assert!(page.skip_alone_shown(true, 1_000).is_none(), "but not under a raised transport");
+            assert!(page.skip_alone_shown(false, 16_000).is_none(), "for 15 s");
+            let (handled, reqs) = rig.key(&mut page, sym, wcode, Edge::Down, 2_000);
+            assert_eq!((handled, reqs), (Handled::Yes, vec![want.clone()]), "{want:?}");
+            assert!(page.skip_alone.is_none(), "{want:?}: the pill is spent");
+            assert!(!page.hud_up(plx_media::route::idle_session_for_test(), 2_000), "{want:?}: and the transport was never raised");
+        }
+        let mut page = down(plx_appkit::player_hud::loaded::classic_for_test());
+        let mut rig = Rig::on(&page, ENTRY);
+        rig.deliver(&mut page, ScreenEvent::App(AppMsg::PlayerFollowRow { slot: offer, now: 1_000 }));
+        assert!(!page.hud.dismissed, "classic raises the transport for the offer");
+        assert!(page.skip_alone.is_none());
     }
 
     /// The page's local swap and the FocusEngine must agree. The engine is what OK presses, so a

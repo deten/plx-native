@@ -2770,6 +2770,12 @@
           ],
           "type": "string"
         },
+        "skip_alone": {
+          "description": "Seconds a manual Skip offer that begins with the transport down stands alone over the picture, as the app's white pill at the bottom right, instead of raising the transport: OK takes it and BACK puts it away. Absent: the offer raises the transport, classic's.",
+          "maximum": 60,
+          "minimum": 1,
+          "type": "integer"
+        },
         "top_scrim": {
           "description": "A darkening at the top of the screen behind a band that stands there (a title, a clock): its height in px, from the app's scrim ink at the top edge to transparent at its foot. Absent: none.",
           "maximum": 540,

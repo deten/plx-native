@@ -115,9 +115,48 @@ pub fn draw_at(row: &crate::player_hud::motion::HudMotion, p: Painter, pr: Promp
     }
 }
 
+/// The standalone pill's height, its words' side padding and its top: the Shield player's bottom-right pill.
+pub const ALONE_H: f32 = 64.0;
+pub const ALONE_PAD: f32 = 24.0;
+pub const ALONE_Y: f32 = 944.0;
+
+/// **The offer standing alone over the bare picture** (`layout.skip_alone`): a white pill with black words at the
+/// bottom right, its right edge on the safe margin, as wide as its label. Drawn by the player while the transport is
+/// down; OK takes it and BACK puts it away (`PlayerScreen`), so it has no focus ring of its own.
+pub fn alone_rect(pr: Prompt, measure: &dyn plx_machine::machine::Measure) -> Rect {
+    let w = measure.width_str(pr.label(), theme::size::CAPTION, true) + 2.0 * ALONE_PAD;
+    let right = plx_ui::consts::SCR_W - plx_ui::consts::MARGIN_X;
+    Rect::new(right - w, ALONE_Y, w, ALONE_H)
+}
+
+/// Paint [`alone_rect`]'s pill.
+pub fn draw_alone(p: Painter, pr: Prompt, measure: &dyn plx_machine::machine::Measure) {
+    let Ok(label) = CString::new(pr.label()) else {
+        return;
+    };
+    let r = alone_rect(pr, measure);
+    let white = theme::TEXT_PRIMARY;
+    p.rrect(r, r.h * 0.5, r.h * 0.5, white);
+    let ty = r.y + (r.h - measure.line_h(theme::size::CAPTION)) * 0.5;
+    p.text(label.as_ptr(), r.x + r.w * 0.5, ty, theme::size::CAPTION, [0.0, 0.0, 0.0, 1.0], 1, 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The standalone pill ends on the safe margin, clear of the bottom edge**, and is its label plus the padding.
+    #[test]
+    fn the_standalone_pill_stands_inside_the_safe_area() {
+        let measure = plx_ui::fixture::FixtureMeasure;
+        for kind in [MarkerKind::Intro, MarkerKind::Credits] {
+            let pr = prompt_for(metadata::Marker { kind, start_ms: 0, end_ms: 60_000, final_seg: false });
+            let r = alone_rect(pr, &measure);
+            assert_eq!(r.x + r.w, plx_ui::consts::SCR_W - plx_ui::consts::MARGIN_X);
+            assert!(r.y + r.h <= plx_ui::consts::SCR_H - 54.0, "{kind:?}: above the bottom safe edge");
+            assert_eq!(r.w, plx_machine::machine::Measure::width_str(&measure, pr.label(), theme::size::CAPTION, true) + 2.0 * ALONE_PAD);
+        }
+    }
 
     fn marker(kind: MarkerKind) -> metadata::Marker {
         metadata::Marker { kind, start_ms: 1_000, end_ms: 60_000, final_seg: false }

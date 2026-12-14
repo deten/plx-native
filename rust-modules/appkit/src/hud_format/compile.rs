@@ -925,6 +925,8 @@ pub struct Compiled {
     live: crate::player_hud::live::LiveLayout,
     /// does a state draw the wall clock (`clock.wall`, HUD format 1.3)? Read by [`Compiled::draws_wall_clock`]
     wall_clock: bool,
+    /// how long a manual Skip offer stands alone over the picture (`layout.skip_alone`, HUD format 1.3), in ms
+    skip_alone_ms: Option<u32>,
 }
 
 /// Which dimensions of a compile the package names.
@@ -954,6 +956,7 @@ impl Default for Compiled {
             end_time: false,
             live: crate::player_hud::live::LiveLayout::CLASSIC,
             wall_clock: false,
+            skip_alone_ms: None,
         }
     }
 }
@@ -985,6 +988,12 @@ impl Compiled {
     /// minute while the HUD is up only for a package that does, so classic's frames and reports never move.
     pub fn draws_wall_clock(&self) -> bool {
         self.wall_clock
+    }
+
+    /// **How long a manual Skip offer stands alone** (`layout.skip_alone`, HUD format 1.3): `Some(ms)` when the
+    /// package asks for the pill over the bare picture instead of a raised transport, `None` (classic's) when not.
+    pub fn skip_alone_ms(&self) -> Option<u32> {
+        self.skip_alone_ms
     }
 
     /// **Does the package declare the finish-time lane?** `playbar.end_time_width` is the capability: the
@@ -1128,6 +1137,7 @@ pub fn compile(package: &Package, measure: &dyn Measure, ctx: CompileCtx) -> Com
         assets: package.assets.clone(),
         end_time,
         wall_clock,
+        skip_alone_ms: package.layout.get("skip_alone").and_then(Val::as_f64).map(|s| (s.clamp(1.0, 60.0) * 1000.0) as u32),
         live: crate::player_hud::live::LiveLayout::read(package.layout.get("live").and_then(Val::as_object)),
     };
     let band = compiled

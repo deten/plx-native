@@ -969,6 +969,12 @@ pub static LAYOUT: Node = Node {
             "A darkening at the top of the screen behind a band that stands there (a title, a clock): its height in px, from the app's scrim ink at the top edge to transparent at its foot. Absent: none.",
         )
         .at((1, 3)),
+        Field::opt(
+            "skip_alone",
+            Ty::Int { min: 1, max: 60 },
+            "Seconds a manual Skip offer that begins with the transport down stands alone over the picture, as the app's white pill at the bottom right, instead of raising the transport: OK takes it and BACK puts it away. Absent: the offer raises the transport, classic's.",
+        )
+        .at((1, 3)),
         Field::req(
             "block",
             Ty::List { of: &Ty::Object("band"), max_len: 16 },
@@ -2048,7 +2054,7 @@ mod tests {
                 ("playbar", "end_time_width") => f.since == (1, 1),
                 ("layout", "live") => f.since == (1, 2),
                 ("live", _) => f.since == (1, 2),
-                ("layout", "top_scrim") | ("playbar", "inline_clocks" | "tick" | "clock_ink" | "knob_ink") => f.since == (1, 3),
+                ("layout", "top_scrim" | "skip_alone") | ("playbar", "inline_clocks" | "tick" | "clock_ink" | "knob_ink") => f.since == (1, 3),
                 _ => false,
             }),
             "the end-time lane is the only 1.1 addition; the live banner's placement (`layout.live` and its node) the only 1.2; the top scrim and the playbar's inline clocks and inks the 1.3 fields"
@@ -2498,7 +2504,7 @@ mod tests {
         };
         assert_eq!(
             keys(&LAYOUT),
-            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "top_scrim", "block", "up_next", "live"]
+            ["anchor", "inset", "x_inset", "band", "sections", "scrim", "top_scrim", "skip_alone", "block", "up_next", "live"]
         );
         assert_eq!(
             field(&LAYOUT, "anchor").unwrap().ty,
