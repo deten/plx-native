@@ -6,7 +6,8 @@
 //!
 //! The rows, top to bottom: the profile (face, name, chevron), Watchlist, Search, Home, a
 //! *Libraries* header, then every favourite library by name in the profile's Library order (the order the
-//! Library's own header names them in), and Settings last. A library row carries a film or a
+//! Library's own header names them in; the library on view among them when it is not a favourite),
+//! and Settings last. A library row carries a film or a
 //! television glyph by its type.
 //!
 //! **What a row does is the application's, and every row dismisses.** OK sends a
@@ -164,14 +165,18 @@ const HEADER: u32 = 6;
 const LIBRARY_BASE: u32 = 100;
 
 /// **The library rows, from the retained directory**: pure, so a test drives it with any
-/// directory. The profile's favourites with an address, in the order the directory PRESENTS them
-/// (the profile's Library order, the order the Library's header names them in; `sections` itself
-/// stays in table order), as `(sid, key, kind, title, owner)`: `owner` is the share's owner handle,
-/// empty on the household's own server, so a row names a library as the Library header does.
-fn library_rows(directory: DirectoryView<'_>) -> Vec<(ServerId, i64, SecKind, String, String)> {
+/// directory. The profile's favourites with an address, and the library on view (`current`) when it
+/// is not one (as the Library header keeps a visited library, `DirectoryView::rows_for`), in the
+/// order the directory PRESENTS them (the profile's Library order, the order the Library's header
+/// names them in; `sections` itself stays in table order), as `(sid, key, kind, title, owner)`:
+/// `owner` is the share's owner handle, empty on the household's own server, so a row names a
+/// library as the Library header does.
+fn library_rows(directory: DirectoryView<'_>, current: Current) -> Vec<(ServerId, i64, SecKind, String, String)> {
+    let on_view = |section: &plx_data::stores::browse::SectionView| matches!(current,
+        Current::Library { sid, key } if section.sid == Some(sid) && section.key == key);
     directory.presentation_order().iter()
         .filter_map(|&index| directory.sections().get(index))
-        .filter(|section| section.row.pinned)
+        .filter(|section| section.row.pinned || on_view(section))
         .filter_map(|section| section.sid.map(|sid| {
             let owner = directory.sources().iter().find(|(id, _)| *id == sid)
                 .map(|(_, source)| source.handle.clone()).unwrap_or_default();
@@ -257,7 +262,7 @@ impl ShieldNavScreen {
     fn rebuild(&mut self, directory: DirectoryView<'_>, measure: &dyn plx_machine::machine::Measure) {
         self.built_for = Some(Self::publication(directory));
         self.rows = vec![Row::Account, Row::Watchlist, Row::Search, Row::Home];
-        let libraries = library_rows(directory);
+        let libraries = library_rows(directory, self.arg.current);
         if !libraries.is_empty() {
             self.rows.push(Row::Header);
         }

@@ -184,6 +184,23 @@ fn a_shared_library_is_named_with_its_owners_handle() {
     assert_eq!(names(&screen), vec!["Films".to_string(), plx_ui::page_header::joined_name("Films", "bert")]);
 }
 
+/// A library on view that is not a favourite keeps a row, in its presentation-order place, and the
+/// panel opens on it; over any other page it is left out.
+#[test]
+fn a_visited_library_that_is_not_a_favourite_keeps_its_row() {
+    let d = directory();
+    let lib = |key, kind| Go::Library { sid: sid(1), key, kind };
+    let libs = |screen: &ShieldNavScreen| -> Vec<_> {
+        (0..screen.row_rects().len()).filter_map(|i| screen.go_at(i)).filter(|go| matches!(go, Go::Library { .. })).collect()
+    };
+    let screen = panel(Current::Library { sid: sid(1), key: 3 }, &d);
+    assert_eq!(libs(&screen), vec![lib(1, SecKind::Movie), lib(2, SecKind::Show), lib(3, SecKind::Movie), lib(4, SecKind::Movie)]);
+    assert_eq!(go_of(&screen, seat(&screen, &d)), Some(lib(3, SecKind::Movie)), "the panel opens on the library on view");
+    let screen = panel(Current::Library { sid: sid(1), key: 1 }, &d);
+    assert_eq!(libs(&screen), vec![lib(1, SecKind::Movie), lib(2, SecKind::Show), lib(4, SecKind::Movie)],
+        "on a favourite, the non-favourite stays out");
+}
+
 /// No favourite library, no header: the panel still offers every destination the bar did.
 #[test]
 fn a_profile_with_no_libraries_has_no_header() {
