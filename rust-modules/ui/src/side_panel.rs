@@ -255,7 +255,7 @@ pub fn fit_failures(table: &TableView, title: &str, measure: &dyn Measure, tag: 
                 x += GLYPH + GLYPH_LABEL_GAP;
             }
             if let Some(value) = row.readout() {
-                let room = ((right - x) * 0.5).max(0.0);
+                let room = value_room(right - x, measure.width_str(&row.label, LABEL_SIZE, false));
                 if row.value.is_none() {
                     over("switch word", value, VALUE_SIZE, false, room);
                 }
@@ -268,6 +268,13 @@ pub fn fit_failures(table: &TableView, title: &str, measure: &dyn Measure, tag: 
         }
     }
     out
+}
+
+/// The room a row's value word has, `span` wide between its leading and trailing glyphs: all that its
+/// label (`label_w`) and the gap leave, and never less than half the span, where a long label ends in an
+/// ellipsis instead ("English (AAC Stereo)" whole beside Audio, as the Android TV app shows it).
+fn value_room(span: f32, label_w: f32) -> f32 {
+    (span - label_w - TRAIL_GAP).max(span * 0.5).max(0.0)
 }
 
 /// One row in its plate `r`.
@@ -302,7 +309,7 @@ fn draw_row(p: Painter, r: Rect, row: &Row, focused: bool, measure: &dyn Measure
         x += GLYPH + GLYPH_LABEL_GAP;
     }
     if let Some(value) = row.readout() {
-        let room = ((right - x) * 0.5).max(0.0);
+        let room = value_room(right - x, measure.width_str(&row.label, LABEL_SIZE, false));
         let (text, w) = measure.fit_line_measured(value, room, VALUE_SIZE, false);
         let ty = plx_gfx::text::text_vcenter_y(VALUE_SIZE, 0, line_cy);
         p.text(text.as_ptr(), right, ty, VALUE_SIZE, value_ink, 2, 0);
@@ -437,6 +444,16 @@ mod tests {
     }
 
     /// The panel's title: the caller's, else its first section's header, else none.
+    /// A value word takes what its label leaves, so a track's full name stands whole beside a short
+    /// label; beside a label that wants the row it still keeps half.
+    #[test]
+    fn a_value_takes_what_its_label_leaves() {
+        let span = ITEM_W - LABEL_INSET - TRAIL_INSET;
+        assert_eq!(value_room(span, 60.0), span - 60.0 - TRAIL_GAP);
+        assert_eq!(value_room(span, span), span * 0.5);
+        assert!(value_room(span, 60.0) > 300.0, "room for English (TrueHD 7.1 Atmos) beside Audio");
+    }
+
     #[test]
     fn the_default_title_is_the_first_section_header() {
         let _g = plx_base::testlock::serial();

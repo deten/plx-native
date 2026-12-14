@@ -288,10 +288,32 @@ pub fn subtitle_readout(ps: &plx_media::route::PlaybackSession, meta: plx_data::
     meta.playing()
         .and_then(|item| item.subs.iter().find(|s| sid > 0 && s.id == sid))
         .map(|s| {
-            let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown() } else { s.lang.as_str() };
-            if s.codec.is_empty() { lang.to_string() } else { format!("{lang} ({})", s.codec.to_ascii_uppercase()) }
+            let lang = readout_language(s);
+            if s.codec.is_empty() { lang } else { format!("{lang} ({})", s.codec.to_ascii_uppercase()) }
         })
         .unwrap_or_else(|| plx_os::i18n::msg::widgets_tracks_off().to_string())
+}
+
+/// A track's language as a Settings readout names it: the server's display name ("English"), or, when the
+/// server sent only a bare ISO code ("eng", "en") or "und", the language catalog's name for that code, so a row
+/// never reads out a code. A code the catalog does not know stays as sent; nothing at all reads "Unknown".
+pub fn readout_language(s: &plx_data::metadata::Stream) -> String {
+    let is_code = |v: &str| (2..=3).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_lowercase());
+    let named = |code: &str| {
+        plx_data::metadata::two_letter_code(code)
+            .map(|two| plx_plex::plex::languages::label(&two).to_string())
+            .filter(|name| !is_code(name))
+    };
+    let lang = s.lang.trim();
+    if !lang.is_empty() && lang != "und" && !is_code(lang) {
+        return lang.to_string();
+    }
+    let from_code = [lang, s.lang_code.as_str()].into_iter().filter(|c| !c.is_empty() && *c != "und").find_map(named);
+    match from_code {
+        Some(name) => name,
+        None if !lang.is_empty() && lang != "und" => lang.to_string(),
+        None => plx_os::i18n::msg::widgets_tracks_unknown().to_string(),
+    }
 }
 
 /// The current audio track as the Settings panel's row reads it ("English (AC3 Stereo)"); empty with no track.
@@ -299,7 +321,7 @@ pub fn audio_readout(ps: &plx_media::route::PlaybackSession, meta: plx_data::met
     let sid = plx_media::route::cur_audio_sid(ps);
     let Some(item) = meta.playing() else { return String::new() };
     let Some(s) = item.audio.iter().find(|s| s.id == sid).or(item.audio.first()) else { return String::new() };
-    let lang = if s.lang.is_empty() { plx_os::i18n::msg::widgets_tracks_unknown() } else { s.lang.as_str() };
+    let lang = readout_language(s);
     let desc = crate::track_rows::audio_descriptor(s);
     if desc.is_empty() { lang.to_string() } else { format!("{lang} ({desc})") }
 }
@@ -2299,6 +2321,21 @@ mod focus_tests {
                 .filter_map(|k| <MoreMenuPart as Focusable<HostFixture>>::a11y(&part, k, cx).map(|a| a.path.to_string()))
                 .collect()
         })
+    }
+
+    /// **A Settings readout names the language, never its code**: the server's display name stays as sent; a bare
+    /// ISO code ("eng", "en", "nld") reads as the language catalog's name; "und" or nothing reads "Unknown".
+    #[test]
+    fn a_settings_readout_names_the_language_never_its_code() {
+        let s = |lang: &str, code: &str| plx_data::metadata::Stream { lang: lang.into(), lang_code: code.into(), ..Default::default() };
+        let unknown = plx_os::i18n::msg::widgets_tracks_unknown();
+        assert_eq!(readout_language(&s("English", "eng")), "English");
+        assert_eq!(readout_language(&s("eng", "eng")), "English");
+        assert_eq!(readout_language(&s("en", "")), "English");
+        assert_eq!(readout_language(&s("", "nld")), "Nederlands");
+        assert_eq!(readout_language(&s("und", "und")), unknown);
+        assert_eq!(readout_language(&s("", "")), unknown);
+        assert_eq!(readout_language(&s("qqq", "")), "qqq", "a code the catalog does not know stays as sent");
     }
 
     /// **The Settings panel stacks Quality, Subtitles, Audio and Playback Options** (`layout.menus: "side"`), as the
